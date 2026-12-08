@@ -22,7 +22,15 @@ pub const COLORS: &[(&str, [u8; 3])] = &[
     ("Лаймовый", [190, 255, 40]), ("Чёрный", [0, 0, 0]),
 ];
 
+/// Цвет по названию из списка или свой цвет в виде «#rrggbb» (из палитры).
 pub fn color(name: &str) -> [u8; 3] {
+    if let Some(h) = name.strip_prefix('#') {
+        if h.len() == 6 {
+            if let Ok(v) = u32::from_str_radix(h, 16) {
+                return [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+            }
+        }
+    }
     COLORS.iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or([255, 255, 255])
 }
 

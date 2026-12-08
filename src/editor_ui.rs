@@ -90,6 +90,8 @@ pub struct EditorUi {
     text_input: String,
     text_font: String,
     text_color: usize,
+    /// Свой цвет надписи из палитры («#rrggbb»); пока он задан, кружок из списка не выбран.
+    text_hex: Option<String>,
     text_size: f32,
     text_anim: usize,
     presets: Presets,
@@ -230,6 +232,7 @@ impl EditorUi {
             text_input: String::new(),
             text_font: font,
             text_color: 0,
+            text_hex: None,
             text_size: 80.0,
             text_anim: 0,
             presets: Presets::load(),
@@ -543,6 +546,7 @@ impl EditorUi {
         self.text_font = t.font.clone();
         self.text_size = t.size;
         self.text_color = paint::COLORS.iter().position(|c| c.0 == t.color).unwrap_or(0);
+        self.text_hex = t.color.starts_with('#').then(|| t.color.clone());
         self.text_anim = TEXT_ANIMS.iter().position(|a| *a == t.anim).unwrap_or(0);
         self.e.layer = Some(Layer::Text(i));
         self.tool = 1;
@@ -1597,7 +1601,7 @@ impl EditorUi {
                         text: self.text_input.trim().into(),
                         font: if fonts.contains(&self.text_font) { self.text_font.clone() } else { fonts[0].clone() },
                         size: self.text_size,
-                        color: paint::COLORS[self.text_color].0.into(),
+                        color: self.text_hex.clone().unwrap_or_else(|| paint::COLORS[self.text_color].0.into()),
                         x: 0.5,
                         y: 0.18 + 0.1 * (n % 5) as f64,
                         anim: TEXT_ANIMS[self.text_anim].into(),
@@ -1626,14 +1630,26 @@ impl EditorUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
                     for (k, c) in paint::COLORS.iter().enumerate() {
-                        if swatch(ui, p, c.1, self.text_color == k, c.0).clicked() {
+                        if swatch(ui, p, c.1, self.text_hex.is_none() && self.text_color == k, c.0).clicked() {
                             self.text_color = k;
+                            self.text_hex = None;
                             if let Some(i) = sel_text {
                                 self.e.texts[i].color = c.0.into();
                             }
                         }
                     }
+                    custom_swatch(ui, p, "text", self.text_hex.as_deref().unwrap_or(""));
                 });
+                // палитра: любой цвет, а не только двенадцать готовых
+                let cur = self.text_hex.clone().unwrap_or_else(|| paint::COLORS[self.text_color].0.to_string());
+                if let Some(hex) = custom_picker(ui, p, "text", &cur) {
+                    if let Some(i) = sel_text {
+                        if let Some(t) = self.e.texts.get_mut(i) {
+                            t.color = hex.clone();
+                        }
+                    }
+                    self.text_hex = Some(hex);
+                }
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -1890,7 +1906,11 @@ impl EditorUi {
                                 self.e.sub.color = c.0.into();
                             }
                         }
+                        custom_swatch(ui, p, "sub", &self.e.sub.color);
                     });
+                    if let Some(hex) = custom_picker(ui, p, "sub", &self.e.sub.color) {
+                        self.e.sub.color = hex;
+                    }
                 });
             });
             ui.horizontal(|ui| {
@@ -1916,7 +1936,11 @@ impl EditorUi {
                                 self.e.sub.hi = c.0.into();
                             }
                         }
+                        custom_swatch(ui, p, "subhi", &self.e.sub.hi);
                     });
+                    if let Some(hex) = custom_picker(ui, p, "subhi", &self.e.sub.hi) {
+                        self.e.sub.hi = hex;
+                    }
                 });
             });
             w::check(ui, p, &mut self.e.sub.upper, "ЗАГЛАВНЫМИ");
@@ -1975,12 +1999,17 @@ impl EditorUi {
             }
         });
         let span = (self.e.span() - 0.5).max(0.0);
+        // Если в клипе уже есть баннеры, а ни один не выделен, настройки относятся к последнему добавленному,
+        // и он сам выделяется. Раньше они молча уходили в заготовку «для следующего баннера»: человек ставил
+        // галочку «останавливать видео», а на уже добавленный баннер она не действовала.
+        if self.sel_banner().is_none() && !self.e.banners.is_empty() {
+            self.e.layer = Some(Layer::Banner(self.e.banners.len() - 1));
+        }
         let idx = self.sel_banner();
-        // настройки относятся к баннеру, по которому кликнули; пока ни один не выбран — к следующему
         let whose = match idx {
+            Some(i) if self.e.banners.len() > 1 => format!("Настройки баннера «{}». Другой баннер выбирается кликом по нему на клипе или на шкале.", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
             Some(i) => format!("Настройки баннера «{}».", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
-            None if self.e.banners.is_empty() => "Настройки для баннера, который добавишь.".to_string(),
-            None => "Настройки для следующего баннера. Чтобы поменять уже добавленный, кликни по нему на клипе.".to_string(),
+            None => "Настройки для баннера, который добавишь.".to_string(),
         };
         w::wrap(ui, p, whose, w::T_HINT, true);
         let mut bn = idx.map(|i| self.e.banners[i].clone()).unwrap_or(self.bn_next.clone());
@@ -2096,7 +2125,11 @@ impl EditorUi {
         if changed {
             let blur_now = bn.pause && bn.blur;
             match idx {
-                Some(i) if i < self.e.banners.len() => self.e.banners[i] = bn,
+                Some(i) if i < self.e.banners.len() => {
+                    // следующий баннер унаследует эти же настройки
+                    self.bn_next = bn.clone();
+                    self.e.banners[i] = bn;
+                }
                 None => self.bn_next = bn,
                 _ => {}
             }
@@ -2653,6 +2686,7 @@ impl EditorUi {
                                 self.text_font = t.font.clone();
                                 self.text_size = t.size;
                                 self.text_color = paint::COLORS.iter().position(|c| c.0 == t.color).unwrap_or(0);
+                                self.text_hex = t.color.starts_with('#').then(|| t.color.clone());
                                 self.text_anim = TEXT_ANIMS.iter().position(|a| *a == t.anim).unwrap_or(0);
                                 self.tool = 1;
                             }
@@ -2972,6 +3006,50 @@ fn frame_tag(pnt: &egui::Painter, p: &Pal, r: Rect, lim: Rect, text: &str, on: b
 }
 
 /// Кружок цвета: выбранный обведён кольцом.
+/// Кружок «свой цвет» в конце ряда готовых: нажатие раскрывает под рядом палитру. Если свой цвет уже выбран,
+/// кружок показывает его и обведён; иначе это радужное кольцо.
+fn custom_swatch(ui: &mut Ui, p: &Pal, key: &str, cur: &str) {
+    let id = egui::Id::new(("custom_color", key));
+    let is_hex = cur.starts_with('#');
+    let resp = if is_hex {
+        let c = paint::color(cur);
+        w::swatch(ui, p, Color32::from_rgb(c[0], c[1], c[2]), true, "Свой цвет: открыть палитру")
+    } else {
+        let resp = w::swatch(ui, p, p.soft, false, "Свой цвет: открыть палитру");
+        let c = resp.rect.center();
+        for k in 0..12 {
+            let a = k as f32 / 12.0 * std::f32::consts::TAU;
+            let col: Color32 = egui::epaint::Hsva::new(k as f32 / 12.0, 0.85, 1.0, 1.0).into();
+            ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 7.5, 2.6, col);
+        }
+        resp
+    };
+    if resp.clicked() {
+        let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        ui.data_mut(|d| d.insert_temp(id, !open));
+    }
+}
+
+/// Палитра под рядом кружков, если её раскрыли. Возвращает выбранный цвет в виде «#rrggbb».
+fn custom_picker(ui: &mut Ui, p: &Pal, key: &str, cur: &str) -> Option<String> {
+    let id = egui::Id::new(("custom_color", key));
+    if !ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        return None;
+    }
+    let c0 = paint::color(cur);
+    let mut c = Color32::from_rgb(c0[0], c0[1], c0[2]);
+    let w0 = ui.available_width().clamp(120.0, 260.0);
+    let mut out = None;
+    ui.push_id(key, |ui| {
+        ui.add_space(4.0);
+        if w::color_picker(ui, p, &mut c, w0, 130.0) {
+            out = Some(format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()));
+        }
+        ui.add_space(4.0);
+    });
+    out
+}
+
 fn swatch(ui: &mut Ui, p: &Pal, rgb: [u8; 3], on: bool, tip: &str) -> egui::Response {
     w::swatch(ui, p, Color32::from_rgb(rgb[0], rgb[1], rgb[2]), on, tip)
 }

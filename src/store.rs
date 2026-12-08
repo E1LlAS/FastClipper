@@ -74,6 +74,8 @@ pub struct Config {
     /// Свой цвет акцента и лого, шесть знаков hex. Пусто — родной фиолетовый; пустой цвет лого — как акцент.
     pub accent: String,
     pub logo_color: String,
+    /// Лого изредка запускает в стоящий курсор бумажный самолётик; при попадании курсор сдвигается на несколько пикселей.
+    pub logo_nudge: bool,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -111,6 +113,7 @@ impl Default for Config {
             setup_done: false,
             accent: String::new(),
             logo_color: String::new(),
+            logo_nudge: true,
             rest: Map::new(),
         }
     }
