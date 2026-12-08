@@ -130,6 +130,8 @@ pub struct App {
     lists: [ClipList; 4],
     yt_view: usize,
     confirm_delete: Option<Vec<String>>,
+    /// Открыто окно удаления программы; внутри галочки: настройки, инструменты, клипы.
+    confirm_uninstall: Option<[bool; 3]>,
     vod_login: String,
     vods: Vec<Vod>,
     vod_sel: Option<String>,
@@ -140,8 +142,6 @@ pub struct App {
     clip_link: String,
     /// Новая версия из GitHub, если она вышла.
     update: Option<crate::update::Release>,
-    /// 0 — ничего, 1 — качается, 2 — поставлена, ждёт перезапуска.
-    update_state: u8,
     /// Проверку обновлений запустил сам пользователь: тогда о результате пишем в любом случае.
     update_asked: bool,
     /// Открыто окно палитры: что красим, 0 — акцент, 1 — лого.
@@ -191,7 +191,11 @@ impl App {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         let st = Store::load();
         // новогодняя тема временная: после сезона программа сама возвращается к тёмной
-        let theme = if st.cfg.theme == "ny" && !w::ny_season() { "dark".to_string() } else { st.cfg.theme.clone() };
+        let mut st = st;
+        if st.cfg.theme == "ny" && !w::ny_season() {
+            st.cfg.theme = "dark".into();
+        }
+        let theme = st.cfg.theme.clone();
         let store: Shared = Arc::new(Mutex::new(st));
         let (tx, rx) = crossbeam_channel::unbounded();
         let eng = Engine::new(store.clone(), tx);
@@ -254,6 +258,7 @@ impl App {
             sort: None,
             lists: Default::default(),
             confirm_delete: None,
+            confirm_uninstall: std::env::var("FC_UNINSTALL").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| [true, true, false]),
             vod_login: first,
             vods: vec![],
             vod_sel: None,
@@ -263,9 +268,8 @@ impl App {
             movie_text: String::new(),
             clip_link: String::new(),
             update: None,
-            update_state: 0,
             update_asked: false,
-            palette_open: std::env::var("FC_PALETTE").ok().map(|_| 0),
+            palette_open: std::env::var("FC_PALETTE").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| 0),
             setup_dir,
             card_y: (0.0, 0.0),
             yt_rows: vec![],
@@ -313,7 +317,7 @@ impl App {
 
     /// Строка состояния внизу. Если по словам видно, что это итог или ошибка, рядом всплывает плашка.
     fn say(&mut self, t: impl Into<String>) {
-        let t = t.into();
+        let t = friendly(t.into());
         if let Some(k) = tone(&t) {
             self.pop(t.clone(), k, None);
         }
@@ -329,7 +333,7 @@ impl App {
 
     /// Не получилось: строка состояния и красная плашка.
     fn say_err(&mut self, t: impl Into<String>) {
-        let t = t.into();
+        let t = friendly(t.into());
         self.pop(t.clone(), 2, None);
         self.status = t;
     }
@@ -366,8 +370,13 @@ impl App {
 
     /// Ставит кадр клипа в очередь, если его ещё нет: кадр берётся один раз и хранится на диске.
     fn want_thumb(&mut self, c: &Clip) {
-        if self.thumbs.contains_key(&c.id) {
+        // неудачу не запоминаем навсегда: кадр мог не получиться, пока программа для видео ещё скачивалась
+        if matches!(self.thumbs.get(&c.id), Some(Thumb::Loading | Thumb::Ready(_))) {
             return;
+        }
+        // текстуры просмотренных клипов не копим без предела
+        if self.thumbs.len() > 60 {
+            self.thumbs.clear();
         }
         self.thumbs.insert(c.id.clone(), Thumb::Loading);
         let (id, file, dur, tx, ctx) = (c.id.clone(), c.file().cloned(), c.duration, self.thumb_tx.clone(), self.editor.ctx().clone());
@@ -431,7 +440,7 @@ impl App {
             match e {
                 Event::Say(t) => self.say(friendly(t)),
                 Event::Log(t) => {
-                    self.logs.push(t);
+                    self.logs.push(friendly(t));
                     if self.logs.len() > 500 {
                         self.logs.drain(..self.logs.len() - 500);
                     }
@@ -513,7 +522,12 @@ impl App {
                         self.say_err(e);
                     }
                     Ok(u) => {
-                        self.set_cfg(|c| c.streamers.push(Streamer { login: u.login.clone(), id: u.id.clone(), name: u.name.clone(), watch: true }));
+                        // двойное нажатие «Добавить» до ответа Twitch не должно завести стримера дважды
+                        self.set_cfg(|c| {
+                            if !c.streamers.iter().any(|s| s.login == u.login) {
+                                c.streamers.push(Streamer { login: u.login.clone(), id: u.id.clone(), name: u.name.clone(), watch: true });
+                            }
+                        });
                         self.add_text.clear();
                         self.eng.sync_watchers();
                         if self.vod_login.is_empty() {
@@ -555,16 +569,6 @@ impl App {
                         _ => {}
                     }
                 }
-                Event::Updated(r) => match r {
-                    Ok(()) => {
-                        self.update_state = 2;
-                        self.say("Новая версия поставлена. Нажми «Перезапустить», чтобы открыть её.");
-                    }
-                    Err(e) => {
-                        self.update_state = 0;
-                        self.say(format!("Обновление не поставилось: {e}"));
-                    }
-                },
                 Event::Token(r) => {
                     self.token_state = match r {
                         Err(e) => (format!("Twitch не ответил: {e}"), false),
@@ -805,42 +809,25 @@ impl App {
                     w::title(ui, p, "FastClipper", w::T_TITLE);
                     ui.label(egui::RichText::new("Удобно · Просто · Быстро").font(w::f(w::T_HINT)).color(p.muted));
                 });
-                // канал программы: маленькая кнопка в шапке, справа от названия
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if w::tg_button(ui, p, w::CTL_H).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
-                    }
-                });
+                // канал программы: кнопка того же размера, что лого, сразу за названием и на одной линии с лого
+                ui.add_space(6.0);
+                if w::tg_button(ui, p, 38.0).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
+                }
             });
             // первый блок под шапкой встаёт вровень с верхом карточки вкладки
             let gap = card_top - ui.cursor().top();
             ui.add_space(if card_top > 0.0 { gap.max(2.0) } else { 8.0 });
             // обновление из GitHub: кнопка появляется, только когда вышла версия новее
             if let Some(rel) = self.update.clone() {
-                match self.update_state {
-                    0 => {
-                        if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Новая версия скачается с GitHub и встанет на место этой.", crate::update::VERSION)).clicked() {
-                            self.update_state = 1;
-                            self.say(format!("Скачиваю версию {}…", rel.version));
-                            let tx = self.eng.tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(Event::Updated(crate::update::install(&rel, |_| {})));
-                            });
-                        }
+                // Новую версию человек скачивает сам, через браузер. Когда программа качала exe и подменяла
+                // им себя, Защитник Windows принимал её за загрузчик вирусов и удалял.
+                if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Откроется страница скачивания и папка с программой: скачай новый файл и положи вместо старого. Настройки и клипы останутся.", crate::update::VERSION)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{}/releases/latest", crate::update::REPO)));
+                    if let Ok(me) = std::env::current_exe() {
+                        reveal(&me.to_string_lossy());
                     }
-                    1 => {
-                        ui.label(egui::RichText::new(format!("Скачиваю версию {}…", rel.version)).font(w::f(w::T_HINT)).color(p.muted));
-                    }
-                    _ => {
-                        if w::button_sized(ui, p, "Перезапустить", Kind::Accent, 268.0).on_hover_text("Закрыть программу и открыть новую версию").clicked() {
-                            // как при обычном выходе: остановить слежение и запись, сохранить настройки
-                            self.eng.stop_all();
-                            self.editor.leave();
-                            self.store.lock().unwrap().save();
-                            std::thread::sleep(std::time::Duration::from_millis(1500));
-                            crate::update::restart();
-                        }
-                    }
+                    self.say_hint(format!("Скачай версию {} со страницы в браузере, закрой программу и положи новый файл вместо старого. Настройки и клипы останутся.", rel.version));
                 }
                 ui.add_space(6.0);
             }
@@ -1224,7 +1211,7 @@ impl App {
         let title = if c.title.trim().is_empty() { "Без названия".to_string() } else { c.title.clone() };
         let title = if n_sel > 1 { format!("{title}  ·  и ещё {} выбрано", n_sel - 1) } else { title };
         text_clip.text(pos2(x, cy - 24.0), Align2::LEFT_CENTER, title, w::fb(w::T_HEAD), fade(p.text));
-        let when = if c.created.len() >= 16 { format!("{}.{} {}", &c.created[8..10], &c.created[5..7], &c.created[11..16]) } else { c.created.clone() };
+        let when = match (c.created.get(8..10), c.created.get(5..7), c.created.get(11..16)) { (Some(d), Some(m), Some(t)) => format!("{d}.{m} {t}"), _ => c.created.clone() };
         let meta: Vec<String> = [c.login.clone(), c.source.clone(), fmt_len(c.duration), when].into_iter().filter(|s| !s.is_empty()).collect();
         text_clip.text(pos2(x, cy), Align2::LEFT_CENTER, meta.join("  ·  "), w::f(w::T_TEXT), fade(p.muted));
         let grade = if c.grade.is_empty() { crate::score::grade(c.score).to_string() } else { c.grade.clone() };
@@ -1234,8 +1221,30 @@ impl App {
         let gw = g.size().x;
         text_clip.galley(pos2(x + 22.0, cy + 24.0 - g.size().y / 2.0), g, gc);
         if !c.why.trim().is_empty() {
-            let why = text_clip.layout(format!("за что: {}", c.why.trim()), w::f(w::T_HINT), fade(p.muted), f32::INFINITY);
-            text_clip.galley(pos2(x + 22.0 + gw + 12.0, cy + 24.0 - why.size().y / 2.0), why, fade(p.muted));
+            // у слабого и среднего клипа сначала говорим, чего ему не хватило, потом разбор баллов
+            let weak = crate::score::weak_points(&c.why);
+            // «не хватило» тёплым цветом, разбор приглушённым; что не влезло до правого края, сворачивается в многоточие
+            let (lead, rest) = if c.score < 55 && !weak.is_empty() {
+                (format!("не хватило: {}", weak.join(", ")), format!("  ·  разбор: {}", c.why.trim()))
+            } else {
+                (String::new(), format!("за что: {}", c.why.trim()))
+            };
+            let mut tx = x + 22.0 + gw + 12.0;
+            let right = r.right() - 14.0;
+            let font = w::f(w::T_HINT);
+            if !lead.is_empty() {
+                let warm = fade(w::grade_color(p, "Средний"));
+                let lead = fit_text(&text_clip, &lead, font.clone(), (right - tx).max(0.0), false);
+                let g = text_clip.layout_no_wrap(lead, font.clone(), warm);
+                let gw2 = g.size().x;
+                text_clip.galley(pos2(tx, cy + 24.0 - g.size().y / 2.0), g, warm);
+                tx += gw2;
+            }
+            if right - tx > 40.0 {
+                let rest = fit_text(&text_clip, &rest, font.clone(), right - tx, false);
+                let why = text_clip.layout_no_wrap(rest, font, fade(p.muted));
+                text_clip.galley(pos2(tx, cy + 24.0 - why.size().y / 2.0), why, fade(p.muted));
+            }
         }
         let _ = tw;
     }
@@ -1268,7 +1277,7 @@ impl App {
                     Col::Login => a.login.to_lowercase().cmp(&b.login.to_lowercase()),
                     Col::Source => a.source.cmp(&b.source).then(b.score.cmp(&a.score)),
                     Col::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-                    Col::Dur => a.duration.partial_cmp(&b.duration).unwrap(),
+                    Col::Dur => a.duration.total_cmp(&b.duration),
                     Col::Created => a.created.cmp(&b.created),
                 };
                 if desc { o.reverse() } else { o }
@@ -1409,7 +1418,7 @@ impl App {
                         Col::Source => (c.source.clone(), p.muted, w::f(w::T_TEXT)),
                         Col::Title => (c.title.clone(), p.text, w::f(w::T_TEXT)),
                         Col::Dur => (fmt_len(c.duration), p.muted, w::f(w::T_TEXT)),
-                        Col::Created => (if c.created.len() >= 16 { format!("{}.{} {}", &c.created[8..10], &c.created[5..7], &c.created[11..16]) } else { c.created.clone() }, p.muted, w::f(w::T_HINT)),
+                        Col::Created => (match (c.created.get(8..10), c.created.get(5..7), c.created.get(11..16)) { (Some(d), Some(m), Some(t)) => format!("{d}.{m} {t}"), _ => c.created.clone() }, p.muted, w::f(w::T_HINT)),
                     };
                     let galley = ui.painter().layout(text, font, color, f32::INFINITY);
                     let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
@@ -1514,6 +1523,77 @@ impl App {
         self.say_ok(format!("Удалено клипов: {n}."));
     }
 
+    /// Удаляет отмеченное (настройки, инструменты, клипы) и закрывает программу. Вызывается только после подтверждения.
+    fn uninstall(&mut self, pick: [bool; 3]) {
+        let [settings, tools, clips_too] = pick;
+        // остановить слежение, запись и просмотр в редакторе, чтобы файлы не были заняты
+        self.eng.stop_all();
+        self.editor.stop_player();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let (out, clips) = { let st = self.store.lock().unwrap(); (st.cfg.out_dir.clone(), st.clips.clone()) };
+        let app = store::app_dir();
+        if clips_too {
+            // Файлы клипов из списка: только настоящие видеофайлы и текст описания рядом с ними.
+            // Они могут лежать и вне общей папки (старые версии, своя папка правок).
+            for c in &clips {
+                for f in c.files.iter().chain(std::iter::once(&c.src)) {
+                    let pth = std::path::Path::new(f);
+                    let video = pth.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| ["mp4", "mkv", "mov", "webm"].contains(&e.as_str()));
+                    if video && pth.is_file() {
+                        let _ = std::fs::remove_file(pth);
+                        let _ = std::fs::remove_file(pth.with_extension("txt"));
+                    }
+                }
+            }
+            let root = std::path::Path::new(&out);
+            if uninstall_whole_folder(&out) {
+                let _ = std::fs::remove_dir_all(root);
+            } else if root.is_absolute() && !root.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                // Папка не помечена как своя (например, вся «Видео» или папка из старой версии): чужие файлы не трогаем.
+                // Убираем только опустевшие папки программы; «баннеры» и «стоки» с файлами пользователя остаются.
+                for c in &store::CATEGORIES[..5] {
+                    prune_empty(&root.join(c));
+                }
+                for c in &clips {
+                    if !c.login.is_empty() {
+                        prune_empty(&root.join(store::safe_name(&c.login)));
+                    }
+                }
+            }
+            // настройки остаются: список клипов и кадры к ним должны опустеть вместе с файлами
+            if !settings {
+                let mut st = self.store.lock().unwrap();
+                st.clips.clear();
+                st.save();
+                let _ = std::fs::remove_dir_all(app.join("thumbs"));
+            }
+        }
+        let tmp = store::tmp_dir();
+        if tmp != app {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
+        if settings {
+            // дальше на диск ничего не пишем, иначе папка настроек появилась бы снова
+            store::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            if tools {
+                let _ = std::fs::remove_dir_all(&app);
+            } else if let Ok(rd) = std::fs::read_dir(&app) {
+                for e in rd.flatten() {
+                    if e.file_name() != "tools" {
+                        let pth = e.path();
+                        let _ = if pth.is_dir() { std::fs::remove_dir_all(&pth) } else { std::fs::remove_file(&pth) };
+                    }
+                }
+            }
+        } else if tools {
+            let _ = std::fs::remove_dir_all(app.join("tools"));
+        }
+        if let Ok(me) = std::env::current_exe() {
+            reveal(&me.to_string_lossy());
+        }
+        std::process::exit(0);
+    }
+
     fn modals(&mut self, ui: &mut Ui, p: &Pal) {
         if let Some(mut target) = self.palette_open {
             let mut close = false;
@@ -1544,8 +1624,12 @@ impl App {
                                 }
                             }
                         });
-                        if let Some(v) = pick {
-                            self.set_cfg(|c| if logo_row { c.logo_color = v } else { c.accent = v });
+                        // пока тянут ползунок, цвет меняется каждый кадр: на диск пишем один раз, при закрытии окна
+                        if let Some(v) = pick.filter(|v| *v != cur) {
+                            {
+                                let mut st = self.store.lock().unwrap();
+                                if logo_row { st.cfg.logo_color = v } else { st.cfg.accent = v }
+                            }
                             self.repal(ui.ctx());
                         }
                     });
@@ -1575,6 +1659,9 @@ impl App {
                 });
             });
             self.palette_open = if close || resp.should_close() { None } else { Some(target) };
+            if self.palette_open.is_none() {
+                self.store.lock().unwrap().save();
+            }
             return;
         }
         if let Some(mut dir) = self.setup_dir.clone() {
@@ -1661,6 +1748,7 @@ impl App {
                     self.say_err("Не получилось создать папку в этом месте. Выбери другое.");
                     self.setup_dir = Some(dir);
                 } else {
+                    store::mark_own(&root);
                     let r = root.to_string_lossy().to_string();
                     self.set_cfg(|c| {
                         c.out_dir = r;
@@ -1686,6 +1774,89 @@ impl App {
             } else {
                 self.setup_dir = Some(dir);
             }
+            return;
+        }
+        if let Some(mut pick) = self.confirm_uninstall {
+            let (out, n_clips) = { let st = self.store.lock().unwrap(); (st.cfg.out_dir.clone(), st.clips.len()) };
+            let own = uninstall_whole_folder(&out);
+            let mut close = false;
+            let mut go = false;
+            egui::Modal::new(Id::unique("uninstall")).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+                ui.set_width(600.0);
+                // заголовок с предупреждающим значком: действие необратимое
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    w::icon(ui, ir.center(), '\u{e4e0}', 24.0, p.danger);
+                    w::title(ui, p, "Удалить FastClipper?", w::T_TITLE);
+                });
+                w::wrap(ui, p, "Отметь, что удалить. Вернуть удалённое будет нельзя.".to_string(), w::T_TEXT, true);
+                ui.add_space(w::GAP_S);
+                let app = store::app_dir().to_string_lossy().to_string();
+                let clips_hint = if own {
+                    format!("Папка целиком: её завела программа. Клипов в списке: {n_clips}.")
+                } else {
+                    format!("Файлы клипов из списка ({n_clips} шт.). Сама папка, баннеры, фоновые видео и чужие файлы в ней останутся.")
+                };
+                // (название, пояснение, путь)
+                let rows = [
+                    ("Настройки, список клипов, шаблоны и шрифты", String::new(), app.clone()),
+                    ("Скачанные инструменты", "ffmpeg, работа с YouTube, распознавание речи.".to_string(), format!("{app}\\tools")),
+                    ("Клипы и записи", clips_hint, out.clone()),
+                ];
+                for (i, (title, hint, path)) in rows.iter().enumerate() {
+                    // каждая часть — своя карточка: галочка слева, название жирным, путь одной строкой
+                    let on = pick[i];
+                    egui::Frame::new().fill(p.field).stroke(Stroke::new(1.0, if on { p.danger.gamma_multiply(0.45) } else { p.border })).corner_radius(10).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 10 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            w::check(ui, p, &mut pick[i], "");
+                            let (tr, tresp) = ui.allocate_exact_size(vec2(ui.available_width(), w::CTL_H), Sense::click());
+                            ui.painter().text(tr.left_center(), Align2::LEFT_CENTER, *title, w::fb(w::T_TEXT), p.text);
+                            if tresp.clicked() {
+                                pick[i] = !pick[i];
+                            }
+                            if tresp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(26.0);
+                            ui.vertical(|ui| {
+                                if !hint.is_empty() {
+                                    w::wrap(ui, p, hint.clone(), w::T_HINT, true);
+                                }
+                                // путь не переносится: середина сворачивается в многоточие, целиком он в подсказке
+                                let font = egui::FontId::monospace(12.0);
+                                let shown = fit_text(ui.painter(), path, font.clone(), ui.available_width() - 4.0, true);
+                                ui.add(egui::Label::new(egui::RichText::new(shown).font(font).color(p.muted)).truncate()).on_hover_text(path.as_str());
+                            });
+                        });
+                    });
+                    ui.add_space(w::GAP_XS);
+                }
+                ui.add_space(w::GAP_XS);
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    w::icon(ui, ir.center(), '\u{e2ce}', 15.0, p.muted);
+                    ui.vertical(|ui| w::wrap(ui, p, "Сам файл FastClipper.exe программа удалить не может. После удаления откроется папка с ним: удали его сам.".to_string(), w::T_HINT, true));
+                });
+                ui.add_space(w::GAP_L);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let any = pick.iter().any(|x| *x);
+                    if w::button_dim(ui, p, "Удалить выбранное", Kind::Danger, any, false).clicked() && any {
+                        go = true;
+                    }
+                    if w::button(ui, p, "Отмена", Kind::Soft).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if go {
+                self.uninstall(pick);
+            }
+            self.confirm_uninstall = if close { None } else { Some(pick) };
             return;
         }
         if let Some(ids) = self.confirm_delete.clone() {
@@ -2114,6 +2285,9 @@ impl App {
                             cfg.out_dir = root.to_string_lossy().to_string();
                             cfg.edited_dir = String::new();
                             std::thread::spawn(move || {
+                                if std::fs::create_dir_all(&root).is_ok() {
+                                    store::mark_own(&root);
+                                }
                                 for c in store::CATEGORIES {
                                     let _ = std::fs::create_dir_all(root.join(c));
                                 }
@@ -2279,6 +2453,16 @@ impl App {
                 w::label(ui, p, "Что программа нашла, сохранила и что у неё не получилось.", w::T_HINT, true);
             });
             ui.add_space(w::GAP_S);
+            // удаление программы: в самом низу, чтобы не нажать случайно
+            section(ui, p, "Удаление программы", |ui| {
+                ui.horizontal(|ui| {
+                    if w::button(ui, p, "Удалить FastClipper", Kind::Danger).clicked() {
+                        self.confirm_uninstall = Some([true, true, false]);
+                    }
+                    w::label(ui, p, "Сотрёт настройки, скачанные инструменты и клипы. Сначала покажет, что именно удалится.", w::T_HINT, true);
+                });
+            });
+            ui.add_space(w::GAP_S);
             if open_log {
                 self.page_from = self.page;
                 self.page = PAGE_LOG;
@@ -2332,6 +2516,29 @@ impl App {
             });
         });
     }
+}
+
+/// Строка, которая помещается в ширину: лишнее сворачивается в многоточие в конце или в середине (для путей).
+fn fit_text(pnt: &egui::Painter, text: &str, font: egui::FontId, max_w: f32, middle: bool) -> String {
+    let wd = |s: &str| pnt.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
+    if wd(text) <= max_w {
+        return text.to_string();
+    }
+    let ch: Vec<char> = text.chars().collect();
+    let mut keep = ch.len();
+    while keep > 4 {
+        keep -= (keep / 12).max(1);
+        let s: String = if middle {
+            let a = keep / 2;
+            ch[..a].iter().chain(['…'].iter()).chain(ch[ch.len() - (keep - a)..].iter()).collect()
+        } else {
+            ch[..keep].iter().chain(['…'].iter()).collect()
+        };
+        if wd(&s) <= max_w {
+            return s;
+        }
+    }
+    "…".into()
 }
 
 fn section(ui: &mut Ui, p: &Pal, title: &str, body: impl FnOnce(&mut Ui)) {
@@ -2406,6 +2613,43 @@ pub const TOKEN_SITE: &str = "https://twitchtokengenerator.com/";
 
 /// Telegram-канал приложения: кнопка под названием и в настройках.
 pub const TG_CHANNEL: &str = "https://t.me/Fast_Clipper";
+
+/// Папку с клипами стираем целиком, только если программа завела её сама (в ней лежит метка) и путь безопасен:
+/// полный, без «..», не корень диска, не домашняя папка и не «Видео», «Рабочий стол», «Документы», «Загрузки»,
+/// и внутри неё не лежат ни сама программа, ни её настройки. Имени папки для такого решения мало.
+fn uninstall_whole_folder(out: &str) -> bool {
+    use std::path::Component;
+    let root = std::path::Path::new(out);
+    if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if root.components().filter(|c| matches!(c, Component::Normal(_))).count() < 2 || !root.join(store::OWN_MARK).is_file() {
+        return false;
+    }
+    let home = store::home();
+    let low = |p: &std::path::Path| p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
+    let me = low(root);
+    if [home.clone(), home.join("Videos"), home.join("Desktop"), home.join("Documents"), home.join("Downloads")].iter().any(|d| low(d) == me) {
+        return false;
+    }
+    let inside = |p: &std::path::Path| low(p) == me || low(p).starts_with(&format!("{me}\\"));
+    if inside(&store::app_dir()) || std::env::current_exe().map(|e| inside(&e)).unwrap_or(true) {
+        return false;
+    }
+    true
+}
+
+/// Убирает папку и её подпапки, только если в них не осталось файлов.
+fn prune_empty(d: &std::path::Path) {
+    if let Ok(rd) = std::fs::read_dir(d) {
+        for e in rd.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                prune_empty(&e.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(d);
+}
 
 pub fn open_path(p: &str) {
     let mut c = std::process::Command::new("explorer");

@@ -476,14 +476,16 @@ impl Edit {
         if i >= n {
             return;
         }
-        let pct = pct.round().clamp(10.0, 100.0 - 10.0 * (n as f64 - 1.0));
+        let pct = pct.round().max(10.0).min((100.0 - 10.0 * (n as f64 - 1.0)).max(10.0));
         let sh = self.shares();
         let rest = (sh.iter().sum::<f64>() - sh[i]).max(1e-9);
         let mut new: Vec<f64> = (0..n).map(|j| if j == i { pct } else { (sh[j] / rest * (100.0 - pct)).max(10.0) }).collect();
         let over = new.iter().sum::<f64>() - 100.0;
         if over > 0.01 {
-            if let Some(j) = (0..n).filter(|j| *j != i).max_by(|a, b| new[*a].partial_cmp(&new[*b]).unwrap()) {
-                new[j] -= over;
+            // лишнее снимается с тех, у кого есть запас над 10%, по размеру запаса: ни одна доля не уходит ниже 10
+            let slack: f64 = (0..n).filter(|j| *j != i).map(|j| new[j] - 10.0).sum::<f64>().max(1e-9);
+            for j in (0..n).filter(|j| *j != i) {
+                new[j] = (new[j] - over * (new[j] - 10.0) / slack).max(10.0);
             }
         }
         for (r, w) in self.rects.iter_mut().zip(new) {
@@ -583,7 +585,7 @@ impl Edit {
     pub fn fill_rect(&self) -> Rect4 {
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         let fw = (h * 1080.0 / self.main_h() as f64 / w).min(1.0);
-        let x0 = (self.fill_x - fw / 2.0).clamp(0.0, 1.0 - fw);
+        let x0 = (self.fill_x - fw / 2.0).clamp(0.0, (1.0 - fw).max(0.0));
         [x0, 0.0, x0 + fw, 1.0]
     }
 
@@ -644,8 +646,8 @@ impl Edit {
         if w < 0.06 || h < 0.06 {
             return false;
         }
-        let x0 = (cx - w / 2.0).clamp(0.0, 1.0 - w);
-        let y0 = (cy - h / 2.0).clamp(0.0, 1.0 - h);
+        let x0 = (cx - w / 2.0).clamp(0.0, (1.0 - w).max(0.0));
+        let y0 = (cy - h / 2.0).clamp(0.0, (1.0 - h).max(0.0));
         let nr = [x0, y0, x0 + w, y0 + h];
         if self.mode == "split" {
             let ratio = (r[2] - r[0]) * self.size.0 as f64 / ((r[3] - r[1]) * self.size.1 as f64).max(1e-9);
@@ -702,6 +704,8 @@ impl Edit {
                 miss.push(format!("фоновое видео {}",Path::new(st).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()));
             }
         }
+        // без файла фоновое видео не включается: иначе размер клипа и цепочка для сохранения расходятся
+        self.sdvg = p.sdvg && self.stock.is_some();
         let fonts = paint::available();
         if let Some(sub) = &p.sub {
             self.sub = sub.clone();
@@ -845,7 +849,7 @@ impl Edit {
     /// Надписи для ffmpeg: кадры состояний и список «какой кадр сколько идёт». late переводит секунду отрезка во время клипа с остановками.
     fn text_frames(&self, work: &Path, ow: u32, oh: u32, total: f64, late: &dyn Fn(f64) -> f64) -> Option<PathBuf> {
         let frames = (total * 30.0).round().max(1.0) as i64;
-        let starts: Vec<f64> = self.texts.iter().map(|t| late(t.at.clamp(0.0, self.span()))).collect();
+        let starts: Vec<f64> = self.texts.iter().map(|t| late(t.at.clamp(0.0, self.span().max(0.0)))).collect();
         let mut files: HashMap<Vec<Option<(i32, i32, i32, i32, i32)>>, String> = HashMap::new();
         let mut seq: Vec<(String, i64)> = vec![];
         for f in 0..frames {
@@ -1108,7 +1112,6 @@ duration {:.5}
             }
         };
         let mut cur = "m".to_string();
-        let mut nxt = 1usize;
         if let (true, Some(stock)) = (self.has_sdvg(), &self.stock) {
             let sh = self.sdvg_h;
             let [px, py] = self.sdvg_pan;
@@ -1116,7 +1119,6 @@ duration {:.5}
             chain += &format!(";[1:v]scale=1080:{sh}:force_original_aspect_ratio=increase,crop=1080:{sh}:(iw-1080)*{px:.3}:(ih-{sh})*{py:.3},setsar=1,fps=30[s];{order}vstack=inputs=2[ms]");
             inputs.extend(["-stream_loop".into(), "-1".into(), "-i".into(), stock.clone()]);
             cur = "ms".into();
-            nxt = 2;
         }
         let (ow, oh) = self.out_size();
         let span = self.span();
@@ -1180,7 +1182,6 @@ duration {:.5}
             let t0 = bn.t + self.shift(k);
             let t1 = t0 + bn.d;
             let idx = 1 + inputs.iter().filter(|a| *a == "-i").count();
-            let _ = nxt;
             let anim = bn.anim.as_str();
             // «Выскакивает» у картинки — заранее посчитанные кадры: масштаб по времени ffmpeg в scale не берёт
             let pop = anim == "Выскакивает" && !bn.video;
@@ -1407,8 +1408,19 @@ duration {:.5}
                 break;
             }
             last = ff::err_text(&r);
+            // другой ключ пробуем, только если ffmpeg не узнал этот; настоящая ошибка повторится и с другим ключом
+            let all = String::from_utf8_lossy(&r.stderr);
+            if !(all.contains("Unrecognized option") || all.contains("Option not found")) {
+                break;
+            }
         }
         let _ = std::fs::remove_dir_all(&work);
-        if ok { Ok(dur) } else { Err(format!("ffmpeg: {last}")) }
+        if ok {
+            Ok(dur)
+        } else {
+            // недописанный файл не должен остаться рядом с готовыми клипами
+            let _ = std::fs::remove_file(out);
+            Err(if last.is_empty() { "видео не удалось обработать".into() } else { last })
+        }
     }
 }

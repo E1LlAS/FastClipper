@@ -52,6 +52,8 @@ pub struct Pal {
     pub stripe: Color32,
     /// Цвет квадрата лого: свой или тот же, что акцент.
     pub logo: Color32,
+    /// Новогодняя тема: колпак на лого, гирлянда и снег.
+    pub festive: bool,
 }
 
 const fn hex(v: u32) -> Color32 {
@@ -82,30 +84,34 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0xb5b5c0),
             stripe: hex(0xf6f6f9),
             logo: hex(0x9146ff),
+            festive: false,
         },
         // временная: видна в списке тем только с 1 декабря по 14 января
         "ny" => Pal {
+            // хвойный тёмно-зелёный фон, красный акцент и тёплый белый текст: ёлка, а не «ещё одна синяя тема»
             dark: true,
-            bg: hex(0x0d1620),
-            side: hex(0x111d29),
-            card: hex(0x15232f),
-            field: hex(0x1c2d3b),
-            soft: hex(0x223545),
-            soft_hover: hex(0x2c4558),
-            border: hex(0x26394a),
-            text: hex(0xf3f6f8),
-            muted: hex(0x9fb2c1),
-            accent: hex(0xe5484d),
-            accent_hover: hex(0xf06a6e),
+            bg: hex(0x0b1714),
+            side: hex(0x0e1e1a),
+            card: hex(0x132721),
+            field: hex(0x193229),
+            soft: hex(0x1e3b31),
+            soft_hover: hex(0x29503f),
+            border: hex(0x234235),
+            text: hex(0xf6f4ec),
+            muted: hex(0xa7bcae),
+            accent: hex(0xe63946),
+            accent_hover: hex(0xf2616b),
             on_accent: hex(0xffffff),
-            sel: hex(0x5a2a33),
-            danger: hex(0xff8a8a),
+            sel: hex(0x5c1f29),
+            danger: hex(0xff9a8a),
             danger_soft: hex(0x4a2326),
-            ok: hex(0x4cc38a),
-            live: hex(0xff4d4d),
-            idle: hex(0x4d6172),
-            stripe: hex(0x18283a),
-            logo: hex(0xe5484d),
+            ok: hex(0x6fdc9a),
+            live: hex(0xff5a5a),
+            idle: hex(0x4f6a5c),
+            stripe: hex(0x162e26),
+            // лого и в новогодней теме остаётся родным фиолетовым
+            logo: hex(0x9146ff),
+            festive: true,
         },
         "oled" => Pal {
             dark: true,
@@ -129,6 +135,7 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x44444c),
             stripe: hex(0x0d0d10),
             logo: hex(0x9146ff),
+            festive: false,
         },
         _ => Pal {
             dark: true,
@@ -152,6 +159,7 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x5c5c66),
             stripe: hex(0x27272e),
             logo: hex(0x9146ff),
+            festive: false,
         },
     }
 }
@@ -172,18 +180,57 @@ pub fn themes() -> Vec<(&'static str, &'static str)> {
     v
 }
 
-/// Снег поверх окна в новогодней теме: редкие полупрозрачные снежинки, нажатиям не мешают.
+/// Новогоднее поверх окна: красно-белая гирлянда вдоль верха и снег. Нажатиям не мешает. У лого своя гирлянда и колпак.
 pub fn snow(ctx: &egui::Context, now: f64) {
     let area = ctx.content_rect();
     let pnt = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("snow")));
-    for i in 0..70u32 {
-        // у каждой снежинки свои скорость, размер и качание, заданные её номером
+    let t = now as f32;
+    // гирлянда вдоль верха окна: провод провисает между креплениями, лампочки красные и зелёные по очереди,
+    // светятся и мигают каждая в своём ритме
+    // те же лампочки, что на гирлянде лого: цвет, тёмный ободок, ядро 2.8 px
+    let bulbs = [(hex(0xff4a3a), hex(0x52060e)), (hex(0x3de66a), hex(0x05341a))];
+    let (span, sag) = (92.0_f32, 5.0_f32);
+    let n = (area.width() / span).ceil() as i32;
+    let wire_y = |x: f32| {
+        let u = (x - area.left()) / span;
+        let f = u - u.floor();
+        area.top() + 1.5 + sag * 4.0 * f * (1.0 - f)
+    };
+    let mut prev = pos2(area.left(), wire_y(area.left()));
+    for k in 1..=(n * 8) {
+        let x = area.left() + k as f32 * span / 8.0;
+        let p2 = pos2(x, wire_y(x));
+        pnt.line_segment([prev, p2], Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 40, 32, 200)));
+        prev = p2;
+    }
+    for k in 0..(n * 2) {
+        let x = area.left() + (k as f32 + 0.5) * span / 2.0;
+        let c = pos2(x, wire_y(x) + 4.0);
+        // над лого лампочек нет: там его собственный колпак
+        if x - area.left() < 72.0 {
+            continue;
+        }
+        let (col, rim) = bulbs[k as usize % bulbs.len()];
+        let glow = 0.55 + 0.45 * (t * (1.3 + (k % 5) as f32 * 0.23) + k as f32 * 1.7).sin();
+        pnt.circle_filled(c, 9.0, col.gamma_multiply(0.06 + 0.10 * glow));
+        pnt.circle_filled(c, 6.0, col.gamma_multiply(0.10 + 0.16 * glow));
+        pnt.circle_filled(c, 3.4, rim.gamma_multiply(0.85));
+        pnt.circle_filled(c, 2.8, col.gamma_multiply(0.6 + 0.4 * glow));
+    }
+    // снег: крупные ближние хлопья падают быстрее и ярче, мелкие дальние медленнее
+    for i in 0..90u32 {
         let h = |k: u32| ((i.wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503))) >> 8 & 0xffff) as f32 / 65535.0;
-        let speed = 18.0 + 34.0 * h(1);
-        let y = ((now as f32 * speed + h(2) * 2000.0) % (area.height() + 20.0)) - 10.0;
-        let x = h(3) * area.width() + (now as f32 * (0.4 + h(4)) + h(5) * 6.28).sin() * 14.0;
-        let r = 1.0 + 1.6 * h(6);
-        pnt.circle_filled(pos2(area.left() + x, area.top() + y), r, Color32::from_white_alpha((40.0 + 70.0 * h(7)) as u8));
+        let depth = h(6);
+        let speed = 14.0 + 46.0 * depth;
+        let y = ((t * speed + h(2) * 2000.0) % (area.height() + 20.0)) - 10.0;
+        let x = h(3) * area.width() + (t * (0.3 + h(4) * 0.8) + h(5) * 6.28).sin() * (8.0 + 14.0 * depth);
+        let r = 0.8 + 2.2 * depth;
+        let c = pos2(area.left() + x, area.top() + y);
+        let a = 30.0 + 110.0 * depth;
+        if depth > 0.7 {
+            pnt.circle_filled(c, r * 2.2, Color32::from_white_alpha((a * 0.18) as u8));
+        }
+        pnt.circle_filled(c, r, Color32::from_white_alpha(a as u8));
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
@@ -218,8 +265,17 @@ pub fn palette_with(theme: &str, accent: &str, logo: &str) -> Pal {
         p.accent_hover = if p.dark { lerp(a, Color32::WHITE, 0.18) } else { lerp(a, Color32::BLACK, 0.16) };
         p.on_accent = if luma(a) > 0.68 { hex(0x18181b) } else { Color32::WHITE };
         p.sel = lerp(p.card, a, if p.dark { 0.38 } else { 0.24 });
+        // акцент почти сливается с фоном (белый в светлой теме, чёрный в тёмной): заливки делаем заметнее
+        if (luma(a) - luma(p.card)).abs() < 0.12 {
+            let vis = lerp(a, p.text, 0.35);
+            p.accent = vis;
+            p.accent_hover = lerp(vis, p.text, 0.15);
+            p.on_accent = if luma(vis) > 0.6 { hex(0x18181b) } else { Color32::WHITE };
+            p.sel = lerp(p.card, vis, 0.3);
+        }
     }
-    p.logo = parse_hex(logo).unwrap_or(p.accent);
+    // без своего цвета лого повторяет акцент; в новогодней теме остаётся родным фиолетовым
+    p.logo = parse_hex(logo).unwrap_or(if p.festive { p.logo } else { p.accent });
     p
 }
 
@@ -394,7 +450,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
         "Описание" => '\u{e1ca}',
-        "Удалить" | "Убрать рамку" => '\u{e4a6}',
+        "Удалить" | "Убрать рамку" | "Удалить выбранное" | "Удалить FastClipper" => '\u{e4a6}',
         "Отмена" => '\u{e4f6}',
         "Сохранить" => '\u{e248}',
         "Сохранить как пресет" | "Сохранить как шаблон" => '\u{e0ea}',
@@ -665,17 +721,20 @@ pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, k
 pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
-    ui.painter().rect_filled(r, CornerRadius::same(9), lerp(p.soft, p.soft_hover, h));
-    // залитый самолётик из трёх треугольников: два крыла и тёмная складка между ними
-    let s = size * 0.62;
-    let o = r.center() - vec2(s * 0.52, s * 0.50);
+    ui.painter().rect_filled(r, CornerRadius::same((size * 0.28) as u8), lerp(p.soft, p.soft_hover, h));
+    // залитый самолётик, как в значке Telegram: крыло, корпус и хвост, между крылом и корпусом тонкая складка
+    let fill = lerp(p.soft, p.soft_hover, h);
+    // 0.62: при 0.56 самолётик в квадрате 32 px выходил мелким рядом с лого
+    let s = size * 0.62 / 24.0;
+    let o = r.center() - vec2(12.4 * s, 11.6 * s);
     let at = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);
     let col = p.text;
-    let tri = |a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, col: Color32| egui::Shape::convex_polygon(vec![a, b, c], col, Stroke::NONE);
-    let nose = at(0.96, 0.08);
-    ui.painter().add(tri(at(0.04, 0.44), nose, at(0.36, 0.60), col));
-    ui.painter().add(tri(nose, at(0.74, 0.92), at(0.48, 0.66), col));
-    ui.painter().add(tri(at(0.36, 0.60), at(0.48, 0.66), at(0.40, 0.90), col.gamma_multiply(0.55)));
+    let poly = |pts: Vec<egui::Pos2>, col: Color32| egui::Shape::convex_polygon(pts, col, Stroke::NONE);
+    let (tip, wing, notch, mid, belly, tail) = (at(22.0, 3.0), at(2.0, 10.9), at(9.4, 14.3), at(12.6, 16.7), at(17.8, 20.6), at(9.8, 19.9));
+    ui.painter().add(poly(vec![wing, tip, notch], col));
+    ui.painter().add(poly(vec![tip, belly, mid, notch], col));
+    ui.painter().add(poly(vec![notch, mid, tail], col.gamma_multiply(0.6)));
+    ui.painter().line_segment([notch, at(20.6, 4.6)], Stroke::new((size / 32.0).max(1.0), fill));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -684,6 +743,9 @@ pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
 
 /// Сегменты с плашкой, которая плавно переезжает к выбранному. Возвращает true, если выбор сменился.
 pub fn seg(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, items: &[&str], cur: &mut usize) -> bool {
+    if items.is_empty() {
+        return false;
+    }
     let font = fb(T_TEXT);
     let widths: Vec<f32> = items.iter().map(|t| (content_width(ui, t, font.clone()) + 24.0).ceil()).collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;

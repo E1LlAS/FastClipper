@@ -219,9 +219,9 @@ const PLAN: &[S] = &[
 pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     // FC_LOGO_DEMO: вместо тура снимаем лого в каждом состоянии показа, через секунду после его начала
     if std::env::var_os("FC_LOGO_DEMO").is_some() {
-        const NAMES: [&str; 11] = ["watch", "away", "shy", "drowsy", "asleep", "happy", "surprised", "dizzy", "annoyed", "caught", "startled"];
+        const NAMES: [&str; 13] = ["watch", "peering", "away", "shy", "sad", "drowsy", "asleep", "happy", "surprised", "dizzy", "annoyed", "caught", "startled"];
         if t.step >= NAMES.len() {
-            return app.now() > 17.0;
+            return app.now() > 20.0;
         }
         if app.now() >= t.step as f64 * 1.5 + 1.0 {
             shot(ctx, &t.dir, &format!("{:02}_{}", t.step, NAMES[t.step]));

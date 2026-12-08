@@ -7,7 +7,7 @@ use crate::player::Player;
 use crate::store::{self, Clip, Shared};
 use crate::subs::{self, Phrase};
 use crate::w::{self, Kind, Pal};
-use egui::{pos2, vec2, Align2, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui};
+use egui::{pos2, vec2, Align2, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2};
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,23 +17,35 @@ use std::sync::Arc;
 const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Баннер", "Фоновое видео"];
 /// Ширина колонки подписей в панелях инструментов: поля встают ровно друг под другом.
 const TOOL_LABEL: f32 = 92.0;
-/// Высота всего, что стоит в правой колонке кроме самого результата: заголовок, описание, кнопки, шаблон, блок «Клип сохранён».
-const RIGHT_REST: f32 = 252.0;
+/// Ниже этой высоты «Что получится» не сжимается: дальше прокручивается то, что стоит под ним.
+const OUT_MIN_H: f32 = 260.0;
+/// Высота поля описания: две с половиной строки, длинный текст прокручивается внутри и не толкает кнопки вниз.
+const DESC_H: f32 = 46.0;
 /// Высота шкалы времени: метки, отрезок клипа и три дорожки.
 const LINE_H: f32 = 140.0;
 /// Сколько шагов помнит «Отменить».
 const UNDO_MAX: usize = 50;
-const RECT_COLORS: &[u32] = &[0xff7a59, 0x4cc38a, 0x5aa9ff, 0xf5c542, 0xc77dff];
+/// Затемнение ролика вне рамок: видно, что попадёт в клип.
+const DIM: u8 = 120;
+/// Тёмная подложка под линиями и ручками: они читаются на любом кадре и при любом цвете акцента.
+const UNDER: u8 = 150;
 
-fn rc(i: usize) -> Color32 {
-    let v = RECT_COLORS[i % RECT_COLORS.len()];
-    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+/// За что взяли рамку на ролике.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Body,
+    /// уголок: 0 — левый верхний, 1 — правый верхний, 2 — левый нижний, 3 — правый нижний
+    Corner(usize),
+    /// сторона: 0 — левая, 1 — правая, 2 — верхняя, 3 — нижняя
+    Edge(usize),
 }
 
 #[derive(Clone, Copy)]
 enum Grab {
     Move(usize, [f64; 2], edit::Rect4),
     Size(usize, [f64; 2]),
+    /// сторона рамки со свободной обрезкой: номер рамки и сторона, как в Part::Edge
+    Edge(usize, usize),
     New([f64; 2]),
 }
 
@@ -70,6 +82,10 @@ pub struct EditorUi {
     line_drag: Option<LineDrag>,
     out_drag: Option<(Pos2, [f64; 2], bool)>,
     div_drag: Option<usize>,
+    /// на сколько точек выше или ниже границы её взяли: линия не прыгает под курсор
+    div_off: f32,
+    /// измеренная высота всего, что стоит под «Что получится»: по ней считается высота результата
+    right_low: f32,
     desc: String,
     text_input: String,
     text_font: String,
@@ -121,6 +137,14 @@ pub struct EditorUi {
     /// когда в последний раз смотрели папку своих шрифтов и какой она была
     fonts_at: f64,
     fonts_seen: Option<std::time::SystemTime>,
+    /// клип отличается от последнего запомненного шага: считается раз в кадр в track_history
+    dirty: bool,
+    /// до какого момента шаг истории не запоминается: щелчки колеса подряд идут одним шагом
+    hist_hold: f64,
+    /// картинки, которые не удалось сделать, и когда пробовали: повтор не каждый кадр
+    tex_fail: HashMap<String, std::time::Instant>,
+    /// какой файл сейчас сохраняется: ответ о сохранении относится к нему, а не к открытому позже клипу
+    export_path: String,
 }
 
 /// Кнопка, которая выглядит выключенной, пока ей нечего делать. Нажатие всё равно приходит: можно подсказать, чего не хватает.
@@ -200,6 +224,8 @@ impl EditorUi {
             line_drag: None,
             out_drag: None,
             div_drag: None,
+            div_off: 0.0,
+            right_low: 236.0,
             desc: String::new(),
             text_input: String::new(),
             text_font: font,
@@ -243,11 +269,20 @@ impl EditorUi {
             hist_stamp: stamp(&Edit::default()),
             fonts_at: -10.0,
             fonts_seen: None,
+            dirty: false,
+            hist_hold: 0.0,
+            tex_fail: HashMap::new(),
+            export_path: String::new(),
         }
     }
 
     pub fn ctx(&self) -> &egui::Context {
         &self.ctx
+    }
+
+    /// Только остановить просмотр: перед удалением программы новый процесс запускать нельзя, файл останется занят.
+    pub fn stop_player(&mut self) {
+        self.player.stop();
     }
 
     pub fn leave(&mut self) {
@@ -276,6 +311,13 @@ impl EditorUi {
         self.sub_sel = None;
         self.sub_note = (String::new(), false);
         self.saved_ok = false;
+        // у нового клипа нет ни сохранённого файла, ни начатых перетаскиваний прежнего
+        self.last_saved = None;
+        self.grab = None;
+        self.line_drag = None;
+        self.out_drag = None;
+        self.div_drag = None;
+        self.foot_drag = None;
         self.sub_stop.store(true, Ordering::SeqCst);
         self.frame_img = None;
         self.frame_tex = None;
@@ -323,6 +365,12 @@ impl EditorUi {
     /// Запоминает шаг, если клип изменился с прошлого раза.
     fn commit_step(&mut self) {
         let s = stamp(&self.e);
+        self.commit_stamp(s);
+    }
+
+    /// То же с готовым отпечатком клипа s.
+    fn commit_stamp(&mut self, s: String) {
+        self.dirty = false;
         if s == self.hist_stamp {
             return;
         }
@@ -339,10 +387,19 @@ impl EditorUi {
     /// Раз в кадр. Пока кнопка мыши зажата или человек печатает в поле, шаг не запоминается:
     /// перетаскивание и набор текста попадают в историю целиком, одним шагом.
     fn track_history(&mut self, ui: &Ui) {
-        if ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused() {
+        // отпечаток считается один раз за кадр: по нему же кнопка «Отменить» узнаёт, есть ли что отменять
+        let s = stamp(&self.e);
+        self.dirty = s != self.hist_stamp;
+        if !self.dirty || ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused() {
             return;
         }
-        self.commit_step();
+        // колесо мыши: пока его крутят, шаг не запоминается, иначе каждый щелчок занял бы место в истории
+        let now = ui.input(|i| i.time);
+        if now < self.hist_hold {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((self.hist_hold - now).max(0.01)));
+            return;
+        }
+        self.commit_stamp(s);
     }
 
     fn undo_step(&mut self) {
@@ -393,11 +450,16 @@ impl EditorUi {
         self.player.set_volume(self.e.volume);
         self.hist_base = self.e.clone();
         self.hist_stamp = stamp(&self.e);
+        self.dirty = false;
         self.saved_ok = false;
     }
 
     /// Убирает то, что сейчас выбрано: надпись, баннер или фразу субтитров.
     fn delete_selected(&mut self) {
+        // начатое перетаскивание помнит номер слоя: после удаления он указал бы на соседний
+        self.line_drag = None;
+        self.out_drag = None;
+        self.foot_drag = None;
         match self.e.layer {
             Some(Layer::Text(i)) if i < self.e.texts.len() => {
                 self.e.texts.remove(i);
@@ -417,25 +479,34 @@ impl EditorUi {
     }
 
     /// Клавиши редактора. Пока курсор стоит в поле ввода, они не работают: там пробел и Ctrl+Z нужны самому полю.
+    /// Ctrl+S работает всегда: полю ввода это сочетание не нужно.
     fn hotkeys(&mut self, ui: &mut Ui) {
+        use egui::{Key, Modifiers};
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) && !self.exporting {
+            self.export();
+        }
         if ui.ctx().text_edit_focused() {
             return;
         }
-        use egui::{Key, Modifiers};
-        let (redo, undo, save, play, del) = ui.input_mut(|i| {
+        let (redo, undo, play, del) = ui.input_mut(|i| {
             // сначала сочетание с Shift: иначе его заберёт простое Ctrl+Z
             let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
             let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
-            let save = i.consume_key(Modifiers::COMMAND, Key::S);
-            (redo, undo, save, i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::Delete))
+            // пробел считается только по нажатию: автоповтор при удержании дёргал бы просмотр
+            let mut play = false;
+            i.events.retain(|e| match e {
+                egui::Event::Key { key: Key::Space, pressed: true, repeat, modifiers, .. } if !(modifiers.ctrl || modifiers.command || modifiers.mac_cmd) => {
+                    play |= !*repeat;
+                    false
+                }
+                _ => true,
+            });
+            (redo, undo, play, i.consume_key(Modifiers::NONE, Key::Delete))
         });
         if redo {
             self.redo_step();
         } else if undo {
             self.undo_step();
-        }
-        if save && !self.exporting {
-            self.export();
         }
         if play {
             self.toggle_play();
@@ -479,6 +550,10 @@ impl EditorUi {
 
     /// Ставит шаблон на открытый клип и обновляет картинки, которые от него зависят. Возвращает строку для подсказки.
     fn apply_preset_now(&mut self, pr: &edit::Preset) -> String {
+        // шаблону с фоновым видео нужен файл: если своего нет, берётся первый из папки «стоки»
+        if pr.sdvg && self.e.stock.is_none() {
+            self.refresh_assets();
+        }
         let miss = self.e.apply_preset(pr);
         if let Some(st) = self.e.stock.clone() {
             self.pick_stock(&st);
@@ -577,8 +652,21 @@ impl EditorUi {
     }
 
     /// Текстура картинки с кэшем по ключу.
+    /// Неудача тоже запоминается: повтор раз в 5 секунд, а не каждый кадр (за картинкой может стоять запуск ffmpeg).
     fn tex(&mut self, key: &str, make: impl FnOnce() -> Option<RgbaImage>) -> Option<(egui::TextureId, [usize; 2])> {
-        tex_in(&self.ctx, &mut self.textures, key, make)
+        if self.tex_fail.get(key).is_some_and(|t| t.elapsed().as_secs_f32() < 5.0) {
+            return None;
+        }
+        let r = tex_in(&self.ctx, &mut self.textures, key, make);
+        if r.is_none() {
+            if self.tex_fail.len() > 400 {
+                self.tex_fail.clear();
+            }
+            self.tex_fail.insert(key.into(), std::time::Instant::now());
+        } else {
+            self.tex_fail.remove(key);
+        }
+        r
     }
 
     fn banner_image(path: &str) -> Option<RgbaImage> {
@@ -586,9 +674,11 @@ impl EditorUi {
         if edit::VID_EXT.iter().any(|x| lower.ends_with(x)) {
             let tmp = std::env::temp_dir().join(format!("fc_banner_{:x}.png", crc32fast::hash(path.as_bytes())));
             if !tmp.exists() {
+                // файла нет: ffmpeg запускать незачем
+                if !Path::new(path).is_file() {
+                    return None;
+                }
                 let pre: Vec<&str> = if lower.ends_with(".webm") { vec!["-c:v", "libvpx-vp9"] } else { vec![] };
-                let mut a = pre.clone();
-                a.extend(["-ss", "1", "-i", path, "-frames:v", "1", &tmp.to_string_lossy()].iter().map(|s| &**s).collect::<Vec<_>>());
                 let tmp_s = tmp.to_string_lossy().to_string();
                 let mut args: Vec<String> = pre.iter().map(|s| s.to_string()).collect();
                 args.extend(["-ss".into(), "1".into(), "-i".into(), path.into(), "-frames:v".into(), "1".into(), tmp_s.clone()]);
@@ -646,12 +736,16 @@ impl EditorUi {
                 self.exporting = false;
                 match r {
                     Ok(c) => {
-                        self.last_saved = c.files.first().cloned();
+                        // пока шло сохранение, могли открыть другой клип: его блок «Клип сохранён» этот файл не трогает
+                        let mine = self.export_path == self.e.path;
+                        if mine {
+                            self.last_saved = c.files.first().cloned();
+                        }
                         let tab = c.home();
                         self.store.lock().unwrap().add_clip(c);
                         self.saved_now = true;
                         // правки, сделанные за время сохранения, в сохранённый клип не попали
-                        self.saved_ok = stamp(&self.e) == self.export_stamp;
+                        self.saved_ok = mine && stamp(&self.e) == self.export_stamp;
                         Some(format!("Клип сохранён, он лежит на вкладке «{tab}» под кнопкой «Отредактированные»."))
                     }
                     Err(e) => Some(format!("Клип не сохранился: {e}")),
@@ -768,7 +862,7 @@ impl EditorUi {
         self.hotkeys(ui);
         // три колонки без общей прокрутки: ролик со шкалой времени, инструмент, «Что получится».
         // Правая колонка не уже 340: под результатом в ряд стоят «Показать в папке» и «К списку клипов»
-        let out_w = ((full.height() - RIGHT_REST).max(240.0) * 9.0 / 16.0).clamp(340.0, (full.width() * 0.3).max(340.0));
+        let out_w = ((full.height() - 36.0 - self.right_low).max(OUT_MIN_H) * 9.0 / 16.0).clamp(340.0, (full.width() * 0.3).max(340.0));
         let left_w = full.width() - out_w - 22.0;
         let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
         let right = Rect::from_min_size(pos2(full.right() - out_w, full.top()), vec2(out_w, full.height()));
@@ -787,7 +881,7 @@ impl EditorUi {
             if btn_if(ui, p, "Вернуть", Kind::Soft, !self.redo.is_empty()).on_hover_text("Вернуть отменённое действие: Ctrl+Shift+Z или Ctrl+Y").clicked() {
                 self.redo_step();
             }
-            let can_undo = !self.undo.is_empty() || stamp(&self.e) != self.hist_stamp;
+            let can_undo = !self.undo.is_empty() || self.dirty;
             if btn_if(ui, p, "Отменить", Kind::Soft, can_undo).on_hover_text("Отменить последнее действие: Ctrl+Z").clicked() {
                 self.undo_step();
             }
@@ -859,10 +953,10 @@ impl EditorUi {
                 self.toggle_play();
             }
             if w::button_compact(ui, p, "Начало здесь", Kind::Soft, tight).on_hover_text("Клип начнётся с того места, где сейчас стоит просмотр").clicked() {
-                self.e.a = self.player.now_pos().min(self.e.b - 1.0);
+                self.e.a = self.player.now_pos().min(self.e.b - 1.0).max(0.0);
             }
             if w::button_compact(ui, p, "Конец здесь", Kind::Soft, tight).on_hover_text("Клип закончится там, где сейчас стоит просмотр").clicked() {
-                self.e.b = self.player.now_pos().max(self.e.a + 1.0);
+                self.e.b = self.player.now_pos().max(self.e.a + 1.0).min(self.e.dur.max(self.e.a));
             }
         });
         ui.horizontal(|ui| {
@@ -916,72 +1010,110 @@ impl EditorUi {
         if let Some(t) = &self.frame_tex {
             pnt.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
-        let to = |r: edit::Rect4| Rect::from_min_max(pos2(img.left() + r[0] as f32 * img.width(), img.top() + r[1] as f32 * img.height()), pos2(img.left() + r[2] as f32 * img.width(), img.top() + r[3] as f32 * img.height()));
-        let corners = |pnt: &egui::Painter, r: Rect, c: Color32| {
-            for q in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
-                pnt.rect_filled(Rect::from_center_size(q, vec2(10.0, 10.0)), CornerRadius::same(2), c);
-                pnt.rect_stroke(Rect::from_center_size(q, vec2(10.0, 10.0)), CornerRadius::same(2), Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
-            }
+        // всё рисуется по целым пикселям экрана: линии в один пиксель остаются чёткими
+        let ppp = ui.pixels_per_point();
+        let px = |v: f32| (v * ppp).round() / ppp;
+        let to = |r: edit::Rect4| Rect::from_min_max(pos2(px(img.left() + r[0] as f32 * img.width()), px(img.top() + r[1] as f32 * img.height())), pos2(px(img.left() + r[2] as f32 * img.width()), px(img.top() + r[3] as f32 * img.height())));
+        let pt = |pos: Pos2| [((pos.x - img.left()) / img.width()).clamp(0.0, 1.0) as f64, ((pos.y - img.top()) / img.height()).clamp(0.0, 1.0) as f64];
+        let (tx, ty) = (10.0 / img.width() as f64, 10.0 / img.height() as f64);
+        // что под мышью или что сейчас тянем: это подсвечивается и задаёт курсор
+        let hot: Option<(usize, Part)> = match self.grab {
+            Some(Grab::Move(i, ..)) => Some((i, Part::Body)),
+            Some(Grab::Size(i, a)) => self.e.editable().into_iter().find(|q| q.0 == i).map(|(_, r)| (i, Part::Corner(far_corner(r, a)))),
+            Some(Grab::Edge(i, s)) => Some((i, Part::Edge(s))),
+            Some(Grab::New(_)) => None,
+            None => resp.hover_pos().filter(|_| resp.hovered()).and_then(|hp| {
+                let [x, y] = pt(hp);
+                self.frame_hit(x, y, tx, ty).map(|(i, _, part)| (i, part))
+            }),
         };
+        // рамки на экране: (номер, место, подпись, выбрана, тянется ли за уголки, тянется ли за стороны)
+        let mut frames: Vec<(usize, Rect, Option<String>, bool, bool, bool)> = vec![];
         match self.e.mode.as_str() {
-            "fill" => {
-                let r = to(self.e.fill_rect());
-                pnt.rect_filled(Rect::from_min_max(img.min, pos2(r.left(), img.bottom())), 0.0, Color32::from_black_alpha(120));
-                pnt.rect_filled(Rect::from_min_max(pos2(r.right(), img.top()), img.max), 0.0, Color32::from_black_alpha(120));
-                pnt.rect_stroke(r, CornerRadius::same(2), Stroke::new(2.0, p.accent), StrokeKind::Inside);
-            }
+            "fill" => frames.push((0, to(self.e.fill_rect()), None, true, false, false)),
             "split" => {
+                let sh = self.e.shares();
                 for (i, fr) in self.e.rects.iter().enumerate() {
-                    let r = to(fr.rect);
-                    let on = i == self.e.active;
-                    pnt.rect_stroke(r, CornerRadius::same(2), Stroke::new(if on { 3.0 } else { 1.5 }, rc(i)), StrokeKind::Inside);
-                    pnt.text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, fr.name.to_lowercase(), w::fb(w::T_HINT), rc(i));
-                    if on {
-                        corners(&pnt, r, rc(i));
-                    }
+                    let tag = format!("{} · {:.0}%{}", fr.name, sh[i], if fr.free { " · свободно" } else { "" });
+                    frames.push((i, to(fr.rect), Some(tag), i == self.e.active, true, fr.free));
                 }
+                // выбранная рисуется последней, поверх остальных
+                frames.sort_by_key(|f| f.3);
             }
             _ => {
                 if let Some(c) = self.e.crop {
-                    let r = to(c);
-                    pnt.rect_stroke(r, CornerRadius::same(2), Stroke::new(3.0, p.accent), StrokeKind::Inside);
-                    corners(&pnt, r, p.accent);
+                    frames.push((0, to(c), None, true, true, true));
+                }
+            }
+        }
+        if !frames.is_empty() {
+            let holes: Vec<Rect> = frames.iter().map(|f| f.1).collect();
+            dim_outside(&pnt, to([0.0, 0.0, 1.0, 1.0]), &holes, Color32::from_black_alpha(DIM));
+        }
+        let busy = self.grab.is_some();
+        for (i, r, tag, on, by_corner, by_edge) in &frames {
+            let (i, r) = (*i, *r);
+            let mine = hot.filter(|h| h.0 == i).map(|h| h.1);
+            if *on {
+                frame_stroke(&pnt, r, p.accent, 2.0);
+            } else {
+                // невыбранные рамки тихие: тонкая светлая линия, под мышью ярче
+                frame_stroke(&pnt, r, Color32::from_white_alpha(if mine.is_some() { 255 } else { 190 }), 1.0);
+            }
+            if *on && busy {
+                // пока рамку тянут, внутри видны трети: проще выровнять лицо или прицел
+                for k in [1.0f32, 2.0] {
+                    let (x, y) = (px(r.left() + r.width() * k / 3.0), px(r.top() + r.height() * k / 3.0));
+                    for l in [Rect::from_min_max(pos2(x, r.top()), pos2(x + 1.0, r.bottom())), Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), y + 1.0))] {
+                        pnt.rect_filled(l.expand(0.5), 0.0, Color32::from_black_alpha(40));
+                        pnt.rect_filled(l, 0.0, Color32::from_white_alpha(90));
+                    }
+                }
+            }
+            if let Some(t) = tag {
+                frame_tag(&pnt, p, r, img.intersect(vr), t, *on);
+            }
+            if *on {
+                // ручки у края ролика сдвигаются внутрь, чтобы их не обрезало; хватать можно по-прежнему за сам угол
+                let lim = vr.shrink(7.0);
+                let keep = |q: Pos2| pos2(q.x.clamp(lim.left(), lim.right().max(lim.left())), q.y.clamp(lim.top(), lim.bottom().max(lim.top())));
+                if *by_edge {
+                    let c = r.center();
+                    for (s, q) in [pos2(r.left(), c.y), pos2(r.right(), c.y), pos2(c.x, r.top()), pos2(c.x, r.bottom())].into_iter().enumerate() {
+                        // на короткой стороне ручка слилась бы с уголками; тянуть сторону можно и без неё
+                        if (if s < 2 { r.height() } else { r.width() }) >= 48.0 {
+                            handle(&pnt, keep(q), if s < 2 { vec2(6.0, 18.0) } else { vec2(18.0, 6.0) }, p, mine == Some(Part::Edge(s)));
+                        }
+                    }
+                }
+                if *by_corner {
+                    for (k, q) in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()].into_iter().enumerate() {
+                        handle(&pnt, keep(q), vec2(10.0, 10.0), p, mine == Some(Part::Corner(k)));
+                    }
                 }
             }
         }
         // мышь
-        let pt = |pos: Pos2| [((pos.x - img.left()) / img.width()).clamp(0.0, 1.0) as f64, ((pos.y - img.top()) / img.height()).clamp(0.0, 1.0) as f64];
         if resp.drag_started() || (resp.clicked() && self.grab.is_none()) {
-            if let Some(pos) = resp.interact_pointer_pos() {
+            // перетаскивание начинается там, где нажали: к моменту drag_started мышь уже ушла на порог и могла выйти из зоны ручки
+            let from = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
+            if let Some(pos) = from {
                 let [x, y] = pt(pos);
-                let (tx, ty) = (10.0 / img.width() as f64, 10.0 / img.height() as f64);
-                self.grab = None;
-                for (i, r) in self.e.editable() {
-                    let [x0, y0, x1, y1] = r;
-                    let mut hit = None;
-                    for (cx, cy, anchor) in [(x0, y0, [x1, y1]), (x1, y0, [x0, y1]), (x0, y1, [x1, y0]), (x1, y1, [x0, y0])] {
-                        if (x - cx).abs() <= tx && (y - cy).abs() <= ty {
-                            hit = Some(anchor);
-                        }
-                    }
-                    if let (Some(a), true) = (hit, self.e.mode != "fill") {
-                        self.grab = Some(Grab::Size(i, a));
-                    } else if x0 - tx <= x && x <= x1 + tx && y0 - ty <= y && y <= y1 + ty {
-                        self.grab = Some(Grab::Move(i, [x, y], r));
-                    }
-                    if self.grab.is_some() {
-                        if self.e.mode == "split" {
-                            self.e.active = i;
-                        }
-                        break;
-                    }
-                }
-                if self.grab.is_none() {
-                    self.grab = Some(Grab::New([x, y]));
+                self.grab = Some(match self.frame_hit(x, y, tx, ty) {
+                    Some((i, r, Part::Corner(k))) => Grab::Size(i, [[r[2], r[3]], [r[0], r[3]], [r[2], r[1]], [r[0], r[1]]][k]),
+                    Some((i, _, Part::Edge(s))) => Grab::Edge(i, s),
+                    Some((i, r, Part::Body)) => Grab::Move(i, [x, y], r),
+                    None => Grab::New([x, y]),
+                });
+                if let (Some(Grab::Size(i, _) | Grab::Edge(i, _) | Grab::Move(i, ..)), true) = (self.grab, self.e.mode == "split") {
+                    self.e.active = i;
                 }
                 if resp.clicked() {
-                    self.apply_grab(x, y);
-                    self.end_grab();
+                    // клик без движения рамки не меняет и обрезку не убирает; только в «Заполнить» рамка встаёт под курсор
+                    if matches!(self.grab, Some(Grab::New(_))) && self.e.mode == "fill" {
+                        self.apply_grab(x, y);
+                    }
+                    self.grab = None;
                 }
             }
         }
@@ -995,12 +1127,58 @@ impl EditorUi {
             self.end_grab();
         }
         if resp.hovered() {
-            ui.ctx().set_cursor_icon(match self.grab {
-                Some(Grab::Move(..)) => egui::CursorIcon::Grabbing,
-                Some(Grab::Size(..)) => egui::CursorIcon::ResizeNwSe,
-                _ => egui::CursorIcon::Crosshair,
+            use egui::CursorIcon as C;
+            ui.ctx().set_cursor_icon(match (self.grab, hot) {
+                (Some(Grab::Move(..)), _) => C::Grabbing,
+                (Some(Grab::New(_)), _) => C::Crosshair,
+                (_, Some((_, Part::Corner(k)))) => if k == 0 || k == 3 { C::ResizeNwSe } else { C::ResizeNeSw },
+                (_, Some((_, Part::Edge(s)))) => if s < 2 { C::ResizeHorizontal } else { C::ResizeVertical },
+                (_, Some((_, Part::Body))) => C::Grab,
+                _ => C::Crosshair,
             });
         }
+    }
+
+    /// Что под точкой (x, y) ролика: номер рамки, сама рамка и за что её берут. tx, ty — зона захвата в 10 точек в долях ролика.
+    /// Сначала уголки и стороны всех рамок (выбранная первой), потом середины от меньшей рамки к большей:
+    /// иначе середина выбранной рамки закрывала бы уголки и середины рамок внутри неё.
+    fn frame_hit(&self, x: f64, y: f64, tx: f64, ty: f64) -> Option<(usize, Rect4, Part)> {
+        let split = self.e.mode == "split";
+        let mut list = self.e.editable();
+        for &(i, r) in &list {
+            let [x0, y0, x1, y1] = r;
+            if self.e.mode != "fill" {
+                let mut hit = None;
+                for (k, (cx, cy)) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].into_iter().enumerate() {
+                    if (x - cx).abs() <= tx && (y - cy).abs() <= ty {
+                        hit = Some(k);
+                    }
+                }
+                if let Some(k) = hit {
+                    return Some((i, r, Part::Corner(k)));
+                }
+                // за стороны тянется только то, что режется свободно: рамка со свободной обрезкой и вырезанная область.
+                // Зона — вся сторона, по 7 точек в обе стороны от линии.
+                if !split || self.e.rects[i].free {
+                    let (ex, ey) = (tx * 0.7, ty * 0.7);
+                    let (in_x, in_y) = (x0 <= x && x <= x1, y0 <= y && y <= y1);
+                    for (s, on) in [(x - x0).abs() <= ex && in_y, (x - x1).abs() <= ex && in_y, (y - y0).abs() <= ey && in_x, (y - y1).abs() <= ey && in_x].into_iter().enumerate() {
+                        if on {
+                            return Some((i, r, Part::Edge(s)));
+                        }
+                    }
+                }
+            }
+        }
+        // сортировка устойчивая: при равной площади выбранная рамка остаётся первой
+        list.sort_by(|a, b| ((a.1[2] - a.1[0]) * (a.1[3] - a.1[1])).total_cmp(&((b.1[2] - b.1[0]) * (b.1[3] - b.1[1]))));
+        for (i, r) in list {
+            let [x0, y0, x1, y1] = r;
+            if x0 - tx <= x && x <= x1 + tx && y0 - ty <= y && y <= y1 + ty {
+                return Some((i, r, Part::Body));
+            }
+        }
+        None
     }
 
     fn apply_grab(&mut self, x: f64, y: f64) {
@@ -1009,8 +1187,8 @@ impl EditorUi {
             Grab::Move(i, p0, r) => {
                 let (dx, dy) = (x - p0[0], y - p0[1]);
                 let (w, h) = (r[2] - r[0], r[3] - r[1]);
-                let nx = (r[0] + dx).clamp(0.0, 1.0 - w);
-                let ny = (r[1] + dy).clamp(0.0, 1.0 - h);
+                let nx = (r[0] + dx).clamp(0.0, (1.0 - w).max(0.0));
+                let ny = (r[1] + dy).clamp(0.0, (1.0 - h).max(0.0));
                 self.e.set_rect(i, [nx, ny, nx + w, ny + h]);
             }
             Grab::Size(i, a) => {
@@ -1022,12 +1200,28 @@ impl EditorUi {
                 } else if self.e.mode == "split" {
                     let hh = self.e.heights(self.e.main_h())[i] as f64;
                     let r = self.e.anchored(a[0], a[1], x, y, 1080.0 / hh);
-                    self.e.set_rect(i, r);
+                    // якорь у края ролика, а тянут наружу: места нет, рамка схлопнулась бы в ноль
+                    if r[2] - r[0] >= 0.04 && r[3] - r[1] > 0.0 {
+                        self.e.set_rect(i, r);
+                    }
                 } else {
                     let r = [a[0].min(x), a[1].min(y), a[0].max(x), a[1].max(y)];
-                    if r[2] - r[0] > 0.03 && r[3] - r[1] > 0.03 {
+                    if r[2] - r[0] > 0.04 && r[3] - r[1] > 0.04 {
                         self.e.crop = Some(r);
                     }
+                }
+            }
+            Grab::Edge(i, side) => {
+                // едет одна сторона: меняется только ширина или только высота; x и y уже зажаты в границы ролика
+                if let Some((_, mut r)) = self.e.editable().into_iter().find(|q| q.0 == i) {
+                    match side {
+                        // сторона не заходит за противоположную и не выходит за ролик
+                        0 => r[0] = x.min(r[2] - 0.04).max(0.0),
+                        1 => r[2] = x.max(r[0] + 0.04).min(1.0),
+                        2 => r[1] = y.min(r[3] - 0.04).max(0.0),
+                        _ => r[3] = y.max(r[1] + 0.04).min(1.0),
+                    }
+                    self.e.set_rect(i, r);
                 }
             }
             Grab::New(p0) => {
@@ -1210,11 +1404,12 @@ impl EditorUi {
                 let t = tt(pp.x);
                 match d {
                     LineDrag::A => {
-                        self.e.a = t.min(self.e.b - 1.0);
+                        // у клипа короче секунды начало не уходит ниже нуля, конец — за длину ролика
+                        self.e.a = t.min(self.e.b - 1.0).max(0.0);
                         self.seek_soft(self.e.a);
                     }
                     LineDrag::B => {
-                        self.e.b = t.max(self.e.a + 1.0);
+                        self.e.b = t.max(self.e.a + 1.0).min(self.e.dur.max(self.e.a));
                         self.seek_soft(self.e.b - 0.1);
                     }
                     LineDrag::Pos => self.seek_soft(t),
@@ -1271,8 +1466,9 @@ impl EditorUi {
         let ph = &mut self.e.subs[i];
         let len = ph.t1 - ph.t0;
         match mode {
-            1 => ph.t0 = r2(t.clamp(lo, ph.t1 - 0.2)),
-            2 => ph.t1 = r2(t.clamp(ph.t0 + 0.2, hi)),
+            // без clamp: у короткой или зажатой соседями фразы нижняя граница бывает выше верхней, clamp там падает
+            1 => ph.t0 = r2(t.max(lo).min((ph.t1 - 0.2).max(lo))),
+            2 => ph.t1 = r2(t.min(hi).max(ph.t0 + 0.2)),
             _ => {
                 let t0 = (t - off).clamp(lo, (hi - len).max(lo));
                 ph.t0 = r2(t0);
@@ -1348,7 +1544,7 @@ impl EditorUi {
         ui.horizontal(|ui| {
             let a = self.e.active.min(self.e.rects.len() - 1);
             let mut free = self.e.rects[a].free;
-            if w::check(ui, p, &mut free, "Свободная обрезка этой рамки").on_hover_text("Рамку можно обрезать только по ширине или только по высоте. Она встанет в клип целиком, а пустые края заполнит её же зеркало, сильно размытое.").changed() {
+            if w::check(ui, p, &mut free, "Обрезать по ширине или высоте").on_hover_text("Тяни на ролике любую сторону выбранной рамки: меняется только ширина или только высота. Уголки меняют и то, и другое. В клип рамка встанет целиком.").changed() {
                 self.e.rects[a].free = free;
                 if !free {
                     self.e.refit();
@@ -1358,6 +1554,7 @@ impl EditorUi {
                 }
             }
         });
+        w::label(ui, p, "Пустые края закроет размытое зеркало этой рамки", w::T_HINT, true);
         let hs = self.e.heights(self.e.main_h());
         let parts: Vec<String> = self.e.rects.iter().zip(hs).zip(self.e.shares()).map(|((r, h), s)| format!("{} {s:.0}% ({h} px)", r.name.to_lowercase())).collect();
         let sd = if self.e.has_sdvg() { format!(" {} ещё фоновое видео {} px.", if self.e.sdvg_top { "Сверху" } else { "Снизу" }, self.e.sdvg_h) } else { String::new() };
@@ -1623,6 +1820,10 @@ impl EditorUi {
                 let pos = self.player.now_pos();
                 let next = self.e.subs.iter().map(|x| x.t0).filter(|t| *t > pos).fold(self.e.dur, f64::min);
                 let r2 = |v: f64| (v * 100.0).round() / 100.0;
+                // фраза, внутри которой стоит просмотр, кончается здесь: новая не ложится поверх неё
+                for x in self.e.subs.iter_mut().filter(|x| x.t0 < r2(pos) && x.t1 > r2(pos)) {
+                    x.t1 = r2(pos);
+                }
                 self.e.subs.push(Phrase { t0: r2(pos), t1: r2((pos + 1.5).min(next).max(pos + 0.3)), text: "текст".into() });
                 self.e.subs.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
                 self.sub_sel = self.e.subs.iter().position(|x| (x.t0 - r2(pos)).abs() < 0.001);
@@ -1804,7 +2005,7 @@ impl EditorUi {
                 changed = true;
             }
             if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Баннер появится там, где сейчас стоит просмотр").clicked() {
-                bn.t = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
+                bn.t = ((self.player.now_pos() - self.e.a).clamp(0.0, span.max(0.0)) * 10.0).round() / 10.0;
                 changed = true;
             }
         });
@@ -2097,37 +2298,59 @@ impl EditorUi {
         w::title(ui, p, "Что получится", w::T_HEAD);
         let (ow, oh) = self.e.out_size();
         let maxw = ui.available_width();
-        let maxh = (ui.available_height() - RIGHT_REST + 24.0).max(180.0);
+        // результату достаётся всё, что осталось от нижней части колонки; её высота измерена в прошлом кадре
+        let gap = ui.spacing().item_spacing.y;
+        let maxh = (ui.available_height() - gap - self.right_low).max(OUT_MIN_H);
         let k = (maxw / ow as f32).min(maxh / oh as f32);
         let (rw, rh) = (ow as f32 * k, oh as f32 * k);
         let (cell, resp) = ui.allocate_exact_size(vec2(maxw, rh), Sense::click_and_drag());
         let r = Rect::from_min_size(pos2(cell.left() + (maxw - rw) / 2.0, cell.top()), vec2(rw, rh));
         self.result_view(ui, p, r, &resp);
-        ui.add_space(4.0);
-        w::label(ui, p, "Описание: название и хештеги", w::T_HINT, true);
-        let dr = ui.add(egui::TextEdit::multiline(&mut self.desc).desired_rows(2).desired_width(f32::INFINITY).font(w::f(w::T_TEXT)));
-        if dr.lost_focus() {
-            self.save_desc();
-        }
-        ui.horizontal(|ui| {
-            let has_desc = !self.desc.trim().is_empty();
-            if btn_if(ui, p, "Скопировать", Kind::Soft, has_desc).on_hover_text("Скопировать описание").clicked() {
-                if has_desc {
-                    ui.ctx().copy_text(self.desc.trim().to_string());
-                    self.save_desc();
-                    self.say("Описание скопировано.");
-                } else {
-                    self.say("Описание пока пустое.");
-                }
+        // в совсем низком окне результат дальше не сжимается, а нижняя часть прокручивается: кнопки всегда достижимы
+        let low_h = ui.available_height();
+        let out = egui::ScrollArea::vertical().id_salt("edright").max_height(low_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.add_space(4.0);
+            w::label(ui, p, "Описание: название и хештеги", w::T_HINT, true);
+            // поле постоянной высоты: длинное описание прокручивается внутри
+            let dr = egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("eddesc")
+                        .max_height(DESC_H)
+                        .min_scrolled_height(DESC_H)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut self.desc).frame(egui::Frame::NONE).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(0.0, 0.0)).font(w::f(w::T_TEXT))))
+                        .inner
+                })
+                .inner;
+            if dr.lost_focus() {
+                self.save_desc();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, if self.exporting { "Сохраняю…" } else { "Сохранить клип" }, Kind::Accent).on_hover_text("Ctrl+S").clicked() && !self.exporting {
-                    self.export();
+            ui.horizontal(|ui| {
+                let has_desc = !self.desc.trim().is_empty();
+                if btn_if(ui, p, "Скопировать", Kind::Soft, has_desc).on_hover_text("Скопировать описание").clicked() {
+                    if has_desc {
+                        ui.ctx().copy_text(self.desc.trim().to_string());
+                        self.save_desc();
+                        self.say("Описание скопировано.");
+                    } else {
+                        self.say("Описание пока пустое.");
+                    }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if w::button(ui, p, if self.exporting { "Сохраняю…" } else { "Сохранить клип" }, Kind::Accent).on_hover_text("Ctrl+S").clicked() && !self.exporting {
+                        self.export();
+                    }
+                });
             });
+            self.presets_row(ui, p);
+            self.saved_block(ui, p);
         });
-        self.presets_row(ui, p);
-        self.saved_block(ui, p);
+        self.right_low = out.content_size.y;
     }
 
     /// Блок под кнопкой сохранения: до сохранения он серый, после — «Клип сохранён» и куда идти дальше.
@@ -2215,16 +2438,7 @@ impl EditorUi {
         }
         if self.e.has_sdvg() && self.e.layer == Some(Layer::Sdvg) {
             let (y0, y1) = self.e.sdvg_box(h);
-            pnt.rect_stroke(Rect::from_min_max(pos2(r.left(), r.top() + y0), pos2(r.right(), r.top() + y1)), 0.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
-        }
-        if self.e.mode == "split" {
-            for (yb, _, _) in self.split_edges(h) {
-                let hot = resp.hover_pos().is_some_and(|hp| (hp.y - r.top() - yb).abs() < 7.0);
-                if hot {
-                    pnt.line_segment([pos2(r.left(), r.top() + yb), pos2(r.right(), r.top() + yb)], Stroke::new(2.0, p.accent));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                }
-            }
+            frame_stroke(&pnt, Rect::from_min_max(pos2(r.left(), r.top() + y0), pos2(r.right(), r.top() + y1)), p.accent, 2.0);
         }
         let pos = self.player.now_pos();
         let rel = pos - self.e.a;
@@ -2302,21 +2516,109 @@ impl EditorUi {
         if !playing {
             if let Some(l) = self.e.layer {
                 if let Some((_, b)) = boxes.iter().find(|x| x.0 == l) {
+                    // тот же вид, что у рамок на ролике: цвет акцента на тёмной подложке
+                    pnt.rect_stroke(b.expand(2.0), CornerRadius::same(4), Stroke::new(3.5, Color32::from_black_alpha(UNDER)), StrokeKind::Outside);
                     pnt.rect_stroke(b.expand(3.0), CornerRadius::same(3), Stroke::new(1.5, p.accent), StrokeKind::Outside);
                     if matches!(l, Layer::Banner(_)) {
                         for q in [b.left_top(), b.right_top(), b.left_bottom(), b.right_bottom()] {
-                            pnt.rect_filled(Rect::from_center_size(q, vec2(9.0, 9.0)), CornerRadius::same(2), p.accent);
+                            let over = resp.hover_pos().is_some_and(|hp| (q.x - hp.x).abs() <= 9.0 && (q.y - hp.y).abs() <= 9.0);
+                            handle(&pnt, q, vec2(10.0, 10.0), p, over);
                         }
                     }
                 }
             }
         }
+        // граница между рамками. Зона захвата ±10 точек экрана при любом размере результата;
+        // берётся сразу по нажатию, без порога перетаскивания, и важнее надписей и картинки под ней.
+        let edges = if self.e.mode == "split" { self.split_edges(h) } else { vec![] };
+        let near = |y: f32| edges.iter().enumerate().map(|(j, e)| (j, (y - r.top() - e.0).abs())).filter(|q| q.1 <= 10.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|q| q.0);
+        // уголок выбранного баннера на виду, поэтому он важнее границы
+        let sel_banner = match self.e.layer {
+            Some(Layer::Banner(i)) if !playing => boxes.iter().find(|x| x.0 == Layer::Banner(i)).map(|x| x.1),
+            _ => None,
+        };
+        let on_corner = |pp: Pos2| sel_banner.is_some_and(|b| [b.left_top(), b.right_top(), b.left_bottom(), b.right_bottom()].iter().any(|q| (q.x - pp.x).abs() <= 9.0 && (q.y - pp.y).abs() <= 9.0));
+        let (pressed, down, ppos, origin) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
+        let div_was = self.div_drag.is_some();
+        if pressed && resp.contains_pointer() {
+            if let Some(pp) = ppos.filter(|pp| !on_corner(*pp)) {
+                if let Some(j) = near(pp.y) {
+                    self.div_drag = Some(j);
+                    self.div_off = pp.y - r.top() - edges[j].0;
+                    self.out_drag = None;
+                    self.foot_drag = None;
+                    self.e.layer = None;
+                    self.tool = 0;
+                }
+            }
+        }
+        if let Some(j) = self.div_drag {
+            if !down {
+                self.div_drag = None;
+            } else if let (Some(pp), Some(&(_, ytop, pair))) = (ppos, edges.get(j)) {
+                // простой клик границу не двигает: доли меняются, только когда мышь сдвинулась
+                if origin.is_some_and(|o| (o.y - pp.y).abs() >= 1.0) {
+                    let sh = self.e.shares();
+                    let both = sh[j] + sh[j + 1];
+                    let top = (((pp.y - self.div_off - r.top() - ytop) / pair.max(1.0)) as f64 * both).round().max(10.0).min((both - 10.0).max(10.0));
+                    self.e.rects[j].weight = top;
+                    self.e.rects[j + 1].weight = both - top;
+                    for (kk, rr) in self.e.rects.iter_mut().enumerate() {
+                        if kk != j && kk != j + 1 {
+                            rr.weight = sh[kk];
+                        }
+                    }
+                    self.e.refit();
+                }
+            }
+        }
+        let div_hot = self.div_drag.or_else(|| if self.out_drag.is_some() { None } else { resp.hover_pos().filter(|hp| resp.hovered() && !on_corner(*hp)).and_then(|hp| near(hp.y)) });
+        if self.e.mode == "split" {
+            let ppp = ui.pixels_per_point();
+            let sh = self.e.shares();
+            // границы считаются заново: линия уже стоит там, куда её только что сдвинули
+            for (j, (yb, _, _)) in self.split_edges(h).into_iter().enumerate() {
+                let hot = div_hot == Some(j);
+                // во время просмотра результат чистый: граница видна только под мышью
+                if playing && !hot {
+                    continue;
+                }
+                let y = ((r.top() + yb) * ppp).round() / ppp;
+                let line = |half: f32, c: Color32| pnt.rect_filled(Rect::from_min_max(pos2(r.left(), y - half), pos2(r.right(), y + half)), 0.0, c);
+                if hot {
+                    line(2.0, Color32::from_black_alpha(UNDER));
+                    line(1.0, p.accent);
+                } else {
+                    line(1.5, Color32::from_black_alpha(70));
+                    line(0.5, Color32::from_white_alpha(170));
+                }
+                // ручка посередине всегда на виду: понятно, что границу можно тянуть
+                let grip = Rect::from_center_size(pos2(r.center().x.round(), y), vec2(44.0, 8.0));
+                pnt.rect_filled(grip.expand(1.0), CornerRadius::same(5), Color32::from_black_alpha(UNDER + 30));
+                pnt.rect_filled(grip, CornerRadius::same(4), if hot { p.accent } else { Color32::WHITE });
+                if hot {
+                    pnt.rect_stroke(grip, CornerRadius::same(4), Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+                }
+                if self.div_drag == Some(j) {
+                    // пока тянут, рядом с ручкой видны доли верхней и нижней рамки
+                    let text = format!("{:.0}% / {:.0}%", sh[j], sh[j + 1]);
+                    let sz = tag_size(&pnt, &text);
+                    let mut at = pos2(grip.right() + 8.0, y - sz.y / 2.0);
+                    if at.x + sz.x > r.right() - 2.0 {
+                        at = pos2(r.center().x - sz.x / 2.0, y - 10.0 - sz.y);
+                    }
+                    tag_at(&pnt, pos2(at.x.round(), at.y.clamp(r.top() + 2.0, (r.bottom() - sz.y - 2.0).max(r.top() + 2.0)).round()), &text, p.accent, p.on_accent);
+                }
+            }
+            if div_hot.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+        }
         // мышь
         let fx = |pp: Pos2| [((pp.x - r.left()) / w) as f64, ((pp.y - r.top()) / h) as f64];
-        if resp.drag_started() || resp.clicked() {
+        if (resp.drag_started() || resp.clicked()) && !div_was && self.div_drag.is_none() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 self.out_drag = None;
-                self.div_drag = None;
                 let mut resize = false;
                 if let Some(Layer::Banner(i)) = self.e.layer {
                     if let Some((_, b)) = boxes.iter().find(|x| x.0 == Layer::Banner(i)) {
@@ -2325,14 +2627,7 @@ impl EditorUi {
                 }
                 if !resize {
                     let hit = boxes.iter().rev().find(|(_, b)| b.expand(6.0).contains(pp)).map(|x| x.0);
-                    if hit.is_none() && self.e.mode == "split" {
-                        if let Some(j) = self.split_edges(h).iter().position(|(yb, _, _)| (pp.y - r.top() - yb).abs() <= 7.0) {
-                            self.div_drag = Some(j);
-                            self.e.layer = None;
-                            self.tool = 0;
-                        }
-                    }
-                    if self.div_drag.is_none() {
+                    {
                         let mut hit = hit;
                         if hit.is_none() && self.e.has_sdvg() {
                             let (y0, y1) = self.e.sdvg_box(h);
@@ -2374,22 +2669,7 @@ impl EditorUi {
         if resp.dragged() {
             if let (Some(pp), Some((start, pan0, resize))) = (resp.interact_pointer_pos(), self.out_drag) {
                 let [x, y] = fx(pp);
-                if let Some(j) = self.div_drag {
-                    let edges = self.split_edges(h);
-                    if let Some(&(_, ytop, pair)) = edges.get(j) {
-                        let sh = self.e.shares();
-                        let both = sh[j] + sh[j + 1];
-                        let top = (((pp.y - r.top() - ytop) / pair.max(1.0)) as f64 * both).round().clamp(10.0, both - 10.0);
-                        self.e.rects[j].weight = top;
-                        self.e.rects[j + 1].weight = both - top;
-                        for (kk, rr) in self.e.rects.iter_mut().enumerate() {
-                            if kk != j && kk != j + 1 {
-                                rr.weight = sh[kk];
-                            }
-                        }
-                        self.e.refit();
-                    }
-                } else if let (Some((i, src, dst)), None) = (self.foot_drag, self.e.layer) {
+                if let (Some((i, src, dst)), None) = (self.foot_drag, self.e.layer) {
                     self.e.move_footage(i, src, dst, pp.x - start.x, pp.y - start.y);
                 } else {
                     match self.e.layer {
@@ -2423,12 +2703,12 @@ impl EditorUi {
                 }
             }
         }
-        if resp.drag_stopped() {
+        // после простого клика перетаскивания нет: иначе граница рамок перестала бы подсвечиваться
+        if resp.drag_stopped() || resp.clicked() {
             self.out_drag = None;
-            self.div_drag = None;
             self.foot_drag = None;
         }
-        if resp.hovered() && self.div_drag.is_none() {
+        if resp.hovered() && div_hot.is_none() {
             if let Some(hp) = resp.hover_pos() {
                 let on_layer = boxes.iter().any(|(_, b)| b.contains(hp));
                 let foot = if on_layer { None } else { self.e.footage_at(w, h, hp.x - r.left(), hp.y - r.top()) };
@@ -2441,6 +2721,7 @@ impl EditorUi {
                     if self.e.zoom_footage(i, if wheel > 0.0 { 0.92 } else { 1.0 / 0.92 }) && self.e.mode == "split" {
                         self.e.active = i;
                     }
+                    self.hist_hold = ui.input(|i| i.time) + 0.4;
                 }
             }
         }
@@ -2488,9 +2769,15 @@ impl EditorUi {
         self.exporting = true;
         self.saved_ok = false;
         self.export_stamp = stamp(&self.e);
+        self.export_path = self.e.path.clone();
         self.say("Сохраняю клип…");
         std::thread::spawn(move || {
-            let r = e.export(&out).map(|dur| {
+            // паника в сборке клипа не должна оставить «Сохраняю…» навсегда: она приходит как обычная ошибка
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.export(&out))).unwrap_or_else(|_| {
+                let _ = std::fs::remove_file(&out);
+                Err("при сборке клипа случился сбой. Попробуй ещё раз; если повторится, убери последнюю правку.".into())
+            });
+            let r = done.map(|dur| {
                 let _ = std::fs::write(out.with_extension("txt"), &desc);
                 let mut rest = serde_json::Map::new();
                 if clip.is_movie() {
@@ -2593,6 +2880,94 @@ impl EditorUi {
         self.tool = tool;
         self.tool_t0 = -10.0;
         self.scroll_tools = tool == 2;
+    }
+}
+
+/// Какой уголок рамки r тянут, если якорь a стоит на месте: противоположный якорю. Номера как в Part::Corner.
+fn far_corner(r: Rect4, a: [f64; 2]) -> usize {
+    let right = (a[0] - r[0]).abs() < (a[0] - r[2]).abs();
+    let bottom = (a[1] - r[1]).abs() < (a[1] - r[3]).abs();
+    right as usize + 2 * bottom as usize
+}
+
+/// Линия рамки: цвет на тёмной подложке, по пикселю с каждой стороны. Читается и на светлом, и на тёмном кадре.
+fn frame_stroke(pnt: &egui::Painter, r: Rect, col: Color32, width: f32) {
+    pnt.rect_stroke(r.expand(1.0), 0.0, Stroke::new(width + 2.0, Color32::from_black_alpha(UNDER)), StrokeKind::Inside);
+    pnt.rect_stroke(r, 0.0, Stroke::new(width, col), StrokeKind::Inside);
+}
+
+/// Ручка рамки: белая с обводкой цвета акцента; под мышью и пока тянут — наоборот и чуть крупнее.
+fn handle(pnt: &egui::Painter, c: Pos2, size: Vec2, p: &Pal, hot: bool) {
+    let r = Rect::from_center_size(c, size + if hot { vec2(2.0, 2.0) } else { vec2(0.0, 0.0) });
+    pnt.rect_filled(r.expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(UNDER + 30));
+    pnt.rect_filled(r, CornerRadius::same(2), if hot { p.accent } else { Color32::WHITE });
+    pnt.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, if hot { Color32::WHITE } else { p.accent }), StrokeKind::Inside);
+}
+
+/// Затемняет area вне рамок holes. Сетка по краям рамок, одна заливка на ряд ячеек:
+/// пересекающиеся рамки не затемняются дважды, швов между кусками нет.
+fn dim_outside(pnt: &egui::Painter, area: Rect, holes: &[Rect], col: Color32) {
+    let (mut xs, mut ys) = (vec![area.left(), area.right()], vec![area.top(), area.bottom()]);
+    for h in holes {
+        xs.extend([h.left().clamp(area.left(), area.right()), h.right().clamp(area.left(), area.right())]);
+        ys.extend([h.top().clamp(area.top(), area.bottom()), h.bottom().clamp(area.top(), area.bottom())]);
+    }
+    for v in [&mut xs, &mut ys] {
+        v.sort_by(f32::total_cmp);
+        v.dedup();
+    }
+    let mut mesh = egui::Mesh::default();
+    for wy in ys.windows(2) {
+        let mut run: Option<f32> = None;
+        for wx in xs.windows(2) {
+            let c = pos2((wx[0] + wx[1]) / 2.0, (wy[0] + wy[1]) / 2.0);
+            if holes.iter().any(|h| h.contains(c)) {
+                if let Some(x0) = run.take() {
+                    mesh.add_colored_rect(Rect::from_min_max(pos2(x0, wy[0]), pos2(wx[0], wy[1])), col);
+                }
+            } else if run.is_none() {
+                run = Some(wx[0]);
+            }
+        }
+        if let Some(x0) = run {
+            mesh.add_colored_rect(Rect::from_min_max(pos2(x0, wy[0]), pos2(area.right(), wy[1])), col);
+        }
+    }
+    pnt.add(egui::Shape::mesh(mesh));
+}
+
+const TAG_PAD: Vec2 = vec2(7.0, 3.0);
+
+fn tag_size(pnt: &egui::Painter, text: &str) -> Vec2 {
+    pnt.layout_no_wrap(text.to_owned(), w::fb(w::T_HINT), Color32::WHITE).size() + TAG_PAD * 2.0
+}
+
+/// Плашка с текстом: левый верхний угол в точке min.
+fn tag_at(pnt: &egui::Painter, min: Pos2, text: &str, bg: Color32, fg: Color32) {
+    let g = pnt.layout_no_wrap(text.to_owned(), w::fb(w::T_HINT), fg);
+    let r = Rect::from_min_size(min, g.size() + TAG_PAD * 2.0);
+    pnt.rect_filled(r.expand(1.0), CornerRadius::same(6), Color32::from_black_alpha(90));
+    pnt.rect_filled(r, CornerRadius::same(5), bg);
+    pnt.galley(min + TAG_PAD, g, fg);
+}
+
+/// Подпись рамки: плашка внутри в левом верхнем углу; у маленькой рамки — снаружи над ней или под ней.
+/// За край ролика lim не выходит. У выбранной рамки плашка цвета акцента, у остальных тёмная.
+fn frame_tag(pnt: &egui::Painter, p: &Pal, r: Rect, lim: Rect, text: &str, on: bool) {
+    let sz = tag_size(pnt, text);
+    let mut at = if r.width() >= sz.x + 20.0 && r.height() >= sz.y + 30.0 {
+        r.left_top() + vec2(9.0, 9.0)
+    } else if r.top() - sz.y - 8.0 >= lim.top() {
+        pos2(r.left(), r.top() - sz.y - 8.0)
+    } else {
+        pos2(r.left(), r.bottom() + 8.0)
+    };
+    at.x = at.x.clamp(lim.left() + 2.0, (lim.right() - sz.x - 2.0).max(lim.left() + 2.0)).round();
+    at.y = at.y.clamp(lim.top() + 2.0, (lim.bottom() - sz.y - 2.0).max(lim.top() + 2.0)).round();
+    if on {
+        tag_at(pnt, at, text, p.accent, p.on_accent);
+    } else {
+        tag_at(pnt, at, text, Color32::from_black_alpha(170), Color32::from_white_alpha(225));
     }
 }
 

@@ -76,6 +76,16 @@ pub fn ensure_ytdlp(say: &dyn Fn(String)) -> R<PathBuf> {
     Ok(p)
 }
 
+/// Останавливает процесс вместе с его потомками: yt-dlp.exe сам запускает настоящий процесс и ffmpeg,
+/// и простое завершение оставляло их работать и держать временные файлы.
+fn kill_tree(child: &mut std::process::Child) {
+    let mut c = Command::new("taskkill");
+    ff::hide(&mut c);
+    let _ = c.args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Запускает yt-dlp. Строки прогресса «PROG done/total» уходят в progress, остальное собирается в ответ.
 fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<String> {
     let exe = ensure_ytdlp(&|_| {})?;
@@ -99,7 +109,7 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
     if let Some(so) = child.stdout.take() {
         for line in BufReader::new(so).lines().map_while(Result::ok) {
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 return Err("остановлено".into());
             }
             if let Some(rest) = line.strip_prefix("PROG ") {

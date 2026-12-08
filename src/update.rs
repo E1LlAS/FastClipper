@@ -1,20 +1,13 @@
-//! Обновление программы из GitHub Releases: проверка новой версии, скачивание и замена своего exe.
+//! Обновления из GitHub Releases: программа только узнаёт о новой версии. Скачивает её человек сам, через браузер:
+//! когда программа качала exe и подменяла им себя, Защитник Windows принимал её за загрузчик вирусов.
 use crate::twitch::{self, R};
-use std::path::PathBuf;
 
 /// Репозиторий, где выходят версии. Обновления берутся только отсюда.
 pub const REPO: &str = "E1LlAS/FastClipper";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Имя файла программы в релизе.
-const ASSET: &str = "FastClipper.exe";
-
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
-    pub url: String,
-    pub size: u64,
-    /// SHA-256 файла, как его посчитал GitHub (пусто, если GitHub его не прислал).
-    pub sha256: String,
 }
 
 /// Числа версии: "v0.2.1" -> [0, 2, 1]. Всё, что не число, отбрасывается.
@@ -37,73 +30,24 @@ pub fn newer(a: &str, b: &str) -> bool {
     false
 }
 
-/// Последний релиз, если он новее этой программы и в нём есть FastClipper.exe. None — обновлений нет.
+/// Последний релиз, если он новее этой программы. None — обновлений нет.
 pub fn check() -> R<Option<Release>> {
-    let d = twitch::get_json(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
+    // код ответа проверяем сами: при лимите GitHub (403) приходит JSON без версии, и это не «обновлений нет»
+    let (code, text) = twitch::get_text(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
+    if code != 200 {
+        return Err(format!("GitHub ответил {code}"));
+    }
+    let d: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let tag = d["tag_name"].as_str().unwrap_or_default().to_string();
     if tag.is_empty() || !newer(&tag, VERSION) {
         return Ok(None);
     }
-    let asset = d["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(ASSET))).cloned());
-    let Some(a) = asset else { return Ok(None) };
-    let url = a["browser_download_url"].as_str().unwrap_or_default().to_string();
-    // файл берём только со страниц релизов этого репозитория
-    if !url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
-        return Err("в релизе неожиданная ссылка на файл".into());
-    }
-    Ok(Some(Release {
-        version: tag.trim_start_matches(['v', 'V']).to_string(),
-        url,
-        size: a["size"].as_u64().unwrap_or(0),
-        sha256: a["digest"].as_str().and_then(|x| x.strip_prefix("sha256:")).unwrap_or_default().to_lowercase(),
-    }))
+    Ok(Some(Release { version: tag.trim_start_matches(['v', 'V']).to_string() }))
 }
 
-fn exe() -> R<PathBuf> {
-    std::env::current_exe().map_err(|e| e.to_string())
-}
-
-/// Скачивает новую версию рядом с программой и ставит её на место старой.
-/// Работающий exe в Windows нельзя перезаписать, но можно переименовать: старый становится .old, новый встаёт на его имя.
-pub fn install(rel: &Release, progress: impl FnMut(f64)) -> R<()> {
-    let me = exe()?;
-    let new = me.with_extension("new");
-    let old = me.with_extension("old");
-    let _ = std::fs::remove_file(&new);
-    twitch::download(&rel.url, &new, None, progress)?;
-    let len = std::fs::metadata(&new).map(|m| m.len()).unwrap_or(0);
-    let bytes = std::fs::read(&new).unwrap_or_default();
-    let head: Vec<u8> = bytes.iter().take(2).copied().collect();
-    let sum = {
-        use sha2::Digest;
-        sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
-    };
-    // файл целый и это программа Windows: размер и контрольная сумма как в релизе, начало «MZ»
-    if len < 1_000_000 || (rel.size > 0 && len != rel.size) || head != b"MZ" || (!rel.sha256.is_empty() && sum != rel.sha256) {
-        let _ = std::fs::remove_file(&new);
-        return Err("скачанный файл повреждён, обновление отменено".into());
-    }
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(&me, &old).map_err(|e| format!("не получилось заменить программу ({e}). Возможно, она лежит в папке без права записи"))?;
-    if let Err(e) = std::fs::rename(&new, &me) {
-        // вернуть старую на место, чтобы программа не пропала
-        let _ = std::fs::rename(&old, &me);
-        return Err(format!("не получилось поставить новую версию ({e})"));
-    }
-    Ok(())
-}
-
-/// Запускает программу заново (уже новую) и закрывает эту.
-pub fn restart() -> ! {
-    if let Ok(me) = exe() {
-        let _ = std::process::Command::new(me).spawn();
-    }
-    std::process::exit(0)
-}
-
-/// Убирает файлы прошлого обновления. Вызывается при запуске.
+/// Убирает файлы, оставшиеся от прежнего способа обновления (до 0.3.2 программа заменяла свой файл сама).
 pub fn cleanup() {
-    if let Ok(me) = exe() {
+    if let Ok(me) = std::env::current_exe() {
         let _ = std::fs::remove_file(me.with_extension("old"));
         let _ = std::fs::remove_file(me.with_extension("new"));
     }

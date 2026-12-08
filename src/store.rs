@@ -4,6 +4,9 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Выставляется при удалении программы: после этого на диск ничего не сохраняется.
+pub static NO_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn app_dir() -> PathBuf {
     let root = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home);
     root.join("FastClipper")
@@ -198,11 +201,12 @@ impl Store {
             let _ = copy_dir(&old, &dir);
         }
         let _ = std::fs::create_dir_all(&dir);
-        // у кого программа уже стояла, тот папку давно выбрал: приветственное окно ему не показываем,
-        // настройки, папки и скачанные инструменты остаются как были
-        let had = dir.join("config.json").is_file();
-        let mut cfg: Config = read_json(&dir.join("config.json")).unwrap_or_default();
-        if had {
+        // У кого программа стояла до появления приветственного окна, тот папку давно выбрал: в его настройках
+        // ещё нет самого ключа setup_done. Если ключ есть и он false, окно просто не прошли до конца: покажем снова.
+        let raw: Option<Value> = read_json(&dir.join("config.json"));
+        let old_cfg = raw.as_ref().is_some_and(|v| v.get("setup_done").is_none());
+        let mut cfg: Config = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        if old_cfg {
             cfg.setup_done = true;
         }
         if cfg.out_dir.trim().is_empty() {
@@ -213,6 +217,10 @@ impl Store {
     }
 
     pub fn save(&self) {
+        // программа удаляет себя: настройки больше не пишем, иначе папка появилась бы снова
+        if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let dir = app_dir();
         let _ = std::fs::create_dir_all(&dir);
         write_json(&dir.join("config.json"), &self.cfg);
@@ -250,6 +258,17 @@ pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
 /// Папки внутри общей папки FastClipper: по вкладкам программы и для заготовок редактора.
 pub const CATEGORIES: &[&str] = &["Клипы", "Записи", "YouTube", "Фильмы", "Отредактированные", "баннеры", "стоки"];
 
+/// Файл-метка: папку с ним программа завела сама и может стереть целиком при удалении.
+pub const OWN_MARK: &str = ".fastclipper";
+
+/// Ставит метку, только если папка пустая (только что создана): чужую папку с файлами своей не считаем.
+pub fn mark_own(root: &Path) {
+    let empty = std::fs::read_dir(root).map(|mut d| d.next().is_none()).unwrap_or(false);
+    if empty {
+        let _ = std::fs::write(root.join(OWN_MARK), "FastClipper");
+    }
+}
+
 /// Общая папка внутри выбранной пользователем: если он выбрал саму «FastClipper», вторую внутри не заводим.
 pub fn root_in(picked: &Path) -> PathBuf {
     let same = picked.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("FastClipper")).unwrap_or(false);
@@ -283,5 +302,12 @@ pub fn save_base(rows: &Vec<BaseRow>) {
 
 /// Подставляет в имя файла только допустимые символы.
 pub fn safe_name(s: &str) -> String {
-    s.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>().trim().to_string()
+    let mut n = s.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>().trim().trim_end_matches('.').trim().to_string();
+    // имена устройств (CON, NUL, COM1…) система не даёт завести как папку или файл
+    let up = n.split('.').next().unwrap_or("").to_uppercase();
+    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.ends_with(|c: char| c.is_ascii_digit()));
+    if n.is_empty() || reserved {
+        n.push('_');
+    }
+    n
 }

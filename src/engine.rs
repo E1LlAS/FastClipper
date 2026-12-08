@@ -31,8 +31,6 @@ pub enum Event {
     Edited(Result<Clip, String>),
     /// Проверка обновлений: Some — вышла версия новее этой.
     Update(Result<Option<crate::update::Release>, String>),
-    /// Обновление скачано и поставлено (или почему нет).
-    Updated(Result<(), String>),
 }
 
 #[derive(Clone, Default)]
@@ -266,6 +264,8 @@ impl Engine {
             let total = clips.len();
             for (i, c) in clips.into_iter().enumerate() {
                 if self.stopped() {
+                    // остановили посреди сбора: скачанное во временной папке больше не нужно
+                    let _ = std::fs::remove_dir_all(&work);
                     return;
                 }
                 self.progress(format!("{login}: смотрю клип {} из {total}", i + 1), i as f64 / total as f64);
@@ -364,6 +364,12 @@ impl Engine {
             Ok((files, src)) => {
                 let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
                 Self::write_desc(&files, &desc);
+                // клип по ссылке оценивается так же, как собранные клипы зрителей: раньше у него стоял ноль
+                let lv = ff::levels(&src, None, None, Some(&self.stop), |_| {});
+                let age = chrono::DateTime::parse_from_rfc3339(&c.created)
+                    .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 3600.0)
+                    .unwrap_or(24.0);
+                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, score::dynamics(&lv));
                 let mut clip = Clip {
                     files,
                     src,
@@ -372,8 +378,8 @@ impl Engine {
                     source: "Клип зрителей".into(),
                     title: c.title.clone(),
                     duration: c.duration.round(),
-                    score: 0,
-                    why: "добавлен по ссылке".into(),
+                    score: sc,
+                    why,
                     slug: c.slug.clone(),
                     url: c.url.clone(),
                     ..Default::default()
