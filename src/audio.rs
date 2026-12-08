@@ -1,0 +1,229 @@
+//! Звук при просмотре клипа. ffmpeg отдаёт несжатый звук, играет его сама программа,
+//! поэтому точно известно, какое место ролика сейчас слышно: по этим часам идёт картинка.
+use crate::ff;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SizedSample};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Что известно о звуке в эту минуту.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pos {
+    /// Устройство ещё открывается или ждёт первый кадр картинки.
+    Waiting,
+    /// Слышно это место, в секундах от начала воспроизведения.
+    At(f64),
+    /// Звук доиграл до конца на этой секунде.
+    Done(f64),
+    /// В клипе нет звуковой дорожки.
+    NoTrack,
+    /// Не открылось устройство вывода звука.
+    NoDevice,
+}
+
+struct Shared {
+    /// Стерео: левый и правый отсчёты по очереди.
+    buf: Mutex<VecDeque<f32>>,
+    /// Сколько стереоотсчётов уже отдано устройству до последнего вызова.
+    before: AtomicU64,
+    /// Сколько отдано в последнем вызове.
+    chunk: AtomicU64,
+    /// Когда был последний вызов, в наносекундах от base.
+    at_ns: AtomicU64,
+    latency_us: AtomicU64,
+    rate: AtomicU32,
+    gate: AtomicBool,
+    stop: AtomicBool,
+    eof: AtomicBool,
+    no_track: AtomicBool,
+    no_device: AtomicBool,
+    child: Mutex<Option<Child>>,
+    base: Instant,
+}
+
+pub struct Audio {
+    sh: Arc<Shared>,
+}
+
+impl Audio {
+    /// Начинает готовить звук отрезка. Играть он начнёт после open_gate.
+    pub fn start(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>) -> Self {
+        let sh = Arc::new(Shared {
+            buf: Mutex::new(VecDeque::new()),
+            before: AtomicU64::new(0),
+            chunk: AtomicU64::new(0),
+            at_ns: AtomicU64::new(0),
+            latency_us: AtomicU64::new(0),
+            rate: AtomicU32::new(48000),
+            gate: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            eof: AtomicBool::new(false),
+            no_track: AtomicBool::new(false),
+            no_device: AtomicBool::new(false),
+            child: Mutex::new(None),
+            base: Instant::now(),
+        });
+        let (s2, path) = (sh.clone(), path.to_string());
+        std::thread::spawn(move || run(s2, path, from, dur, volume));
+        Self { sh }
+    }
+
+    /// Разрешает звуку идти: картинка готова.
+    pub fn open_gate(&self) {
+        self.sh.gate.store(true, Ordering::SeqCst);
+    }
+
+    pub fn gate_open(&self) -> bool {
+        self.sh.gate.load(Ordering::SeqCst)
+    }
+
+    pub fn pos(&self) -> Pos {
+        let sh = &self.sh;
+        if sh.no_device.load(Ordering::SeqCst) {
+            return Pos::NoDevice;
+        }
+        if sh.no_track.load(Ordering::SeqCst) {
+            return Pos::NoTrack;
+        }
+        let rate = sh.rate.load(Ordering::SeqCst).max(1) as f64;
+        let before = sh.before.load(Ordering::SeqCst) as f64;
+        let chunk = sh.chunk.load(Ordering::SeqCst) as f64;
+        let given = before + chunk;
+        if given <= 0.0 {
+            return Pos::Waiting;
+        }
+        // последний кусок устройство начнёт играть через задержку вывода: между вызовами время идёт по обычным часам
+        let since = sh.base.elapsed().as_nanos() as f64 / 1e9 - sh.at_ns.load(Ordering::SeqCst) as f64 / 1e9;
+        let latency = sh.latency_us.load(Ordering::SeqCst) as f64 / 1e6;
+        let heard = (before / rate + since - latency).clamp(0.0, given / rate);
+        if sh.eof.load(Ordering::SeqCst) && sh.buf.lock().unwrap().is_empty() && heard >= given / rate - 0.005 {
+            return Pos::Done(given / rate);
+        }
+        Pos::At(heard)
+    }
+
+    pub fn stop(&self) {
+        self.sh.stop.store(true, Ordering::SeqCst);
+        if let Some(mut c) = self.sh.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn build<T>(dev: &cpal::Device, cfg: &cpal::StreamConfig, sh: Arc<Shared>, volume: Arc<AtomicU32>) -> Option<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32> + Send + 'static,
+{
+    let ch = cfg.channels.max(1) as usize;
+    let silence = T::from_sample(0.0f32);
+    let cb = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+        let ts = info.timestamp();
+        if let Some(d) = ts.playback.duration_since(&ts.callback) {
+            sh.latency_us.store(d.as_micros().min(500_000) as u64, Ordering::SeqCst);
+        }
+        let vol = f32::from_bits(volume.load(Ordering::Relaxed));
+        let frames = data.len() / ch;
+        let mut done = 0usize;
+        if sh.gate.load(Ordering::SeqCst) {
+            let mut b = sh.buf.lock().unwrap();
+            while done < frames && b.len() >= 2 {
+                let l = (b.pop_front().unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
+                let r = (b.pop_front().unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
+                let o = done * ch;
+                if ch == 1 {
+                    data[o] = T::from_sample((l + r) * 0.5);
+                } else {
+                    data[o] = T::from_sample(l);
+                    data[o + 1] = T::from_sample(r);
+                    for x in &mut data[o + 2..o + ch] {
+                        *x = silence;
+                    }
+                }
+                done += 1;
+            }
+        }
+        for x in &mut data[done * ch..] {
+            *x = silence;
+        }
+        if done > 0 {
+            let prev = sh.before.load(Ordering::SeqCst) + sh.chunk.load(Ordering::SeqCst);
+            sh.before.store(prev, Ordering::SeqCst);
+            sh.chunk.store(done as u64, Ordering::SeqCst);
+            sh.at_ns.store(sh.base.elapsed().as_nanos() as u64, Ordering::SeqCst);
+        }
+    };
+    dev.build_output_stream(cfg, cb, |_| {}, None).ok()
+}
+
+fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32>) {
+    let no_device = |sh: &Shared| sh.no_device.store(true, Ordering::SeqCst);
+    let Some(dev) = cpal::default_host().default_output_device() else { return no_device(&sh) };
+    let Ok(sup) = dev.default_output_config() else { return no_device(&sh) };
+    let fmt = sup.sample_format();
+    let cfg: cpal::StreamConfig = sup.into();
+    let rate = cfg.sample_rate.0.max(8000);
+    sh.rate.store(rate, Ordering::SeqCst);
+    let args: Vec<String> = vec![
+        "-ss".into(), format!("{from:.3}"), "-t".into(), format!("{:.3}", dur.max(0.1)), "-i".into(), path,
+        "-vn".into(), "-ac".into(), "2".into(), "-ar".into(), rate.to_string(), "-f".into(), "f32le".into(), "-".into(),
+    ];
+    let Ok(mut child) = ff::spawn(&args, true) else { return sh.no_track.store(true, Ordering::SeqCst) };
+    let Some(mut so) = child.stdout.take() else { return sh.no_track.store(true, Ordering::SeqCst) };
+    *sh.child.lock().unwrap() = Some(child);
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => build::<f32>(&dev, &cfg, sh.clone(), volume),
+        cpal::SampleFormat::I16 => build::<i16>(&dev, &cfg, sh.clone(), volume),
+        cpal::SampleFormat::U16 => build::<u16>(&dev, &cfg, sh.clone(), volume),
+        cpal::SampleFormat::I32 => build::<i32>(&dev, &cfg, sh.clone(), volume),
+        _ => None,
+    };
+    let Some(stream) = stream else { return no_device(&sh) };
+    if stream.play().is_err() {
+        return no_device(&sh);
+    }
+    // держим в запасе не больше 0,6 с звука: остальное ffmpeg отдаст, когда понадобится
+    let cap = rate as usize * 2 * 6 / 10;
+    let mut raw = vec![0u8; 16384];
+    let mut carry: Vec<u8> = Vec::with_capacity(32768);
+    let mut total = 0usize;
+    while !sh.stop.load(Ordering::SeqCst) {
+        if sh.buf.lock().unwrap().len() > cap {
+            std::thread::sleep(Duration::from_millis(6));
+            continue;
+        }
+        match so.read(&mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                carry.extend_from_slice(&raw[..n]);
+                let k = carry.len() / 4 * 4;
+                let mut b = sh.buf.lock().unwrap();
+                for q in carry[..k].chunks_exact(4) {
+                    b.push_back(f32::from_le_bytes([q[0], q[1], q[2], q[3]]));
+                }
+                total += k / 4;
+                drop(b);
+                carry.drain(..k);
+            }
+        }
+    }
+    if total == 0 && !sh.stop.load(Ordering::SeqCst) {
+        sh.no_track.store(true, Ordering::SeqCst);
+    }
+    sh.eof.store(true, Ordering::SeqCst);
+    // поток звука живёт, пока его не остановят: иначе хвост из запаса не доиграет
+    while !sh.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    drop(stream);
+}

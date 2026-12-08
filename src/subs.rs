@@ -1,0 +1,411 @@
+//! Автосубтитры: речь распознаётся на этом компьютере программой whisper.cpp.
+//! Программа и модель скачиваются один раз при первом распознавании.
+use crate::ff;
+use crate::store::tools_dir;
+use crate::twitch::{self, R};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// Качество: название, файл модели, примерный размер в МБ, имя набора для точной привязки слов ко времени.
+pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-small-q5_1.bin", 190, "small"), ("Точнее", "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo")];
+/// Модели прошлых версий программы: слышали хуже, после скачивания новой убираются с диска.
+const OLD_MODELS: &[&str] = &["ggml-base.bin", "ggml-small.bin"];
+pub const LANGS: &[(&str, &str)] = &[("Русский", "ru"), ("English", "en"), ("Сам определи", "auto")];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub t0: f64,
+    pub t1: f64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phrase {
+    pub t0: f64,
+    pub t1: f64,
+    pub text: String,
+}
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn whisper_dir() -> PathBuf {
+    tools_dir().join("whisper")
+}
+
+fn find_cli(dir: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(x) = find_cli(&p) {
+                return Some(x);
+            }
+        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("whisper-cli.exe")) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// whisper-cli.exe: при первом запуске скачивается последняя сборка whisper.cpp для Windows.
+fn ensure_cli(step: &dyn Fn(String)) -> R<PathBuf> {
+    if let Some(p) = find_cli(&whisper_dir()) {
+        return Ok(p);
+    }
+    step("Скачиваю программу распознавания речи, один раз, около 5 МБ…".into());
+    // у whisper.cpp сборки лежат не в каждом релизе: берём самый свежий, где есть версия для Windows x64
+    let rels = twitch::get_json("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20")?;
+    let asset = rels
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["assets"].as_array())
+        .flatten()
+        .find(|x| x["name"].as_str() == Some("whisper-bin-x64.zip"))
+        .and_then(|x| x["browser_download_url"].as_str())
+        .ok_or("на GitHub не нашлась сборка whisper.cpp для Windows")?
+        .to_string();
+    std::fs::create_dir_all(whisper_dir()).map_err(|e| e.to_string())?;
+    let zip_path = whisper_dir().join("whisper.zip");
+    twitch::download(&asset, &zip_path, None, |_| {})?;
+    let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+    let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+    z.extract(whisper_dir()).map_err(|e| e.to_string())?;
+    drop(z);
+    let _ = std::fs::remove_file(&zip_path);
+    find_cli(&whisper_dir()).ok_or("в архиве whisper.cpp нет whisper-cli.exe".into())
+}
+
+pub fn model_path(quality: &str) -> PathBuf {
+    let file = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).1;
+    whisper_dir().join(file)
+}
+
+pub fn have_model(quality: &str) -> bool {
+    model_path(quality).is_file()
+}
+
+fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
+    let p = model_path(quality);
+    if p.is_file() {
+        return Ok(p);
+    }
+    let (_, file, mb, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
+    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{file}");
+    twitch::download(&url, &p, Some(stop), |f| step(format!("Скачиваю модель распознавания, один раз, примерно {mb} МБ… {:.0}%", f * 100.0)))
+        .map_err(|e| format!("модель не скачалась ({e}). Проверь интернет и попробуй ещё раз"))?;
+    for old in OLD_MODELS {
+        let _ = std::fs::remove_file(whisper_dir().join(old));
+    }
+    Ok(p)
+}
+
+/// Слова отрезка [a, b] ролика, время в секундах от начала ролика.
+pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
+    let _g = LOCK.lock().unwrap();
+    let cli = ensure_cli(step)?;
+    let model = ensure_model(quality, stop, step)?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("остановлено".into());
+    }
+    step("Достаю звук из клипа…".into());
+    let work = std::env::temp_dir().join(format!("fc_subs_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&work);
+    let wav = work.join("speech.wav");
+    let r = ff::run(&["-ss", &format!("{a:.2}"), "-t", &format!("{:.2}", (b - a).max(0.5)), "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", &wav.to_string_lossy()]);
+    if !ff::ok(&r) || std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 2000 {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("в этом клипе нет звука".into());
+    }
+    step("Слушаю речь…".into());
+    let code = LANGS.iter().find(|l| l.0 == lang).map(|l| l.1).unwrap_or("ru");
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
+    let out = work.join("out");
+    let help = cli_help(&cli);
+    let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
+    // точная привязка слов ко времени есть только в свежих сборках whisper.cpp и не работает вместе с flash attention
+    let dtw = help.contains("--dtw") && help.contains("--no-flash-attn") && help.contains("--output-json-full");
+    let mut args: Vec<String> = ["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-l", code, "-t", &threads.to_string(), "-ml", "1", "-sow", "-of", &out.to_string_lossy(), "-np", "-mc", "0"]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    if dtw {
+        args.extend(["-ojf", "-nfa", "-dtw", preset].map(String::from));
+    } else {
+        args.push("-oj".into());
+    }
+    let mut c = Command::new(&cli);
+    ff::hide(&mut c);
+    c.current_dir(cli.parent().unwrap_or(Path::new(".")));
+    c.args(&args);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
+    let (t0, mut shown) = (std::time::Instant::now(), 0u64);
+    let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт примерно в полтора раза дольше самого отрезка." } else { "" };
+    loop {
+        let sec = t0.elapsed().as_secs();
+        if sec != shown {
+            shown = sec;
+            step(format!("Слушаю речь… {sec} с.{slow}"));
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = std::fs::remove_dir_all(&work);
+            return Err("остановлено".into());
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            if !st.success() {
+                let mut e = String::new();
+                if let Some(mut er) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut er, &mut e);
+                }
+                let _ = std::fs::remove_dir_all(&work);
+                let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+                return Err(format!("распознавание не получилось ({last})"));
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let text = std::fs::read(out.with_extension("json")).map_err(|e| format!("распознавание ничего не вернуло ({e})"))?;
+    let env = envelope(&wav);
+    let _ = std::fs::remove_dir_all(&work);
+    // внутри слов модель режет текст на куски не по буквам: у отдельных кусков бывает битая кодировка, у целых слов — нет
+    let d: Value = serde_json::from_str(&String::from_utf8_lossy(&text)).map_err(|e| e.to_string())?;
+    let mut words = vec![];
+    let mut prev_end = 0.0f64;
+    for s in d["transcription"].as_array().cloned().unwrap_or_default() {
+        let t = s["text"].as_str().unwrap_or("").trim().to_string();
+        if t.is_empty() || t.starts_with('[') || t.starts_with('(') {
+            continue;
+        }
+        let mut f = s["offsets"]["from"].as_f64().unwrap_or(0.0) / 1000.0;
+        let mut to = s["offsets"]["to"].as_f64().unwrap_or(0.0) / 1000.0;
+        // точное время: у каждого куска слова известен момент, когда он договорён
+        let ends: Vec<(f64, usize)> = s["tokens"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| {
+                let txt = k["text"].as_str().unwrap_or("");
+                let letters = txt.chars().filter(|c| c.is_alphanumeric() || *c == '\u{FFFD}').count();
+                let at = k["t_dtw"].as_f64().unwrap_or(-1.0);
+                (!txt.starts_with("[_") && letters > 0 && at >= 0.0).then_some((at / 100.0, letters))
+            })
+            .collect();
+        if let (Some(first), Some(last)) = (ends.first(), ends.last()) {
+            to = last.0 + 0.10;
+            // начало слова: после паузы — по длине первого куска, в слитной речи — сразу за прошлым словом
+            let guess = first.0 - (first.1 as f64 * 0.055).clamp(0.06, 0.5);
+            f = guess.max(prev_end).min(to - 0.06).max(0.0);
+        }
+        if to < f + 0.06 {
+            to = f + 0.06;
+        }
+        prev_end = to;
+        words.push(Word { t0: ((a + f) * 100.0).round() / 100.0, t1: ((a + to) * 100.0).round() / 100.0, text: t });
+    }
+    drop_ghosts(&mut words);
+    snap_onsets(&mut words, &env, a);
+    Ok(words)
+}
+
+/// Громкость звука каждые 20 мс в дБ (wav 16 кГц, моно, 16 бит), слегка сглаженная.
+fn envelope(wav: &Path) -> Vec<f64> {
+    let Ok(bytes) = std::fs::read(wav) else { return vec![] };
+    // данные начинаются после блока «data» и его длины
+    let start = bytes.windows(4).position(|w| w == b"data").map(|p| p + 8).unwrap_or(44);
+    if start >= bytes.len() {
+        return vec![];
+    }
+    let s: Vec<f64> = bytes[start..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0).collect();
+    let hop = 320;
+    let raw: Vec<f64> = s.chunks(hop).map(|c| 10.0 * (c.iter().map(|x| x * x).sum::<f64>() / c.len().max(1) as f64 + 1e-10).log10()).collect();
+    (0..raw.len()).map(|i| {
+        let lo = i.saturating_sub(1);
+        let hi = (i + 2).min(raw.len());
+        raw[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
+    }).collect()
+}
+
+/// Модель ставит начало фразы на 0,2–0,6 с позже, чем слово реально зазвучало.
+/// Начало каждой фразы (слово после паузы) подтягивается к ближайшему резкому подъёму громкости перед ним.
+fn snap_onsets(words: &mut [Word], e: &[f64], a: f64) {
+    if e.len() < 10 || words.is_empty() {
+        return;
+    }
+    let step = 0.02;
+    let idx = |t: f64| (((t - a) / step).round().max(0.0) as usize).min(e.len() - 1);
+    let mut prev_end = a;
+    for i in 0..words.len() {
+        let t0 = words[i].t0;
+        let starts_phrase = i == 0 || t0 - words[i - 1].t1 > 0.2;
+        if starts_phrase {
+            let lo = idx((t0 - 0.6).max(prev_end + 0.02)).max(3);
+            let hi = idx(t0 + 0.1);
+            let mut best: Option<(f64, usize)> = None;
+            for j in lo..=hi.min(e.len() - 1) {
+                let rise = e[j] - e[j - 3];
+                if e[j] > -55.0 && rise >= 8.0 && best.is_none_or(|b| rise > b.0) {
+                    best = Some((rise, j));
+                }
+            }
+            if let Some((_, j)) = best {
+                // подъём громкости начинается чуть раньше самой крутой точки
+                let onset = a + (j.saturating_sub(2)) as f64 * step;
+                if onset < t0 && onset < words[i].t1 - 0.08 {
+                    words[i].t0 = (onset * 100.0).round() / 100.0;
+                }
+            }
+        }
+        prev_end = words[i].t1;
+    }
+}
+
+/// Справка whisper-cli: по ней видно, какие ключи понимает скачанная сборка.
+fn cli_help(cli: &Path) -> String {
+    static HELP: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+    let mut g = HELP.lock().unwrap();
+    if let Some((p, h)) = g.as_ref() {
+        if p == cli {
+            return h.clone();
+        }
+    }
+    let mut c = Command::new(cli);
+    ff::hide(&mut c);
+    c.current_dir(cli.parent().unwrap_or(Path::new("."))).arg("-h").stdin(Stdio::null());
+    let h = c.output().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+    *g = Some((cli.to_path_buf(), h.clone()));
+    h
+}
+
+/// Убирает текст, который модель выдумывает на тишине и музыке: подписи авторов субтитров и прощания.
+fn drop_ghosts(words: &mut Vec<Word>) {
+    let norm = |w: &Word| w.text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    // эти фразы в живой речи стримера не встречаются: убираем где угодно
+    const ANYWHERE: &[&[&str]] = &[
+        &["субтитры", "сделал", "dimatorzok"],
+        &["субтитры", "создавал", "dimatorzok"],
+        &["субтитры", "делал", "dimatorzok"],
+        &["субтитры", "подогнал", "dimatorzok"],
+        &["редактор", "субтитров"],
+        &["корректор", "аегорова"],
+        &["subtitles", "by", "the", "amaraorg", "community"],
+    ];
+    // эти бывают и настоящими: убираем только в самом конце, где модель дописывает их на тишине
+    const AT_END: &[&[&str]] = &[&["продолжение", "следует"], &["спасибо", "за", "просмотр"], &["thanks", "for", "watching"], &["thank", "you", "for", "watching"]];
+    let mut i = 0;
+    while i < words.len() {
+        let hit = ANYWHERE.iter().find(|p| i + p.len() <= words.len() && p.iter().enumerate().all(|(k, x)| norm(&words[i + k]) == *x));
+        match hit {
+            Some(p) => {
+                // вместе с именами после «редактор субтитров»: до конца предложения
+                let mut end = i + p.len();
+                if p[0] == "редактор" || p[0] == "корректор" {
+                    while end < words.len() && end < i + 5 && !ends_sentence(&words[end - 1].text) {
+                        end += 1;
+                    }
+                }
+                words.drain(i..end);
+            }
+            None => i += 1,
+        }
+    }
+    for p in AT_END {
+        let n = words.len();
+        if n >= p.len() && p.iter().enumerate().all(|(k, x)| norm(&words[n - p.len() + k]) == *x) {
+            // настоящее прощание идёт следом за речью, выдуманное — после долгой паузы или одно на весь отрезок
+            let alone = n == p.len() || words[n - p.len()].t0 - words[n - p.len() - 1].t1 > 2.0;
+            if alone {
+                words.truncate(n - p.len());
+            }
+        }
+    }
+}
+
+fn ends_sentence(s: &str) -> bool {
+    s.ends_with(['.', '!', '?', '…'])
+}
+
+/// Собирает слова во фразы по per слов. Фраза кончается раньше на паузе, конце предложения или запятой.
+pub fn chunk(words: &[Word], per: usize) -> Vec<Phrase> {
+    let gap = 0.7;
+    let mut out: Vec<Phrase> = vec![];
+    let mut cur: Vec<&Word> = vec![];
+    let close = |cur: &mut Vec<&Word>, out: &mut Vec<Phrase>| {
+        if cur.is_empty() {
+            return;
+        }
+        let text = cur.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        let text = text.trim_end_matches(['.', ',', ';', ':']).trim().to_string();
+        if !text.is_empty() {
+            out.push(Phrase { t0: cur[0].t0, t1: cur[cur.len() - 1].t1, text });
+        }
+        cur.clear();
+    };
+    for w in words {
+        if let Some(last) = cur.last() {
+            if cur.len() >= per || w.t0 - last.t1 > gap || ends_sentence(&last.text) || (cur.len() >= 2 && last.text.ends_with(',')) {
+                close(&mut cur, &mut out);
+            }
+        }
+        cur.push(w);
+    }
+    close(&mut cur, &mut out);
+    // фраза висит до следующей, если пауза короткая; после длинной паузы ещё полсекунды;
+    // и не меньше 0,8 с, чтобы её успели прочитать, а не мелькнула
+    let n = out.len();
+    for i in 0..n {
+        let next = if i + 1 < n { out[i + 1].t0 } else { f64::INFINITY };
+        let gap = next - out[i].t1;
+        let mut t1 = if gap < 1.2 { next } else { out[i].t1 + 0.5 };
+        t1 = t1.max((out[i].t0 + 0.8).min(next));
+        out[i].t1 = (t1.min(next) * 100.0).round() / 100.0;
+    }
+    out
+}
+
+pub fn stamp(sec: f64) -> String {
+    let s = sec.max(0.0);
+    format!("{}:{:05.2}", (s as u64) / 60, s % 60.0)
+}
+
+pub fn parse_time(t: &str) -> Option<f64> {
+    let t = t.trim().replace(',', ".");
+    if let Some((m, s)) = t.rsplit_once(':') {
+        Some(if m.is_empty() { 0.0 } else { m.parse::<f64>().ok()? } * 60.0 + s.parse::<f64>().ok()?)
+    } else {
+        t.parse().ok()
+    }
+}
+
+pub fn to_text(items: &[Phrase]) -> String {
+    items.iter().map(|x| format!("{} - {} | {}", stamp(x.t0), stamp(x.t1), x.text)).collect::<Vec<_>>().join("\n")
+}
+
+/// Разбирает строки «начало - конец | текст». Возвращает (фразы, сколько строк не понял).
+pub fn from_text(text: &str) -> (Vec<Phrase>, usize) {
+    let re = regex::Regex::new(r"^\s*([\d:.,]+)\s*[-–—]\s*([\d:.,]+)\s*\|(.*)$").unwrap();
+    let (mut out, mut bad) = (vec![], 0);
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Some(m) = re.captures(line) else {
+            bad += 1;
+            continue;
+        };
+        let (Some(t0), Some(t1)) = (parse_time(&m[1]), parse_time(&m[2])) else {
+            bad += 1;
+            continue;
+        };
+        let body = m[3].trim().to_string();
+        if !body.is_empty() && t1 > t0 {
+            out.push(Phrase { t0: (t0 * 100.0).round() / 100.0, t1: (t1 * 100.0).round() / 100.0, text: body });
+        } else if !body.is_empty() {
+            bad += 1;
+        }
+    }
+    out.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+    (out, bad)
+}

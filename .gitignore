@@ -1,0 +1,10 @@
+# сборка
+/target
+/dist
+*.exe
+*.pdb
+# служебное
+*.part
+*.new
+*.old
+Thumbs.db
