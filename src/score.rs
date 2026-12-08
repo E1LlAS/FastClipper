@@ -167,6 +167,29 @@ pub fn score_ready_clip(views: u64, age_hours: f64, duration: f64, title: &str, 
     (total.round() as i32, parts.join("; "))
 }
 
+/// Чего клипу не хватило: критерии из разбора оценки, набравшие меньше половины своих баллов.
+/// Для клипов с эфира разбора по баллам нет, тогда список пустой.
+pub fn weak_points(why: &str) -> Vec<&'static str> {
+    let mut out = vec![];
+    for part in why.split("; ") {
+        let Some((label, pts)) = part.rsplit_once(": ") else { continue };
+        let Some((got, max)) = pts.split_once(" из ") else { continue };
+        let (Ok(got), Ok(max)) = (got.trim().parse::<f64>(), max.trim().parse::<f64>()) else { continue };
+        if max <= 0.0 || got / max >= 0.5 {
+            continue;
+        }
+        out.push(match label {
+            l if l.starts_with("просмотры") => "мало просмотров",
+            l if l.starts_with("набирает") => "просмотры растут медленно",
+            l if l.starts_with("длина") => "неудобная длина (лучше 12–45 секунд)",
+            l if l.starts_with("перепад громкости") => "ровный звук, нет яркой реакции",
+            l if l.starts_with("своё название") => "название как у стрима",
+            _ => continue,
+        });
+    }
+    out
+}
+
 /// Перепад громкости в клипе: громкие секунды против обычных.
 pub fn dynamics(lv: &[f64]) -> f64 {
     let mut s: Vec<f64> = lv.iter().copied().filter(|x| *x > -80.0).collect();

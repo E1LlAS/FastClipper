@@ -349,28 +349,36 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     let total: u64 = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut rd = r.into_body().into_reader();
     let tmp = path.with_extension("part");
-    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut got = 0u64;
-    let mut last = Instant::now();
-    loop {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp);
-            return Err("остановлено".into());
+    // при любой ошибке недокачанный файл убираем: раньше он оставался лежать (до 200 МБ)
+    let res = (|| -> R<()> {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 1 << 16];
+        let mut got = 0u64;
+        let mut last = Instant::now();
+        loop {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err("остановлено".into());
+            }
+            let k = rd.read(&mut buf).map_err(|e| e.to_string())?;
+            if k == 0 {
+                break;
+            }
+            f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
+            got += k as u64;
+            if total > 0 && last.elapsed() > Duration::from_millis(150) {
+                last = Instant::now();
+                progress(got as f64 / total as f64);
+            }
         }
-        let k = rd.read(&mut buf).map_err(|e| e.to_string())?;
-        if k == 0 {
-            break;
+        if total > 0 && got != total {
+            return Err("файл скачался не целиком".into());
         }
-        f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
-        got += k as u64;
-        if total > 0 && last.elapsed() > Duration::from_millis(150) {
-            last = Instant::now();
-            progress(got as f64 / total as f64);
-        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    drop(f);
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     progress(1.0);
     Ok(())
