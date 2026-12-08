@@ -2,7 +2,7 @@
 name = "fastclipper"
 version = "0.2.0"
 description = "FastClipper: клипы со стримов, роликов и фильмов в пару кликов"
-authors = ["Elias (E1LlAS)", "FastClipper team"]
+authors = ["Elias (E1LlAS)", "modafinil7"]
 license-file = "LICENSE"
 repository = "https://github.com/E1LlAS/FastClipper"
 edition = "2024"
