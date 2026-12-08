@@ -5,6 +5,29 @@ use egui::{
 };
 use std::sync::Arc;
 
+// ---------- дизайн-система: один набор отступов, высот и кеглей на всю программу ----------
+
+/// Отступы: 4 / 8 / 12 / 16 / 24.
+pub const GAP_XS: f32 = 4.0;
+pub const GAP_S: f32 = 8.0;
+pub const GAP_M: f32 = 12.0;
+pub const GAP_L: f32 = 16.0;
+pub const GAP_XL: f32 = 24.0;
+/// Высота любого элемента управления: кнопка, поле, сегменты, список.
+pub const CTL_H: f32 = 32.0;
+/// Кегли: подсказка, обычный текст и кнопки, заголовок блока, заголовок окна.
+pub const T_HINT: f32 = 12.5;
+pub const T_TEXT: f32 = 13.5;
+pub const T_HEAD: f32 = 15.0;
+pub const T_TITLE: f32 = 18.0;
+/// Иконка в кнопке и зазор между иконкой и подписью.
+const ICON: f32 = 16.0;
+const ICON_GAP: f32 = 7.0;
+/// Поля кнопки слева и справа.
+const PAD_X: f32 = 13.0;
+/// Ширина колонки подписей в формах настроек.
+pub const FORM_LABEL: f32 = 280.0;
+
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub dark: bool,
@@ -27,6 +50,8 @@ pub struct Pal {
     pub live: Color32,
     pub idle: Color32,
     pub stripe: Color32,
+    /// Цвет квадрата лого: свой или тот же, что акцент.
+    pub logo: Color32,
 }
 
 const fn hex(v: u32) -> Color32 {
@@ -50,12 +75,37 @@ pub fn palette(theme: &str) -> Pal {
             accent_hover: hex(0x7a2fe6),
             on_accent: hex(0xffffff),
             sel: hex(0xe2d4ff),
-            danger: hex(0xd64545),
+            danger: hex(0xc53030),
             danger_soft: hex(0xfbe4e4),
             ok: hex(0x1f9d5b),
             live: hex(0xe53935),
             idle: hex(0xb5b5c0),
             stripe: hex(0xf6f6f9),
+            logo: hex(0x9146ff),
+        },
+        // временная: видна в списке тем только с 1 декабря по 14 января
+        "ny" => Pal {
+            dark: true,
+            bg: hex(0x0d1620),
+            side: hex(0x111d29),
+            card: hex(0x15232f),
+            field: hex(0x1c2d3b),
+            soft: hex(0x223545),
+            soft_hover: hex(0x2c4558),
+            border: hex(0x26394a),
+            text: hex(0xf3f6f8),
+            muted: hex(0x9fb2c1),
+            accent: hex(0xe5484d),
+            accent_hover: hex(0xf06a6e),
+            on_accent: hex(0xffffff),
+            sel: hex(0x5a2a33),
+            danger: hex(0xff8a8a),
+            danger_soft: hex(0x4a2326),
+            ok: hex(0x4cc38a),
+            live: hex(0xff4d4d),
+            idle: hex(0x4d6172),
+            stripe: hex(0x18283a),
+            logo: hex(0xe5484d),
         },
         "oled" => Pal {
             dark: true,
@@ -65,7 +115,7 @@ pub fn palette(theme: &str) -> Pal {
             field: hex(0x121215),
             soft: hex(0x17171b),
             soft_hover: hex(0x232329),
-            border: hex(0x1d1d22),
+            border: hex(0x26262c),
             text: hex(0xf2f2f4),
             muted: hex(0x93939e),
             accent: hex(0x9146ff),
@@ -78,6 +128,7 @@ pub fn palette(theme: &str) -> Pal {
             live: hex(0xff4d4d),
             idle: hex(0x44444c),
             stripe: hex(0x0d0d10),
+            logo: hex(0x9146ff),
         },
         _ => Pal {
             dark: true,
@@ -100,8 +151,142 @@ pub fn palette(theme: &str) -> Pal {
             live: hex(0xff4d4d),
             idle: hex(0x5c5c66),
             stripe: hex(0x27272e),
+            logo: hex(0x9146ff),
         },
     }
+}
+
+/// Идёт ли новогодний сезон: с 1 декабря по 14 января. Вне сезона новогодней темы в списке нет.
+pub fn ny_season() -> bool {
+    use chrono::Datelike;
+    let d = chrono::Local::now();
+    d.month() == 12 || (d.month() == 1 && d.day() <= 14)
+}
+
+/// Темы, доступные сейчас: (ключ, название).
+pub fn themes() -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![("light", "Светлая"), ("dark", "Тёмная"), ("oled", "OLED")];
+    if ny_season() {
+        v.push(("ny", "Новый год"));
+    }
+    v
+}
+
+/// Снег поверх окна в новогодней теме: редкие полупрозрачные снежинки, нажатиям не мешают.
+pub fn snow(ctx: &egui::Context, now: f64) {
+    let area = ctx.content_rect();
+    let pnt = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("snow")));
+    for i in 0..70u32 {
+        // у каждой снежинки свои скорость, размер и качание, заданные её номером
+        let h = |k: u32| ((i.wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503))) >> 8 & 0xffff) as f32 / 65535.0;
+        let speed = 18.0 + 34.0 * h(1);
+        let y = ((now as f32 * speed + h(2) * 2000.0) % (area.height() + 20.0)) - 10.0;
+        let x = h(3) * area.width() + (now as f32 * (0.4 + h(4)) + h(5) * 6.28).sin() * 14.0;
+        let r = 1.0 + 1.6 * h(6);
+        pnt.circle_filled(pos2(area.left() + x, area.top() + y), r, Color32::from_white_alpha((40.0 + 70.0 * h(7)) as u8));
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Готовые цвета акцента и лого, как цветные темы в Discord. Первый — родной фиолетовый.
+pub const ACCENTS: &[(&str, u32)] = &[
+    ("Фиолетовый", 0x9146ff), ("Синий", 0x5865f2), ("Голубой", 0x2aabee), ("Бирюзовый", 0x1abc9c), ("Зелёный", 0x23a55a),
+    ("Жёлтый", 0xf0b232), ("Оранжевый", 0xf57731), ("Красный", 0xed4245), ("Розовый", 0xeb459e),
+];
+
+pub fn parse_hex(s: &str) -> Option<Color32> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok().map(hex)
+}
+
+pub fn to_hex(c: Color32) -> String {
+    format!("{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn luma(c: Color32) -> f32 {
+    (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0
+}
+
+/// Тема со своим цветом акцента и лого. Пустая строка — родной цвет; пустой цвет лого — как акцент.
+pub fn palette_with(theme: &str, accent: &str, logo: &str) -> Pal {
+    let mut p = palette(theme);
+    if let Some(a) = parse_hex(accent) {
+        p.accent = a;
+        p.accent_hover = if p.dark { lerp(a, Color32::WHITE, 0.18) } else { lerp(a, Color32::BLACK, 0.16) };
+        p.on_accent = if luma(a) > 0.68 { hex(0x18181b) } else { Color32::WHITE };
+        p.sel = lerp(p.card, a, if p.dark { 0.38 } else { 0.24 });
+    }
+    p.logo = parse_hex(logo).unwrap_or(p.accent);
+    p
+}
+
+/// Маленькое окно программы в выбранных цветах: лого, вкладки, кнопка, выбранная строка.
+pub fn theme_preview(ui: &mut Ui, p: &Pal) {
+    let (r, _) = ui.allocate_exact_size(vec2(340.0, 200.0), Sense::hover());
+    let pnt = ui.painter();
+    pnt.rect_filled(r, CornerRadius::same(12), p.bg);
+    pnt.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, p.border), StrokeKind::Inside);
+    // левая панель с лого и кнопкой
+    let side = Rect::from_min_max(r.min, pos2(r.left() + 96.0, r.bottom()));
+    pnt.rect_filled(side, CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 }, p.side);
+    let lg = Rect::from_min_size(side.min + vec2(12.0, 12.0), vec2(26.0, 26.0));
+    pnt.rect_filled(lg, CornerRadius::same(7), p.logo);
+    for cx in [0.38, 0.64] {
+        pnt.rect_filled(Rect::from_center_size(pos2(lg.left() + 26.0 * cx, lg.center().y), vec2(3.4, 9.4)), CornerRadius::same(2), Color32::WHITE);
+    }
+    pnt.text(pos2(lg.right() + 6.0, lg.center().y), Align2::LEFT_CENTER, "Fast", fb(11.0), p.text);
+    for (i, on) in [true, false, false].iter().enumerate() {
+        let row = Rect::from_min_size(side.min + vec2(12.0, 52.0 + 24.0 * i as f32), vec2(72.0, 18.0));
+        pnt.rect_filled(row, CornerRadius::same(6), p.soft);
+        pnt.circle_filled(row.left_center() + vec2(9.0, 0.0), 3.5, if *on { p.live } else { p.idle });
+        pnt.rect_filled(Rect::from_min_size(row.left_center() + vec2(18.0, -2.0), vec2(40.0 - 8.0 * i as f32, 4.0)), CornerRadius::same(2), p.muted.gamma_multiply(0.6));
+    }
+    let add = Rect::from_min_size(pos2(side.left() + 12.0, side.bottom() - 34.0), vec2(72.0, 22.0));
+    pnt.rect_filled(add, CornerRadius::same(7), p.accent);
+    pnt.text(add.center(), Align2::CENTER_CENTER, "Добавить", fb(10.5), p.on_accent);
+    // вкладки
+    let seg = Rect::from_min_size(pos2(side.right() + 34.0, r.top() + 12.0), vec2(170.0, 24.0));
+    pnt.rect_filled(seg, CornerRadius::same(8), p.soft);
+    let pill = Rect::from_min_size(seg.min + vec2(3.0, 3.0), vec2(58.0, 18.0));
+    pnt.rect_filled(pill, CornerRadius::same(6), p.accent);
+    pnt.text(pill.center(), Align2::CENTER_CENTER, "Клипы", fb(10.5), p.on_accent);
+    pnt.text(pos2(pill.right() + 30.0, pill.center().y), Align2::CENTER_CENTER, "Редактор", fb(10.5), p.text);
+    pnt.text(pos2(pill.right() + 84.0, pill.center().y), Align2::CENTER_CENTER, "Записи", fb(10.5), p.text);
+    // карточка со списком
+    let card = Rect::from_min_max(pos2(side.right() + 10.0, seg.bottom() + 10.0), r.max - vec2(10.0, 10.0));
+    pnt.rect_filled(card, CornerRadius::same(10), p.card);
+    pnt.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0, p.border), StrokeKind::Inside);
+    for i in 0..3 {
+        let row = Rect::from_min_size(card.min + vec2(8.0, 8.0 + 26.0 * i as f32), vec2(card.width() - 16.0, 22.0));
+        pnt.rect_filled(row, CornerRadius::same(6), if i == 1 { p.sel } else if i == 2 { p.stripe } else { p.card });
+        pnt.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, ["Огонь", "Хороший", "Средний"][i], fb(10.5), grade_color(p, ["Огонь", "Хороший", "Средний"][i]));
+        pnt.rect_filled(Rect::from_min_size(row.left_center() + vec2(70.0, -2.0), vec2(90.0 - 14.0 * i as f32, 4.0)), CornerRadius::same(2), p.muted.gamma_multiply(0.6));
+    }
+    let b1 = Rect::from_min_size(pos2(card.left() + 8.0, card.bottom() - 32.0), vec2(74.0, 22.0));
+    pnt.rect_filled(b1, CornerRadius::same(7), p.accent);
+    pnt.text(b1.center(), Align2::CENTER_CENTER, "Редактор", fb(10.5), p.on_accent);
+    let b2 = Rect::from_min_size(pos2(b1.right() + 6.0, b1.top()), vec2(66.0, 22.0));
+    pnt.rect_filled(b2, CornerRadius::same(7), p.soft);
+    pnt.text(b2.center(), Align2::CENTER_CENTER, "Открыть", fb(10.5), p.text);
+}
+
+/// Кружок цвета: выбранный обведён кольцом.
+pub fn swatch(ui: &mut Ui, p: &Pal, col: Color32, on: bool, hint: &str) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    let k = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.15);
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+    ui.painter().circle_filled(r.center(), 9.0 + h, col);
+    ui.painter().circle_stroke(r.center(), 9.0 + h, Stroke::new(1.0, p.muted.gamma_multiply(0.45)));
+    if k > 0.0 {
+        ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, p.text.gamma_multiply(k)));
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(hint)
 }
 
 pub fn grade_color(p: &Pal, g: &str) -> Color32 {
@@ -121,13 +306,44 @@ pub fn grade_icon(g: &str) -> &'static str {
         "Огонь" => "\u{e242}",
         "Хороший" => "\u{e48e}",
         "Средний" => "\u{e43a}",
-        _ => "\u{e330}",
+        _ => "\u{e48c}",
     }
 }
 
 /// Линейные иконки Phosphor (MIT, assets/Phosphor.ttf) для кнопок, вкладок и сегментов по их подписи.
 pub fn icon_for(text: &str) -> Option<char> {
-    let c = match text.trim_end_matches('…') {
+    let text = text.trim_end_matches('…');
+    // счётчик в скобках в конце подписи («Обычные (3)») на иконку не влияет
+    let text = match text.rfind(" (") {
+        Some(i) if text.ends_with(')') && text[i + 2..text.len() - 1].chars().all(|c| c.is_ascii_digit()) => &text[..i],
+        _ => text,
+    };
+    match text {
+        "Следить за всеми" => return Some('\u{e220}'),
+        "Не следить" => return Some('\u{e224}'),
+        "Добавить тех, кто в эфире" => return Some('\u{e0f2}'),
+        "Собрать клипы зрителей" | "Клипы зрителей у всех" => return Some('\u{e4d6}'),
+        "Разобрать запись стрима" => return Some('\u{e792}'),
+        "Вставить ссылку на клип" => return Some('\u{e2e2}'),
+        "Скопировать описание" => return Some('\u{e1ca}'),
+        "Выбрать из базы" => return Some('\u{e1de}'),
+        "Журнал работы" => return Some('\u{e34e}'),
+        "Показать клипы" => return Some('\u{eae0}'),
+        "Назад к настройкам" => return Some('\u{e058}'),
+        "Дополнительно" => return Some('\u{e136}'),
+        "Свернуть" => return Some('\u{e13c}'),
+        _ => {}
+    }
+    if text.starts_with("Найти моменты") {
+        return Some('\u{e6a2}');
+    }
+    if text.starts_with("Готовые клипы") {
+        return Some('\u{eae0}');
+    }
+    if text.starts_with("Обновить до") {
+        return Some('\u{e20c}');
+    }
+    let c = match text {
         // вкладки и разделы
         "Клипы" => '\u{eae0}',
         "Редактор" => '\u{e3b4}',
@@ -141,7 +357,10 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Надписи" => '\u{e48a}',
         "Субтитры" => '\u{e1a8}',
         "Баннер" => '\u{e622}',
-        "СДВГ-видео" => '\u{e5a2}',
+        "СДВГ-видео" | "Фоновое видео" => '\u{e5a2}',
+        "Отменить" => '\u{e08a}',
+        "Вернуть" => '\u{e08c}',
+        "К списку клипов" => '\u{eae0}',
         "Обычные" => '\u{e792}',
         "Отредактированные" => '\u{e3b4}',
         "Все вместе" => '\u{e464}',
@@ -149,23 +368,38 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Клипы зрителей" => '\u{e4d6}',
         // действия
         "Стоп" | "Остановить" => '\u{e46c}',
-        "Добавить" | "Добавить в слежение" => '\u{e3d4}',
+        "Добавить" | "Добавить в слежение" | "Добавить клип" | "Добавить фразу на текущем кадре" | "Вшить" | "Добавить в клип" | "Добавить фразу" => '\u{e3d4}',
+        "Включить все" => '\u{e220}',
+        "Выключить все" => '\u{e224}',
+        "На Twitch" => '\u{e5ce}',
+        "На YouTube" => '\u{e4fc}',
+        "Клипы зрителей у всех" => '\u{e4d6}',
+        "Готово" => '\u{e182}',
+        "Начать" => '\u{e06c}',
+        "Вернуть родные цвета" | "Сбросить" => '\u{e038}',
+        "Палитра" => '\u{e6c8}',
+        "Где взять токен" => '\u{e2d6}',
+        "Свой ключ на dev.twitch.tv" => '\u{e5de}',
+        "Распознать речь" => '\u{e326}',
+        "Скачать сток" | "Скачать видео" | "Скачать набор" => '\u{e20c}',
+        "Перезапустить" => '\u{e094}',
         "Выбрать все" => '\u{e746}',
         "Очистить все" | "Убрать все" => '\u{ec54}',
         "Открыть" | "Смотреть" => '\u{e3d0}',
         "Сохранить клип" => '\u{e248}',
-        "Показать в папке сохранённый клип" => '\u{e256}',
+        "Показать в папке сохранённый клип" | "Показать в папке" => '\u{e256}',
         "Добавить стримеров в онлайне" => '\u{e0f2}',
         "Пауза" => '\u{e39e}',
         "В папке" | "Открыть папку" => '\u{e256}',
         "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
-        "Описание" => '\u{e0a8}',
+        "Описание" => '\u{e1ca}',
         "Удалить" | "Убрать рамку" => '\u{e4a6}',
         "Отмена" => '\u{e4f6}',
         "Сохранить" => '\u{e248}',
-        "Сохранить как пресет" => '\u{e0ea}',
-        "Поставить" | "Выбрать" => '\u{e182}',
+        "Сохранить как пресет" | "Сохранить как шаблон" => '\u{e0ea}',
+        "Поставить" | "Применить" => '\u{e182}',
+        "Выбрать" => '\u{e24a}',
         "Разобрать по ссылке" => '\u{e2e2}',
         "Найти" => '\u{e30c}',
         "Показать, где чат" => '\u{e178}',
@@ -183,16 +417,57 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Здесь" | "Там, где сейчас кадр" => '\u{e1d6}',
         "Показать" => '\u{e220}',
         "Склеить со следующей" => '\u{e2e6}',
-        "Вшить" => '\u{e1a4}',
         "Скопировать" => '\u{e1ca}',
         "Добавить шрифт" => '\u{e6ee}',
         "Добавить картинку" => '\u{e2ca}',
+        "Telegram-канал" => '\u{e398}',
+        "Проверить обновления" => '\u{e094}',
         _ => return None,
     };
     Some(c)
 }
 
-/// Подпись с иконкой: одиночные знаки (✕ ▸ − +) меняются на иконку, у слов иконка встаёт слева.
+/// Иконка и подпись порознь: одиночные знаки (✕ ▸ − +) — это только иконка, у слов иконка встаёт слева.
+pub fn icon_parts(text: &str) -> (Option<char>, &str) {
+    match text {
+        "✕" => (Some('\u{e4f6}'), ""),
+        "▸" => (Some('\u{e13a}'), ""),
+        "−" => (Some('\u{e32a}'), ""),
+        "+" => (Some('\u{e3d4}'), ""),
+        _ => (icon_for(text), text),
+    }
+}
+
+/// Ширина содержимого кнопки или сегмента: иконка 16 px, зазор, подпись.
+fn content_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    let (ic, label) = icon_parts(text);
+    let tw = if label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE).size().x };
+    match (ic.is_some(), label.is_empty()) {
+        (true, true) => ICON,
+        (true, false) => ICON + ICON_GAP + tw,
+        _ => tw,
+    }
+}
+
+/// Рисует иконку и подпись по центру: иконка всегда одного размера и стоит на середине строки.
+fn paint_content(ui: &Ui, center: egui::Pos2, text: &str, font: FontId, col: Color32) {
+    let (ic, label) = icon_parts(text);
+    let mut x = (center.x - content_width(ui, text, font.clone()) / 2.0).round();
+    if let Some(c) = ic {
+        ui.painter().text(pos2(x + ICON / 2.0, center.y), Align2::CENTER_CENTER, c, f(ICON + 1.0), col);
+        x += ICON + ICON_GAP;
+    }
+    if !label.is_empty() {
+        ui.painter().text(pos2(x, center.y), Align2::LEFT_CENTER, label, font, col);
+    }
+}
+
+/// Одна иконка заданного размера по центру точки.
+pub fn icon(ui: &Ui, center: egui::Pos2, c: char, size: f32, col: Color32) {
+    ui.painter().text(center, Align2::CENTER_CENTER, c, f(size), col);
+}
+
+/// Подпись с иконкой одной строкой (для мест, где текст рисует сам egui).
 pub fn with_icon(text: &str) -> String {
     match text {
         "✕" => "\u{e4f6}".into(),
@@ -299,13 +574,13 @@ pub fn apply_style(ctx: &egui::Context, p: &Pal) {
         v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
         s.spacing.item_spacing = vec2(8.0, 8.0);
         s.spacing.button_padding = vec2(12.0, 6.0);
-        s.spacing.interact_size.y = 30.0;
+        s.spacing.interact_size.y = CTL_H;
         s.spacing.slider_width = 160.0;
         s.animation_time = 0.18;
-        s.text_styles.insert(egui::TextStyle::Body, f(14.0));
-        s.text_styles.insert(egui::TextStyle::Button, fb(14.0));
-        s.text_styles.insert(egui::TextStyle::Small, f(12.0));
-        s.text_styles.insert(egui::TextStyle::Heading, fb(20.0));
+        s.text_styles.insert(egui::TextStyle::Body, f(T_TEXT));
+        s.text_styles.insert(egui::TextStyle::Button, fb(T_TEXT));
+        s.text_styles.insert(egui::TextStyle::Small, f(T_HINT));
+        s.text_styles.insert(egui::TextStyle::Heading, fb(T_TITLE));
         s.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
     });
 }
@@ -334,12 +609,31 @@ pub fn button(ui: &mut Ui, p: &Pal, text: &str, kind: Kind) -> Response {
 }
 
 pub fn button_sized(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, min_w: f32) -> Response {
-    let font = fb(13.5);
-    let galley = ui.painter().layout_no_wrap(with_icon(text), font, p.text);
-    let size = vec2((galley.size().x + 26.0).max(min_w), 32.0);
+    let size = vec2(button_width(ui, text).max(min_w), CTL_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     paint_button(ui, p, rect, &resp, text, kind, true);
     resp
+}
+
+/// Ширина кнопки с такой подписью: по ней считают место для поля рядом.
+pub fn button_width(ui: &Ui, text: &str) -> f32 {
+    let (_, label) = icon_parts(text);
+    if label.is_empty() {
+        return CTL_H;
+    }
+    (content_width(ui, text, fb(T_TEXT)) + PAD_X * 2.0).ceil()
+}
+
+/// Кнопка, которая в тесном ряду сжимается до одной иконки, а подпись уходит в подсказку.
+pub fn button_compact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, compact: bool) -> Response {
+    match icon_parts(text).0 {
+        Some(c) if compact => {
+            let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
+            paint_button(ui, p, rect, &resp, &c.to_string(), kind, true);
+            resp.on_hover_text(text)
+        }
+        _ => button(ui, p, text, kind),
+    }
 }
 
 pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, kind: Kind, enabled: bool) {
@@ -357,19 +651,43 @@ pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, k
     let r = rect.shrink(down * 1.2);
     let fill = lerp(bg, bg_h, h);
     ui.painter().rect_filled(r, CornerRadius::same(9), if enabled { fill } else { fill.gamma_multiply(0.5) });
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, with_icon(text), fb(13.5), if enabled { fg } else { fg.gamma_multiply(0.5) });
+    let fg = if enabled { fg } else { fg.gamma_multiply(0.5) };
+    match text.chars().next().filter(|c| text.chars().count() == 1 && ('\u{e000}'..='\u{f8ff}').contains(c)) {
+        Some(c) => icon(ui, r.center(), c, ICON + 1.0, fg),
+        None => paint_content(ui, r.center(), text, fb(T_TEXT), fg),
+    }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 }
 
+/// Квадратная кнопка с самолётиком: открывает Telegram-канал приложения.
+pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(r, CornerRadius::same(9), lerp(p.soft, p.soft_hover, h));
+    // залитый самолётик из трёх треугольников: два крыла и тёмная складка между ними
+    let s = size * 0.62;
+    let o = r.center() - vec2(s * 0.52, s * 0.50);
+    let at = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);
+    let col = p.text;
+    let tri = |a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, col: Color32| egui::Shape::convex_polygon(vec![a, b, c], col, Stroke::NONE);
+    let nose = at(0.96, 0.08);
+    ui.painter().add(tri(at(0.04, 0.44), nose, at(0.36, 0.60), col));
+    ui.painter().add(tri(nose, at(0.74, 0.92), at(0.48, 0.66), col));
+    ui.painter().add(tri(at(0.36, 0.60), at(0.48, 0.66), at(0.40, 0.90), col.gamma_multiply(0.55)));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("Telegram-канал FastClipper: новости и обновления")
+}
+
 /// Сегменты с плашкой, которая плавно переезжает к выбранному. Возвращает true, если выбор сменился.
 pub fn seg(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, items: &[&str], cur: &mut usize) -> bool {
-    let font = fb(13.0);
-    let items: Vec<String> = items.iter().map(|t| with_icon(t)).collect();
-    let widths: Vec<f32> = items.iter().map(|t| ui.painter().layout_no_wrap(t.clone(), font.clone(), p.text).size().x + 24.0).collect();
+    let font = fb(T_TEXT);
+    let widths: Vec<f32> = items.iter().map(|t| (content_width(ui, t, font.clone()) + 24.0).ceil()).collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(total, CTL_H), Sense::hover());
     let id = Id::unique(("seg", id));
     let mut changed = false;
     let mut x = rect.left() + 3.0;
@@ -387,10 +705,15 @@ pub fn seg(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, ite
         boxes.push((r, resp));
         x += w;
     }
+    // выбранного может не быть (открыты настройки, они вынесены из ряда): тогда плашки нет
+    let none = *cur >= items.len();
     let c = (*cur).min(items.len().saturating_sub(1));
     // Плашка тянется: ближний к цели край едет быстро, дальний догоняет. Ширина не «надувается».
     let ctx = ui.ctx().clone();
-    let (tl, tr) = (boxes[c].0.left(), boxes[c].0.right());
+    // положение считается от левого края самого переключателя: когда он сам едет по экрану
+    // (прячется боковая панель, вкладка въезжает сбоку), плашка не отстаёт и не уезжает от подписи
+    let x0 = rect.left();
+    let (tl, tr) = (boxes[c].0.left() - x0, boxes[c].0.right() - x0);
     let prev_l = ctx.data(|d| d.get_temp::<f32>(id.with("tl"))).unwrap_or(tl);
     // направление запоминается при смене цели и держится, пока плашка едет
     let mut right = ctx.data(|d| d.get_temp::<bool>(id.with("dir"))).unwrap_or(true);
@@ -402,21 +725,28 @@ pub fn seg(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, ite
     let l = ctx.animate_value_with_time(id.with("l"), tl, if right { slow } else { fast });
     let r_ = ctx.animate_value_with_time(id.with("r"), tr, if right { fast } else { slow });
     ctx.data_mut(|d| d.insert_temp(id.with("tl"), tl));
+    let (l, r_) = (l + x0, r_ + x0);
     let pnt = ui.painter();
     pnt.rect_filled(rect, CornerRadius::same(10), p.soft);
     let pill = Rect::from_min_max(pos2(l.min(r_ - 8.0), rect.top() + 3.0), pos2(r_.max(l + 8.0), rect.bottom() - 3.0));
-    pnt.rect_filled(pill, CornerRadius::same(8), if p.dark { p.accent } else { p.sel });
+    let show = ctx.animate_bool_with_time(id.with("show"), !none, 0.15);
+    pnt.rect_filled(pill, CornerRadius::same(7), p.accent.gamma_multiply(show));
     for (i, (r, resp)) in boxes.iter().enumerate() {
-        let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() && i != c, 0.12);
+        let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() && (i != c || none), 0.12);
         if hv > 0.0 {
-            pnt.rect_filled(*r, CornerRadius::same(8), p.soft_hover.gamma_multiply(hv * 0.7));
+            pnt.rect_filled(*r, CornerRadius::same(7), p.soft_hover.gamma_multiply(hv * 0.7));
         }
         // цвет текста меняется только у выбранной вкладки, проезжающая плашка соседей не перекрашивает
-        let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), i == c, 0.2);
-        let col = if p.dark { lerp(p.text, p.on_accent, on) } else { p.text };
-        pnt.text(r.center(), Align2::CENTER_CENTER, &items[i], font.clone(), col);
+        let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), i == c && !none, 0.2);
+        let col = lerp(p.text, p.on_accent, on);
+        paint_content(ui, r.center(), items[i], font.clone(), col);
     }
     changed
+}
+
+/// Ширина ряда сегментов с такими подписями: нужна, чтобы поставить ряд по центру.
+pub fn seg_width(ui: &Ui, items: &[&str]) -> f32 {
+    6.0 + items.iter().map(|t| (content_width(ui, t, fb(T_TEXT)) + 24.0).ceil()).sum::<f32>()
 }
 
 /// Переключатель с плавно едущим кружком.
@@ -428,9 +758,9 @@ pub fn toggle(ui: &mut Ui, p: &Pal, on: &mut bool) -> Response {
     }
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.18);
     let pnt = ui.painter();
-    pnt.rect_filled(rect, CornerRadius::same(11), lerp(p.soft_hover, p.accent, t));
+    pnt.rect_filled(rect, CornerRadius::same(11), lerp(if p.dark { p.soft_hover } else { p.idle }, p.accent, t));
     let cx = rect.left() + 11.0 + t * (rect.width() - 22.0);
-    pnt.circle_filled(pos2(cx, rect.center().y), 8.0, if p.dark { Color32::WHITE } else { lerp(hex(0x3b3b44), Color32::WHITE, t) });
+    pnt.circle_filled(pos2(cx, rect.center().y), 8.0, Color32::WHITE);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -439,8 +769,8 @@ pub fn toggle(ui: &mut Ui, p: &Pal, on: &mut bool) -> Response {
 
 /// Галочка с подписью.
 pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), f(13.5), p.text);
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(26.0 + galley.size().x, 24.0), Sense::click());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), f(T_TEXT), p.text);
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(26.0 + galley.size().x, CTL_H), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -449,8 +779,12 @@ pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
     let b = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(18.0));
     let pnt = ui.painter();
     pnt.rect_filled(b, CornerRadius::same(5), lerp(p.soft_hover, p.accent, t));
+    // пустая галочка обведена: на чёрном фоне OLED и в светлой теме заливки одной мало
+    if t < 0.95 {
+        pnt.rect_stroke(b, CornerRadius::same(5), Stroke::new(1.0, p.muted.gamma_multiply(0.6 * (1.0 - t))), StrokeKind::Inside);
+    }
     if t > 0.05 {
-        let s = Stroke::new(2.2, Color32::WHITE.gamma_multiply(t));
+        let s = Stroke::new(2.2, p.on_accent.gamma_multiply(t));
         let (a, m, z) = (pos2(b.left() + 4.5, b.center().y), pos2(b.left() + 7.8, b.bottom() - 5.0), pos2(b.right() - 4.0, b.top() + 5.0));
         pnt.line_segment([a, m], s);
         pnt.line_segment([m, z], s);
@@ -462,15 +796,172 @@ pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
     resp
 }
 
+/// Поле ввода высотой как кнопка. width — полная ширина поля вместе с полями внутри.
 pub fn input(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32) -> Response {
-    ui.add(
+    input_ex(ui, p, text, hint, width, false, true)
+}
+
+pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32, password: bool, enabled: bool) -> Response {
+    ui.add_enabled(
+        enabled,
         egui::TextEdit::singleline(text)
-            .hint_text(egui::RichText::new(hint).color(p.muted))
-            .desired_width(width)
-            .margin(vec2(10.0, 7.0))
-            .font(f(14.0))
+            .hint_text(egui::RichText::new(hint).font(f(T_TEXT)).color(p.muted))
+            .password(password)
+            .desired_width(width.max(40.0))
+            .min_size(vec2(0.0, CTL_H))
+            .vertical_align(egui::Align::Center)
+            .margin(vec2(10.0, 6.0))
+            .font(f(T_TEXT))
             .background_color(p.field),
     )
+}
+
+/// Ряд «поле и кнопки»: кнопки встают справа, поле занимает всё остальное место. Ряд не вылезает за край.
+/// Кнопки в замыкании добавляются справа налево.
+pub fn input_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: impl FnOnce(&mut Ui)) -> Response {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        buttons(ui);
+        let w = ui.available_width();
+        input(ui, p, text, hint, w)
+    })
+    .inner
+}
+
+/// Ряд «поле и кнопки» для пароля или токена: текст в поле скрыт точками.
+pub fn secret_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: impl FnOnce(&mut Ui)) -> Response {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        buttons(ui);
+        let w = ui.available_width();
+        input_ex(ui, p, text, hint, w, true, true)
+    })
+    .inner
+}
+
+/// Ряд «путь и кнопки»: путь показан в сером поле, руками не правится.
+pub fn path_row(ui: &mut Ui, p: &Pal, path: &str, buttons: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        buttons(ui);
+        let w = ui.available_width();
+        let mut s = path.to_string();
+        input_ex(ui, p, &mut s, "", w, false, false);
+    });
+}
+
+/// Подпись в форме: колонка одной ширины, текст по середине строки.
+pub fn form_label(ui: &mut Ui, p: &Pal, text: &str, width: f32, muted: bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(width, CTL_H), Sense::hover());
+    ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(r.left_center(), Align2::LEFT_CENTER, text, f(T_TEXT), if muted { p.muted } else { p.text });
+}
+
+/// Пустое состояние списка: иконка, строка и подсказка по центру свободного места.
+pub fn empty(ui: &mut Ui, p: &Pal, ic: char, title: &str, hint: &str) {
+    let r = ui.available_rect_before_wrap();
+    let c = pos2(r.center().x, r.top() + (r.height() * 0.42).clamp(60.0, 400.0));
+    icon(ui, c - vec2(0.0, 34.0), ic, 36.0, p.idle);
+    ui.painter().text(c + vec2(0.0, 6.0), Align2::CENTER_CENTER, title, fb(T_HEAD), p.text);
+    if !hint.is_empty() {
+        let g = ui.painter().layout(hint.to_string(), f(T_HINT), p.muted, (r.width() - 48.0).min(520.0));
+        ui.painter().galley(pos2(c.x - g.size().x / 2.0, c.y + 22.0), g, p.muted);
+    }
+}
+
+/// Своя палитра: квадрат насыщенности и яркости, полоса оттенка и поле #rrggbb. Возвращает true, если цвет сменили.
+pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height: f32) -> bool {
+    use egui::epaint::{Hsva, Mesh};
+    let id = ui.id().with("fc_picker");
+    // оттенок помним сами: у серого и чёрного его из цвета не восстановить, ползунок прыгал бы в ноль
+    let mut hsv: [f32; 3] = ui
+        .data(|d| d.get_temp::<[f32; 3]>(id))
+        .filter(|h| Color32::from(Hsva::new(h[0], h[1], h[2], 1.0)) == *col)
+        .unwrap_or_else(|| {
+            let h = Hsva::from(*col);
+            [h.h, h.s, h.v]
+        });
+    let mut changed = false;
+    let (sq, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
+    if let Some(pp) = resp.interact_pointer_pos() {
+        hsv[1] = ((pp.x - sq.left()) / sq.width()).clamp(0.0, 1.0);
+        hsv[2] = 1.0 - ((pp.y - sq.top()) / sq.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    const N: u32 = 24;
+    let mut mesh = Mesh::default();
+    for yi in 0..=N {
+        for xi in 0..=N {
+            let (s, v) = (xi as f32 / N as f32, 1.0 - yi as f32 / N as f32);
+            mesh.colored_vertex(pos2(sq.left() + s * sq.width(), sq.top() + (1.0 - v) * sq.height()), Hsva::new(hsv[0], s, v, 1.0).into());
+            if xi < N && yi < N {
+                let i = yi * (N + 1) + xi;
+                mesh.add_triangle(i, i + 1, i + N + 1);
+                mesh.add_triangle(i + 1, i + N + 1, i + N + 2);
+            }
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().rect_stroke(sq, CornerRadius::same(2), Stroke::new(1.0, p.border), StrokeKind::Inside);
+    let now: Color32 = Hsva::new(hsv[0], hsv[1], hsv[2], 1.0).into();
+    let knob = pos2(sq.left() + hsv[1] * sq.width(), sq.top() + (1.0 - hsv[2]) * sq.height());
+    let pnt = ui.painter().with_clip_rect(sq.expand(10.0));
+    pnt.circle_filled(knob, 9.0, now);
+    pnt.circle_stroke(knob, 9.0, Stroke::new(2.0, Color32::WHITE));
+    pnt.circle_stroke(knob, 10.5, Stroke::new(1.0, Color32::from_black_alpha(120)));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    ui.add_space(GAP_XS);
+    // полоса оттенка
+    let (hb, hresp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
+    if let Some(pp) = hresp.interact_pointer_pos() {
+        hsv[0] = ((pp.x - hb.left()) / hb.width()).clamp(0.0, 0.999);
+        changed = true;
+    }
+    let bar = hb.shrink2(vec2(0.0, 4.0));
+    let mut mesh = Mesh::default();
+    const H: u32 = 48;
+    for i in 0..=H {
+        let t = i as f32 / H as f32;
+        let c: Color32 = Hsva::new(t.min(0.999), 1.0, 1.0, 1.0).into();
+        let x = bar.left() + t * bar.width();
+        mesh.colored_vertex(pos2(x, bar.top()), c);
+        mesh.colored_vertex(pos2(x, bar.bottom()), c);
+        if i < H {
+            mesh.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
+            mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    let hk = pos2(bar.left() + hsv[0] * bar.width(), bar.center().y);
+    let pure: Color32 = Hsva::new(hsv[0], 1.0, 1.0, 1.0).into();
+    ui.painter().circle_filled(hk, 9.0, pure);
+    ui.painter().circle_stroke(hk, 9.0, Stroke::new(2.0, Color32::WHITE));
+    ui.painter().circle_stroke(hk, 10.5, Stroke::new(1.0, Color32::from_black_alpha(120)));
+    if hresp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if changed {
+        *col = now;
+    }
+    ui.data_mut(|d| d.insert_temp(id, hsv));
+    ui.add_space(GAP_S);
+    // код цвета: можно вписать или вставить свой
+    ui.horizontal(|ui| {
+        let (chip, _) = ui.allocate_exact_size(vec2(CTL_H, CTL_H), Sense::hover());
+        ui.painter().rect_filled(chip, CornerRadius::same(9), *col);
+        ui.painter().rect_stroke(chip, CornerRadius::same(9), Stroke::new(1.0, p.border), StrokeKind::Inside);
+        let hid = id.with("hex");
+        let focused = ui.memory(|m| m.has_focus(hid));
+        let mut txt = if focused { ui.data(|d| d.get_temp::<String>(hid)).unwrap_or_default() } else { format!("#{}", to_hex(*col)) };
+        let r = ui.add(egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).vertical_align(egui::Align::Center).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
+        if r.changed() {
+            if let Some(c) = parse_hex(&txt) {
+                *col = c;
+                changed = true;
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(hid, txt));
+        label(ui, p, "код цвета, например #9146ff", T_HINT, true);
+    });
+    changed
 }
 
 pub fn label(ui: &mut Ui, p: &Pal, text: impl Into<String>, size: f32, muted: bool) -> Response {
@@ -486,11 +977,11 @@ pub fn wrap(ui: &mut Ui, p: &Pal, text: impl Into<String>, size: f32, muted: boo
 }
 
 pub fn card(p: &Pal) -> egui::Frame {
-    egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(12)).inner_margin(12)
+    egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(12)).inner_margin(GAP_L as i8)
 }
 
 pub fn panel(p: &Pal) -> egui::Frame {
-    egui::Frame::new().fill(p.field).corner_radius(CornerRadius::same(12)).inner_margin(12)
+    egui::Frame::new().fill(p.field).corner_radius(CornerRadius::same(12)).inner_margin(GAP_M as i8)
 }
 
 pub fn slider_u32(ui: &mut Ui, v: &mut u32, lo: u32, hi: u32, suffix: &str) -> bool {
@@ -500,13 +991,13 @@ pub fn slider_u32(ui: &mut Ui, v: &mut u32, lo: u32, hi: u32, suffix: &str) -> b
 /// Число с кнопками − и +: можно вписать руками.
 pub fn stepper(ui: &mut Ui, p: &Pal, v: &mut f64, step: f64, lo: f64, hi: f64, dec: usize, unit: &str) -> bool {
     let mut changed = false;
-    if button_sized(ui, p, "−", Kind::Soft, 32.0).clicked() {
+    if button_sized(ui, p, "−", Kind::Soft, CTL_H).clicked() {
         *v = (*v - step).clamp(lo, hi);
         changed = true;
     }
     let r = ui.add(egui::DragValue::new(v).range(lo..=hi).speed(step / 4.0).fixed_decimals(dec).suffix(unit));
     changed |= r.changed();
-    if button_sized(ui, p, "+", Kind::Soft, 32.0).clicked() {
+    if button_sized(ui, p, "+", Kind::Soft, CTL_H).clicked() {
         *v = (*v + step).clamp(lo, hi);
         changed = true;
     }
@@ -524,4 +1015,95 @@ pub fn dot(ui: &Ui, c: egui::Pos2, r: f32, col: Color32) {
 
 pub fn outline(ui: &Ui, r: Rect, col: Color32, w: f32, rad: u8) {
     ui.painter().rect_stroke(r, CornerRadius::same(rad), Stroke::new(w, col), StrokeKind::Inside);
+}
+
+/// Кнопка, которая может быть выключенной на вид: тусклая и без подсветки. Нажатие всё равно приходит,
+/// чтобы показать подсказку, чего не хватает. compact — сжать до иконки, как в `button_compact`.
+pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, compact: bool) -> Response {
+    match icon_parts(text).0 {
+        Some(c) if compact => {
+            let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
+            paint_button(ui, p, rect, &resp, &c.to_string(), kind, enabled);
+            resp.on_hover_text(text)
+        }
+        _ => {
+            let (rect, resp) = ui.allocate_exact_size(vec2(button_width(ui, text), CTL_H), Sense::click());
+            paint_button(ui, p, rect, &resp, text, kind, enabled);
+            resp
+        }
+    }
+}
+
+/// Кнопка заданной ширины: для рядов, где две кнопки делят место по длине своих подписей.
+pub fn button_exact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, CTL_H), Sense::click());
+    paint_button(ui, p, rect, &resp, text, kind, true);
+    resp
+}
+
+/// Маленький кружок со знаком вопроса: длинное пояснение живёт в его подсказке.
+pub fn help(ui: &mut Ui, p: &Pal, text: &str) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+    help_at(ui, p, r.center(), resp.hovered());
+    resp.on_hover_text(text)
+}
+
+pub fn help_at(ui: &Ui, p: &Pal, c: egui::Pos2, hovered: bool) {
+    let col = if hovered { p.text } else { p.muted };
+    ui.painter().circle_stroke(c, 7.5, Stroke::new(1.2, col));
+    ui.painter().text(c + vec2(0.0, -0.5), Align2::CENTER_CENTER, "?", fb(11.0), col);
+}
+
+/// Всплывающая плашка с итогом действия: стоит над нижним краем карточки, поверх всего.
+/// kind: 0 — обычное, 1 — получилось, 2 — не получилось. k — видимость от 0 до 1.
+/// Возвращает (нажата кнопка действия, плашку закрыли).
+pub fn toast(ctx: &egui::Context, p: &Pal, anchor: egui::Pos2, max_w: f32, text: &str, kind: u8, action: Option<&str>, k: f32) -> (bool, bool) {
+    let col = match kind {
+        1 => p.ok,
+        2 => p.danger,
+        _ => p.accent,
+    };
+    let (mut act, mut close) = (false, false);
+    let pos = anchor + vec2(0.0, (1.0 - k) * 12.0);
+    egui::Area::new(Id::unique("fc_toast")).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos).constrain(false).show(ctx, |ui| {
+        ui.multiply_opacity(k);
+        let fill = if p.dark { lerp(p.card, Color32::WHITE, 0.07) } else { p.card };
+        let frame = egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, lerp(p.border, col, 0.55)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
+            .shadow(egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 45 }) });
+        let r = frame
+            .show(ui, |ui| {
+                ui.set_max_width(max_w);
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(20.0, 22.0), Sense::hover());
+                    let c = ir.center();
+                    ui.painter().circle_filled(c, 9.0, col);
+                    let on = if kind == 0 { p.on_accent } else if p.dark { hex(0x18181b) } else { Color32::WHITE };
+                    if kind == 1 {
+                        let s = Stroke::new(2.0, on);
+                        let m = c + vec2(-1.2, 3.2);
+                        ui.painter().line_segment([c + vec2(-4.2, 0.2), m], s);
+                        ui.painter().line_segment([m, c + vec2(4.4, -3.4)], s);
+                    } else {
+                        ui.painter().text(c + vec2(0.0, -0.5), Align2::CENTER_CENTER, if kind == 2 { "!" } else { "i" }, fb(13.0), on);
+                    }
+                    let tw = max_w - 40.0 - action.map(|a| button_width(ui, a) + 12.0).unwrap_or(0.0);
+                    let g = ui.painter().layout(text.to_string(), f(T_TEXT), p.text, tw.max(120.0));
+                    let (tr, _) = ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(22.0)), Sense::hover());
+                    ui.painter().galley(pos2(tr.left(), tr.center().y - g.size().y / 2.0), g, p.text);
+                    if let Some(a) = action {
+                        ui.add_space(4.0);
+                        act = button(ui, p, a, Kind::Accent).clicked();
+                    }
+                });
+            })
+            .response;
+        if !act && r.interact(Sense::click()).clicked() {
+            close = true;
+        }
+    });
+    (act, close)
 }

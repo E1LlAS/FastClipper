@@ -1,0 +1,19 @@
+name: Идея
+description: Чего не хватает в программе или что сделать удобнее
+title: "Идея: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу хочется решить
+      description: Опиши, что ты делаешь и что сейчас мешает или отнимает время.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это могло бы работать
+      description: Если есть пример в другой программе, приложи ссылку или снимок экрана.
+    validations:
+      required: false

@@ -71,6 +71,8 @@ pub fn ensure_ytdlp(say: &dyn Fn(String)) -> R<PathBuf> {
         say(format!("Скачиваю yt-dlp для работы с YouTube, один раз… {:.0}%", f * 100.0))
     })
     .map_err(|e| format!("yt-dlp не скачался: {e}"))?;
+    // без этого в строке состояния навсегда оставалось «…100%», будто скачивание ещё идёт
+    say("yt-dlp скачан, YouTube готов к работе".into());
     Ok(p)
 }
 
