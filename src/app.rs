@@ -220,6 +220,7 @@ impl App {
         }
         w::setup_fonts(&cc.egui_ctx);
         let pal = { let c = &store.lock().unwrap().cfg; w::palette_with(&theme, &c.accent, &c.logo_color) };
+        crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
         w::apply_style(&cc.egui_ctx, &pal);
         let first = store.lock().unwrap().cfg.streamers.first().map(|s| s.login.clone()).unwrap_or_default();
         let has_token = !store.lock().unwrap().cfg.token.is_empty();
@@ -798,7 +799,7 @@ impl App {
             // низ панели стоит на одной линии с низом карточки вкладки, верх кнопки канала — с её верхом
             let (card_top, card_bottom) = self.card_y;
             let bottom = if card_bottom > 0.0 { card_bottom } else { full.bottom() - 16.0 };
-            let inner = Rect::from_min_max(pos2(full.right() - 300.0 + 16.0, full.top() + 10.0), pos2(full.right() - 16.0, bottom));
+            let inner = Rect::from_min_max(pos2(full.right() - 300.0 + 16.0, full.top() + if p.festive { 18.0 } else { 10.0 }), pos2(full.right() - 16.0, bottom)); // в новогодней теме шапка ниже: над лого колпак, и ему нужно место
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             ui.set_clip_rect(full);
             let ui = &mut ui;
@@ -2253,6 +2254,9 @@ impl App {
                         }
                     });
                 }
+                ui.add_space(w::GAP_XS);
+                w::check(ui, p, &mut cfg.logo_nudge, "Лого может подталкивать курсор самолётиком").on_hover_text("Когда курсор долго стоит на месте, лого иногда складывает бумажный самолётик и запускает в него. При попадании курсор сдвигается на несколько пикселей. Выключите – самолётик будет прилетать, но курсор останется на месте.");
+                crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
             }),
             "update" => section(ui, p, "Обновления", |ui| {
                 ui.horizontal(|ui| {
