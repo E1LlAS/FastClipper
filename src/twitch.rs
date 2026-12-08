@@ -1,0 +1,567 @@
+//! Доступ к Twitch без ключей: статус эфира, плейлисты, готовые клипы, записи, чат.
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
+pub type R<T> = Result<T, String>;
+
+pub fn agent() -> &'static ureq::Agent {
+    static A: OnceLock<ureq::Agent> = OnceLock::new();
+    A.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .user_agent(UA)
+            .build()
+            .into()
+    })
+}
+
+/// Агент для долгих скачиваний: без общего ограничения времени, только на соединение и чтение.
+pub fn agent_long() -> &'static ureq::Agent {
+    static A: OnceLock<ureq::Agent> = OnceLock::new();
+    A.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .user_agent(UA)
+            .build()
+            .into()
+    })
+}
+
+pub fn get_json(url: &str) -> R<Value> {
+    let mut r = agent().get(url).call().map_err(|e| e.to_string())?;
+    r.body_mut().read_json::<Value>().map_err(|e| e.to_string())
+}
+
+pub fn get_text(url: &str) -> R<(u16, String)> {
+    let mut r = agent().get(url).call().map_err(|e| e.to_string())?;
+    let code = r.status().as_u16();
+    let t = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    Ok((code, t))
+}
+
+pub fn gql(query: &str, vars: Value) -> R<Value> {
+    let body = json!({"query": query, "variables": vars});
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let res = agent().post("https://gql.twitch.tv/gql").header("Client-ID", CLIENT_ID).send_json(&body);
+        match res {
+            Ok(mut r) => match r.body_mut().read_json::<Value>() {
+                Ok(d) => {
+                    if d.get("data").map_or(true, |x| x.is_null()) {
+                        if let Some(e) = d.get("errors").and_then(|e| e.get(0)) {
+                            return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or("ошибка Twitch").to_string());
+                        }
+                    }
+                    return Ok(d.get("data").cloned().unwrap_or(Value::Null));
+                }
+                Err(e) => last = e.to_string(),
+            },
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_secs(1 + attempt));
+    }
+    Err(format!("Twitch не отвечает: {last}"))
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+fn n(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))).unwrap_or(0)
+}
+
+/// Логин из ника или ссылки twitch.tv/ник.
+pub fn parse_login(text: &str) -> Option<String> {
+    let t = text.trim();
+    let t = regex::Regex::new(r"twitch\.tv/([A-Za-z0-9_]+)").unwrap().captures(t).map(|m| m[1].to_string()).unwrap_or(t.to_string());
+    let t = t.trim_start_matches('@').to_lowercase();
+    regex::Regex::new(r"^[a-z0-9_]{2,25}$").unwrap().is_match(&t).then_some(t)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UserInfo {
+    pub id: String,
+    pub login: String,
+    pub name: String,
+    pub live: bool,
+    pub title: String,
+    pub viewers: u64,
+    pub game: String,
+}
+
+pub fn user_info(login: &str) -> R<Option<UserInfo>> {
+    let q = "query($login:String!){user(login:$login){id login displayName stream{id title viewersCount createdAt game{name}}}}";
+    let d = gql(q, json!({"login": login}))?;
+    let u = &d["user"];
+    if u.is_null() {
+        return Ok(None);
+    }
+    let st = &u["stream"];
+    Ok(Some(UserInfo {
+        id: s(u, "id"),
+        login: s(u, "login"),
+        name: s(u, "displayName"),
+        live: !st.is_null(),
+        title: s(st, "title"),
+        viewers: n(st, "viewersCount"),
+        game: s(&st["game"], "name"),
+    }))
+}
+
+fn token(login: Option<&str>, vod: Option<&str>) -> R<(String, String)> {
+    let q = r#"query($login:String!,$isLive:Boolean!,$vodID:ID!,$isVod:Boolean!,$playerType:String!){
+      streamPlaybackAccessToken(channelName:$login,params:{platform:"web",playerBackend:"mediaplayer",playerType:$playerType})@include(if:$isLive){value signature}
+      videoPlaybackAccessToken(id:$vodID,params:{platform:"web",playerBackend:"mediaplayer",playerType:$playerType})@include(if:$isVod){value signature}}"#;
+    let d = gql(q, json!({"login": login.unwrap_or(""), "isLive": login.is_some(), "vodID": vod.unwrap_or(""), "isVod": vod.is_some(), "playerType": "embed"}))?;
+    let t = if d["streamPlaybackAccessToken"].is_object() { &d["streamPlaybackAccessToken"] } else { &d["videoPlaybackAccessToken"] };
+    if !t.is_object() {
+        return Err("Twitch не выдал доступ к видео".into());
+    }
+    Ok((s(t, "value"), s(t, "signature")))
+}
+
+fn enc(v: &str) -> String {
+    let mut o = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+pub fn query(pairs: &[(&str, &str)]) -> String {
+    pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
+}
+
+fn variants(master: &str) -> R<Vec<(String, u32, String)>> {
+    let (code, text) = get_text(master)?;
+    if code != 200 {
+        return Err(format!("плейлист недоступен ({code})"));
+    }
+    let re_name = regex::Regex::new(r#"NAME="([^"]+)""#).unwrap();
+    let re_res = regex::Regex::new(r"RESOLUTION=\d+x(\d+)").unwrap();
+    let re_vid = regex::Regex::new(r#"VIDEO="([^"]+)""#).unwrap();
+    let (mut out, mut name, mut height) = (vec![], None::<String>, 0u32);
+    for line in text.lines() {
+        if line.starts_with("#EXT-X-MEDIA") {
+            name = re_name.captures(line).map(|m| m[1].to_string());
+        } else if line.starts_with("#EXT-X-STREAM-INF") {
+            height = re_res.captures(line).and_then(|m| m[1].parse().ok()).unwrap_or(0);
+            if name.is_none() {
+                name = re_vid.captures(line).map(|m| m[1].to_string());
+            }
+        } else if line.starts_with("http") {
+            out.push((name.take().unwrap_or_default(), height, line.trim().to_string()));
+            height = 0;
+        }
+    }
+    Ok(out)
+}
+
+fn pick(v: Vec<(String, u32, String)>, max_h: u32) -> (Option<String>, Option<String>) {
+    let mut video: Vec<_> = v.iter().filter(|x| x.1 > 0).cloned().collect();
+    let audio = v.iter().find(|x| x.1 == 0 || x.0.to_lowercase().contains("audio")).map(|x| x.2.clone());
+    video.sort_by(|a, b| b.1.cmp(&a.1));
+    let best = video.iter().find(|x| x.1 <= max_h).or(video.last()).map(|x| x.2.clone());
+    (best, audio)
+}
+
+fn rnd() -> String {
+    (100000 + rand::random::<u32>() % 900000).to_string()
+}
+
+/// Ссылки на эфир: (видео, только звук).
+pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
+    let (v, sig) = token(Some(login), None)?;
+    let q = query(&[("sig", &sig), ("token", &v), ("allow_source", "true"), ("allow_audio_only", "true"), ("fast_bread", "true"), ("player", "twitchweb"), ("p", &rnd())]);
+    Ok(pick(variants(&format!("https://usher.ttvnw.net/api/channel/hls/{login}.m3u8?{q}"))?, max_h))
+}
+
+/// Ссылки на запись стрима: (видео, только звук).
+pub fn vod_urls(vod: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
+    let (v, sig) = token(None, Some(vod))?;
+    let q = query(&[("sig", &sig), ("token", &v), ("allow_source", "true"), ("allow_audio_only", "true"), ("player", "twitchweb"), ("p", &rnd())]);
+    Ok(pick(variants(&format!("https://usher.ttvnw.net/vod/{vod}.m3u8?{q}"))?, max_h))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Vod {
+    pub id: String,
+    pub title: String,
+    pub length: u64,
+    pub date: String,
+    pub views: u64,
+    pub game: String,
+    pub login: String,
+    pub name: String,
+}
+
+pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
+    let q = "query($login:String!,$n:Int!){user(login:$login){videos(first:$n,type:ARCHIVE,sort:TIME){edges{node{id title lengthSeconds publishedAt viewCount game{name}}}}}}";
+    let d = gql(q, json!({"login": login, "n": count}))?;
+    let mut out = vec![];
+    for e in d["user"]["videos"]["edges"].as_array().cloned().unwrap_or_default() {
+        let x = &e["node"];
+        out.push(Vod {
+            id: s(x, "id"),
+            title: s(x, "title"),
+            length: n(x, "lengthSeconds"),
+            date: s(x, "publishedAt").chars().take(10).collect(),
+            views: n(x, "viewCount"),
+            game: s(&x["game"], "name"),
+            login: login.into(),
+            name: login.into(),
+        });
+    }
+    Ok(out)
+}
+
+pub fn vod_info(id: &str) -> R<Option<Vod>> {
+    let q = "query($id:ID!){video(id:$id){id title lengthSeconds publishedAt owner{login displayName}}}";
+    let d = gql(q, json!({"id": id}))?;
+    let v = &d["video"];
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(Vod {
+        id: s(v, "id"),
+        title: s(v, "title"),
+        length: n(v, "lengthSeconds"),
+        date: s(v, "publishedAt").chars().take(10).collect(),
+        login: s(&v["owner"], "login"),
+        name: s(&v["owner"], "displayName"),
+        ..Default::default()
+    }))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TopClip {
+    pub slug: String,
+    pub title: String,
+    pub views: u64,
+    pub duration: f64,
+    pub created: String,
+    pub url: String,
+    pub game: String,
+    pub stream_title: String,
+}
+
+/// Самые просматриваемые клипы зрителей. period: LAST_DAY, LAST_WEEK, LAST_MONTH.
+pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
+    let q = "query($login:String!,$n:Int!,$p:ClipsPeriod!){user(login:$login){clips(first:$n,criteria:{period:$p,sort:VIEWS_DESC}){edges{node{slug title viewCount durationSeconds createdAt url game{name} broadcast{title}}}}}}";
+    let d = gql(q, json!({"login": login, "n": count, "p": period}))?;
+    Ok(d["user"]["clips"]["edges"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|e| {
+            let x = &e["node"];
+            TopClip {
+                slug: s(x, "slug"),
+                title: s(x, "title"),
+                views: n(x, "viewCount"),
+                duration: x["durationSeconds"].as_f64().unwrap_or(0.0),
+                created: s(x, "createdAt"),
+                url: s(x, "url"),
+                game: s(&x["game"], "name"),
+                stream_title: s(&x["broadcast"], "title"),
+            }
+        })
+        .collect())
+}
+
+/// Слаг клипа из ссылки: clips.twitch.tv/Слаг, twitch.tv/ник/clip/Слаг или сам слаг.
+pub fn parse_clip_slug(text: &str) -> Option<String> {
+    let t = text.trim();
+    // clips.twitch.tv/embed?clip=Слаг
+    if let Some(m) = regex::Regex::new(r"[?&]clip=([A-Za-z0-9_-]{4,})").unwrap().captures(t) {
+        return Some(m[1].to_string());
+    }
+    let re = regex::Regex::new(r"(?:clips\.twitch\.tv/|twitch\.tv/(?:[A-Za-z0-9_]+/)?clip/)([A-Za-z0-9_-]{4,})").unwrap();
+    if let Some(m) = re.captures(t) {
+        if &m[1] != "embed" {
+            return Some(m[1].to_string());
+        }
+    }
+    (!t.contains('/') && !t.contains(' ') && regex::Regex::new(r"^[A-Za-z0-9_-]{8,}$").unwrap().is_match(t)).then(|| t.to_string())
+}
+
+/// Один клип по слагу: (данные клипа, логин стримера). None — клипа нет.
+pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
+    let q = "query($slug:ID!){clip(slug:$slug){slug title viewCount durationSeconds createdAt url game{name} broadcast{title} broadcaster{login}}}";
+    let d = gql(q, json!({"slug": slug}))?;
+    let x = &d["clip"];
+    if x.is_null() {
+        return Ok(None);
+    }
+    let login = s(&x["broadcaster"], "login");
+    Ok(Some((
+        TopClip {
+            slug: s(x, "slug"),
+            title: s(x, "title"),
+            views: n(x, "viewCount"),
+            duration: x["durationSeconds"].as_f64().unwrap_or(0.0),
+            created: s(x, "createdAt"),
+            url: s(x, "url"),
+            game: s(&x["game"], "name"),
+            stream_title: s(&x["broadcast"], "title"),
+        },
+        if login.is_empty() { "twitch".into() } else { login },
+    )))
+}
+
+pub fn clip_download_url(slug: &str) -> R<String> {
+    let q = r#"query($slug:ID!){clip(slug:$slug){playbackAccessToken(params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){signature value} videoQualities{quality sourceURL}}}"#;
+    let d = gql(q, json!({"slug": slug}))?;
+    let c = &d["clip"];
+    let mut q: Vec<Value> = c["videoQualities"].as_array().cloned().unwrap_or_default();
+    if q.is_empty() {
+        return Err("клип недоступен".into());
+    }
+    let num = |v: &Value| s(v, "quality").chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0);
+    q.sort_by(|a, b| num(b).cmp(&num(a)));
+    let t = &c["playbackAccessToken"];
+    Ok(format!("{}?{}", s(&q[0], "sourceURL"), query(&[("sig", &s(t, "signature")), ("token", &s(t, "value"))])))
+}
+
+/// Скачивает файл по ссылке. progress(доля) вызывается по ходу.
+pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<()> {
+    let r = agent_long().get(url).call().map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("сервер ответил {}", r.status().as_u16()));
+    }
+    let total: u64 = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut rd = r.into_body().into_reader();
+    let tmp = path.with_extension("part");
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = 0u64;
+    let mut last = Instant::now();
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err("остановлено".into());
+        }
+        let k = rd.read(&mut buf).map_err(|e| e.to_string())?;
+        if k == 0 {
+            break;
+        }
+        f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
+        got += k as u64;
+        if total > 0 && last.elapsed() > Duration::from_millis(150) {
+            last = Instant::now();
+            progress(got as f64 / total as f64);
+        }
+    }
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    progress(1.0);
+    Ok(())
+}
+
+// ---------- чат записи ----------
+
+pub fn vod_chat_page(id: &str, offset: u64) -> R<Option<Vec<(u64, String)>>> {
+    let q = "query($id:ID!,$off:Int!){video(id:$id){comments(contentOffsetSeconds:$off){edges{node{contentOffsetSeconds message{fragments{text}}}}}}}";
+    let d = gql(q, json!({"id": id, "off": offset}))?;
+    let v = &d["video"];
+    if v.is_null() || v["comments"].is_null() {
+        return Ok(None);
+    }
+    let mut out = vec![];
+    for e in v["comments"]["edges"].as_array().cloned().unwrap_or_default() {
+        let x = &e["node"];
+        let text: String = x["message"]["fragments"].as_array().map(|f| f.iter().map(|p| s(p, "text")).collect()).unwrap_or_default();
+        out.push((n(x, "contentOffsetSeconds"), text));
+    }
+    Ok(Some(out))
+}
+
+/// Сообщения чата записи на отрезке [start, end).
+pub fn vod_chat_range(id: &str, start: u64, end: u64, stop: &AtomicBool) -> Vec<(u64, String)> {
+    let mut out = vec![];
+    let mut off = start;
+    while off < end && !stop.load(Ordering::Relaxed) {
+        let Ok(Some(page)) = vod_chat_page(id, off) else { break };
+        if page.is_empty() {
+            break;
+        }
+        out.extend(page.iter().filter(|(t, _)| *t >= start && *t < end).cloned());
+        let last = page.last().unwrap().0;
+        off = if last <= off { last + 1 } else { last };
+        if last >= end {
+            break;
+        }
+    }
+    let mut seen = HashSet::new();
+    out.retain(|x| seen.insert(x.clone()));
+    out
+}
+
+// ---------- смайлики 7TV ----------
+
+pub fn seventv_emotes(user_id: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (url, path) in [
+        (format!("https://7tv.io/v3/users/twitch/{user_id}"), vec!["emote_set", "emotes"]),
+        ("https://7tv.io/v3/emote-sets/global".to_string(), vec!["emotes"]),
+    ] {
+        if let Ok(mut d) = get_json(&url) {
+            for k in path {
+                d = d.get(k).cloned().unwrap_or(Value::Null);
+            }
+            for e in d.as_array().cloned().unwrap_or_default() {
+                let nm = s(&e, "name");
+                if !nm.is_empty() {
+                    names.insert(nm);
+                }
+            }
+        }
+    }
+    names
+}
+
+// ---------- живой чат ----------
+
+/// Анонимное чтение чата в отдельном потоке. on_message вызывается на каждое сообщение.
+pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let _ = chat_loop(&login, &stop, &on_message);
+            for _ in 0..50 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn chat_loop(login: &str, stop: &AtomicBool, on_message: &impl Fn(&str)) -> std::io::Result<()> {
+    let tcp = TcpStream::connect(("irc.chat.twitch.tv", 6697))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let conn = native_tls::TlsConnector::new().map_err(std::io::Error::other)?;
+    let mut tls = conn.connect("irc.chat.twitch.tv", tcp).map_err(std::io::Error::other)?;
+    let nick = format!("justinfan{}", 10000 + rand::random::<u32>() % 89999);
+    tls.write_all(format!("NICK {nick}\r\nJOIN #{login}\r\n").as_bytes())?;
+    let mut rd = BufReader::new(tls);
+    let mut last = Instant::now();
+    let mut line = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        match rd.read_until(b'\n', &mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                last = Instant::now();
+                let l = String::from_utf8_lossy(&line).trim_end().to_string();
+                line.clear();
+                if l.starts_with("PING") {
+                    rd.get_mut().write_all(b"PONG :tmi.twitch.tv\r\n")?;
+                } else if let Some((_, rest)) = l.split_once(" PRIVMSG #") {
+                    if let Some((_, text)) = rest.split_once(" :") {
+                        on_message(text);
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if last.elapsed() > Duration::from_secs(400) {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+// ---------- аккаунт пользователя: клипы на Twitch ----------
+
+#[derive(Clone, Debug, Default)]
+pub struct TokenInfo {
+    pub token: String,
+    pub login: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+}
+
+pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
+    let mut t = token.trim().to_string();
+    if t.to_lowercase().starts_with("oauth:") {
+        t = t[6..].to_string();
+    }
+    let mut r = agent().get("https://id.twitch.tv/oauth2/validate").header("Authorization", &format!("OAuth {t}")).call().map_err(|e| e.to_string())?;
+    if r.status().as_u16() != 200 {
+        return Ok(None);
+    }
+    let d: Value = r.body_mut().read_json().map_err(|e| e.to_string())?;
+    Ok(Some(TokenInfo {
+        token: t,
+        login: s(&d, "login"),
+        client_id: s(&d, "client_id"),
+        scopes: d["scopes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+    }))
+}
+
+pub struct TwClip {
+    pub id: String,
+    pub edit_url: String,
+    pub url: String,
+}
+
+/// Создаёт клип на Twitch от имени владельца токена.
+pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Option<u32>) -> R<TwClip> {
+    let call = |with_dur: bool| {
+        let mut url = format!("https://api.twitch.tv/helix/clips?broadcaster_id={broadcaster}");
+        if let (true, Some(d)) = (with_dur, duration) {
+            url += &format!("&duration={}", d.clamp(5, 60));
+        }
+        agent().post(&url).header("Authorization", &format!("Bearer {token}")).header("Client-Id", client).send_empty()
+    };
+    let mut r = call(true).map_err(|e| e.to_string())?;
+    if r.status().as_u16() == 400 && duration.is_some() {
+        r = call(false).map_err(|e| e.to_string())?;
+    }
+    let code = r.status().as_u16();
+    let d: Value = r.body_mut().read_json().unwrap_or(Value::Null);
+    match code {
+        401 => return Err("токен не подошёл или истёк, подключи аккаунт заново".into()),
+        403 => return Err("стример запретил создавать клипы этому аккаунту".into()),
+        404 => return Err("стример не в эфире".into()),
+        200 | 202 => {}
+        c => return Err(format!("Twitch отказал ({c}): {}", s(&d, "message"))),
+    }
+    let x = &d["data"][0];
+    let id = s(x, "id");
+    if id.is_empty() {
+        return Err("Twitch не вернул клип".into());
+    }
+    Ok(TwClip { edit_url: s(x, "edit_url"), url: format!("https://clips.twitch.tv/{id}"), id })
+}
+
+pub fn clip_exists(token: &str, client: &str, id: &str) -> bool {
+    agent()
+        .get(&format!("https://api.twitch.tv/helix/clips?id={id}"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Client-Id", client)
+        .call()
+        .ok()
+        .and_then(|mut r| (r.status().as_u16() == 200).then(|| r.body_mut().read_json::<Value>().ok()).flatten())
+        .is_some_and(|d| d["data"].as_array().is_some_and(|a| !a.is_empty()))
+}

@@ -1,0 +1,162 @@
+FastClipper Source-Available License, version 1.2
+
+Copyright (c) 2026 Elias (GitHub: E1LlAS) and the FastClipper team.
+All rights reserved.
+
+The source code of FastClipper is published so that anyone can read it, check
+what the program does, and build it for their own use. It is NOT open-source
+software in the sense of the Open Source Definition. The rights in section 2
+are the only rights you get.
+
+1. Acceptance
+
+   To get any right under this license you must accept all of its terms.
+   Downloading, building or running FastClipper means you accept them. If you
+   do not accept them, you have no right to use the software.
+
+2. What you may do
+
+   a) Read and study the source code.
+   b) Download, build and run FastClipper on your own computers, for personal
+      or commercial clip-making. Clips you make with the program are yours.
+   c) Make changes for your own private use: by you or inside your
+      organisation, without giving anyone else the changed program, its code,
+      or network access to it.
+   d) Send changes back to the official repository
+      (https://github.com/E1LlAS/FastClipper) as issues or pull requests.
+      By sending a change you grant the licensors a free, worldwide,
+      non-exclusive, irrevocable licence for the full copyright term to
+      reproduce, modify, distribute and sublicense it under any terms, and
+      confirm you have the right to do so.
+
+3. What you may not do without written permission from the licensors
+
+   a) Distribute FastClipper, its source code, or builds made from it, in
+      original or modified form. This includes re-uploading to other sites,
+      repositories, channels, stores or file hosts. Linking to the official
+      repository and its releases is always allowed.
+      Forking the official repository with GitHub's fork function is governed
+      by GitHub's Terms of Service. This license gives a fork no extra rights:
+      you may not publish builds, releases or packages from it, change it
+      except to prepare a pull request to the official repository, or present
+      it as a separate project.
+   b) Publish or distribute a modified version or a program built on this
+      code, under the same or any other name.
+   c) Sell, rent, sublicense or otherwise charge for FastClipper or for any
+      program built on this code, including bundling it with paid goods or
+      placing it behind a paywall, subscription, advertising gate or required
+      donation.
+   d) Remove or change copyright notices, this license, or the links to the
+      official repository and the official Telegram channel.
+   e) Present FastClipper or any part of it as your own work.
+   f) Distribute any part of the code, including patches and diffs, except to
+      the official repository.
+   g) Translate or rewrite the code into another programming language, by
+      hand or with automated or AI tools, and distribute or offer the result.
+
+4. No competing products
+
+   You may not use this code, in whole or in part, to provide a product or
+   service that competes with FastClipper or with any product or service the
+   licensors provide using FastClipper.
+
+   A product or service competes when it gives other people the functions of
+   the software or of a program built on its code (as a download, hosted
+   service, bot, plugin, library or API), or is offered as a replacement for
+   FastClipper. It competes whether it is paid or free of charge, and whatever
+   its name, interface, programming language or platform.
+
+   Making clips yourself and selling them, or selling your clip-making work,
+   does not compete.
+
+5. Name and logo
+
+   This license gives no right to the name "FastClipper" or its logo,
+   registered or not. You may use them only to refer to the official program.
+   You may not use them for another program, channel, site or service, or in
+   a way that suggests yours is official or approved by the licensors.
+
+6. Notices
+
+   Every copy of the software, or of any part of it, that you are allowed to
+   keep must carry this license and the copyright notice above.
+
+7. No other rights
+
+   These terms do not allow you to sublicense or transfer any of your rights
+   to anyone else, and do not give you any right that is not stated in
+   section 2. These terms do not limit any rights the law gives you that the
+   licensors cannot take away, such as fair use or quotation.
+
+8. Third-party components
+
+   Third-party components keep their own licences and are not covered by this
+   license: the Phosphor icon font, the fonts and Rust crates compiled into
+   the program (see THIRD-PARTY-NOTICES.txt), and ffmpeg, yt-dlp, whisper.cpp
+   and speech models, which the program downloads from their publishers and
+   the licensors do not distribute.
+
+9. Violations
+
+   If you break any of these terms, all your rights under this license end at
+   once. The licensors may then ask hosts to take down copies and may use any
+   other remedy the law gives them.
+
+   For a first violation of section 3(d) or 6 only, your rights are restored
+   if you fully correct it within 30 days after written notice from the
+   licensors. Sections 3, 4, 5, 7 and 10 survive termination.
+
+10. No warranty, no liability
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. TO THE EXTENT THE LAW ALLOWS, THE LICENSORS ARE NOT LIABLE TO
+   ANYONE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE
+   OR ITS USE.
+
+11. Definitions
+
+   "The licensors" are the copyright holders named at the top of this file.
+   "The software" and "FastClipper" mean the program, its source code and
+   every other file in the official repository, in any version, except
+   third-party components (section 8).
+   "You" means the person or organisation using the software, together with
+   every organisation that controls it, is controlled by it, or is under
+   common control with it.
+
+12. General
+
+   The licensors may license the software to others on other terms. This
+   license applies to each version separately; later versions may carry other
+   terms. If a term is unenforceable, the rest remains in force. The English
+   text prevails over any translation.
+
+Questions, permission requests and written notices:
+https://github.com/E1LlAS/FastClipper/issues or https://t.me/Fast_Clipper
+
+
+Кратко по-русски (юридическую силу имеет английский текст выше)
+
+Код FastClipper открыт для чтения: можно смотреть, проверять, собирать и
+пользоваться программой у себя, делать клипы и зарабатывать на них, менять
+код для себя, присылать правки в официальный репозиторий.
+
+Нельзя без письменного разрешения авторов:
+- распространять программу или код, в том числе изменённые, патчи и куски;
+- выкладывать свою версию под тем же или другим названием;
+- продавать программу или сделанное на её коде, прятать за подпиской,
+  рекламой или обязательным пожертвованием, продавать в наборе;
+- убирать сведения об авторах и выдавать программу за свою;
+- переписывать код на другой язык (в том числе нейросетью) и раздавать
+  результат;
+- делать на этом коде программу, сервис, бота, плагин или библиотеку, которые
+  дают другим людям функции FastClipper, платно или бесплатно;
+- использовать название и логотип FastClipper для чужих программ и каналов.
+
+Нарезать клипы самому и продавать их или свою работу клипмейкера можно.
+
+Форк на GitHub разрешён правилами самого GitHub, но лицензия не даёт форку
+прав: из него нельзя выпускать сборки и выдавать его за отдельный проект.
+
+При нарушении права по лицензии прекращаются сразу. Если впервые нарушено
+только требование сохранять сведения об авторах и текст лицензии, даётся 30
+дней на исправление. На всё остальное отсрочки нет.
