@@ -870,9 +870,11 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
     use egui::epaint::{Hsva, Mesh};
     let id = ui.id().with("fc_picker");
     // оттенок помним сами: у серого и чёрного его из цвета не восстановить, ползунок прыгал бы в ноль
+    // вместе с оттенком помним цвет, который сами выставили: если снаружи он тот же, оттенок наш
     let mut hsv: [f32; 3] = ui
-        .data(|d| d.get_temp::<[f32; 3]>(id))
-        .filter(|h| Color32::from(Hsva::new(h[0], h[1], h[2], 1.0)) == *col)
+        .data(|d| d.get_temp::<([f32; 3], Color32)>(id))
+        .filter(|(_, c)| *c == *col)
+        .map(|(h, _)| h)
         .unwrap_or_else(|| {
             let h = Hsva::from(*col);
             [h.h, h.s, h.v]
@@ -939,9 +941,10 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     if changed {
-        *col = now;
+        // цвет считается после ползунка оттенка: раньше брался до него, и ползунок отскакивал назад
+        *col = Hsva::new(hsv[0], hsv[1], hsv[2], 1.0).into();
     }
-    ui.data_mut(|d| d.insert_temp(id, hsv));
+    ui.data_mut(|d| d.insert_temp(id, (hsv, *col)));
     ui.add_space(GAP_S);
     // код цвета: можно вписать или вставить свой
     ui.horizontal(|ui| {
