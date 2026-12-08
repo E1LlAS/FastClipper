@@ -37,6 +37,12 @@ const PLAN: &[S] = &[
     S::Wait(2.0),
     S::Shot("01_clips"),
     S::Wait(0.3),
+    // FC_SETUP_NICK=ник: в приветственном окне вписать ник и нажать «Начать»; на снимке видно, что стример добавился
+    S::Do(|a, _, _| {
+        if let Ok(n) = std::env::var("FC_SETUP_NICK") {
+            a.test_setup(&n);
+        }
+    }),
     S::Do(|a, _, _| a.go_tab(2, a.now())),
     S::Wait(0.1),
     S::Shot("02_transition_mid"),
@@ -164,10 +170,65 @@ const PLAN: &[S] = &[
     S::Wait(0.9),
     S::Shot("09_light"),
     S::Wait(0.5),
+    // главное окно: полоса просмотра выбранного клипа, плашки, подтверждение у крестика, настройки ниже первого экрана, журнал
+    S::Do(|a, _, _| {
+        a.test_select_first();
+        a.test_toast(0);
+    }),
+    S::Wait(2.0),
+    S::Shot("10_preview_light"),
+    S::Wait(0.2),
+    S::Do(|a, ctx, _| {
+        a.test_theme(ctx, "dark");
+        a.test_toast(1);
+        a.test_remove_ask();
+    }),
+    S::Wait(0.8),
+    S::Shot("11_preview_toast"),
+    S::Wait(0.2),
+    S::Do(|a, _, _| {
+        a.test_yt_more();
+        a.go_tab(3, a.now());
+        a.test_toast(2);
+    }),
+    S::Wait(0.8),
+    S::Shot("12_youtube_more"),
+    S::Wait(0.2),
+    S::Do(|a, _, _| {
+        a.test_page(0, a.now());
+        a.go_tab(5, a.now());
+    }),
+    S::Wait(0.8),
+    S::Shot("13_settings_top"),
+    S::Wait(0.2),
+    S::Do(|a, _, _| a.test_scroll(620.0)),
+    S::Wait(0.5),
+    S::Shot("14_settings_mid"),
+    S::Wait(0.2),
+    S::Do(|a, _, _| a.test_scroll(5000.0)),
+    S::Wait(0.5),
+    S::Shot("15_settings_end"),
+    S::Wait(0.2),
+    S::Do(|a, _, _| a.test_page(2, a.now())),
+    S::Wait(0.8),
+    S::Shot("16_log"),
+    S::Wait(0.3),
 ];
 
 /// Один шаг сценария. Возвращает true, когда пора закрыться.
 pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
+    // FC_LOGO_DEMO: вместо тура снимаем лого в каждом состоянии показа, через секунду после его начала
+    if std::env::var_os("FC_LOGO_DEMO").is_some() {
+        const NAMES: [&str; 11] = ["watch", "away", "shy", "drowsy", "asleep", "happy", "surprised", "dizzy", "annoyed", "caught", "startled"];
+        if t.step >= NAMES.len() {
+            return app.now() > 17.0;
+        }
+        if app.now() >= t.step as f64 * 1.5 + 1.0 {
+            shot(ctx, &t.dir, &format!("{:02}_{}", t.step, NAMES[t.step]));
+            t.step += 1;
+        }
+        return false;
+    }
     let now = t.t0.elapsed().as_secs_f64();
     if now < t.wait_until {
         return false;

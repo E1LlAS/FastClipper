@@ -1,0 +1,68 @@
+name: Ошибка
+description: Программа вылетает, клип не сохраняется, что-то работает неправильно
+title: "Ошибка: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что пишешь. Чем точнее описание, тем быстрее получится исправить.
+        Токен Twitch и файл config.json сюда не выкладывай.
+  - type: input
+    id: version
+    attributes:
+      label: Версия FastClipper
+      description: Правый клик по FastClipper.exe → «Свойства» → «Подробно». Или номер версии, которую скачивал.
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Где случилось
+      options:
+        - Эфир Twitch
+        - Записи стримов
+        - Клипы зрителей или клип по ссылке
+        - YouTube
+        - Фильмы
+        - Редактор
+        - Субтитры
+        - Обновление программы
+        - Запуск или настройки
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+      description: Что ты делал, что ожидал увидеть и что получилось на самом деле.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      description: По шагам. Если дело в конкретном стриме, записи или ролике, приложи ссылку.
+      placeholder: |
+        1. Открыл вкладку «Записи»
+        2. Вставил ссылку …
+        3. Нажал «Найти моменты»
+    validations:
+      required: false
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал
+      description: «Настройки» → «Журнал». Скопируй последние строки.
+      render: text
+    validations:
+      required: false
+  - type: input
+    id: system
+    attributes:
+      label: Версия системы
+      placeholder: "11"
+    validations:
+      required: false

@@ -21,8 +21,72 @@ fn mode_home(mode: usize) -> &'static str {
 }
 
 pub const TABS: &[&str] = &["Клипы", "Редактор", "Записи", "YouTube", "Фильмы", "Настройки"];
-const PAGES: &[&str] = &["Настройки", "База стримеров", "Журнал"];
+/// Порядок вкладок на экране. Номера в TABS не меняются (на них опирается код и самопроверка), меняется только ряд.
+const TAB_ORDER: &[usize] = &[0, 2, 3, 4, 1];
+/// Страницы настроек в переключателе. Журнал (страница 2) открывается кнопкой внизу настроек.
+const PAGES: &[&str] = &["Настройки", "База стримеров"];
+const PAGE_LOG: usize = 2;
 const KINDS: &[&str] = &["Обычные", "Отредактированные", "Все вместе"];
+/// Сколько секунд висит всплывающая плашка и сколько ждёт подтверждения красный крестик у стримера.
+const TOAST_SEC: f64 = 4.2;
+/// Высота полосы просмотра выбранного клипа под списком.
+const PREVIEW_H: f32 = 92.0;
+const REMOVE_ASK_SEC: f64 = 3.0;
+
+/// Всплывающая плашка с итогом действия.
+struct Toast {
+    text: String,
+    /// 0 — обычное, 1 — получилось, 2 — не получилось.
+    kind: u8,
+    t0: f64,
+    /// Кнопка на плашке: подпись и вкладка, куда она ведёт.
+    action: Option<(&'static str, usize)>,
+}
+
+/// Кадр клипа для просмотра прямо в списке.
+enum Thumb {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+/// Сообщения из фоновой работы показываем без названий служебных программ: человеку они ничего не говорят.
+fn friendly(t: String) -> String {
+    if !t.contains("yt-dlp") && !t.contains("ffmpeg") {
+        return t;
+    }
+    let pct = t.rsplit_once("… ").map(|x| x.1).filter(|s| s.ends_with('%')).map(|s| format!(" {s}")).unwrap_or_default();
+    if t.starts_with("Скачиваю yt-dlp") {
+        return format!("Готовлю работу с YouTube, один раз…{pct}");
+    }
+    if t.starts_with("yt-dlp скачан") {
+        return "YouTube готов к работе.".into();
+    }
+    if t.starts_with("Скачиваю ffmpeg") || t.starts_with("Распаковываю ffmpeg") {
+        return format!("Готовлю работу с видео, один раз…{pct}");
+    }
+    if t.starts_with("ffmpeg установлен") {
+        return "Всё для работы с видео готово.".into();
+    }
+    t.replace("yt-dlp", "помощник для YouTube").replace("ffmpeg", "помощник для видео")
+}
+
+/// Тон сообщения, пришедшего из фоновой работы: по словам видно, получилось или нет.
+fn tone(t: &str) -> Option<u8> {
+    let l = t.to_lowercase();
+    if l.ends_with('…') || l.contains('%') {
+        return None;
+    }
+    const BAD: &[&str] = &["не получил", "не найден", "не ответил", "не скачал", "не сохранил", "не загрузил", "не открыл", "не поставил", "не принял", "не удалось", "ошибк", "нет места"];
+    const GOOD: &[&str] = &["сохранён", "сохранен", "скачан", "установлен", "поставлена", "скопирован"];
+    if BAD.iter().any(|w| l.contains(w)) {
+        Some(2)
+    } else if GOOD.iter().any(|w| l.contains(w)) {
+        Some(1)
+    } else {
+        None
+    }
+}
 const TRANS: f64 = 0.34;
 
 pub const SCALE_TEXT: &str = "75 и выше: Огонь. 55–74: Хороший. 35–54: Средний. Ниже 35: Слабый.\n\nСвои моменты (эфир, записи, YouTube):\n  • чат резко ускорился: до 40 баллов\n  • в чате смайлики 7TV, смех, «))», капс: до 20\n  • звук громче обычного (крик, смех): до 25\n  • чат и звук сработали вместе: ещё 15\nЕсли чата нет, момент оценивается только по звуку и получает не больше 75.\n\nГотовые клипы зрителей:\n  • просмотры: до 40 баллов\n  • скорость набора просмотров: до 15\n  • длина 12–45 секунд: до 15\n  • перепад громкости внутри клипа: до 20\n  • зритель дал клипу своё название: 10";
@@ -78,6 +142,14 @@ pub struct App {
     update: Option<crate::update::Release>,
     /// 0 — ничего, 1 — качается, 2 — поставлена, ждёт перезапуска.
     update_state: u8,
+    /// Проверку обновлений запустил сам пользователь: тогда о результате пишем в любом случае.
+    update_asked: bool,
+    /// Открыто окно палитры: что красим, 0 — акцент, 1 — лого.
+    palette_open: Option<usize>,
+    /// Папка, которую пользователь выбирает при первом запуске; None — уже выбрана.
+    setup_dir: Option<String>,
+    /// Верх и низ карточки вкладки с прошлого кадра: по ним выравнивается левая панель.
+    card_y: (f32, f32),
     yt_rows: Vec<YtVideo>,
     yt_sel: Option<String>,
     chat_pick: Option<(egui::TextureHandle, [f32; 4], Option<egui::Pos2>)>,
@@ -87,12 +159,39 @@ pub struct App {
     token_state: (String, bool),
     pub editor: EditorUi,
     t_start: std::time::Instant,
+    /// Плашка с итогом последнего действия.
+    toast: Option<Toast>,
+    /// Левый и правый край карточки вкладки: по ним плашка встаёт по центру.
+    card_x: (f32, f32),
+    /// Ник из приветственного окна и стример, у которого надо собрать клипы зрителей сразу после добавления.
+    setup_nick: String,
+    collect_after: Option<String>,
+    /// Стример, у которого нажали крестик, и когда: второй клик за три секунды убирает его из списка.
+    remove_ask: Option<(String, f64)>,
+    /// Поставить курсор в поле ссылки на клип.
+    focus_clip_link: bool,
+    /// Чьи записи сейчас в списке и идёт ли загрузка: список грузится сам при выборе стримера.
+    vods_for: String,
+    vods_loading: bool,
+    /// Идёт фоновая работа: вкладка, где появятся клипы, и сколько клипов было до неё.
+    job: Option<(usize, usize)>,
+    /// Кадры клипов для полосы просмотра: по номеру клипа.
+    thumbs: std::collections::HashMap<String, Thumb>,
+    thumb_tx: crossbeam_channel::Sender<(String, Option<egui::ColorImage>)>,
+    thumb_rx: Receiver<(String, Option<egui::ColorImage>)>,
+    /// Раскрыт блок «Дополнительно» на вкладке YouTube.
+    yt_more: bool,
+    /// Для самопроверки: прокрутить настройки на столько точек.
+    test_scroll: Option<f32>,
+    /// Для самопроверки: нажать «Начать» в приветственном окне.
+    test_setup_go: bool,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         let st = Store::load();
-        let theme = st.cfg.theme.clone();
+        // новогодняя тема временная: после сезона программа сама возвращается к тёмной
+        let theme = if st.cfg.theme == "ny" && !w::ny_season() { "dark".to_string() } else { st.cfg.theme.clone() };
         let store: Shared = Arc::new(Mutex::new(st));
         let (tx, rx) = crossbeam_channel::unbounded();
         let eng = Engine::new(store.clone(), tx);
@@ -108,7 +207,7 @@ impl App {
                         say(err);
                         return;
                     }
-                    say("ffmpeg установлен, можно работать".into());
+                    say("Всё готово, можно работать.".into());
                 }
                 if !extra::ytdlp_path().is_file() {
                     let _ = extra::ensure_ytdlp(&say);
@@ -116,11 +215,22 @@ impl App {
             });
         }
         w::setup_fonts(&cc.egui_ctx);
-        let pal = w::palette(&theme);
+        let pal = { let c = &store.lock().unwrap().cfg; w::palette_with(&theme, &c.accent, &c.logo_color) };
         w::apply_style(&cc.egui_ctx, &pal);
         let first = store.lock().unwrap().cfg.streamers.first().map(|s| s.login.clone()).unwrap_or_default();
         let has_token = !store.lock().unwrap().cfg.token.is_empty();
         let editor = EditorUi::new(store.clone(), eng.clone());
+        // при первом запуске спрашиваем, где завести папку FastClipper; при самопроверке окно не мешает (FC_SETUP его включает)
+        let setup_dir = {
+            let c = &store.lock().unwrap().cfg;
+            let ask = !c.setup_done && (std::env::var("FC_TEST").is_err() || std::env::var("FC_SETUP").is_ok());
+            ask.then(|| {
+                let out = std::path::PathBuf::from(&c.out_dir);
+                let named = out.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("FastClipper")).unwrap_or(false);
+                if named { out.parent().map(|x| x.to_path_buf()).unwrap_or(out) } else { store::home().join("Videos") }.to_string_lossy().to_string()
+            })
+        };
+        let (thumb_tx, thumb_rx) = crossbeam_channel::unbounded();
         let mut app = Self {
             store,
             eng,
@@ -133,7 +243,8 @@ impl App {
             page: 0,
             page_from: 0,
             page_t0: -10.0,
-            status: "Добавь стримера слева, и приложение начнёт следить за эфиром.".into(),
+            // пока ничего не случилось, строка состояния сама пишет, что сейчас делает программа (см. statusbar)
+            status: String::new(),
             progress: 0.0,
             busy: false,
             logs: vec![],
@@ -153,6 +264,10 @@ impl App {
             clip_link: String::new(),
             update: None,
             update_state: 0,
+            update_asked: false,
+            palette_open: std::env::var("FC_PALETTE").ok().map(|_| 0),
+            setup_dir,
+            card_y: (0.0, 0.0),
             yt_rows: vec![],
             yt_sel: None,
             chat_pick: None,
@@ -162,6 +277,21 @@ impl App {
             token_state: (String::new(), has_token),
             editor,
             t_start: std::time::Instant::now(),
+            toast: None,
+            card_x: (0.0, 0.0),
+            setup_nick: String::new(),
+            collect_after: None,
+            remove_ask: None,
+            focus_clip_link: false,
+            vods_for: String::new(),
+            vods_loading: false,
+            job: None,
+            thumbs: Default::default(),
+            thumb_tx,
+            thumb_rx,
+            yt_more: false,
+            test_scroll: None,
+            test_setup_go: false,
         };
         app.token_state.0 = app.token_text();
         // обновления проверяются один раз при запуске, в фоне; в режиме самопроверки сеть не трогаем
@@ -174,8 +304,94 @@ impl App {
         app
     }
 
+    /// Пересобирает цвета из темы и своих цветов акцента и лого.
+    fn repal(&mut self, ctx: &egui::Context) {
+        let (a, l) = self.cfg(|c| (c.accent.clone(), c.logo_color.clone()));
+        self.pal = w::palette_with(&self.theme, &a, &l);
+        w::apply_style(ctx, &self.pal);
+    }
+
+    /// Строка состояния внизу. Если по словам видно, что это итог или ошибка, рядом всплывает плашка.
     fn say(&mut self, t: impl Into<String>) {
-        self.status = t.into();
+        let t = t.into();
+        if let Some(k) = tone(&t) {
+            self.pop(t.clone(), k, None);
+        }
+        self.status = t;
+    }
+
+    /// Получилось: строка состояния и зелёная плашка.
+    fn say_ok(&mut self, t: impl Into<String>) {
+        let t = t.into();
+        self.pop(t.clone(), 1, None);
+        self.status = t;
+    }
+
+    /// Не получилось: строка состояния и красная плашка.
+    fn say_err(&mut self, t: impl Into<String>) {
+        let t = t.into();
+        self.pop(t.clone(), 2, None);
+        self.status = t;
+    }
+
+    /// Подсказка, чего не хватает (ничего не выбрано, пустое поле): строка состояния и обычная плашка.
+    fn say_hint(&mut self, t: impl Into<String>) {
+        let t = t.into();
+        self.pop(t.clone(), 0, None);
+        self.status = t;
+    }
+
+    fn pop(&mut self, text: String, kind: u8, action: Option<(&'static str, usize)>) {
+        self.toast = Some(Toast { text, kind, t0: self.now(), action });
+    }
+
+    /// Запоминает, что началась фоновая работа с клипами: когда она кончится, плашка скажет, сколько клипов прибавилось.
+    fn job_started(&mut self, tab: usize) {
+        if self.job.is_none() {
+            let n = self.store.lock().unwrap().clips.len();
+            self.job = Some((tab, n));
+        }
+    }
+
+    /// Собрать клипы зрителей у этих стримеров.
+    fn collect_ready(&mut self, logins: Vec<String>) {
+        if logins.is_empty() {
+            self.say_hint("Сначала добавь стримера: впиши ник слева.");
+            return;
+        }
+        self.say(if logins.len() == 1 { format!("{}: собираю клипы зрителей…", logins[0]) } else { "Собираю клипы зрителей у всех стримеров…".to_string() });
+        self.job_started(0);
+        self.eng.fetch_ready(logins);
+    }
+
+    /// Ставит кадр клипа в очередь, если его ещё нет: кадр берётся один раз и хранится на диске.
+    fn want_thumb(&mut self, c: &Clip) {
+        if self.thumbs.contains_key(&c.id) {
+            return;
+        }
+        self.thumbs.insert(c.id.clone(), Thumb::Loading);
+        let (id, file, dur, tx, ctx) = (c.id.clone(), c.file().cloned(), c.duration, self.thumb_tx.clone(), self.editor.ctx().clone());
+        std::thread::spawn(move || {
+            let img = file.and_then(|f| {
+                let dir = store::app_dir().join("thumbs");
+                let _ = std::fs::create_dir_all(&dir);
+                let out = dir.join(format!("{}.jpg", store::safe_name(&id)));
+                if !out.is_file() {
+                    // кадр из первой трети клипа: в самом начале часто чёрный экран или переход
+                    let at = format!("{:.2}", (dur * 0.3).clamp(0.0, 20.0));
+                    let o = out.to_string_lossy().to_string();
+                    let r = crate::ff::run(&["-ss", at.as_str(), "-i", f.as_str(), "-frames:v", "1", "-vf", "scale=-2:360", "-q:v", "4", o.as_str()]);
+                    if !crate::ff::ok(&r) || !out.is_file() {
+                        // короткий файл: берём самый первый кадр
+                        let _ = crate::ff::run(&["-i", f.as_str(), "-frames:v", "1", "-vf", "scale=-2:360", "-q:v", "4", o.as_str()]);
+                    }
+                }
+                let im = image::open(&out).ok()?.to_rgb8();
+                Some(egui::ColorImage::from_rgb([im.width() as usize, im.height() as usize], im.as_raw()))
+            });
+            let _ = tx.send((id, img));
+            ctx.request_repaint();
+        });
     }
 
     fn cfg<R>(&self, f: impl FnOnce(&store::Config) -> R) -> R {
@@ -213,7 +429,7 @@ impl App {
     fn events(&mut self, now: f64) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Event::Say(t) => self.say(t),
+                Event::Say(t) => self.say(friendly(t)),
                 Event::Log(t) => {
                     self.logs.push(t);
                     if self.logs.len() > 500 {
@@ -221,13 +437,32 @@ impl App {
                     }
                 }
                 Event::Progress(t, v) => {
-                    self.status = t;
+                    self.status = friendly(t);
                     self.progress = v;
                 }
                 Event::Busy(b) => {
                     self.busy = b;
                     if !b && self.progress >= 0.999 {
                         self.progress = 0.0;
+                    }
+                    // работа кончилась: плашка говорит, сколько клипов прибавилось, и ведёт к ним
+                    if !b {
+                        if let Some((tab, before)) = self.job.take() {
+                            let n = self.store.lock().unwrap().clips.len().saturating_sub(before);
+                            let name = TABS[tab];
+                            if self.eng.stopped() {
+                                self.status = if n > 0 { format!("Остановлено. Новых клипов: {n}.") } else { "Остановлено.".into() };
+                            } else if n > 0 {
+                                let t = format!("Готово. Новых клипов: {n}. Они на вкладке «{name}».");
+                                let here = self.tab == tab && (tab != 3 || self.yt_view == 1);
+                                self.pop(t.clone(), 1, (!here).then_some(("Показать клипы", tab)));
+                                self.status = t;
+                            } else {
+                                let t = "Новых клипов не нашлось. Что именно произошло, написано в журнале работы (в настройках).".to_string();
+                                self.pop(t.clone(), 0, None);
+                                self.status = t;
+                            }
+                        }
                     }
                 }
                 Event::Clips | Event::Status => {}
@@ -242,25 +477,49 @@ impl App {
                     });
                     self.eng.sync_watchers();
                     let names: Vec<String> = new.iter().take(8).map(|r| r.name.clone()).collect();
-                    self.say(if new.is_empty() { "Из базы сейчас никто не в эфире или все уже в списке.".into() } else { format!("Добавил стримеров в эфире: {}. {}", new.len(), names.join(", ")) });
-                }
-                Event::Vods(login, r) => match r {
-                    Ok(v) => {
-                        self.say(format!("{login}: записей {}.", v.len()));
-                        if v.is_empty() {
-                            self.say(format!("{login}: сохранённых записей нет. Поищи перезаливы на вкладке «YouTube»."));
-                        }
-                        self.vods = v;
+                    if new.is_empty() {
+                        self.say_hint("Из базы сейчас никто не в эфире или все уже в списке.");
+                    } else {
+                        self.say_ok(format!("Добавил стримеров в эфире: {}. {}", new.len(), names.join(", ")));
                     }
-                    Err(e) => self.say(format!("Записи не загрузились: {e}")),
-                },
+                }
+                Event::Vods(login, r) => {
+                    // ответ по стримеру, которого уже сменили в списке, не нужен
+                    if login != self.vod_login {
+                        continue;
+                    }
+                    self.vods_loading = false;
+                    self.vods_for = login.clone();
+                    self.vod_sel = None;
+                    match r {
+                        Ok(v) => {
+                            // список виден и так; в строку состояния идёт только то, что записей нет
+                            if v.is_empty() {
+                                self.status = format!("{login}: сохранённых записей нет. Поищи перезаливы на вкладке «YouTube».");
+                            } else if self.status.ends_with("загружаю список записей…") {
+                                self.status.clear();
+                            }
+                            self.vods = v;
+                        }
+                        Err(e) => {
+                            self.vods.clear();
+                            self.say_err(format!("Записи не загрузились: {e}"));
+                        }
+                    }
+                }
                 Event::Added(r, _) => match r {
-                    Err(e) => self.say(e),
+                    Err(e) => {
+                        self.collect_after = None;
+                        self.say_err(e);
+                    }
                     Ok(u) => {
                         self.set_cfg(|c| c.streamers.push(Streamer { login: u.login.clone(), id: u.id.clone(), name: u.name.clone(), watch: true }));
                         self.add_text.clear();
                         self.eng.sync_watchers();
-                        self.say(format!("{} добавлен. Слежу за эфиром.", u.name));
+                        if self.vod_login.is_empty() {
+                            self.vod_login = u.login.clone();
+                        }
+                        self.say_ok(format!("{} добавлен. Слежу за эфиром.", u.name));
                     }
                 },
                 Event::YtFound(r) => match r {
@@ -285,9 +544,15 @@ impl App {
                     Err(e) => self.say(format!("Кадр не получился: {e}")),
                 },
                 Event::Update(r) => {
-                    if let Ok(Some(rel)) = r {
-                        self.say(format!("Вышла версия {}. Кнопка «Обновить» слева, под названием программы.", rel.version));
-                        self.update = Some(rel);
+                    let asked = std::mem::take(&mut self.update_asked);
+                    match r {
+                        Ok(Some(rel)) => {
+                            self.say_ok(format!("Вышла версия {}. Кнопка «Обновить» слева, под названием программы.", rel.version));
+                            self.update = Some(rel);
+                        }
+                        Ok(None) if asked => self.say_ok(format!("Обновлений нет: стоит последняя версия {}.", crate::update::VERSION)),
+                        Err(e) if asked => self.say_err(format!("Не получилось проверить обновления: {e}")),
+                        _ => {}
                     }
                 }
                 Event::Updated(r) => match r {
@@ -329,7 +594,24 @@ impl App {
                 }
             }
         }
-        let _ = now;
+        // готовые кадры клипов из фоновых потоков
+        while let Ok((id, img)) = self.thumb_rx.try_recv() {
+            let t = match img {
+                Some(ci) => Thumb::Ready(self.editor.ctx().load_texture(format!("thumb_{id}"), ci, egui::TextureOptions::LINEAR)),
+                None => Thumb::Failed,
+            };
+            self.thumbs.insert(id, t);
+        }
+        // стример из приветственного окна добавлен: как только всё готово к работе, собираем у него клипы зрителей
+        if let Some(l) = self.collect_after.clone() {
+            if self.cfg(|c| c.streamers.iter().any(|s| s.login == l)) && crate::ff::ffmpeg().is_some() && !self.eng.is_busy() {
+                self.collect_after = None;
+                self.collect_ready(vec![l]);
+            }
+        }
+        if self.remove_ask.as_ref().is_some_and(|(_, t)| now - t > REMOVE_ASK_SEC) {
+            self.remove_ask = None;
+        }
     }
 
     // ---------- окно ----------
@@ -340,25 +622,52 @@ impl App {
         let p = self.pal;
         self.sidebar(ui, &p, now);
         self.statusbar(ui, &p);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 14, right: 16, top: 12, bottom: 6 })).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 6 })).show(ui, |ui| {
             // вкладки: плашка выбранной плавно едет
             ui.horizontal(|ui| {
                 let avail = ui.available_width();
-                let mut t = self.tab;
-                let tw: f32 = 6.0 + TABS.iter().map(|x| ui.painter().layout_no_wrap(w::with_icon(x), w::fb(13.0), p.text).size().x + 24.0).sum::<f32>();
-                ui.add_space(((avail - tw) / 2.0).max(0.0));
-                if w::seg(ui, &p, "tabs", TABS, &mut t) {
-                    self.go_tab(t, now);
+                // ряд идёт в своём порядке (редактор последним), а номера вкладок прежние
+                let row: Vec<&str> = TAB_ORDER.iter().map(|i| TABS[*i]).collect();
+                let row = &row[..];
+                let mut t = TAB_ORDER.iter().position(|i| *i == self.tab).unwrap_or(TAB_ORDER.len());
+                let tw = w::seg_width(ui, row);
+                // боковая панель спрятана (редактор): лого и канал переезжают сюда, чтобы быть на виду всегда
+                let left0 = ui.cursor().left();
+                let k = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), TABS[self.tab] == "Редактор", 0.3));
+                if k > 0.01 {
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(k);
+                        logo(ui, &p, 32.0, now);
+                        if w::tg_button(ui, &p, 32.0).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
+                        }
+                    });
                 }
+                let used = ui.cursor().left() - left0;
+                ui.add_space(((avail - tw) / 2.0 - used).max(0.0));
+                if w::seg(ui, &p, "tabs", row, &mut t) {
+                    self.go_tab(TAB_ORDER[t], now);
+                }
+                // настройки стоят отдельно, в правом верхнем углу
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let on = self.tab == TABS.len() - 1;
+                    if w::button(ui, &p, "Настройки", if on { Kind::Accent } else { Kind::Soft }).clicked() && !on {
+                        self.go_tab(TABS.len() - 1, now);
+                    }
+                });
             });
             ui.add_space(8.0);
             let rect = ui.available_rect_before_wrap();
+            self.card_y = (rect.top(), rect.bottom());
+            self.card_x = (rect.left(), rect.right());
             ui.painter().rect_filled(rect, CornerRadius::same(16), p.card);
             ui.painter().rect_stroke(rect, CornerRadius::same(16), Stroke::new(1.0, p.border), StrokeKind::Inside);
             let k = ((now - self.tab_t0) / TRANS).clamp(0.0, 1.0) as f32;
             let e = w::ease_out(k);
-            let dir = if self.tab >= self.tab_from { 1.0 } else { -1.0 };
-            let inner = rect.shrink2(vec2(14.0, 12.0));
+            // вкладка въезжает с той стороны, где она стоит в ряду; настройки стоят правее всех
+            let place = |t: usize| TAB_ORDER.iter().position(|i| *i == t).unwrap_or(TAB_ORDER.len());
+            let dir = if place(self.tab) >= place(self.tab_from) { 1.0 } else { -1.0 };
+            let inner = rect.shrink(w::GAP_L);
             let shifted = inner.translate(vec2(dir * (1.0 - e) * 46.0, 0.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shifted).id_salt(("tab", self.tab)).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(rect.shrink(1.0));
@@ -377,11 +686,54 @@ impl App {
             }
         });
         self.modals(ui, &p);
+        self.show_toast(ui.ctx(), &p, now);
+        if self.theme == "ny" {
+            w::snow(ui.ctx(), now);
+        }
+        // «К списку клипов» из редактора: открыть вкладку и сразу показать отредактированные
+        if self.editor.want_clips {
+            self.editor.want_clips = false;
+            self.kind = 1;
+            self.go_tab(0, now);
+        }
         if self.editor.want_editor {
             self.editor.want_editor = false;
             self.go_tab(1, now);
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if self.busy { 100 } else { 400 }));
+    }
+
+    /// Плашка с итогом действия: по центру под карточкой вкладки, сама гаснет через несколько секунд.
+    fn show_toast(&mut self, ctx: &egui::Context, p: &Pal, now: f64) {
+        let Some(t) = &self.toast else { return };
+        let age = now - t.t0;
+        // с кнопкой плашка висит дольше: до неё надо успеть дотянуться
+        let life = if t.action.is_some() { TOAST_SEC * 2.0 } else if t.kind == 2 { TOAST_SEC * 1.4 } else { TOAST_SEC };
+        if age > life {
+            self.toast = None;
+            return;
+        }
+        let k = w::ease_out((age / 0.18) as f32).min(((life - age) / 0.35).clamp(0.0, 1.0) as f32);
+        let (l, r) = if self.card_x.1 > 0.0 { self.card_x } else { (300.0, ctx.content_rect().right()) };
+        let bottom = if self.card_y.1 > 0.0 { self.card_y.1 } else { ctx.content_rect().bottom() - 40.0 };
+        // плашка лежит на нижнем крае карточки, поверх строки состояния: кнопки и список она не закрывает
+        // пока идёт работа, справа внизу стоят проценты и «Стоп»: плашка сдвигается левее и их не закрывает
+        let r = if self.busy { (r - 370.0).max(l + 320.0) } else { r };
+        let anchor = pos2((l + r) / 2.0, (bottom + 42.0).min(ctx.content_rect().bottom() - 6.0));
+        let (act, close) = w::toast(ctx, p, anchor, (r - l - 40.0).clamp(240.0, 620.0), &t.text, t.kind, t.action.map(|a| a.0), k);
+        if act {
+            if let Some((_, tab)) = t.action {
+                self.toast = None;
+                if tab == 3 {
+                    self.yt_view = 1;
+                }
+                self.kind = if self.kind == 1 { 0 } else { self.kind };
+                self.go_tab(tab, now);
+            }
+        } else if close {
+            self.toast = None;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(if k < 1.0 { 16 } else { 200 }));
     }
 
     fn statusbar(&mut self, ui: &mut Ui, p: &Pal) {
@@ -390,11 +742,30 @@ impl App {
                 let busy = self.busy || (self.progress > 0.001 && self.progress < 0.999);
                 let t = ui.ctx().animate_bool_with_time(Id::unique("busy"), busy, 0.25);
                 let right = if t > 0.01 { 360.0 * t } else { 0.0 };
+                let (ir, _) = ui.allocate_exact_size(vec2(16.0, 22.0), Sense::hover());
+                // в редакторе строка молчит, пока нечего сказать: тогда и значка нет
+                if !(self.status.is_empty() && TABS[self.tab] == "Редактор") {
+                    w::icon(ui, ir.center(), '\u{e2ce}', 15.0, p.muted);
+                }
                 let wv = (ui.available_width() - right).max(100.0);
-                ui.add_sized([wv, 22.0], egui::Label::new(egui::RichText::new(&self.status).font(w::f(12.5)).color(p.muted)).truncate());
+                ui.allocate_ui_with_layout(vec2(wv, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(vec2(wv, 22.0));
+                    // пока ничего не случилось, строка говорит, что программа делает сейчас; в редакторе она молчит
+                    let idle = if !self.status.is_empty() || TABS[self.tab] == "Редактор" {
+                        String::new()
+                    } else {
+                        let (all, on) = self.cfg(|c| (c.streamers.len(), c.streamers.iter().filter(|s| s.watch).count()));
+                        match (all, on) {
+                            (0, _) => "Добавь стримера слева, и приложение начнёт следить за эфиром.".to_string(),
+                            (_, 0) => "Слежение выключено у всех стримеров. Включи его переключателем на карточке стримера.".to_string(),
+                            _ => format!("Слежу за эфиром, стримеров: {on}. Когда найдётся момент, клип сам появится на вкладке «Клипы»."),
+                        }
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(if self.status.is_empty() { &idle } else { &self.status }).font(w::f(w::T_HINT)).color(p.muted)).truncate());
+                });
                 if t > 0.01 {
                     ui.multiply_opacity(t);
-                    ui.label(egui::RichText::new(format!("идёт работа · {:.0}%", self.progress * 100.0)).font(w::f(12.0)).color(p.muted));
+                    ui.label(egui::RichText::new(format!("идёт работа · {:.0}%", self.progress * 100.0)).font(w::f(w::T_HINT)).color(p.muted));
                     let (r, _) = ui.allocate_exact_size(vec2(140.0, 22.0), Sense::hover());
                     let bar = Rect::from_center_size(r.center(), vec2(140.0, 6.0));
                     ui.painter().rect_filled(bar, CornerRadius::same(3), p.soft);
@@ -420,7 +791,10 @@ impl App {
         egui::Panel::left("side").exact_size(width).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(p.side)).show(ui, |ui| {
             // содержимое не сжимается, а уезжает влево вместе с краем панели
             let full = ui.max_rect();
-            let inner = Rect::from_min_size(pos2(full.right() - 300.0 + 16.0, full.top() + 16.0), vec2(268.0, full.height() - 32.0));
+            // низ панели стоит на одной линии с низом карточки вкладки, верх кнопки канала — с её верхом
+            let (card_top, card_bottom) = self.card_y;
+            let bottom = if card_bottom > 0.0 { card_bottom } else { full.bottom() - 16.0 };
+            let inner = Rect::from_min_max(pos2(full.right() - 300.0 + 16.0, full.top() + 10.0), pos2(full.right() - 16.0, bottom));
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             ui.set_clip_rect(full);
             let ui = &mut ui;
@@ -428,17 +802,21 @@ impl App {
                 logo(ui, p, 38.0, now);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    w::title(ui, p, "FastClipper", 18.0);
-                    ui.label(egui::RichText::new("Удобно · Просто · Быстро").font(w::f(12.5)).color(p.muted));
+                    w::title(ui, p, "FastClipper", w::T_TITLE);
+                    ui.label(egui::RichText::new("Удобно · Просто · Быстро").font(w::f(w::T_HINT)).color(p.muted));
+                });
+                // канал программы: маленькая кнопка в шапке, справа от названия
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if w::tg_button(ui, p, w::CTL_H).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
+                    }
                 });
             });
-            ui.add_space(8.0);
-            if w::button_sized(ui, p, "Telegram-канал @Fast_Clipper", Kind::Soft, 268.0).on_hover_text("Новости и обновления FastClipper: t.me/Fast_Clipper").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
-            }
+            // первый блок под шапкой встаёт вровень с верхом карточки вкладки
+            let gap = card_top - ui.cursor().top();
+            ui.add_space(if card_top > 0.0 { gap.max(2.0) } else { 8.0 });
             // обновление из GitHub: кнопка появляется, только когда вышла версия новее
             if let Some(rel) = self.update.clone() {
-                ui.add_space(6.0);
                 match self.update_state {
                     0 => {
                         if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Новая версия скачается с GitHub и встанет на место этой.", crate::update::VERSION)).clicked() {
@@ -451,7 +829,7 @@ impl App {
                         }
                     }
                     1 => {
-                        ui.label(egui::RichText::new(format!("Скачиваю версию {}…", rel.version)).font(w::f(12.5)).color(p.muted));
+                        ui.label(egui::RichText::new(format!("Скачиваю версию {}…", rel.version)).font(w::f(w::T_HINT)).color(p.muted));
                     }
                     _ => {
                         if w::button_sized(ui, p, "Перезапустить", Kind::Accent, 268.0).on_hover_text("Закрыть программу и открыть новую версию").clicked() {
@@ -464,17 +842,25 @@ impl App {
                         }
                     }
                 }
+                ui.add_space(6.0);
             }
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new("Стримеры").font(w::fb(13.5)).color(p.muted));
-            ui.horizontal(|ui| {
-                let r = w::input(ui, p, &mut self.add_text, "ник или ссылка на канал", ui.available_width() - 104.0);
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if w::button_sized(ui, p, "Добавить", Kind::Accent, 96.0).clicked() || enter {
-                    self.add_streamer(None);
-                }
+            ui.label(egui::RichText::new("Стримеры").font(w::fb(w::T_TEXT)).color(p.muted));
+            let mut add = false;
+            let r = w::input_row(ui, p, &mut self.add_text, "ник или ссылка", |ui| {
+                add = w::button(ui, p, "Добавить", Kind::Accent).on_hover_text("Ник латиницей или ссылка вида twitch.tv/ник").clicked();
             });
-            ui.add_space(6.0);
+            if add || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                self.add_streamer(None);
+            }
+            if w::button_sized(ui, p, "Выбрать из базы", Kind::Soft, ui.available_width()).on_hover_text("Открыть базу популярных стримеров и добавить оттуда").clicked() {
+                self.go_tab(TABS.len() - 1, now);
+                if self.page != 1 {
+                    self.page_from = self.page;
+                    self.page = 1;
+                    self.page_t0 = now;
+                }
+            }
+            ui.add_space(w::GAP_XS);
             let bottom_h = 86.0;
             let h = ui.available_height() - bottom_h;
             egui::ScrollArea::vertical().id_salt("streamers").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
@@ -482,15 +868,18 @@ impl App {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let half = (ui.available_width() - 8.0) / 2.0;
-                if w::button_sized(ui, p, "Выбрать все", Kind::Soft, half).clicked() {
+                // место делится по длине подписей: длинная кнопка шире, поля у обеих одинаковые
+                let (a, b) = ("Следить за всеми", "Не следить");
+                let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
+                let extra = (ui.available_width() - 8.0 - wa - wb) / 2.0;
+                if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Включить слежение за эфиром у всех стримеров из списка").clicked() {
                     self.watch_all(true);
                 }
-                if w::button_sized(ui, p, "Очистить все", Kind::Soft, half).clicked() {
+                if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text("Выключить слежение у всех. Стримеры остаются в списке").clicked() {
                     self.watch_all(false);
                 }
             });
-            if w::button_sized(ui, p, "Добавить стримеров в онлайне", Kind::Accent, ui.available_width()).clicked() {
+            if w::button_sized(ui, p, "Добавить тех, кто в эфире", Kind::Accent, ui.available_width()).on_hover_text("Добавить в список стримеров из базы, которые сейчас в эфире").clicked() {
                 self.say("Смотрю, кто из базы сейчас в эфире…");
                 let have = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
                 self.eng.add_live(have);
@@ -501,9 +890,12 @@ impl App {
     fn streamer_cards(&mut self, ui: &mut Ui, p: &Pal) {
         let streamers = self.cfg(|c| c.streamers.clone());
         if streamers.is_empty() {
-            w::wrap(ui, p, "Пока никого нет. Впиши ник стримера выше или возьми из базы стримеров в настройках.", 12.5, true);
+            w::wrap(ui, p, "Пока никого нет. Впиши ник стримера выше или нажми «Выбрать из базы».", w::T_HINT, true);
             return;
         }
+        let now = self.now();
+        let mut collect = None;
+        let mut ask = None;
         let status = self.eng.status.lock().unwrap().clone();
         let mut remove = None;
         let mut toggle = None;
@@ -521,15 +913,23 @@ impl App {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     w::dot(ui, r.center(), 4.5, if live { p.live } else { p.idle });
-                    ui.label(egui::RichText::new(if s.name.is_empty() { &s.login } else { &s.name }).font(w::fb(14.5)).color(p.text));
+                    ui.label(egui::RichText::new(if s.name.is_empty() { &s.login } else { &s.name }).font(w::fb(w::T_HEAD)).color(p.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // ✕ живёт в шапке карточки рядом с переключателем: в нижнем ряду он наезжал на «Записи»
-                        if w::button_sized(ui, p, "✕", Kind::Ghost, 28.0).on_hover_text("Убрать из списка").clicked() {
-                            remove = Some(s.login.clone());
-                        }
-                        let mut on = s.watch;
-                        if w::toggle(ui, p, &mut on).changed() {
-                            toggle = Some((s.login.clone(), on));
+                        // крестик сразу не удаляет: первый клик превращает его в «Удалить?», второй убирает стримера
+                        if self.remove_ask.as_ref().is_some_and(|(l, _)| *l == s.login) {
+                            if w::button(ui, p, "Удалить?", Kind::Danger).on_hover_text("Нажми ещё раз, чтобы убрать стримера из списка. Его клипы останутся").clicked() {
+                                remove = Some(s.login.clone());
+                            }
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                        } else {
+                            if w::button_sized(ui, p, "✕", Kind::Ghost, 28.0).on_hover_text("Убрать из списка").clicked() {
+                                ask = Some(s.login.clone());
+                            }
+                            let mut on = s.watch;
+                            if w::toggle(ui, p, &mut on).on_hover_text(if s.watch { "Следить за эфиром: включено. Клипы с эфира этого стримера появляются сами" } else { "Следить за эфиром: выключено. Включи, чтобы клипы с эфира появлялись сами" }).changed() {
+                                toggle = Some((s.login.clone(), on));
+                            }
                         }
                     });
                 });
@@ -546,19 +946,19 @@ impl App {
                 } else {
                     "проверяю…".into()
                 };
-                ui.label(egui::RichText::new(sub).font(w::f(12.0)).color(p.muted));
+                ui.label(egui::RichText::new(sub).font(w::f(w::T_HINT)).color(p.muted));
                 ui.horizontal(|ui| {
                     // две кнопки делят ширину карточки поровну и не вылезают за край при узкой панели
-                    let half = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(60.0);
-                    if w::button_sized(ui, p, "Клипы", Kind::Soft, half).on_hover_text("Клипы зрителей").clicked() {
-                        self.say(format!("{}: собираю клипы зрителей…", s.login));
-                        self.eng.fetch_ready(vec![s.login.clone()]);
+                    // место делится по длине подписей: «Клипы зрителей» длиннее, ей и ширины больше
+                    let (a, b) = ("Клипы зрителей", "Записи");
+                    let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
+                    let extra = (ui.available_width() - ui.spacing().item_spacing.x - wa - wb) / 2.0;
+                    if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Скачать самые просматриваемые клипы, которые зрители сделали на Twitch, и оставить лучшие").clicked() {
+                        collect = Some(s.login.clone());
                     }
-                    if w::button_sized(ui, p, "Записи", Kind::Soft, half).on_hover_text("Записи стримов").clicked() {
+                    if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text("Показать записи прошедших стримов и найти в них моменты").clicked() {
                         self.vod_login = s.login.clone();
-                        let now = self.t_start.elapsed().as_secs_f64();
                         self.go_tab(2, now);
-                        self.load_vods();
                     }
                 });
             });
@@ -572,19 +972,30 @@ impl App {
             });
             self.eng.sync_watchers();
         }
+        if let Some(l) = ask {
+            self.remove_ask = Some((l, now));
+        }
         if let Some(l) = remove {
+            self.remove_ask = None;
             self.set_cfg(|c| c.streamers.retain(|s| s.login != l));
             self.eng.sync_watchers();
+            if self.vod_login == l {
+                self.vod_login = self.cfg(|c| c.streamers.first().map(|s| s.login.clone()).unwrap_or_default());
+            }
+            self.say_ok(format!("{l} убран из списка. Его клипы остались."));
+        }
+        if let Some(l) = collect {
+            self.collect_ready(vec![l]);
         }
     }
 
     fn add_streamer(&mut self, login: Option<String>) {
         let Some(login) = login.or_else(|| twitch::parse_login(&self.add_text)) else {
-            self.say("Впиши ник латиницей или ссылку вида twitch.tv/ник.");
+            self.say_hint("Впиши ник латиницей или ссылку вида twitch.tv/ник.");
             return;
         };
         if self.cfg(|c| c.streamers.iter().any(|s| s.login == login)) {
-            self.say(format!("{login} уже в списке."));
+            self.say_hint(format!("{login} уже в списке."));
             return;
         }
         self.say(format!("Ищу {login} на Twitch…"));
@@ -602,7 +1013,11 @@ impl App {
     fn watch_all(&mut self, on: bool) {
         self.set_cfg(|c| c.streamers.iter_mut().for_each(|s| s.watch = on));
         self.eng.sync_watchers();
-        self.say(if on { "Слежение включено у всех." } else { "Слежение выключено у всех." });
+        if self.cfg(|c| c.streamers.is_empty()) {
+            self.say_hint("В списке пока нет стримеров.");
+            return;
+        }
+        self.say_ok(if on { "Слежу за эфиром у всех стримеров." } else { "Слежение выключено у всех. Стримеры остались в списке." });
     }
 
     // ---------- клипы ----------
@@ -615,120 +1030,136 @@ impl App {
             let status = self.eng.status.lock().unwrap().clone();
             let names: Vec<String> = self.cfg(|c| c.streamers.iter().filter(|s| s.watch && status.get(&s.login).is_some_and(|x| x.live)).map(|s| if s.name.is_empty() { s.login.clone() } else { s.name.clone() }).collect());
             ui.horizontal(|ui| {
-                w::title(ui, p, if names.is_empty() { "Сейчас никто из списка не в эфире".to_string() } else { format!("Сейчас в эфире: {}", names.join(", ")) }, 15.0);
+                w::title(ui, p, if names.is_empty() { "Сейчас никто из списка не в эфире".to_string() } else { format!("Сейчас в эфире: {}", names.join(", ")) }, w::T_HEAD);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    w::label(ui, p, "Здесь только клипы, пойманные во время эфира.", 12.5, true);
+                    w::label(ui, p, "Здесь только клипы, пойманные во время эфира.", w::T_HINT, true);
                 });
             });
         } else {
             ui.horizontal(|ui| {
-                let mut k = self.kind;
-                if w::seg(ui, p, "kind", KINDS, &mut k) {
-                    self.kind = k;
-                }
-                ui.add_space(6.0);
-                w::input(ui, p, &mut self.search, if mode >= 2 { "Поиск по названию" } else { "Поиск по каналу стримера" }, 220.0);
-                if w::button_sized(ui, p, "✕", Kind::Soft, 34.0).clicked() {
-                    self.search.clear();
-                }
+                // счётчики стоят прямо в подписях переключателя
                 let (n, ed) = {
                     let s = self.store.lock().unwrap();
                     let mine: Vec<&Clip> = s.clips.iter().filter(|c| c.home() == mode_home(mode)).collect();
                     (mine.len(), mine.iter().filter(|c| c.edited()).count())
                 };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    w::label(ui, p, format!("обычных {} · отредактированных {ed}", n - ed), 12.5, true);
-                });
+                let names = [format!("{} ({})", KINDS[0], n - ed), format!("{} ({ed})", KINDS[1]), format!("{} ({n})", KINDS[2])];
+                let mut k = self.kind;
+                if w::seg(ui, p, "kind", &[names[0].as_str(), names[1].as_str(), names[2].as_str()], &mut k) {
+                    self.kind = k;
+                }
+                let clear = !self.search.is_empty();
+                let sw = (ui.available_width() - if clear { w::CTL_H + 8.0 } else { 0.0 }).clamp(120.0, 280.0);
+                w::input(ui, p, &mut self.search, if mode == 2 { "\u{e30c}  Поиск по названию" } else { "\u{e30c}  Поиск: стример или название" }, sw);
+                if clear && w::button(ui, p, "✕", Kind::Soft).on_hover_text("Очистить поиск").clicked() {
+                    self.search.clear();
+                }
             });
         }
         if mode == 0 {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let r = w::input(ui, p, &mut self.clip_link, "ссылка на готовый клип Twitch: twitch.tv/ник/clip/… или clips.twitch.tv/…", ui.available_width() - 190.0);
+            {
+                let (mut add, mut all) = (false, false);
+                let r = w::input_row(ui, p, &mut self.clip_link, "ссылка на готовый клип Twitch: twitch.tv/ник/clip/… или clips.twitch.tv/…", |ui| {
+                    all = w::button(ui, p, "Собрать клипы зрителей", Kind::Accent).on_hover_text("У всех стримеров из списка: скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked();
+                    add = w::button(ui, p, "Добавить клип", Kind::Accent).on_hover_text("Скачать клип по ссылке из поля слева и положить в список").clicked();
+                });
+                if std::mem::take(&mut self.focus_clip_link) {
+                    r.request_focus();
+                }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if w::button_sized(ui, p, "Добавить клип", Kind::Accent, 170.0).on_hover_text("Скачать этот клип и положить в список, потом его можно открыть в редакторе").clicked() || enter {
+                if all {
+                    let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
+                    self.collect_ready(logins);
+                }
+                if add || enter {
                     let text = self.clip_link.trim().to_string();
                     match crate::twitch::parse_clip_slug(&text) {
-                        _ if text.is_empty() => self.say("Вставь ссылку на клип Twitch в поле слева и нажми «Добавить клип»."),
+                        _ if text.is_empty() => {
+                            self.focus_clip_link = true;
+                            self.say_hint("Вставь ссылку на клип Twitch в поле слева и нажми «Добавить клип».");
+                        }
                         Some(slug) if !self.eng.is_busy() => {
+                            self.job_started(0);
                             self.eng.add_twitch_clip(slug);
                             self.clip_link.clear();
-                            self.say("Скачиваю клип. Он появится в этом списке, потом выдели его и нажми «Редактор».");
+                            self.say("Скачиваю клип. Он появится в этом списке.");
                         }
-                        Some(_) => self.say("Сейчас идёт другая работа. Дождись её конца или останови, потом добавь клип."),
-                        None => self.say("Это не похоже на ссылку клипа Twitch. Нужна ссылка вида twitch.tv/ник/clip/Название или clips.twitch.tv/Название."),
+                        Some(_) => self.say_hint("Сейчас идёт другая работа. Дождись её конца или останови, потом добавь клип."),
+                        None => self.say_err("Это не похоже на ссылку клипа Twitch. Нужна ссылка вида twitch.tv/ник/clip/Название или clips.twitch.tv/Название."),
                     }
                 }
-            });
+            }
         }
-        ui.add_space(6.0);
         let clips = self.visible(mode);
-        let list_h = ui.available_height() - 104.0;
+        // под списком: строка подсказки 18 и ряд кнопок 32 с отступами по 8
+        // и полоса просмотра выбранного клипа: она плавно выезжает, когда в списке что-то выбрано
+        let has_sel = clips.iter().any(|c| self.lists[li].sel.contains(&c.id));
+        let pk = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique(("preview", li)), has_sel, 0.2));
+        let strip_h = ((PREVIEW_H + w::GAP_S) * pk).round();
+        let list_h = ui.available_height() - (w::GAP_S + 18.0 + w::GAP_S + w::CTL_H) - strip_h;
         self.table(ui, p, &clips, li, list_h);
         let sel: Vec<Clip> = clips.iter().filter(|c| self.lists[li].sel.contains(&c.id)).cloned().collect();
-        ui.add_space(8.0);
-        if sel.len() > 1 {
-            ui.label(egui::RichText::new(format!("Выбрано клипов: {}. «Удалить» уберёт их все разом.", sel.len())).font(w::f(12.5)).color(p.text));
-        } else {
-            ui.label(egui::RichText::new("Несколько клипов сразу: Ctrl или Shift и клик, Ctrl+A.").font(w::f(12.5)).color(p.muted));
+        if strip_h >= 1.0 {
+            let (sr, _) = ui.allocate_exact_size(vec2(ui.available_width(), (strip_h - w::GAP_S).max(0.0)), Sense::hover());
+            if let Some(c) = sel.first() {
+                self.preview_strip(ui, p, sr, c, sel.len(), pk);
+            }
         }
-        ui.add_space(6.0);
-        w::line(ui, p);
-        ui.add_space(8.0);
+        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        let (hint, hcol) = if sel.len() > 1 { (format!("Выбрано клипов: {}. «Удалить» уберёт их все разом.", sel.len()), p.text) } else { ("Двойной клик открывает клип в редакторе. Несколько сразу: Ctrl или Shift и клик.".to_string(), p.muted) };
+        ui.painter().text(hr.left_center() + vec2(2.0, 0.0), Align2::LEFT_CENTER, hint, w::f(w::T_HINT), hcol);
+        // в узком окне кнопки второго плана сжимаются до иконок, подпись уходит в подсказку
+        let compact = ui.available_width() < 940.0;
+        // кнопкам ниже нужен выбранный клип: без него они тусклые, а нажатие подсказывает, что сделать
+        let has = !sel.is_empty();
         ui.horizontal(|ui| {
             let one = sel.first().cloned();
-            if w::button(ui, p, "Редактор", Kind::Accent).clicked() {
-                self.open_editor(one.clone(), now);
+            if w::button_dim(ui, p, "Редактор", Kind::Accent, has, false).on_hover_text("Открыть клип в редакторе: рамки, надписи, субтитры").clicked() {
+                match &one {
+                    Some(_) => self.open_editor(one.clone(), now),
+                    None => self.say_hint("Сначала выбери клип в списке, потом жми «Редактор»."),
+                }
             }
-            if w::button(ui, p, "Открыть", Kind::Soft).clicked() {
+            if w::button_dim(ui, p, "Смотреть", Kind::Soft, has, compact).on_hover_text("Посмотреть клип в плеере").clicked() {
                 if let Some(f) = one.as_ref().and_then(|c| c.file().cloned()) {
                     open_path(&f);
                 } else if one.is_some() {
-                    self.say("Файл клипа не найден: его удалили или переместили.");
+                    self.say_err("Файл клипа не найден: его удалили или переместили.");
                 } else {
-                    self.say("Сначала выбери клип в списке, потом жми «Открыть».");
+                    self.say_hint("Сначала выбери клип в списке, потом жми «Смотреть».");
                 }
             }
-            if w::button(ui, p, "В папке", Kind::Soft).clicked() {
+            if w::button_dim(ui, p, "В папке", Kind::Soft, has, compact).on_hover_text("Показать файл клипа в проводнике").clicked() {
                 match one.as_ref().and_then(|c| c.file().cloned()) {
                     Some(f) => reveal(&f),
-                    None => {
-                        let d = self.cfg(|c| c.out_dir.clone());
-                        let _ = std::fs::create_dir_all(&d);
-                        open_path(&d);
-                    }
+                    None if one.is_some() => self.say_err("Файл клипа не найден: его удалили или переместили."),
+                    None => self.say_hint("Сначала выбери клип в списке: кнопка покажет его файл в папке."),
                 }
             }
-            if w::button(ui, p, match mode { 2 => "Источник", 3 => "На YouTube", _ => "На Twitch" }, Kind::Soft).clicked() {
+            if w::button_dim(ui, p, match mode { 2 => "Источник", 3 => "На YouTube", _ => "На Twitch" }, Kind::Soft, has, compact).on_hover_text("Открыть страницу, откуда взят клип").clicked() {
                 match one.as_ref().filter(|c| !c.url.is_empty()) {
                     Some(c) => ui.ctx().open_url(egui::OpenUrl::new_tab(&c.url)),
-                    None if one.is_some() && mode == 2 => self.say("Этот клип вырезан из файла на компьютере, ссылки у него нет."),
-                    None if one.is_some() => self.say("У этого клипа нет ссылки на Twitch."),
-                    None => self.say(match mode { 2 => "Сначала выбери клип в списке: кнопка откроет страницу, откуда он вырезан.", 3 => "Сначала выбери клип в списке: кнопка откроет его ролик на YouTube.", _ => "Сначала выбери клип в списке: кнопка откроет его страницу на Twitch." }),
+                    None if one.is_some() && mode == 2 => self.say_hint("Этот клип вырезан из файла на компьютере, ссылки у него нет."),
+                    None if one.is_some() => self.say_hint(if mode == 3 { "У этого клипа нет ссылки на YouTube." } else { "У этого клипа нет ссылки на Twitch." }),
+                    None => self.say_hint(match mode { 2 => "Сначала выбери клип в списке: кнопка откроет страницу, откуда он вырезан.", 3 => "Сначала выбери клип в списке: кнопка откроет его ролик на YouTube.", _ => "Сначала выбери клип в списке: кнопка откроет его страницу на Twitch." }),
                 }
             }
-            if w::button(ui, p, "Описание", Kind::Soft).clicked() {
-                if let Some(c) = &one {
-                    ui.ctx().copy_text(c.desc.clone());
-                    self.say("Описание скопировано: название и хештеги.");
-                } else {
-                    self.say("Сначала выбери клип в списке: кнопка скопирует его название и хештеги.");
+            if w::button_dim(ui, p, "Скопировать описание", Kind::Soft, has, compact).on_hover_text("Скопировать название и хештеги клипа, чтобы вставить при публикации").clicked() {
+                match &one {
+                    Some(c) if c.desc.trim().is_empty() => self.say_hint("У этого клипа нет описания."),
+                    Some(c) => {
+                        ui.ctx().copy_text(c.desc.clone());
+                        self.say_ok("Описание скопировано: название и хештеги.");
+                    }
+                    None => self.say_hint("Сначала выбери клип в списке: кнопка скопирует его название и хештеги."),
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, "Удалить", Kind::Danger).clicked() {
+                if w::button_dim(ui, p, "Удалить", Kind::Danger, has, false).clicked() {
                     self.ask_delete(&sel);
                 }
-                if w::button(ui, p, "Выбрать все", Kind::Soft).clicked() {
+                if w::button_dim(ui, p, "Выбрать все", Kind::Soft, !clips.is_empty(), compact).on_hover_text("Выбрать все клипы в списке (Ctrl+A)").clicked() {
                     self.lists[li].sel = clips.iter().map(|c| c.id.clone()).collect();
-                }
-                if mode == 0 && w::button(ui, p, "Собрать клипы зрителей у всех", Kind::Soft).clicked() {
-                    let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
-                    if logins.is_empty() {
-                        self.say("Сначала добавь хотя бы одного стримера.");
-                    } else {
-                        self.eng.fetch_ready(logins);
-                    }
                 }
             });
         });
@@ -740,6 +1171,73 @@ impl App {
                 self.ask_delete(&sel);
             }
         }
+    }
+
+    /// Полоса просмотра выбранного клипа: кадр, название, кто, длина, оценка и за что она.
+    /// Кадр берётся из файла один раз и хранится на диске; клик по нему открывает клип в плеере.
+    fn preview_strip(&mut self, ui: &mut Ui, p: &Pal, r: Rect, c: &Clip, n_sel: usize, k: f32) {
+        self.want_thumb(c);
+        let pnt = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+        // всё содержимое обрезается по полосе: пока она выезжает, кадр и значки не торчат за её край
+        let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        cu.set_clip_rect(r.intersect(ui.clip_rect()));
+        let fade = |col: Color32| col.gamma_multiply(k);
+        pnt.rect_filled(r, CornerRadius::same(12), fade(p.field));
+        // кадр: по высоте полосы, ширина по пропорциям видео (вертикальный клип узкий, горизонтальный широкий)
+        let th = PREVIEW_H - 16.0;
+        let (tex, aspect) = match self.thumbs.get(&c.id) {
+            Some(Thumb::Ready(t)) => (Some(t.id()), (t.size_vec2().x / t.size_vec2().y.max(1.0)).clamp(0.4, 1.9)),
+            _ => (None, 9.0 / 16.0),
+        };
+        let tr = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2((th * aspect).round(), th));
+        let resp = ui.interact(tr, Id::unique(("thumb", &c.id)), Sense::click());
+        match tex {
+            Some(id) => {
+                egui::Image::new((id, tr.size())).corner_radius(CornerRadius::same(8)).tint(Color32::WHITE.gamma_multiply(k)).paint_at(&cu, tr);
+            }
+            None => {
+                pnt.rect_filled(tr, CornerRadius::same(8), fade(p.soft));
+                let failed = matches!(self.thumbs.get(&c.id), Some(Thumb::Failed));
+                w::icon(&cu, tr.center(), if failed { '\u{eae0}' } else { '\u{e3d0}' }, 18.0, fade(p.idle));
+            }
+        }
+        // кружок со значком «смотреть» поверх кадра
+        let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+        if tex.is_some() {
+            pnt.circle_filled(tr.center(), 13.0, Color32::from_black_alpha((120.0 + 80.0 * hv) as u8).gamma_multiply(k));
+            w::icon(&cu, tr.center() + vec2(1.0, 0.0), '\u{e3d0}', 14.0, Color32::WHITE.gamma_multiply(k));
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.on_hover_text("Смотреть клип в плеере").clicked() {
+            match c.file().cloned() {
+                Some(f) => open_path(&f),
+                None => self.say_err("Файл клипа не найден: его удалили или переместили."),
+            }
+        }
+        // подписи справа от кадра: три строки
+        let x = tr.right() + 14.0;
+        let tw = (r.right() - 12.0 - x).max(60.0);
+        let text_clip = pnt.with_clip_rect(Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - 12.0, r.bottom())).intersect(ui.clip_rect()));
+        let cy = r.center().y;
+        let title = if c.title.trim().is_empty() { "Без названия".to_string() } else { c.title.clone() };
+        let title = if n_sel > 1 { format!("{title}  ·  и ещё {} выбрано", n_sel - 1) } else { title };
+        text_clip.text(pos2(x, cy - 24.0), Align2::LEFT_CENTER, title, w::fb(w::T_HEAD), fade(p.text));
+        let when = if c.created.len() >= 16 { format!("{}.{} {}", &c.created[8..10], &c.created[5..7], &c.created[11..16]) } else { c.created.clone() };
+        let meta: Vec<String> = [c.login.clone(), c.source.clone(), fmt_len(c.duration), when].into_iter().filter(|s| !s.is_empty()).collect();
+        text_clip.text(pos2(x, cy), Align2::LEFT_CENTER, meta.join("  ·  "), w::f(w::T_TEXT), fade(p.muted));
+        let grade = if c.grade.is_empty() { crate::score::grade(c.score).to_string() } else { c.grade.clone() };
+        let gc = fade(w::grade_color(p, &grade));
+        text_clip.text(pos2(x + 8.0, cy + 24.0), Align2::CENTER_CENTER, w::grade_icon(&grade), w::f(16.0), gc);
+        let g = text_clip.layout_no_wrap(format!("{} {grade}", c.score), w::fb(w::T_TEXT), gc);
+        let gw = g.size().x;
+        text_clip.galley(pos2(x + 22.0, cy + 24.0 - g.size().y / 2.0), g, gc);
+        if !c.why.trim().is_empty() {
+            let why = text_clip.layout(format!("за что: {}", c.why.trim()), w::f(w::T_HINT), fade(p.muted), f32::INFINITY);
+            text_clip.galley(pos2(x + 22.0 + gw + 12.0, cy + 24.0 - why.size().y / 2.0), why, fade(p.muted));
+        }
+        let _ = tw;
     }
 
     pub fn visible(&self, mode: usize) -> Vec<Clip> {
@@ -758,7 +1256,7 @@ impl App {
                     1 => c.edited(),
                     _ => true,
                 };
-                let q_ok = q.is_empty() || c.login.to_lowercase().contains(&q) || (mode >= 2 && c.title.to_lowercase().contains(&q));
+                let q_ok = q.is_empty() || c.login.to_lowercase().contains(&q) || c.title.to_lowercase().contains(&q);
                 ok_kind && c.home() == mode_home(mode) && q_ok
             })
             .cloned()
@@ -787,7 +1285,7 @@ impl App {
             if !live {
                 c.push((Col::Source, "Откуда", 120.0));
             }
-            c.push((Col::Title, "Что это", 0.0));
+            c.push((Col::Title, "Название", 0.0));
             c.push((Col::Dur, "Длина", 64.0));
             c.push((Col::Created, "Когда", 100.0));
             c
@@ -809,7 +1307,14 @@ impl App {
                 Some((k, d)) if k == c.0 => if d { "  \u{e136}" } else { "  \u{e13c}" },
                 _ => "",
             };
-            inner.painter().text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, format!("{}{arrow}", c.1), w::fb(12.0), if resp.hovered() { p.text } else { p.muted });
+            let tr = inner.painter().text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, format!("{}{arrow}", c.1), w::fb(w::T_HINT), if resp.hovered() { p.text } else { p.muted });
+            // у оценки рядом знак вопроса: наведи на заголовок, и подсказка покажет шкалу и за что даются баллы
+            let resp = if c.0 == Col::Score {
+                w::help_at(&inner, p, pos2(tr.right() + 13.0, r.center().y), resp.hovered());
+                resp.on_hover_text(format!("Оценка клипа, от 0 до 100.\n{SCALE_TEXT}\n\nКлик по заголовку сортирует список."))
+            } else {
+                resp
+            };
             if resp.clicked() {
                 let num = matches!(c.0, Col::Score | Col::Dur | Col::Created);
                 self.sort = match self.sort {
@@ -823,11 +1328,45 @@ impl App {
             }
             x += width(c);
         }
+        if clips.is_empty() && li == 0 && self.search.trim().is_empty() && self.kind != 1 {
+            // пустой список на главной вкладке: коротко объясняем, откуда берутся клипы, и даём три способа получить их сразу
+            let area = inner.available_rect_before_wrap();
+            let bw = 250.0;
+            let top = area.top() + ((area.height() - 250.0) * 0.4).max(8.0);
+            let mut col = inner.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(area.center().x - 230.0, top), pos2(area.center().x + 230.0, area.bottom()))).layout(egui::Layout::top_down(egui::Align::Center)));
+            let (ir, _) = col.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+            w::icon(&col, ir.center(), '\u{eae0}', 36.0, p.idle);
+            w::title(&mut col, p, "Клипов пока нет", w::T_HEAD);
+            col.add(egui::Label::new(egui::RichText::new("Клипы сами появляются во время эфира стримеров, за которыми ты следишь. Получить их сразу можно так:").font(w::f(w::T_TEXT)).color(p.muted)).wrap().halign(egui::Align::Center));
+            col.add_space(w::GAP_XS);
+            if w::button_sized(&mut col, p, "Собрать клипы зрителей", Kind::Accent, bw).on_hover_text("У всех стримеров из списка: скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked() {
+                let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
+                self.collect_ready(logins);
+            }
+            if w::button_sized(&mut col, p, "Разобрать запись стрима", Kind::Soft, bw).on_hover_text("Открыть вкладку «Записи»: выбрать прошедший стрим и найти в нём моменты").clicked() {
+                let now = self.now();
+                self.go_tab(2, now);
+            }
+            if w::button_sized(&mut col, p, "Вставить ссылку на клип", Kind::Soft, bw).on_hover_text("Поставить курсор в поле над списком: вставь туда ссылку на клип Twitch").clicked() {
+                self.focus_clip_link = true;
+            }
+            return;
+        }
         if clips.is_empty() {
-            inner.add_space(30.0);
-            inner.vertical_centered(|ui| {
-                w::label(ui, p, if live { "Клипов из эфира пока нет" } else { "Клипов пока нет" }, 14.0, true);
-            });
+            let (title, hint) = if live {
+                ("Клипов из эфира пока нет", "")
+            } else if !self.search.trim().is_empty() {
+                ("Ничего не нашлось", "Проверь, что написано в поиске над списком.")
+            } else if self.kind == 1 {
+                ("Отредактированных клипов пока нет", "Открой клип в редакторе и нажми «Сохранить клип».")
+            } else {
+                ("Клипов пока нет", match li {
+                    2 => "Вставь ссылку или выбери файл и нажми «Найти моменты».",
+                    3 => "Найди ролик на вкладке «Найти ролик» и нажми «Найти моменты».",
+                    _ => "Они появятся сами, когда у стримера из списка в эфире найдётся момент. Готовый клип можно добавить ссылкой над списком.",
+                })
+            };
+            w::empty(&mut inner, p, '\u{eae0}', title, hint);
             return;
         }
         let row_h = 42.0;
@@ -848,18 +1387,29 @@ impl App {
                     let bar = Rect::from_min_size(pos2(r.left() + 1.0, r.top() + 9.0), vec2(3.0, (r.height() - 18.0) * sel_t));
                     ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
                 }
-                let gc = w::grade_color(p, &c.grade);
+                let grade = if c.grade.is_empty() { crate::score::grade(c.score as i32).to_string() } else { c.grade.clone() };
+                let gc = w::grade_color(p, &grade);
                 let mut x = r.left() + 10.0;
                 for col in &cols {
                     let cw = width(col);
                     let cell = Rect::from_min_size(pos2(x, r.top()), vec2(cw - 8.0, r.height()));
+                    if col.0 == Col::Score {
+                        // иконка, число и слово стоят в своих местах: числа в столбце не прыгают
+                        let pnt = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
+                        let cy = cell.center().y;
+                        pnt.text(pos2(cell.left() + 13.0, cy), Align2::CENTER_CENTER, w::grade_icon(&grade), w::f(17.0), gc);
+                        pnt.text(pos2(cell.left() + 30.0, cy), Align2::LEFT_CENTER, c.score.to_string(), w::fb(w::T_TEXT), gc);
+                        pnt.text(pos2(cell.left() + 60.0, cy), Align2::LEFT_CENTER, &grade, w::f(w::T_HINT), gc);
+                        x += cw;
+                        continue;
+                    }
                     let (text, color, font) = match col.0 {
-                        Col::Score => (format!("{}  {} · {}", w::grade_icon(&c.grade), c.score, c.grade), gc, w::fb(13.5)),
-                        Col::Login => (c.login.clone(), p.text, w::f(13.5)),
-                        Col::Source => (c.source.clone(), p.muted, w::f(13.0)),
-                        Col::Title => (c.title.clone(), p.text, w::f(13.5)),
-                        Col::Dur => (fmt_len(c.duration), p.muted, w::f(13.0)),
-                        Col::Created => (if c.created.len() >= 16 { format!("{}.{} {}", &c.created[8..10], &c.created[5..7], &c.created[11..16]) } else { c.created.clone() }, p.muted, w::f(12.5)),
+                        Col::Score => (String::new(), gc, w::fb(w::T_TEXT)),
+                        Col::Login => (c.login.clone(), p.text, w::f(w::T_TEXT)),
+                        Col::Source => (c.source.clone(), p.muted, w::f(w::T_TEXT)),
+                        Col::Title => (c.title.clone(), p.text, w::f(w::T_TEXT)),
+                        Col::Dur => (fmt_len(c.duration), p.muted, w::f(w::T_TEXT)),
+                        Col::Created => (if c.created.len() >= 16 { format!("{}.{} {}", &c.created[8..10], &c.created[5..7], &c.created[11..16]) } else { c.created.clone() }, p.muted, w::f(w::T_HINT)),
                     };
                     let galley = ui.painter().layout(text, font, color, f32::INFINITY);
                     let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
@@ -906,7 +1456,7 @@ impl App {
 
     pub fn open_editor(&mut self, c: Option<Clip>, now: f64) {
         let Some(c) = c else {
-            self.say("Выбери клип в списке.");
+            self.say_hint("Сначала выбери клип в списке.");
             return;
         };
         match self.editor.load(&c) {
@@ -916,13 +1466,13 @@ impl App {
                 }
                 self.go_tab(1, now);
             }
-            Err(e) => self.say(e),
+            Err(e) => self.say_err(e),
         }
     }
 
     fn ask_delete(&mut self, sel: &[Clip]) {
         if sel.is_empty() {
-            self.say("Сначала выбери клипы в списке. Несколько сразу: Ctrl или Shift и клик, либо «Выбрать все».");
+            self.say_hint("Сначала выбери клипы в списке. Несколько сразу: Ctrl или Shift и клик, либо «Выбрать все».");
             return;
         }
         self.confirm_delete = Some(sel.iter().map(|c| c.id.clone()).collect());
@@ -957,21 +1507,198 @@ impl App {
         for l in self.lists.iter_mut() {
             l.sel.retain(|x| !gone.contains(x));
         }
-        self.say(format!("Удалено клипов: {n}."));
+        for id in &gone {
+            self.thumbs.remove(id);
+            let _ = std::fs::remove_file(store::app_dir().join("thumbs").join(format!("{}.jpg", store::safe_name(id))));
+        }
+        self.say_ok(format!("Удалено клипов: {n}."));
     }
 
     fn modals(&mut self, ui: &mut Ui, p: &Pal) {
+        if let Some(mut target) = self.palette_open {
+            let mut close = false;
+            let resp = egui::Modal::new(Id::unique("palette")).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+                ui.set_width(760.0);
+                w::title(ui, p, "Свои цвета", w::T_TITLE);
+                ui.add_space(w::GAP_S);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(380.0);
+                        w::seg(ui, p, "palette_target", &["Цвет акцента", "Цвет лого"], &mut target);
+                        ui.add_space(8.0);
+                        let logo_row = target == 1;
+                        let cur = self.cfg(|c| if logo_row { c.logo_color.clone() } else { c.accent.clone() });
+                        let mut c = w::parse_hex(&cur).unwrap_or(if logo_row { p.logo } else { p.accent });
+                        let mut pick: Option<String> = None;
+                        if w::color_picker(ui, p, &mut c, 380.0, 250.0) {
+                            pick = Some(w::to_hex(c));
+                        }
+                        ui.add_space(w::GAP_XS);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let now_hex = w::to_hex(c);
+                            for (name, v) in w::ACCENTS.iter() {
+                                let hx = format!("{v:06x}");
+                                if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), now_hex == hx, name).clicked() {
+                                    pick = Some(hx);
+                                }
+                            }
+                        });
+                        if let Some(v) = pick {
+                            self.set_cfg(|c| if logo_row { c.logo_color = v } else { c.accent = v });
+                            self.repal(ui.ctx());
+                        }
+                    });
+                    ui.add_space(20.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(w::CTL_H + w::GAP_S + ui.spacing().item_spacing.y - 22.0);
+                        w::label(ui, p, "Как это будет выглядеть", w::T_HINT, true);
+                        w::theme_preview(ui, &self.pal);
+                        ui.add_space(10.0);
+                        w::wrap(ui, p, "Цвет меняется сразу во всей программе. Лого можно покрасить отдельно или оставить как акцент.".to_string(), w::T_HINT, true);
+                    });
+                });
+                ui.add_space(w::GAP_L);
+                ui.horizontal(|ui| {
+                    if w::button(ui, p, "Вернуть родные цвета", Kind::Soft).clicked() {
+                        self.set_cfg(|c| {
+                            c.accent = String::new();
+                            c.logo_color = String::new();
+                        });
+                        self.repal(ui.ctx());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if w::button_sized(ui, p, "Готово", Kind::Accent, 120.0).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            self.palette_open = if close || resp.should_close() { None } else { Some(target) };
+            return;
+        }
+        if let Some(mut dir) = self.setup_dir.clone() {
+            let mut done = false;
+            egui::Modal::new(Id::unique("setup")).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+                // 580: подсказки под «Качество видео» и «Ник стримера» помещаются без висячего слова на второй строке
+                ui.set_width(580.0);
+                ui.horizontal(|ui| {
+                    logo(ui, p, 44.0, self.now());
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        w::title(ui, p, "Добро пожаловать в FastClipper", w::T_TITLE);
+                        w::label(ui, p, "Пара настроек, и можно работать. Всё это потом меняется в настройках.", w::T_TEXT, true);
+                    });
+                });
+                ui.add_space(w::GAP_L);
+                w::title(ui, p, "Тема", w::T_TEXT);
+                let th = w::themes();
+                let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
+                let mut i = keys.iter().position(|k| *k == self.theme).unwrap_or(1);
+                if w::seg(ui, p, "setup_theme", &names, &mut i) {
+                    self.theme = keys[i].into();
+                    let t = self.theme.clone();
+                    self.set_cfg(|c| c.theme = t);
+                    self.repal(ui.ctx());
+                }
+                ui.add_space(w::GAP_M);
+                w::title(ui, p, "Цвет", w::T_TEXT);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let cur = self.cfg(|c| c.accent.clone());
+                    for (i, (name, v)) in w::ACCENTS.iter().enumerate() {
+                        let hx = format!("{v:06x}");
+                        if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), cur == hx || (i == 0 && cur.is_empty()), name).clicked() {
+                            self.set_cfg(|c| c.accent = if i == 0 { String::new() } else { hx });
+                            self.repal(ui.ctx());
+                        }
+                    }
+                });
+                ui.add_space(w::GAP_M);
+                w::title(ui, p, "Где хранить клипы и записи", w::T_TEXT);
+                w::wrap(ui, p, "Здесь появится папка «FastClipper». Внутри программа сама заведёт папки: Клипы, Записи, YouTube, Фильмы, Отредактированные.".to_string(), w::T_HINT, true);
+                {
+                    let shown = store::root_in(std::path::Path::new(&dir)).to_string_lossy().to_string();
+                    let mut pick = false;
+                    w::path_row(ui, p, &shown, |ui| {
+                        pick = w::button(ui, p, "Выбрать", Kind::Soft).clicked();
+                    });
+                    if pick {
+                        if let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder() {
+                            dir = d.to_string_lossy().to_string();
+                        }
+                    }
+                }
+                ui.add_space(w::GAP_M);
+                w::title(ui, p, "Качество видео", w::T_TEXT);
+                w::label(ui, p, "Чем выше качество, тем больше места на диске. 2K берётся, если стример сам ведёт эфир в 2K.", w::T_HINT, true);
+                let q = [480u32, 720, 1080, 1440];
+                let mut qi = q.iter().position(|x| *x == self.cfg(|c| c.quality)).unwrap_or(2);
+                if w::seg(ui, p, "setup_qual", &["480", "720", "1080", "2K"], &mut qi) {
+                    self.set_cfg(|c| c.quality = q[qi]);
+                }
+                ui.add_space(w::GAP_M);
+                w::title(ui, p, "Ник стримера, с которого начнём", w::T_TEXT);
+                w::label(ui, p, "Необязательно. Программа добавит его и сразу соберёт лучшие клипы его зрителей.", w::T_HINT, true);
+                let nick = w::input(ui, p, &mut self.setup_nick, "ник на Twitch или ссылка вида twitch.tv/ник", ui.available_width());
+                let bad_nick = !self.setup_nick.trim().is_empty() && twitch::parse_login(&self.setup_nick).is_none();
+                if bad_nick {
+                    w::label(ui, p, "Ник пишется латиницей, без пробелов.", w::T_HINT, false);
+                }
+                ui.add_space(w::GAP_L);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enter = nick.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    // самопроверка с FC_SETUP_NICK вписывает ник и нажимает «Начать» сама
+                    let auto = std::mem::take(&mut self.test_setup_go);
+                    if (w::button_sized(ui, p, "Начать", Kind::Accent, 140.0).clicked() || enter || auto) && !bad_nick {
+                        done = true;
+                    }
+                });
+            });
+            if done {
+                let root = store::root_in(std::path::Path::new(&dir));
+                if std::fs::create_dir_all(&root).is_err() {
+                    self.say_err("Не получилось создать папку в этом месте. Выбери другое.");
+                    self.setup_dir = Some(dir);
+                } else {
+                    let r = root.to_string_lossy().to_string();
+                    self.set_cfg(|c| {
+                        c.out_dir = r;
+                        c.edited_dir = String::new();
+                        c.setup_done = true;
+                    });
+                    // остальные папки заводятся в фоне, окно не ждёт
+                    std::thread::spawn(move || {
+                        for c in store::CATEGORIES {
+                            let _ = std::fs::create_dir_all(root.join(c));
+                        }
+                    });
+                    self.setup_dir = None;
+                    self.say(format!("Клипы и записи будут лежать в папке {}", self.cfg(|c| c.out_dir.clone())));
+                    // ник из приветственного окна: добавляем стримера тем же путём, что и поле слева,
+                    // а когда он появится в списке, сразу собираем клипы его зрителей (см. collect_after в events)
+                    if let Some(login) = twitch::parse_login(&self.setup_nick) {
+                        self.setup_nick.clear();
+                        self.collect_after = Some(login.clone());
+                        self.add_streamer(Some(login));
+                    }
+                }
+            } else {
+                self.setup_dir = Some(dir);
+            }
+            return;
+        }
         if let Some(ids) = self.confirm_delete.clone() {
             let n = ids.len();
             let mut close = false;
             let mut go = false;
             egui::Modal::new(Id::unique("del")).frame(w::card(p).inner_margin(20)).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
-                w::title(ui, p, if n == 1 { "Удалить клип?" } else { "Удалить клипы?" }, 17.0);
+                w::title(ui, p, if n == 1 { "Удалить клип?" } else { "Удалить клипы?" }, w::T_TITLE);
                 ui.add_space(4.0);
-                w::wrap(ui, p, if n == 1 { "Клип будет удалён с диска. Вернуть его будет нельзя.".to_string() } else { format!("Выбранные клипы ({n} шт.) будут удалены с диска. Вернуть их будет нельзя.") }, 13.5, false);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                w::wrap(ui, p, if n == 1 { "Клип будет удалён с диска. Вернуть его будет нельзя.".to_string() } else { format!("Выбранные клипы ({n} шт.) будут удалены с диска. Вернуть их будет нельзя.") }, w::T_TEXT, false);
+                ui.add_space(w::GAP_L);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::button(ui, p, "Удалить", Kind::Danger).clicked() {
                         go = true;
                     }
@@ -991,7 +1718,7 @@ impl App {
             let mut done = None;
             egui::Modal::new(Id::unique("chat")).frame(w::card(p).inner_margin(18)).show(ui.ctx(), |ui| {
                 let (tex, rect, drag) = self.chat_pick.as_mut().unwrap();
-                w::title(ui, p, "Выдели мышью область, где идёт чат, и нажми «Сохранить».", 15.0);
+                w::title(ui, p, "Выдели мышью область, где идёт чат, и нажми «Сохранить».", w::T_HEAD);
                 let sz = tex.size_vec2();
                 let k = (860.0 / sz.x).min(480.0 / sz.y);
                 let (r, resp) = ui.allocate_exact_size(sz * k, Sense::drag());
@@ -1029,9 +1756,9 @@ impl App {
                             c.yt_chat_rect = Some(r);
                             c.yt_chat = true;
                         });
-                        self.say("Область чата сохранена. Переключатель «На записи виден чат» включён.");
+                        self.say_ok("Область чата сохранена. Переключатель «На записи виден чат» включён.");
                     } else {
-                        self.say("Область слишком маленькая, выдели чат целиком.");
+                        self.say_err("Область слишком маленькая, выдели чат целиком.");
                     }
                 }
             }
@@ -1043,9 +1770,13 @@ impl App {
     fn load_vods(&mut self) {
         let login = self.vod_login.clone();
         if login.is_empty() {
-            self.say("Сначала добавь стримера.");
+            self.say_hint("Сначала добавь стримера: впиши ник слева.");
             return;
         }
+        self.vods_for = login.clone();
+        self.vods_loading = true;
+        self.vods.clear();
+        self.vod_sel = None;
         self.say(format!("{login}: загружаю список записей…"));
         let tx = self.eng.tx.clone();
         std::thread::spawn(move || {
@@ -1057,45 +1788,64 @@ impl App {
     fn tab_vods(&mut self, ui: &mut Ui, p: &Pal) {
         let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
         ui.horizontal(|ui| {
-            w::label(ui, p, "Стример", 14.0, false);
+            w::label(ui, p, "Стример", w::T_TEXT, false);
             egui::ComboBox::from_id_salt("vodwho").selected_text(if self.vod_login.is_empty() { "нет стримеров".to_string() } else { self.vod_login.clone() }).width(200.0).show_ui(ui, |ui| {
                 for l in &logins {
                     ui.selectable_value(&mut self.vod_login, l.clone(), l);
                 }
             });
-            if w::button(ui, p, "Показать записи", Kind::Soft).clicked() {
+            if w::button(ui, p, "Обновить", Kind::Soft).on_hover_text("Загрузить список записей заново").clicked() {
                 self.load_vods();
             }
+            if self.vods_loading {
+                w::label(ui, p, "загружаю список записей…", w::T_HINT, true);
+            }
         });
-        ui.add_space(6.0);
-        let h = ui.available_height() - 120.0;
+        // список грузится сам, как только выбран стример: отдельной кнопки для этого не нужно
+        if !self.vod_login.is_empty() && self.vods_for != self.vod_login {
+            self.load_vods();
+        }
+        let h = ui.available_height() - (w::GAP_S + w::CTL_H + w::GAP_S + 18.0 + w::GAP_S + w::CTL_H + w::GAP_S + 18.0);
         let rows: Vec<Vec<String>> = self.vods.iter().map(|v| vec![v.date.clone(), v.title.clone(), v.game.clone(), fmt_len(v.length as f64)]).collect();
         let ids: Vec<String> = self.vods.iter().map(|v| v.id.clone()).collect();
-        simple_table(ui, p, "vods", &[("Дата", 100.0), ("Название", 0.0), ("Игра", 170.0), ("Длина", 80.0)], &rows, &ids, &mut self.vod_sel, h, "Нажми «Показать записи», чтобы увидеть записи стримера");
-        ui.add_space(10.0);
-        if w::button(ui, p, "Найти моменты в выбранной записи", Kind::Accent).clicked() {
-            match self.vod_sel.clone() {
-                Some(id) => {
-                    self.say("Начинаю разбор записи…");
-                    self.eng.analyze_vod(id);
-                }
-                None => self.say("Выбери запись в списке."),
+        let empty = if self.vod_login.is_empty() {
+            "Сначала добавь стримера: впиши ник слева"
+        } else if self.vods_loading {
+            "Загружаю список записей…"
+        } else {
+            "У этого стримера нет сохранённых записей"
+        };
+        simple_table(ui, p, "vods", &[("Дата", 100.0), ("Название", 0.0), ("Игра", 170.0), ("Длина", 80.0)], &rows, &ids, &mut self.vod_sel, h, empty);
+        // кнопка тусклая, пока запись не выбрана; нажатие подсказывает, что сделать
+        let chosen = self.vod_sel.clone().filter(|id| ids.contains(id));
+        if w::button_dim(ui, p, "Найти моменты в выбранной записи", Kind::Accent, chosen.is_some(), false).clicked() {
+            match chosen {
+                Some(id) => self.start_vod(id),
+                None => self.say_hint("Сначала выбери запись в списке."),
             }
         }
-        ui.horizontal(|ui| {
-            w::input(ui, p, &mut self.vod_url, "или ссылка на запись: twitch.tv/videos/123456789", ui.available_width() - 200.0);
-            if w::button(ui, p, "Разобрать по ссылке", Kind::Soft).clicked() {
+        w::label(ui, p, "Разбор идёт несколько минут: чем длиннее запись, тем дольше. Найденные клипы появятся на вкладке «Клипы».", w::T_HINT, true);
+        {
+            let mut go = false;
+            w::input_row(ui, p, &mut self.vod_url, "или ссылка на запись: twitch.tv/videos/123456789", |ui| {
+                go = w::button(ui, p, "Разобрать по ссылке", Kind::Soft).clicked();
+            });
+            if go {
                 let re = regex::Regex::new(r"videos/(\d+)|^\s*(\d{6,})\s*$").unwrap();
                 match re.captures(&self.vod_url).and_then(|m| m.get(1).or(m.get(2)).map(|x| x.as_str().to_string())) {
-                    Some(id) => {
-                        self.say("Начинаю разбор записи…");
-                        self.eng.analyze_vod(id);
-                    }
-                    None => self.say("Нужна ссылка вида twitch.tv/videos/123456789."),
+                    Some(id) => self.start_vod(id),
+                    None => self.say_err("Нужна ссылка вида twitch.tv/videos/123456789."),
                 }
             }
-        });
-        w::label(ui, p, "Если стример удалил запись или не выкладывает их, ищи перезаливы на вкладке «YouTube».", 12.5, true);
+        }
+        w::label(ui, p, "Если стример удалил запись или не выкладывает их, ищи перезаливы на вкладке «YouTube».", w::T_HINT, true);
+    }
+
+    /// Запускает разбор записи стрима. Когда он кончится, плашка скажет, сколько клипов нашлось.
+    fn start_vod(&mut self, id: String) {
+        self.say("Начинаю разбор записи…");
+        self.job_started(0);
+        self.eng.analyze_vod(id);
     }
 
     // ---------- YouTube ----------
@@ -1115,21 +1865,25 @@ impl App {
         if w::seg(ui, p, "ytview", &["Найти ролик", &label], &mut v) {
             self.yt_view = v;
         }
-        ui.add_space(8.0);
+        ui.add_space(w::GAP_XS);
         if self.yt_view == 1 {
             self.tab_clips(ui, p, now, 3);
             return;
         }
-        ui.horizontal(|ui| {
-            let r = w::input(ui, p, &mut self.yt_text, "ссылка на ролик YouTube или запрос, например: buster стрим запись", ui.available_width() - 110.0);
+        {
+            let mut go = false;
+            let r = w::input_row(ui, p, &mut self.yt_text, "ссылка на ролик YouTube или запрос, например: buster стрим запись", |ui| {
+                go = w::button_sized(ui, p, "Найти", Kind::Accent, 100.0).clicked();
+            });
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if w::button_sized(ui, p, "Найти", Kind::Accent, 100.0).clicked() || enter {
+            if go || enter {
                 let text = self.yt_text.trim().to_string();
                 if text.is_empty() {
-                    self.say("Вставь ссылку на ролик или напиши, что искать.");
+                    self.say_hint("Вставь ссылку на ролик или напиши, что искать.");
                 } else if text.contains("youtu") {
                     self.say("Начинаю разбор ролика с YouTube…");
                     self.yt_view = 1;
+                    self.job_started(3);
                     self.eng.analyze_youtube(text, String::new());
                 } else {
                     self.say("Ищу на YouTube…");
@@ -1142,32 +1896,45 @@ impl App {
                     });
                 }
             }
-        });
-        ui.add_space(6.0);
-        let h = ui.available_height() - 150.0;
+        }
+        // под списком: ряд кнопок, строка пояснения и, если раскрыто «Дополнительно», ряд про чат на видео
+        let h = ui.available_height() - (w::GAP_S + w::CTL_H + if self.yt_more { w::GAP_S + w::CTL_H } else { 0.0 });
         let rows: Vec<Vec<String>> = self.yt_rows.iter().map(|v| vec![v.title.clone(), v.channel.clone(), fmt_len(v.length as f64), human(v.views)]).collect();
         let ids: Vec<String> = self.yt_rows.iter().map(|v| v.id.clone()).collect();
         simple_table(ui, p, "yt", &[("Ролик", 0.0), ("Канал", 180.0), ("Длина", 80.0), ("Просмотры", 100.0)], &rows, &ids, &mut self.yt_sel, h, "Впиши запрос или вставь ссылку и нажми «Найти»");
-        ui.add_space(10.0);
-        if w::button(ui, p, "Найти моменты в выбранном ролике", Kind::Accent).clicked() {
-            match self.yt_target() {
-                Some(url) => {
-                    self.say("Начинаю разбор ролика с YouTube…");
-                    self.yt_view = 1;
-                    self.eng.analyze_youtube(url, String::new());
+        ui.horizontal(|ui| {
+            let target = self.yt_target();
+            if w::button_dim(ui, p, "Найти моменты в выбранном ролике", Kind::Accent, target.is_some(), false).clicked() {
+                match target {
+                    Some(url) => {
+                        self.say("Начинаю разбор ролика с YouTube…");
+                        self.yt_view = 1;
+                        self.job_started(3);
+                        self.eng.analyze_youtube(url, String::new());
+                    }
+                    None => self.say_hint("Сначала выбери ролик в списке или вставь ссылку."),
                 }
-                None => self.say("Выбери ролик в списке или вставь ссылку."),
             }
+            w::label(ui, p, "Для записей стримов, выложенных на YouTube.", w::T_HINT, true);
+            w::help(ui, p, "Моменты ищутся по громкости: крики, смех, резкие звуки.\n\nЕсли на видео виден чат с Twitch, раскрой «Дополнительно», включи переключатель и покажи, где чат. Тогда моменты ищутся ещё и по скорости чата.\n\nПри первом обращении к YouTube программа один раз готовит всё нужное, это занимает до минуты.");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if w::button(ui, p, if self.yt_more { "Свернуть" } else { "Дополнительно" }, Kind::Soft).on_hover_text("Настройка для роликов, где на видео виден чат с Twitch").clicked() {
+                    self.yt_more = !self.yt_more;
+                }
+            });
+        });
+        if !self.yt_more {
+            return;
         }
         ui.horizontal(|ui| {
-            w::label(ui, p, "На записи виден чат с Twitch", 13.5, false);
+            w::label(ui, p, "На записи виден чат с Twitch", w::T_TEXT, false);
             let mut on = self.cfg(|c| c.yt_chat);
             if w::toggle(ui, p, &mut on).changed() {
                 self.set_cfg(|c| c.yt_chat = on);
             }
             if w::button(ui, p, "Показать, где чат", Kind::Soft).clicked() {
                 match self.yt_target() {
-                    None => self.say("Выбери ролик в списке или вставь ссылку, чтобы показать на нём, где чат."),
+                    None => self.say_hint("Выбери ролик в списке или вставь ссылку, чтобы показать на нём, где чат."),
                     Some(url) => {
                         self.say("Беру кадр из ролика…");
                         let tx = self.eng.tx.clone();
@@ -1181,50 +1948,66 @@ impl App {
                 }
             }
             let set = self.cfg(|c| c.yt_chat_rect.is_some());
-            w::label(ui, p, if set { "область чата задана" } else { "область чата не задана" }, 12.5, true);
+            w::label(ui, p, if set { "область чата задана" } else { "область чата не задана" }, w::T_HINT, true);
         });
-        w::wrap(ui, p, "Для записей, которые выложили другие нарезчики. Если нарезчик вывел чат с Twitch прямо на видео, включи переключатель и покажи, где чат: тогда моменты ищутся по скорости чата и по громкости. Без чата моменты ищутся только по громкости. При первом обращении к YouTube приложение один раз скачает yt-dlp.", 12.5, true);
     }
 
     // ---------- фильмы, сериалы, мультики ----------
 
     fn tab_movies(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
-        ui.horizontal(|ui| {
-            let r = w::input(ui, p, &mut self.movie_text, "ссылка на серию или фильм (YouTube, VK Видео, Rutube…) или путь к файлу", ui.available_width() - 250.0);
+        {
+            let (mut go, mut file) = (false, false);
+            let r = w::input_row(ui, p, &mut self.movie_text, "ссылка на серию или фильм (YouTube, VK Видео, Rutube…) или путь к файлу", |ui| {
+                go = w::button(ui, p, "Найти моменты", Kind::Accent).clicked();
+                file = w::button(ui, p, "Файл…", Kind::Soft).on_hover_text("Выбрать видео на компьютере").clicked();
+            });
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if w::button_sized(ui, p, "Файл…", Kind::Soft, 100.0).clicked() {
+            if file {
                 if let Some(f) = rfd::FileDialog::new().add_filter("Видео", &["mp4", "mkv", "mov", "webm", "avi", "m4v", "ts"]).pick_file() {
                     self.movie_text = f.to_string_lossy().to_string();
                 }
             }
-            if w::button_sized(ui, p, "Найти моменты", Kind::Accent, 130.0).clicked() || enter {
+            if go || enter {
                 let text = self.movie_text.trim().trim_matches('"').to_string();
                 if text.is_empty() {
-                    self.say("Вставь ссылку или выбери файл.");
+                    self.say_hint("Вставь ссылку или выбери файл.");
                 } else if text.starts_with("http") || std::path::Path::new(&text).exists() {
                     self.say("Начинаю разбор, это может занять несколько минут…");
+                    self.job_started(4);
                     self.eng.analyze_movie(text);
                 } else {
-                    self.say("Файл не найден. Вставь ссылку, начинающуюся с http, или выбери файл кнопкой «Файл…».");
+                    self.say_err("Файл не найден. Вставь ссылку, начинающуюся с http, или выбери файл кнопкой «Файл…».");
                 }
             }
+        }
+        ui.horizontal(|ui| {
+            w::label(ui, p, "Моменты ищутся по всплескам звука и частым склейкам, титры пропускаются.", w::T_HINT, true);
+            w::help(ui, p, "Всплески звука: крики, смех, взрывы. Частые склейки: экшн.\n\nПлатные кинотеатры с защитой (Кинопоиск, Okko, ivi, Netflix) не поддерживаются.\n\nСколько моментов брать, настраивается в настройках, в блоке «Поиск моментов».");
         });
-        ui.add_space(4.0);
-        w::wrap(ui, p, "Моменты ищутся по всплескам звука (крики, смех, взрывы) и частым склейкам (экшн), титры пропускаются. Платные кинотеатры с защитой (Кинопоиск, Okko, ivi, Netflix) не поддерживаются. Сколько моментов брать и чувствительность — в настройках.", 12.0, true);
-        ui.add_space(8.0);
         self.tab_clips(ui, p, now, 2);
     }
 
     // ---------- настройки ----------
 
     fn tab_settings(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
+        // журнал в переключателе не стоит: когда он открыт, ни одна из двух страниц не выбрана
         let mut pg = self.page;
-        if w::seg(ui, p, "pages", PAGES, &mut pg) {
-            self.page_from = self.page;
-            self.page = pg;
-            self.page_t0 = now;
-        }
-        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if w::seg(ui, p, "pages", PAGES, &mut pg) {
+                self.page_from = self.page;
+                self.page = pg;
+                self.page_t0 = now;
+            }
+            if self.page == PAGE_LOG {
+                if w::button(ui, p, "Назад к настройкам", Kind::Soft).clicked() {
+                    self.page_from = self.page;
+                    self.page = 0;
+                    self.page_t0 = now;
+                }
+                w::title(ui, p, "Журнал работы", w::T_HEAD);
+            }
+        });
+        ui.add_space(w::GAP_XS);
         let k = ((now - self.page_t0) / TRANS).clamp(0.0, 1.0) as f32;
         let e = w::ease_out(k);
         let dir = if self.page >= self.page_from { 1.0 } else { -1.0 };
@@ -1243,124 +2026,223 @@ impl App {
     }
 
     fn page_settings(&mut self, ui: &mut Ui, p: &Pal) {
-        egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]);
+        if let Some(y) = self.test_scroll.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
             ui.set_width(ui.available_width() - 8.0);
             let mut cfg = self.cfg(|c| c.clone());
             let before = serde_json::to_string(&cfg).unwrap_or_default();
-            section(ui, p, "Оформление", |ui| {
+            let mut open_log = false;
+            // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
+            for sec in ["clips", "find", "ready", "folder", "look", "twitch", "update"] {
+            match sec {
+            "look" => section(ui, p, "Оформление", |ui| {
                 ui.horizontal(|ui| {
-                    w::label(ui, p, "Тема", 14.0, false);
-                    let names = ["Светлая", "Тёмная", "OLED"];
-                    let keys = ["light", "dark", "oled"];
+                    w::form_label(ui, p, "Тема", 140.0, false);
+                    let th = w::themes();
+                    let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
                     let mut i = keys.iter().position(|k| *k == self.theme).unwrap_or(1);
                     if w::seg(ui, p, "theme", &names, &mut i) {
                         self.theme = keys[i].into();
                         cfg.theme = self.theme.clone();
-                        self.pal = w::palette(&self.theme);
+                        self.pal = w::palette_with(&self.theme, &cfg.accent, &cfg.logo_color);
                         w::apply_style(ui.ctx(), &self.pal);
                     }
                 });
-            });
-            section(ui, p, "Где хранить клипы", |ui| {
-                for (key, title, hint) in [("out", "Все клипы", "сюда сохраняются найденные клипы"), ("ed", "Отредактированные", "сюда сохраняются клипы после редактора")] {
+                // свой цвет акцента и лого: готовые кружки, а кнопка «Палитра» открывает большое окно с превью
+                for (title, logo_row) in [("Цвет акцента", false), ("Цвет лого", true)] {
+                    ui.add_space(w::GAP_XS);
                     ui.horizontal(|ui| {
-                        w::label(ui, p, title, 14.0, false);
-                        w::label(ui, p, hint, 12.5, true);
-                    });
-                    ui.horizontal(|ui| {
-                        let mut v = if key == "out" { cfg.out_dir.clone() } else { cfg.edited_root().to_string_lossy().to_string() };
-                        ui.add_enabled(false, egui::TextEdit::singleline(&mut v).desired_width(ui.available_width() - 200.0).margin(vec2(10.0, 7.0)));
-                        if w::button(ui, p, "Выбрать", Kind::Soft).clicked() {
-                            if let Some(d) = rfd::FileDialog::new().set_directory(&v).pick_folder() {
-                                let d = d.to_string_lossy().to_string();
-                                if key == "out" { cfg.out_dir = d } else { cfg.edited_dir = d }
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        // кружок стоит в ячейке 28 px с полем 5 px: подпись на 5 px уже, и кружки встают под сегменты темы
+                        w::form_label(ui, p, title, 141.0, false);
+                        let cur = if logo_row { cfg.logo_color.clone() } else { cfg.accent.clone() };
+                        let mut pick: Option<String> = None;
+                        if logo_row && w::swatch(ui, p, p.accent, cur.is_empty(), "Как акцент").clicked() {
+                            pick = Some(String::new());
+                        }
+                        for (i, (name, v)) in w::ACCENTS.iter().enumerate() {
+                            let hx = format!("{v:06x}");
+                            let on = cur == hx || (!logo_row && i == 0 && cur.is_empty());
+                            if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), on, name).clicked() {
+                                pick = Some(if i == 0 && !logo_row { String::new() } else { hx });
                             }
                         }
-                        if w::button(ui, p, "Открыть", Kind::Soft).clicked() {
-                            let _ = std::fs::create_dir_all(&v);
-                            open_path(&v);
+                        // в ряду лого на один кружок больше («как акцент»): добираем место в ряду акцента, кнопки встают друг под другом
+                        ui.add_space(if logo_row { 10.0 } else { 10.0 + 28.0 + 2.0 });
+                        if w::button(ui, p, "Палитра", Kind::Soft).on_hover_text("Любой цвет: большая палитра и окно, где сразу видно результат").clicked() {
+                            self.palette_open = Some(logo_row as usize);
+                        }
+                        if let Some(v) = pick {
+                            if logo_row { cfg.logo_color = v } else { cfg.accent = v }
+                            self.pal = w::palette_with(&self.theme, &cfg.accent, &cfg.logo_color);
+                            w::apply_style(ui.ctx(), &self.pal);
                         }
                     });
-                    ui.add_space(4.0);
                 }
-            });
-            section(ui, p, "Параметры клипов", |ui| {
-                egui::Grid::new("clipopts").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                    w::label(ui, p, "Формат", 13.5, false);
+            }),
+            "update" => section(ui, p, "Обновления", |ui| {
+                ui.horizontal(|ui| {
+                    w::form_label(ui, p, &format!("Версия {}", crate::update::VERSION), 140.0, false);
+                    w::label(ui, p, "Обновления проверяются при каждом запуске.", w::T_HINT, true);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if w::button(ui, p, "Проверить обновления", Kind::Soft).clicked() && !self.update_asked {
+                            self.update_asked = true;
+                            self.say("Проверяю обновления…");
+                            let tx = self.eng.tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(Event::Update(crate::update::check()));
+                            });
+                        }
+                    });
+                });
+            }),
+            "folder" => section(ui, p, "Папка FastClipper", |ui| {
+                w::label(ui, p, "Здесь лежит всё: найденные клипы, записи, YouTube, фильмы и клипы после редактора. Папки внутри программа заводит сама.", w::T_HINT, true);
+                {
+                    let v = cfg.out_dir.clone();
+                    let (mut pick, mut open) = (false, false);
+                    w::path_row(ui, p, &v, |ui| {
+                        open = w::button(ui, p, "Открыть папку", Kind::Soft).clicked();
+                        pick = w::button(ui, p, "Выбрать", Kind::Soft).on_hover_text("В выбранном месте появится папка «FastClipper». Уже сохранённые клипы останутся на старом месте.").clicked();
+                    });
+                    if pick {
+                        if let Some(d) = rfd::FileDialog::new().set_directory(&v).pick_folder() {
+                            let root = store::root_in(&d);
+                            cfg.out_dir = root.to_string_lossy().to_string();
+                            cfg.edited_dir = String::new();
+                            std::thread::spawn(move || {
+                                for c in store::CATEGORIES {
+                                    let _ = std::fs::create_dir_all(root.join(c));
+                                }
+                            });
+                        }
+                    }
+                    if open {
+                        let _ = std::fs::create_dir_all(&v);
+                        open_path(&v);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    w::label(ui, p, "Открыть сразу:", w::T_HINT, true);
+                    for c in &store::CATEGORIES[..5] {
+                        let d = if *c == "Отредактированные" { cfg.edited_root() } else { std::path::Path::new(&cfg.out_dir).join(c) };
+                        if w::button(ui, p, c, Kind::Soft).clicked() {
+                            let _ = std::fs::create_dir_all(&d);
+                            open_path(&d.to_string_lossy());
+                        }
+                    }
+                });
+            }),
+            "clips" => section(ui, p, "Параметры клипов", |ui| {
+                egui::Grid::new("clipopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
+                    w::form_label(ui, p, "Формат", w::FORM_LABEL, false);
                     let mut i = ["vertical", "horizontal", "both"].iter().position(|k| *k == cfg.format).unwrap_or(0);
                     if w::seg(ui, p, "fmt", &["9:16", "16:9", "Оба"], &mut i) {
                         cfg.format = ["vertical", "horizontal", "both"][i].into();
                     }
                     ui.end_row();
-                    w::label(ui, p, "Вертикаль", 13.5, false);
+                    w::form_label(ui, p, "Вертикаль", w::FORM_LABEL, false);
                     let mut i = if cfg.vertical_mode == "fill" { 0 } else { 1 };
-                    if w::seg(ui, p, "vmode", &["Заполнить", "С фоном"], &mut i) {
+                    if w::seg(ui, p, "vmode", &["На весь экран", "С размытым фоном"], &mut i) {
                         cfg.vertical_mode = if i == 0 { "fill".into() } else { "fit".into() };
                     }
                     ui.end_row();
-                    w::label(ui, p, "Качество видео", 13.5, false);
-                    let q = [480, 720, 1080];
+                    w::form_label(ui, p, "Качество видео", w::FORM_LABEL, false);
+                    // 1440 берётся, только если стример сам ведёт эфир в 2K; иначе программа возьмёт лучшее, что есть
+                    let q = [480, 720, 1080, 1440];
                     let mut i = q.iter().position(|x| *x == cfg.quality).unwrap_or(2);
-                    if w::seg(ui, p, "qual", &["480", "720", "1080"], &mut i) {
+                    if w::seg(ui, p, "qual", &["480", "720", "1080", "2K"], &mut i) {
                         cfg.quality = q[i];
                     }
                     ui.end_row();
-                    w::label(ui, p, "Секунд до момента", 13.5, false);
+                    w::form_label(ui, p, "Секунд до момента", w::FORM_LABEL, false);
                     w::slider_u32(ui, &mut cfg.pre, 10, 60, " с");
                     ui.end_row();
-                    w::label(ui, p, "Секунд после момента", 13.5, false);
+                    w::form_label(ui, p, "Секунд после момента", w::FORM_LABEL, false);
                     w::slider_u32(ui, &mut cfg.post, 5, 30, " с");
                     ui.end_row();
-                    w::label(ui, p, "Учитывать контекст", 13.5, false);
+                    w::form_label(ui, p, "Учитывать контекст", w::FORM_LABEL, false);
                     w::check(ui, p, &mut cfg.context, "начинать клип с начала фразы и ждать, пока реакция стихнет").on_hover_text("Работает в записях стримов, YouTube и фильмах. Начало сдвигается назад до паузы в речи, конец — вперёд до тишины, каждое не больше чем на 8 секунд.");
                     ui.end_row();
                 });
-            });
-            section(ui, p, "Поиск моментов", |ui| {
-                egui::Grid::new("findopts").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                    w::label(ui, p, "Чувствительность: 1 — явное, 5 — всё", 13.5, false);
-                    w::slider_u32(ui, &mut cfg.sensitivity, 1, 5, "");
+            }),
+            "find" => section(ui, p, "Поиск моментов", |ui| {
+                egui::Grid::new("findopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
+                    w::form_label(ui, p, "Сколько моментов ловить", w::FORM_LABEL, false);
+                    ui.horizontal(|ui| {
+                        w::label(ui, p, "меньше", w::T_HINT, true);
+                        ui.add(egui::Slider::new(&mut cfg.sensitivity, 1..=5).show_value(false)).on_hover_text("Меньше: только самые явные моменты. Больше: ловить и слабые, клипов будет больше");
+                        w::label(ui, p, "больше", w::T_HINT, true);
+                    });
                     ui.end_row();
-                    w::label(ui, p, "Сохранять с оценкой от", 13.5, false);
+                    w::form_label(ui, p, "Сохранять с оценкой от", w::FORM_LABEL, false);
                     w::slider_u32(ui, &mut cfg.min_score, 0, 90, "");
                     ui.end_row();
-                    w::label(ui, p, "Клипов из одной записи, не больше", 13.5, false);
+                    w::form_label(ui, p, "Клипов из одной записи, не больше", w::FORM_LABEL, false);
                     w::slider_u32(ui, &mut cfg.vod_top, 3, 20, "");
                     ui.end_row();
-                    w::label(ui, p, "Учитывать чат и 7TV", 13.5, false);
+                    w::form_label(ui, p, "Учитывать чат и 7TV", w::FORM_LABEL, false);
                     w::toggle(ui, p, &mut cfg.use_chat);
                     ui.end_row();
-                    w::label(ui, p, "Учитывать громкость", 13.5, false);
+                    w::form_label(ui, p, "Учитывать громкость", w::FORM_LABEL, false);
                     w::toggle(ui, p, &mut cfg.use_audio);
                     ui.end_row();
                 });
-            });
-            section(ui, p, "Клипы зрителей", |ui| {
-                egui::Grid::new("readyopts").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                    w::label(ui, p, "Самые просматриваемые", 13.5, false);
+            }),
+            "ready" => section(ui, p, "Клипы зрителей", |ui| {
+                egui::Grid::new("readyopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
+                    w::form_label(ui, p, "Самые просматриваемые", w::FORM_LABEL, false);
                     let mut i = if cfg.ready_period == "LAST_WEEK" { 1 } else { 0 };
                     if w::seg(ui, p, "period", &["За сутки", "За неделю"], &mut i) {
                         cfg.ready_period = if i == 1 { "LAST_WEEK".into() } else { "LAST_DAY".into() };
                     }
                     ui.end_row();
-                    w::label(ui, p, "Сколько проверять", 13.5, false);
-                    w::slider_u32(ui, &mut cfg.ready_top, 5, 10, "");
-                    ui.end_row();
-                    w::label(ui, p, "Сколько лучших оставлять", 13.5, false);
-                    w::slider_u32(ui, &mut cfg.ready_keep, 1, 10, "");
+                    // одна ручка вместо двух: столько клипов остаётся у стримера (ready_keep),
+                    // а проверяется вдвое больше, но не меньше десяти (ready_top), чтобы было из чего выбрать лучшие
+                    w::form_label(ui, p, "Сколько клипов брать у стримера", w::FORM_LABEL, false);
+                    if w::slider_u32(ui, &mut cfg.ready_keep, 1, 10, "") || cfg.ready_top != (cfg.ready_keep * 2).max(10) {
+                        cfg.ready_top = (cfg.ready_keep * 2).max(10);
+                    }
                     ui.end_row();
                 });
-            });
-            section(ui, p, "Мой аккаунт Twitch", |ui| {
+            }),
+            "twitch" => section(ui, p, "Клипы на Twitch от моего имени (необязательно)", |ui| {
+                w::label(ui, p, "Без этого всё остальное работает.", w::T_HINT, true);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for line in [
+                        "Если подключить аккаунт, момент из эфира сразу становится клипом и на Twitch. Для этого нужен токен:",
+                        "1.  Нажми «Где взять токен»: откроется сайт, где его выдают.",
+                        "2.  Выбери там Custom Scope Token, включи только clips:edit и нажми Generate Token.",
+                        "3.  Войди в свой Twitch и скопируй строку Access Token.",
+                        "4.  Вернись сюда, нажми «Вставить», потом «Подключить».",
+                    ] {
+                        w::wrap(ui, p, line, w::T_TEXT, false);
+                    }
+                });
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("вставь токен с правом clips:edit").desired_width(ui.available_width() - 330.0).margin(vec2(10.0, 7.0)));
-                    if w::button(ui, p, "Вставить", Kind::Soft).clicked() {
+                    if w::button(ui, p, "Где взять токен", Kind::Soft).on_hover_text(TOKEN_SITE).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(TOKEN_SITE));
+                    }
+                    w::label(ui, p, "Токен даёт право только создавать клипы. Пароль от аккаунта программе не нужен.", w::T_HINT, true);
+                });
+                {
+                    let (mut paste, mut on, mut off) = (false, false, false);
+                    w::secret_row(ui, p, &mut self.token_input, "вставь токен с правом clips:edit", |ui| {
+                        off = w::button(ui, p, "Отключить", Kind::Soft).clicked();
+                        on = w::button(ui, p, "Подключить", Kind::Accent).clicked();
+                        paste = w::button(ui, p, "Вставить", Kind::Soft).on_hover_text("Вставить токен из буфера обмена").clicked();
+                    });
+                    if paste {
                         match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                             Ok(t) => self.token_input = t.trim().to_string(),
                             Err(_) => self.token_state = ("В буфере обмена нет текста.".into(), false),
                         }
                     }
-                    if w::button(ui, p, "Подключить", Kind::Accent).clicked() {
+                    if on {
                         let raw = self.token_input.trim().to_string();
                         if raw.is_empty() {
                             self.token_state = ("Вставь токен в поле выше.".into(), false);
@@ -1372,31 +2254,36 @@ impl App {
                             });
                         }
                     }
-                    if w::button(ui, p, "Отключить", Kind::Soft).clicked() {
+                    if off {
                         cfg.token.clear();
                         cfg.token_login.clear();
                         cfg.token_client.clear();
                         self.token_state = ("Аккаунт отключён.".into(), false);
                     }
-                });
-                ui.label(egui::RichText::new(&self.token_state.0).font(w::f(12.5)).color(if self.token_state.1 { p.ok } else { p.muted }));
+                }
+                ui.label(egui::RichText::new(&self.token_state.0).font(w::f(w::T_HINT)).color(if self.token_state.1 { p.ok } else { p.muted }));
                 ui.horizontal(|ui| {
-                    if w::button(ui, p, "Где взять токен", Kind::Soft).on_hover_text(TOKEN_SITE).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(TOKEN_SITE));
-                    }
-                    if w::button(ui, p, "Свой ключ на dev.twitch.tv", Kind::Ghost).on_hover_text("Официальный путь Twitch: зарегистрировать своё приложение и выпустить токен самому. Дольше, зато без сторонних сайтов.").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab("https://dev.twitch.tv/console/apps"));
-                    }
-                });
-                w::wrap(ui, p, "«Где взять токен» откроет twitchtokengenerator.com. Там выбери Custom Scope Token, включи только clips:edit, нажми Generate Token, войди в свой Twitch и скопируй строку Access Token. Потом «Вставить» и «Подключить» здесь. Токен даёт право только создавать клипы от твоего имени, пароль от аккаунта программе не нужен.", 12.5, true);
-                ui.horizontal(|ui| {
-                    w::label(ui, p, "Создавать клип на Twitch с моего аккаунта", 13.5, false);
+                    w::form_label(ui, p, "Создавать клип на Twitch с моего аккаунта", 300.0, false);
                     w::toggle(ui, p, &mut cfg.twitch_clips);
                 });
+            }),
+            _ => {}
+            }
+            }
+            // журнал работы открывается отсюда: в нём видно, что найдено, что сохранено и что не получилось
+            ui.add_space(w::GAP_S);
+            ui.horizontal(|ui| {
+                if w::button(ui, p, "Журнал работы", Kind::Soft).clicked() {
+                    open_log = true;
+                }
+                w::label(ui, p, "Что программа нашла, сохранила и что у неё не получилось.", w::T_HINT, true);
             });
-            section(ui, p, "Шкала оценки, от 0 до 100", |ui| {
-                w::wrap(ui, p, SCALE_TEXT, 12.5, true);
-            });
+            ui.add_space(w::GAP_S);
+            if open_log {
+                self.page_from = self.page;
+                self.page = PAGE_LOG;
+                self.page_t0 = self.now();
+            }
             if serde_json::to_string(&cfg).unwrap_or_default() != before {
                 let mut s = self.store.lock().unwrap();
                 let streamers = s.cfg.streamers.clone();
@@ -1416,11 +2303,10 @@ impl App {
             if w::button(ui, p, "Добавить в слежение", Kind::Soft).clicked() {
                 match self.base_sel.clone() {
                     Some(l) => self.add_streamer(Some(l)),
-                    None => self.say("Выбери стримера в базе."),
+                    None => self.say_hint("Сначала выбери стримера в таблице."),
                 }
             }
         });
-        ui.add_space(6.0);
         let rows: Vec<Vec<String>> = self
             .base
             .iter()
@@ -1428,10 +2314,9 @@ impl App {
             .map(|(i, r)| vec![(i + 1).to_string(), if r.name.is_empty() { r.login.clone() } else { r.name.clone() }, human(r.followers), human(r.clip_views), human(r.yt_views), r.score.to_string(), if r.live { "в эфире".into() } else { String::new() }])
             .collect();
         let ids: Vec<String> = self.base.iter().map(|r| r.login.clone()).collect();
-        let h = ui.available_height() - 70.0;
-        simple_table(ui, p, "base", &[("№", 44.0), ("Стример", 0.0), ("Фолловеры", 110.0), ("Клипы Twitch за неделю", 170.0), ("Нарезки на YouTube", 150.0), ("Балл", 70.0), ("Эфир", 80.0)], &rows, &ids, &mut self.base_sel, h, "Базы пока нет: нажми «Обновить базу»");
-        ui.add_space(6.0);
-        w::wrap(ui, p, "Балл показывает, насколько стример подходит для нарезок: просмотры его клипов на Twitch за неделю, просмотры роликов по запросу «ник нарезка» на YouTube и число фолловеров.", 12.5, true);
+        let h = ui.available_height() - (w::GAP_S + 36.0);
+        simple_table(ui, p, "base", &[("№", 44.0), ("Стример", 0.0), ("Фолловеры", 110.0), ("Клипы Twitch за неделю", 170.0), ("Нарезки на YouTube", 150.0), ("Оценка", 80.0), ("Эфир", 80.0)], &rows, &ids, &mut self.base_sel, h, "Базы пока нет: нажми «Обновить базу»");
+        w::wrap(ui, p, "Оценка показывает, насколько стример подходит для нарезок: просмотры его клипов на Twitch за неделю, просмотры роликов по запросу «ник нарезка» на YouTube и число фолловеров.", w::T_HINT, true);
     }
 
     fn page_log(&mut self, ui: &mut Ui, p: &Pal) {
@@ -1439,7 +2324,7 @@ impl App {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                 if self.logs.is_empty() {
-                    w::label(ui, p, "Здесь появятся сообщения о работе: что найдено, что сохранено, что не получилось.", 13.0, true);
+                    w::label(ui, p, "Здесь появятся сообщения о работе: что найдено, что сохранено, что не получилось.", w::T_TEXT, true);
                 }
                 for l in &self.logs {
                     ui.label(egui::RichText::new(l).monospace().color(p.text));
@@ -1450,13 +2335,13 @@ impl App {
 }
 
 fn section(ui: &mut Ui, p: &Pal, title: &str, body: impl FnOnce(&mut Ui)) {
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(title).font(w::fb(14.0)).color(p.muted));
+    ui.add_space(w::GAP_S);
+    ui.label(egui::RichText::new(title).font(w::fb(w::T_TEXT)).color(p.muted));
     w::card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         body(ui);
     });
-    ui.add_space(4.0);
+    ui.add_space(w::GAP_XS);
 }
 
 /// Простая таблица с выбором одной строки.
@@ -1472,14 +2357,11 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
     inner.painter().rect_filled(hr, CornerRadius::same(8), p.soft);
     let mut x = hr.left() + 10.0;
     for c in cols {
-        inner.painter().text(pos2(x + 4.0, hr.center().y), Align2::LEFT_CENTER, c.0, w::fb(12.0), p.muted);
+        inner.painter().text(pos2(x + 4.0, hr.center().y), Align2::LEFT_CENTER, c.0, w::fb(w::T_HINT), p.muted);
         x += cw(c);
     }
     if rows.is_empty() {
-        inner.add_space(28.0);
-        inner.vertical_centered(|ui| {
-            w::label(ui, p, empty, 13.5, true);
-        });
+        w::empty(&mut inner, p, '\u{e2f2}', empty, "");
         return;
     }
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show_rows(&mut inner, 38.0, rows.len(), |ui, range| {
@@ -1493,7 +2375,7 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
             let mut x = r.left() + 10.0;
             for (k, c) in cols.iter().enumerate() {
                 let cell = Rect::from_min_size(pos2(x, r.top()), vec2(cw(c) - 8.0, r.height()));
-                let g = ui.painter().layout(rows[i][k].clone(), w::f(13.5), p.text, f32::INFINITY);
+                let g = ui.painter().layout(rows[i][k].clone(), w::f(w::T_TEXT), p.text, f32::INFINITY);
                 ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).galley(pos2(cell.left() + 4.0, cell.center().y - g.size().y / 2.0), g, p.text);
                 x += cw(c);
             }
@@ -1504,38 +2386,7 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
     });
 }
 
-/// Лого: два глаза, которые смотрят по сторонам и моргают по кругу.
-pub fn logo(ui: &mut Ui, p: &Pal, size: f32, now: f64) {
-    let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let (dx, open) = eyes(now % LOOP);
-    let pnt = ui.painter();
-    pnt.rect_filled(r, CornerRadius::same((size * 0.28) as u8), p.accent);
-    let ew = size * 0.13;
-    let eh = (size * 0.36 * open).max(ew);
-    for cx in [0.38, 0.64] {
-        let c = pos2(r.left() + size * (cx + dx), r.center().y);
-        pnt.rect_filled(Rect::from_center_size(c, vec2(ew, eh)), CornerRadius::same((ew / 2.0) as u8), Color32::WHITE);
-    }
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-}
-
-const KEYS: &[(f64, f32, f32)] = &[
-    (0.0, 0.0, 1.0), (1.2, 0.0, 1.0), (1.45, -0.09, 1.0), (2.5, -0.09, 1.0), (2.85, 0.09, 1.0), (3.9, 0.09, 1.0), (4.15, 0.0, 1.0), (4.9, 0.0, 1.0),
-    (4.98, 0.0, 0.1), (5.08, 0.0, 1.0), (5.5, 0.0, 1.0), (5.58, 0.0, 0.1), (5.68, 0.0, 1.0), (7.0, 0.0, 1.0),
-];
-const LOOP: f64 = 7.0;
-
-fn eyes(t: f64) -> (f32, f32) {
-    for k in KEYS.windows(2) {
-        let (a, b) = (k[0], k[1]);
-        if a.0 <= t && t <= b.0 {
-            let mut u = if b.0 > a.0 { ((t - a.0) / (b.0 - a.0)) as f32 } else { 1.0 };
-            u = u * u * (3.0 - 2.0 * u);
-            return (a.1 + (b.1 - a.1) * u, a.2 + (b.2 - a.2) * u);
-        }
-    }
-    (0.0, 1.0)
-}
+pub use crate::logo::logo;
 
 pub fn fmt_len(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
@@ -1604,6 +2455,47 @@ impl App {
 
     pub fn test_kind(&mut self, k: usize) {
         self.kind = k;
+    }
+
+    /// Выбирает первый клип в списке: показывается полоса просмотра.
+    pub fn test_select_first(&mut self) {
+        if let Some(c) = self.visible(0).first() {
+            self.lists[0].sel = [c.id.clone()].into();
+        }
+    }
+
+    /// Показывает плашку: 0 — подсказка, 1 — получилось (с кнопкой), 2 — ошибка.
+    pub fn test_toast(&mut self, kind: u8) {
+        match kind {
+            1 => self.pop("Готово. Новых клипов: 3. Они на вкладке «Клипы».".into(), 1, Some(("Показать клипы", 0))),
+            2 => self.say_err("Канал qwerty123 на Twitch не найден."),
+            _ => self.say_hint("Сначала выбери клип в списке, потом жми «Смотреть»."),
+        }
+    }
+
+    /// Прокручивает настройки на столько точек вниз.
+    pub fn test_scroll(&mut self, y: f32) {
+        self.test_scroll = Some(y);
+    }
+
+    /// Нажимает крестик у первого стримера: появляется «Удалить?».
+    pub fn test_remove_ask(&mut self) {
+        if let Some(l) = self.cfg(|c| c.streamers.first().map(|s| s.login.clone())) {
+            self.remove_ask = Some((l, self.now()));
+        }
+    }
+
+    /// Приветственное окно: вписывает ник и нажимает «Начать».
+    pub fn test_setup(&mut self, nick: &str) {
+        if self.setup_dir.is_some() {
+            self.setup_nick = nick.into();
+            self.test_setup_go = true;
+        }
+    }
+
+    pub fn test_yt_more(&mut self) {
+        self.yt_view = 0;
+        self.yt_more = true;
     }
 
     pub fn test_theme(&mut self, ctx: &egui::Context, name: &str) {

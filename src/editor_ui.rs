@@ -14,7 +14,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Баннер", "СДВГ-видео"];
+const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Баннер", "Фоновое видео"];
+/// Ширина колонки подписей в панелях инструментов: поля встают ровно друг под другом.
+const TOOL_LABEL: f32 = 92.0;
+/// Высота всего, что стоит в правой колонке кроме самого результата: заголовок, описание, кнопки, шаблон, блок «Клип сохранён».
+const RIGHT_REST: f32 = 252.0;
+/// Высота шкалы времени: метки, отрезок клипа и три дорожки.
+const LINE_H: f32 = 140.0;
+/// Сколько шагов помнит «Отменить».
+const UNDO_MAX: usize = 50;
 const RECT_COLORS: &[u32] = &[0xff7a59, 0x4cc38a, 0x5aa9ff, 0xf5c542, 0xc77dff];
 
 fn rc(i: usize) -> Color32 {
@@ -37,6 +45,8 @@ enum LineDrag {
     Banner(usize, f64),
     /// фраза субтитров: номер, что тянем (0 — целиком, 1 — начало, 2 — конец), смещение от начала фразы
     Sub(usize, u8, f64),
+    /// надпись: номер и смещение от момента её появления
+    Text(usize, f64),
 }
 
 pub struct EditorUi {
@@ -56,7 +66,6 @@ pub struct EditorUi {
     tool: usize,
     tool_t0: f64,
     tool_from: usize,
-    scale: f32,
     grab: Option<Grab>,
     line_drag: Option<LineDrag>,
     out_drag: Option<(Pos2, [f64; 2], bool)>,
@@ -93,7 +102,54 @@ pub struct EditorUi {
     last_saved: Option<String>,
     pub want_editor: bool,
     pub saved_now: bool,
+    /// нажали «К списку клипов»: приложение должно открыть вкладку «Клипы»
+    pub want_clips: bool,
+    /// клип только что сохранён и с тех пор не менялся: показываем «Клип сохранён»
+    saved_ok: bool,
+    /// отпечаток клипа в момент, когда нажали «Сохранить клип»
+    export_stamp: String,
     assets_at: f64,
+    /// у распознавания речи открыто «Ещё»; блок «Вид субтитров» развёрнут
+    sub_more: bool,
+    sub_style_open: bool,
+    /// шаги для «Отменить» и «Вернуть»: клип до правки, клип после отменённой правки,
+    /// последний запомненный клип и его отпечаток
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    hist_base: Edit,
+    hist_stamp: String,
+    /// когда в последний раз смотрели папку своих шрифтов и какой она была
+    fonts_at: f64,
+    fonts_seen: Option<std::time::SystemTime>,
+}
+
+/// Кнопка, которая выглядит выключенной, пока ей нечего делать. Нажатие всё равно приходит: можно подсказать, чего не хватает.
+fn btn_if(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w::button_width(ui, text), w::CTL_H), Sense::click());
+    w::paint_button(ui, p, rect, &resp, text, kind, enabled);
+    resp
+}
+
+/// Кружок «?»: длинное объяснение живёт в подсказке и не занимает место в панели.
+fn help(ui: &mut Ui, p: &Pal, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+    ui.painter().circle_filled(r.center(), 10.0, w::lerp(p.soft, p.soft_hover, h));
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, "?", w::fb(w::T_HINT), w::lerp(p.muted, p.text, h));
+    resp.on_hover_text(tip)
+}
+
+/// Одна строка пояснения и «?» с подробностями.
+fn hint_help(ui: &mut Ui, p: &Pal, line: &str, tip: &str) {
+    ui.horizontal(|ui| {
+        help(ui, p, tip);
+        ui.add(egui::Label::new(egui::RichText::new(line).font(w::f(w::T_HINT)).color(p.muted)).wrap());
+    });
+}
+
+/// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
+fn stamp(e: &Edit) -> String {
+    format!("{:?}", ((e.a, e.b, &e.mode, e.crop, e.fill_x, &e.rects), (&e.texts, &e.banners), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume)))
 }
 
 fn folder(store: &Shared, name: &str) -> PathBuf {
@@ -124,7 +180,6 @@ impl EditorUi {
     pub fn new(store: Shared, eng: Engine) -> Self {
         let fonts = paint::available();
         let font = fonts.first().map(|s| s.to_string()).unwrap_or_default();
-        let scale = store.lock().unwrap().cfg.editor_scale.clamp(0.6, 1.8);
         Self {
             store,
             eng,
@@ -141,7 +196,6 @@ impl EditorUi {
             tool: 0,
             tool_t0: -10.0,
             tool_from: 0,
-            scale,
             grab: None,
             line_drag: None,
             out_drag: None,
@@ -166,18 +220,29 @@ impl EditorUi {
             sub_lang: 0,
             sub_per: 2,
             sub_sel: None,
-            sub_list_h: 320.0,
+            sub_list_h: 240.0,
             last_seek: std::time::Instant::now(),
             pending_seek: None,
             scroll_tools: false,
-            sub_note: ("Субтитров пока нет. Нажми «Распознать речь»: приложение послушает выбранный отрезок клипа и расставит фразы по времени.".into(), false),
+            sub_note: (String::new(), false),
             sub_busy: false,
             sub_stop: Arc::new(AtomicBool::new(false)),
             exporting: false,
             last_saved: None,
             want_editor: false,
             saved_now: false,
+            want_clips: false,
+            saved_ok: false,
+            export_stamp: String::new(),
             assets_at: -10.0,
+            sub_more: false,
+            sub_style_open: true,
+            undo: vec![],
+            redo: vec![],
+            hist_base: Edit::default(),
+            hist_stamp: stamp(&Edit::default()),
+            fonts_at: -10.0,
+            fonts_seen: None,
         }
     }
 
@@ -209,7 +274,8 @@ impl EditorUi {
         self.clip = Some(c.clone());
         self.desc = c.desc.clone();
         self.sub_sel = None;
-        self.sub_note = ("Субтитров пока нет. Нажми «Распознать речь»: приложение послушает выбранный отрезок клипа и расставит фразы по времени.".into(), false);
+        self.sub_note = (String::new(), false);
+        self.saved_ok = false;
         self.sub_stop.store(true, Ordering::SeqCst);
         self.frame_img = None;
         self.frame_tex = None;
@@ -220,6 +286,11 @@ impl EditorUi {
         self.player.open(&path, self.e.size);
         self.player.set_volume(self.e.volume);
         self.refresh_assets();
+        // у нового клипа своя история правок
+        self.undo.clear();
+        self.redo.clear();
+        self.hist_base = self.e.clone();
+        self.hist_stamp = stamp(&self.e);
         if let Some(n) = note {
             return Ok(Some(n));
         }
@@ -235,11 +306,178 @@ impl EditorUi {
         if self.e.stock.is_none() {
             if let Some(f) = self.stock_files.first().cloned() {
                 self.pick_stock(&f);
+                // первое фоновое видео выбралось само: это не шаг человека, в историю правок оно входит тихо
+                let (st, sz) = (self.e.stock.clone(), self.e.stock_size);
+                for s in self.undo.iter_mut().chain(self.redo.iter_mut()).chain(std::iter::once(&mut self.hist_base)) {
+                    if s.stock.is_none() {
+                        (s.stock, s.stock_size) = (st.clone(), sz);
+                    }
+                }
+                self.hist_stamp = stamp(&self.hist_base);
             }
         }
     }
 
-    /// Ставит пресет на открытый клип и обновляет картинки, которые от него зависят. Возвращает строку для подсказки.
+    // ---------- отменить и вернуть ----------
+
+    /// Запоминает шаг, если клип изменился с прошлого раза.
+    fn commit_step(&mut self) {
+        let s = stamp(&self.e);
+        if s == self.hist_stamp {
+            return;
+        }
+        let old = std::mem::replace(&mut self.hist_base, self.e.clone());
+        self.undo.push(old);
+        if self.undo.len() > UNDO_MAX {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.hist_stamp = s;
+        self.saved_ok = false;
+    }
+
+    /// Раз в кадр. Пока кнопка мыши зажата или человек печатает в поле, шаг не запоминается:
+    /// перетаскивание и набор текста попадают в историю целиком, одним шагом.
+    fn track_history(&mut self, ui: &Ui) {
+        if ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused() {
+            return;
+        }
+        self.commit_step();
+    }
+
+    fn undo_step(&mut self) {
+        self.commit_step();
+        let Some(prev) = self.undo.pop() else {
+            self.say("Отменять пока нечего.");
+            return;
+        };
+        self.redo.push(self.e.clone());
+        self.restore(prev);
+        self.say("Отменил последнее действие. «Вернуть» или Ctrl+Shift+Z вернёт его.");
+    }
+
+    fn redo_step(&mut self) {
+        self.commit_step();
+        let Some(next) = self.redo.pop() else {
+            self.say("Возвращать нечего.");
+            return;
+        };
+        self.undo.push(self.e.clone());
+        self.restore(next);
+        self.say("Вернул отменённое действие.");
+    }
+
+    /// Ставит клип из истории и обновляет всё, что от него зависит: размытие, фоновое видео, громкость.
+    fn restore(&mut self, mut s: Edit) {
+        let stock_was = self.e.stock.clone();
+        if s.stock.is_none() {
+            (s.stock, s.stock_size) = (self.e.stock.clone(), self.e.stock_size);
+        }
+        s.layer = None;
+        s.active = s.active.min(s.rects.len().saturating_sub(1));
+        self.e = s;
+        self.sub_sel = None;
+        self.grab = None;
+        self.line_drag = None;
+        self.out_drag = None;
+        self.div_drag = None;
+        self.foot_drag = None;
+        if self.e.stock != stock_was {
+            if let Some(st) = self.e.stock.clone() {
+                self.pick_stock(&st);
+            }
+        }
+        if self.need_blur() {
+            self.make_blur();
+        }
+        self.player.set_volume(self.e.volume);
+        self.hist_base = self.e.clone();
+        self.hist_stamp = stamp(&self.e);
+        self.saved_ok = false;
+    }
+
+    /// Убирает то, что сейчас выбрано: надпись, баннер или фразу субтитров.
+    fn delete_selected(&mut self) {
+        match self.e.layer {
+            Some(Layer::Text(i)) if i < self.e.texts.len() => {
+                self.e.texts.remove(i);
+                self.e.layer = None;
+            }
+            Some(Layer::Banner(i)) if i < self.e.banners.len() => {
+                self.e.banners.remove(i);
+                self.e.layer = None;
+            }
+            _ => {
+                if let Some(i) = self.sub_sel.filter(|i| *i < self.e.subs.len() && self.tool == 2) {
+                    self.e.subs.remove(i);
+                    self.sub_sel = None;
+                }
+            }
+        }
+    }
+
+    /// Клавиши редактора. Пока курсор стоит в поле ввода, они не работают: там пробел и Ctrl+Z нужны самому полю.
+    fn hotkeys(&mut self, ui: &mut Ui) {
+        if ui.ctx().text_edit_focused() {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let (redo, undo, save, play, del) = ui.input_mut(|i| {
+            // сначала сочетание с Shift: иначе его заберёт простое Ctrl+Z
+            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
+            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
+            let save = i.consume_key(Modifiers::COMMAND, Key::S);
+            (redo, undo, save, i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::Delete))
+        });
+        if redo {
+            self.redo_step();
+        } else if undo {
+            self.undo_step();
+        }
+        if save && !self.exporting {
+            self.export();
+        }
+        if play {
+            self.toggle_play();
+        }
+        if del {
+            self.delete_selected();
+        }
+    }
+
+    /// Свои шрифты подхватываются сами: если папка шрифтов изменилась, список перечитывается в фоне.
+    fn watch_fonts(&mut self, now: f64) {
+        if !(self.tool == 1 || self.tool == 2) || now - self.fonts_at < 2.0 {
+            return;
+        }
+        let first = self.fonts_at < 0.0;
+        self.fonts_at = now;
+        let m = std::fs::metadata(paint::user_fonts_dir()).and_then(|m| m.modified()).ok();
+        if m != self.fonts_seen {
+            self.fonts_seen = m;
+            if !first {
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    paint::rescan();
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    /// Выбирает надпись: её текст и вид встают в поля инструмента «Надписи».
+    fn select_text(&mut self, i: usize) {
+        let Some(t) = self.e.texts.get(i) else { return };
+        self.text_input = t.text.clone();
+        self.text_font = t.font.clone();
+        self.text_size = t.size;
+        self.text_color = paint::COLORS.iter().position(|c| c.0 == t.color).unwrap_or(0);
+        self.text_anim = TEXT_ANIMS.iter().position(|a| *a == t.anim).unwrap_or(0);
+        self.e.layer = Some(Layer::Text(i));
+        self.tool = 1;
+    }
+
+    /// Ставит шаблон на открытый клип и обновляет картинки, которые от него зависят. Возвращает строку для подсказки.
     fn apply_preset_now(&mut self, pr: &edit::Preset) -> String {
         let miss = self.e.apply_preset(pr);
         if let Some(st) = self.e.stock.clone() {
@@ -250,18 +488,20 @@ impl EditorUi {
         }
         self.player.set_volume(self.e.volume);
         self.preset_pick = pr.name.clone();
-        if miss.is_empty() { format!("Пресет «{}» поставлен.", pr.name) } else { format!("Пресет «{}» поставлен, но не нашлось: {}.", pr.name, miss.join(", ")) }
+        if miss.is_empty() { format!("Шаблон «{}» применён.", pr.name) } else { format!("Шаблон «{}» применён, но не нашлось: {}.", pr.name, miss.join(", ")) }
     }
 
     /// Строка пресетов: выбрать, поставить, сохранить текущую настройку, удалить, ставить каждому новому клипу.
     fn presets_row(&mut self, ui: &mut Ui, p: &Pal) {
-        ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Пресет", 12.5, true);
+        // в правой колонке тесно: список и «Применить» в ряд, остальное — в окошке под кнопкой с закладкой
+        ui.horizontal(|ui| {
             let names: Vec<String> = self.presets.list.iter().map(|x| x.name.clone()).collect();
-            let shown = if self.preset_pick.is_empty() { "выбери".to_string() } else { self.preset_pick.clone() };
-            egui::ComboBox::from_id_salt("preset").selected_text(shown).width(150.0).show_ui(ui, |ui| {
+            let shown = if self.preset_pick.is_empty() { "Шаблон: выбери".to_string() } else { self.preset_pick.clone() };
+            let gap = ui.spacing().item_spacing.x;
+            let cw = (ui.available_width() - w::button_width(ui, "Применить") - w::CTL_H - 4.0 - gap * 2.0).max(90.0);
+            egui::ComboBox::from_id_salt("preset").selected_text(shown).width(cw).show_ui(ui, |ui| {
                 if names.is_empty() {
-                    ui.label("Пока нет пресетов");
+                    ui.label("Шаблонов пока нет");
                 }
                 for n in &names {
                     let auto = self.presets.auto.as_deref() == Some(n.as_str());
@@ -269,43 +509,52 @@ impl EditorUi {
                 }
             });
             let has = self.presets.get(&self.preset_pick).cloned();
-            if w::button(ui, p, "Поставить", Kind::Soft).clicked() {
+            if btn_if(ui, p, "Применить", Kind::Soft, has.is_some()).on_hover_text("Поставить выбранный шаблон на этот клип").clicked() {
                 match has.clone() {
                     Some(pr) => {
                         let t = self.apply_preset_now(&pr);
                         self.say(t);
                     }
-                    None => self.say("Выбери пресет в списке."),
+                    None => self.say("Выбери шаблон в списке."),
                 }
             }
-            if has.is_some() && w::button(ui, p, "Удалить", Kind::Ghost).clicked() {
-                let n = self.preset_pick.clone();
-                self.presets.remove(&n);
-                self.preset_pick.clear();
-                self.say(format!("Пресет «{n}» удалён."));
-            }
-            if let Some(pr) = &has {
-                let mut auto = self.presets.auto.as_deref() == Some(pr.name.as_str());
-                if w::check(ui, p, &mut auto, "Ставить каждому новому клипу").changed() {
-                    self.presets.auto = auto.then(|| pr.name.clone());
-                    self.presets.save();
+            let more = w::button_compact(ui, p, "Сохранить как шаблон", Kind::Soft, true);
+            egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(270.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                w::wrap(ui, p, "Шаблон запоминает вид клипа, рамки, фоновое видео, субтитры, надписи и баннеры.", w::T_HINT, true);
+                let r = w::input(ui, p, &mut self.preset_name, "название шаблона", 250.0);
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if w::button(ui, p, "Сохранить как шаблон", Kind::Accent).clicked() || enter {
+                    let n = self.preset_name.trim().to_string();
+                    if n.is_empty() {
+                        self.say("Впиши название шаблона, например «Вебка сверху».");
+                    } else {
+                        let again = self.presets.get(&n).is_some();
+                        self.presets.put(self.e.to_preset(&n));
+                        self.preset_pick = n.clone();
+                        self.preset_name.clear();
+                        self.say(if again { format!("Шаблон «{n}» обновлён.") } else { format!("Шаблон «{n}» сохранён.") });
+                        ui.close();
+                    }
                 }
-            }
-            ui.add_space(10.0);
-            let r = w::input(ui, p, &mut self.preset_name, "название нового пресета", 190.0);
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if w::button(ui, p, "Сохранить как пресет", Kind::Soft).clicked() || enter {
-                let n = self.preset_name.trim().to_string();
-                if n.is_empty() {
-                    self.say("Впиши название пресета, например «Вебка сверху».");
-                } else {
-                    let again = self.presets.get(&n).is_some();
-                    self.presets.put(self.e.to_preset(&n));
-                    self.preset_pick = n.clone();
-                    self.preset_name.clear();
-                    self.say(if again { format!("Пресет «{n}» обновлён.") } else { format!("Пресет «{n}» сохранён: вид клипа, рамки, СДВГ, субтитры, надписи и баннеры.") });
+                if let Some(pr) = &has {
+                    w::line(ui, p);
+                    w::label(ui, p, format!("Шаблон «{}»", pr.name), w::T_HINT, true);
+                    let mut auto = self.presets.auto.as_deref() == Some(pr.name.as_str());
+                    if w::check(ui, p, &mut auto, "Ставить каждому новому клипу").changed() {
+                        self.presets.auto = auto.then(|| pr.name.clone());
+                        self.presets.save();
+                    }
+                    if w::button(ui, p, "Удалить", Kind::Ghost).clicked() {
+                        let n = self.preset_pick.clone();
+                        self.presets.remove(&n);
+                        self.preset_pick.clear();
+                        self.say(format!("Шаблон «{n}» удалён."));
+                        ui.close();
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -367,9 +616,9 @@ impl EditorUi {
                         self.refresh_assets();
                         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         self.pick_stock(&name);
-                        Some(format!("Сток готов: {name}. Включи «СДВГ-видео»."))
+                        Some(format!("Видео готово: {name}. Включи «Фоновое видео»."))
                     }
-                    Err(e) => Some(format!("Сток не скачался: {e}")),
+                    Err(e) => Some(format!("Видео не скачалось: {e}")),
                 }
             }
             Event::SubsStep(t) => {
@@ -401,7 +650,9 @@ impl EditorUi {
                         let tab = c.home();
                         self.store.lock().unwrap().add_clip(c);
                         self.saved_now = true;
-                        Some(format!("Клип сохранён, он лежит на вкладке «{tab}» под кнопкой «Отредактированные». Кнопка «Показать в папке» откроет его."))
+                        // правки, сделанные за время сохранения, в сохранённый клип не попали
+                        self.saved_ok = stamp(&self.e) == self.export_stamp;
+                        Some(format!("Клип сохранён, он лежит на вкладке «{tab}» под кнопкой «Отредактированные»."))
                     }
                     Err(e) => Some(format!("Клип не сохранился: {e}")),
                 }
@@ -506,150 +757,130 @@ impl EditorUi {
         if self.e.path.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                w::title(ui, p, "Выбери клип на вкладке «Клипы» и нажми «Редактор»", 17.0);
+                w::title(ui, p, "Выбери клип на вкладке «Клипы» и нажми «Редактор»", w::T_TITLE);
                 ui.add_space(6.0);
-                w::label(ui, p, "Или дважды кликни по клипу в списке.", 13.5, true);
+                w::label(ui, p, "Или дважды кликни по клипу в списке.", w::T_TEXT, true);
             });
             return;
         }
         let full = ui.available_rect_before_wrap();
-        // правая колонка не зависит от масштаба рабочей области: кнопки под результатом должны помещаться
-        let out_w = ((full.height() - 210.0).max(300.0) * 9.0 / 16.0).clamp(300.0, (full.width() * 0.36).max(300.0));
+        self.watch_fonts(now);
+        self.hotkeys(ui);
+        // три колонки без общей прокрутки: ролик со шкалой времени, инструмент, «Что получится».
+        // Правая колонка не уже 340: под результатом в ряд стоят «Показать в папке» и «К списку клипов»
+        let out_w = ((full.height() - RIGHT_REST).max(240.0) * 9.0 / 16.0).clamp(340.0, (full.width() * 0.3).max(340.0));
         let left_w = full.width() - out_w - 22.0;
         let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
         let right = Rect::from_min_size(pos2(full.right() - out_w, full.top()), vec2(out_w, full.height()));
         let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)));
         lu.set_clip_rect(left.intersect(ui.clip_rect()));
-        egui::ScrollArea::vertical().id_salt("edleft").auto_shrink([false, false]).show(&mut lu, |ui| {
-            ui.set_width(left_w - 12.0);
-            self.left(ui, p, now);
-        });
+        self.left(&mut lu, p, now);
         let mut ru = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)));
         self.right(&mut ru, p);
         ui.allocate_rect(full, Sense::hover());
+        self.track_history(ui);
     }
 
     fn left(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         let title = self.clip.as_ref().map(|c| format!("{} · {}", c.login, c.title.chars().take(70).collect::<String>())).unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(title).font(w::fb(15.0)).color(p.text)).truncate());
-        });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Рабочая область", 12.5, true);
-            let mut s = (self.scale * 100.0).round();
-            if ui.add(egui::Slider::new(&mut s, 60.0..=180.0).suffix("%").step_by(5.0).max_decimals(0)).changed() {
-                self.scale = s / 100.0;
-                self.store.lock().unwrap().cfg.editor_scale = self.scale;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if btn_if(ui, p, "Вернуть", Kind::Soft, !self.redo.is_empty()).on_hover_text("Вернуть отменённое действие: Ctrl+Shift+Z или Ctrl+Y").clicked() {
+                self.redo_step();
             }
-            if w::button(ui, p, "100%", Kind::Soft).clicked() {
-                self.scale = 1.0;
-                self.store.lock().unwrap().cfg.editor_scale = 1.0;
+            let can_undo = !self.undo.is_empty() || stamp(&self.e) != self.hist_stamp;
+            if btn_if(ui, p, "Отменить", Kind::Soft, can_undo).on_hover_text("Отменить последнее действие: Ctrl+Z").clicked() {
+                self.undo_step();
             }
-        });
-        self.presets_row(ui, p);
-        let total = ui.available_width();
-        let side = 230.0;
-        let room_h = (ui.ctx().content_rect().height() * 0.42).max(220.0);
-        let vw = (room_h * 16.0 / 9.0 * self.scale).min(total - side - 16.0).max(320.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(vw);
-                let (vr, vresp) = ui.allocate_exact_size(vec2(vw, vw * 9.0 / 16.0), Sense::click_and_drag());
-                self.source_view(ui, p, vr, &vresp);
-                ui.add_space(4.0);
-                self.timeline(ui, p, vw);
-                ui.horizontal(|ui| {
-                    let playing = self.player.playing;
-                    if w::button_sized(ui, p, if playing { "Пауза" } else { "Смотреть" }, Kind::Accent, 110.0).clicked() {
-                        self.toggle_play();
-                    }
-                    if w::button(ui, p, "Начало здесь", Kind::Soft).clicked() {
-                        self.e.a = self.player.now_pos().min(self.e.b - 1.0);
-                    }
-                    if w::button(ui, p, "Конец здесь", Kind::Soft).clicked() {
-                        self.e.b = self.player.now_pos().max(self.e.a + 1.0);
-                    }
-                    if w::button(ui, p, "Сбросить рамки", Kind::Soft).clicked() {
-                        self.e.crop = None;
-                        self.e.fill_x = 0.5;
-                        self.e.default_rects();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    w::label(ui, p, "Громкость клипа", 12.5, true);
-                    let mut v = (self.e.volume * 100.0).round();
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").step_by(5.0).max_decimals(0)).changed() {
-                        self.e.volume = v / 100.0;
-                        self.player.set_volume(self.e.volume);
-                    }
-                    if (self.e.volume - 1.0).abs() > 0.01 && w::button(ui, p, "100%", Kind::Soft).clicked() {
-                        self.e.volume = 1.0;
-                        self.player.set_volume(1.0);
-                    }
-                });
-                let stop = self.e.stop_total();
-                let extra = if stop > 0.0 { format!(" + {stop:.1} с остановки под баннер = {:.1} с", self.e.span() + stop) } else { String::new() };
-                w::label(ui, p, format!("Сейчас {} · отрезок {} – {}, длина {:.1} с{extra}", t_fmt(self.player.now_pos()), t_fmt(self.e.a), t_fmt(self.e.b), self.e.span()), 12.5, true);
-            });
-            ui.add_space(8.0);
-            // вид клипа: справа от ролика и шкалы времени
-            ui.vertical(|ui| {
-                ui.set_width((total - vw - 24.0).clamp(side - 10.0, 300.0));
-                ui.label(egui::RichText::new("Вид клипа").font(w::fb(13.5)).color(p.muted));
-                ui.add_space(2.0);
-                for (name, key) in MODES {
-                    let on = self.e.mode == *key;
-                    let resp = mode_button(ui, p, name, on);
-                    if resp.clicked() && !on {
-                        self.e.mode = key.to_string();
-                        self.e.refit();
-                        if self.e.mode == "split" {
-                            self.set_tool(0, now);
-                        }
-                        if self.e.mode == "fit" {
-                            self.make_blur();
-                        }
-                    }
-                }
-                ui.add_space(4.0);
-                w::wrap(ui, p, edit::hint(&self.e.mode), 12.5, true);
-                if self.tool == 2 {
-                    ui.add_space(10.0);
-                    self.sub_style(ui, p);
-                }
+            ui.add_space(w::GAP_S);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(title).font(w::fb(w::T_HEAD)).color(p.text)).truncate());
             });
         });
-        ui.add_space(8.0);
-        if self.scroll_tools {
-            self.scroll_tools = false;
-            ui.scroll_to_cursor(Some(egui::Align::TOP));
-        }
+        ui.add_space(2.0);
+        // инструменты стоят прямо над роликом и видны всегда
         let mut t = self.tool;
         if w::seg(ui, p, "tools", TOOLS, &mut t) {
             self.set_tool(t, now);
         }
-        ui.add_space(4.0);
-        // панель инструмента въезжает плавно
-        let k = ((now - self.tool_t0) / 0.26).clamp(0.0, 1.0) as f32;
+        ui.add_space(6.0);
+        let body = ui.available_rect_before_wrap();
+        let total = body.width();
+        // слева ролик со шкалой времени, справа настройки выбранного инструмента со своей прокруткой
+        let tool_w = (total * 0.44).clamp(360.0, 470.0).min((total - 252.0).max(200.0));
+        let vid_w = (total - tool_w - 12.0).max(240.0);
+        let vid = Rect::from_min_size(body.min, vec2(vid_w, body.height()));
+        let tl = Rect::from_min_max(pos2(vid.right() + 12.0, body.top()), body.max);
+        let mut vu = ui.new_child(egui::UiBuilder::new().max_rect(vid).layout(egui::Layout::top_down(egui::Align::Min)));
+        vu.set_clip_rect(vid.intersect(ui.clip_rect()));
+        egui::ScrollArea::vertical().id_salt("edvid").auto_shrink([false, false]).show(&mut vu, |ui| {
+            ui.set_width(vid_w);
+            self.video_col(ui, p, vid_w, body.height());
+        });
+        // панель инструмента появляется плавно
+        let k = ((now - self.tool_t0) / 0.22).clamp(0.0, 1.0) as f32;
         let e = w::ease_out(k);
         let dir = if self.tool >= self.tool_from { 1.0 } else { -1.0 };
-        let avail = ui.available_rect_before_wrap();
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(avail.translate(vec2(dir * (1.0 - e) * 28.0, 0.0))).id_salt(("tool", self.tool)).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.multiply_opacity(e.max(0.02));
-        let r = w::panel(p).show(&mut child, |ui| {
-            ui.set_width(avail.width() - 26.0);
-            match self.tool {
-                0 => self.tool_rects(ui, p),
-                1 => self.tool_texts(ui, p),
-                2 => self.tool_subs(ui, p),
-                3 => self.tool_banner(ui, p),
-                _ => self.tool_sdvg(ui, p),
-            }
+        let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(tl.translate(vec2(dir * (1.0 - e) * 18.0, 0.0))).id_salt(("tool", self.tool)).layout(egui::Layout::top_down(egui::Align::Min)));
+        tu.set_clip_rect(tl.intersect(ui.clip_rect()));
+        tu.multiply_opacity(e.max(0.02));
+        egui::ScrollArea::vertical().id_salt(("edtool", self.tool)).auto_shrink([false, false]).show(&mut tu, |ui| {
+            // справа остаётся место под полосу прокрутки
+            let inner = tl.width() - 24.0 - 10.0;
+            w::panel(p).show(ui, |ui| {
+                ui.set_width(inner);
+                match self.tool {
+                    0 => self.tool_rects(ui, p),
+                    1 => self.tool_texts(ui, p),
+                    2 => self.tool_subs(ui, p),
+                    3 => self.tool_banner(ui, p),
+                    _ => self.tool_sdvg(ui, p),
+                }
+            });
         });
-        ui.allocate_space(vec2(avail.width(), r.response.rect.height()));
+        ui.allocate_rect(body, Sense::hover());
         if k < 1.0 {
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Колонка ролика: исходник с рамками, шкала времени, просмотр и громкость.
+    fn video_col(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
+        // ролик занимает всё, что осталось от шкалы времени и двух рядов кнопок: колонка помещается без прокрутки
+        let vh = (width * 9.0 / 16.0).min(height - LINE_H - 122.0).max(120.0);
+        let (vr, vresp) = ui.allocate_exact_size(vec2(width, vh), Sense::click_and_drag());
+        self.source_view(ui, p, vr, &vresp);
+        ui.add_space(4.0);
+        self.timeline(ui, p, width);
+        // в узкой колонке «Начало здесь» и «Конец здесь» сжимаются до иконок: ряд остаётся в одну строку
+        let tight = width < 400.0;
+        ui.horizontal(|ui| {
+            let playing = self.player.playing;
+            if w::button_sized(ui, p, if playing { "Пауза" } else { "Смотреть" }, Kind::Accent, 110.0).on_hover_text("Пробел").clicked() {
+                self.toggle_play();
+            }
+            if w::button_compact(ui, p, "Начало здесь", Kind::Soft, tight).on_hover_text("Клип начнётся с того места, где сейчас стоит просмотр").clicked() {
+                self.e.a = self.player.now_pos().min(self.e.b - 1.0);
+            }
+            if w::button_compact(ui, p, "Конец здесь", Kind::Soft, tight).on_hover_text("Клип закончится там, где сейчас стоит просмотр").clicked() {
+                self.e.b = self.player.now_pos().max(self.e.a + 1.0);
+            }
+        });
+        ui.horizontal(|ui| {
+            w::label(ui, p, if tight { "Громкость" } else { "Громкость клипа" }, w::T_TEXT, true);
+            ui.spacing_mut().slider_width = (ui.available_width() - if (self.e.volume - 1.0).abs() > 0.01 { 190.0 } else { 76.0 }).clamp(50.0, 160.0);
+            let mut v = (self.e.volume * 100.0).round();
+            if ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").step_by(5.0).max_decimals(0)).changed() {
+                self.e.volume = v / 100.0;
+                self.player.set_volume(self.e.volume);
+            }
+            if (self.e.volume - 1.0).abs() > 0.01 && w::button(ui, p, "Сбросить", Kind::Soft).on_hover_text("Вернуть громкость 100%").clicked() {
+                self.e.volume = 1.0;
+                self.player.set_volume(1.0);
+            }
+        });
+        let stop = self.e.stop_total();
+        let extra = if stop > 0.0 { format!(" + {stop:.1} с остановки под баннер = {:.1} с", self.e.span() + stop) } else { String::new() };
+        w::wrap(ui, p, format!("Сейчас {} · отрезок {} – {}, длина {:.1} с{extra}", t_fmt(self.player.now_pos()), t_fmt(self.e.a), t_fmt(self.e.b), self.e.span()), w::T_HINT, true);
     }
 
     fn set_tool(&mut self, t: usize, now: f64) {
@@ -704,7 +935,7 @@ impl EditorUi {
                     let r = to(fr.rect);
                     let on = i == self.e.active;
                     pnt.rect_stroke(r, CornerRadius::same(2), Stroke::new(if on { 3.0 } else { 1.5 }, rc(i)), StrokeKind::Inside);
-                    pnt.text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, fr.name.to_lowercase(), w::fb(12.0), rc(i));
+                    pnt.text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, fr.name.to_lowercase(), w::fb(w::T_HINT), rc(i));
                     if on {
                         corners(&pnt, r, rc(i));
                     }
@@ -836,8 +1067,8 @@ impl EditorUi {
     // ---------- шкала времени ----------
 
     fn timeline(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
-        // сверху вниз: метки времени, отрезок клипа, дорожка баннеров, дорожка субтитров
-        let (r, resp) = ui.allocate_exact_size(vec2(width, 118.0), Sense::click_and_drag());
+        // сверху вниз: метки времени, отрезок клипа, дорожки баннеров, надписей и субтитров
+        let (r, resp) = ui.allocate_exact_size(vec2(width, LINE_H), Sense::click_and_drag());
         let pnt = ui.painter_at(r);
         let dur = self.e.dur.max(0.01);
         let (l, rr) = (r.left() + 8.0, r.right() - 8.0);
@@ -845,8 +1076,9 @@ impl EditorUi {
         let tt = |px: f32| (((px - l) / (rr - l)) as f64 * dur).clamp(0.0, dur);
         let ruler = r.top() + 12.0;
         let track = Rect::from_min_max(pos2(l, r.top() + 20.0), pos2(rr, r.top() + 40.0));
-        let lane_b = Rect::from_min_max(pos2(l, r.top() + 48.0), pos2(rr, r.top() + 72.0));
-        let lane_s = Rect::from_min_max(pos2(l, r.top() + 80.0), pos2(rr, r.top() + 112.0));
+        let lane_b = Rect::from_min_max(pos2(l, r.top() + 46.0), pos2(rr, r.top() + 70.0));
+        let lane_t = Rect::from_min_max(pos2(l, r.top() + 74.0), pos2(rr, r.top() + 98.0));
+        let lane_s = Rect::from_min_max(pos2(l, r.top() + 102.0), pos2(rr, r.top() + 134.0));
         // метки времени
         let step = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0].into_iter().find(|s| (rr - l) as f64 / (dur / s) >= 56.0).unwrap_or(600.0);
         let mut t = 0.0;
@@ -858,11 +1090,29 @@ impl EditorUi {
         }
         pnt.rect_filled(track, CornerRadius::same(6), p.soft);
         pnt.rect_filled(Rect::from_min_max(pos2(x(self.e.a), track.top()), pos2(x(self.e.b), track.bottom())), CornerRadius::same(6), p.accent.gamma_multiply(0.85));
-        for lane in [lane_b, lane_s] {
+        for lane in [lane_b, lane_t, lane_s] {
             pnt.rect_filled(lane, CornerRadius::same(6), p.soft.gamma_multiply(0.55));
         }
         if self.e.banners.is_empty() {
             pnt.text(lane_b.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "баннеры", w::f(11.0), p.muted);
+        }
+        if self.e.texts.is_empty() {
+            pnt.text(lane_t.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "надписи", w::f(11.0), p.muted);
+        }
+        // надписи: полоска от момента появления до конца клипа, тянется за любое место
+        let (ca, cb) = (self.e.a, self.e.b);
+        let text_x = |at: f64| (x((ca + at).min(cb)), x(cb).max(x((ca + at).min(cb)) + 14.0));
+        for (i, tx) in self.e.texts.iter().enumerate() {
+            let (x0, x1) = text_x(tx.at);
+            let tr = Rect::from_min_max(pos2(x0, lane_t.top() + 3.0), pos2(x1, lane_t.bottom() - 3.0));
+            let on = self.e.layer == Some(Layer::Text(i));
+            let col = Color32::from_rgb(0x5a, 0xa9, 0xff);
+            pnt.rect_filled(tr, CornerRadius::same(4), col.gamma_multiply(if on { 0.6 } else { 0.28 }));
+            pnt.rect_filled(Rect::from_min_max(tr.min, pos2(tr.left() + 4.0, tr.bottom())), CornerRadius::same(2), col);
+            pnt.with_clip_rect(tr).text(tr.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, &tx.text, w::fb(11.0), p.text);
+            if on {
+                pnt.rect_stroke(tr, CornerRadius::same(4), Stroke::new(1.5, p.text), StrokeKind::Outside);
+            }
         }
         if self.e.subs.is_empty() {
             pnt.text(lane_s.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "субтитры", w::f(11.0), p.muted);
@@ -929,6 +1179,16 @@ impl EditorUi {
                             break;
                         }
                     }
+                } else if pp.y >= lane_t.top() - 2.0 {
+                    for i in (0..self.e.texts.len()).rev() {
+                        let at = self.e.texts[i].at;
+                        let (x0, x1) = text_x(at);
+                        if x0 - 4.0 <= pp.x && pp.x <= x1 + 4.0 {
+                            self.select_text(i);
+                            self.line_drag = Some(LineDrag::Text(i, t - (ca + at)));
+                            break;
+                        }
+                    }
                 } else if pp.y >= lane_b.top() - 2.0 {
                     for i in (0..self.e.banners.len()).rev() {
                         let bn = &self.e.banners[i];
@@ -967,6 +1227,14 @@ impl EditorUi {
                     LineDrag::Sub(i, mode, off) => {
                         if resp.dragged() {
                             self.drag_sub(i, mode, off, t);
+                        }
+                    }
+                    LineDrag::Text(i, off) => {
+                        if resp.dragged() {
+                            let span = (self.e.span() - 0.2).max(0.0);
+                            if let Some(tx) = self.e.texts.get_mut(i) {
+                                tx.at = ((t - off - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
+                            }
                         }
                     }
                 }
@@ -1016,37 +1284,65 @@ impl EditorUi {
     // ---------- инструменты ----------
 
     fn tool_rects(&mut self, ui: &mut Ui, p: &Pal) {
-        ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Вид клипа").font(w::fb(w::T_TEXT)).color(p.muted));
+        // четыре вида с маленькой схемой: что окажется в вертикальном клипе
+        let cw = ((ui.available_width() - 8.0) / 2.0).floor();
+        for row in MODES.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (name, key) in row {
+                    let on = self.e.mode == *key;
+                    if mode_button(ui, p, name, key, on, cw).clicked() && !on {
+                        self.e.mode = key.to_string();
+                        self.e.refit();
+                        if self.e.mode == "fit" {
+                            self.make_blur();
+                        }
+                    }
+                }
+            });
+        }
+        w::wrap(ui, p, edit::hint(&self.e.mode), w::T_HINT, true);
+        ui.add_space(4.0);
+        if w::button(ui, p, "Сбросить рамки", Kind::Soft).on_hover_text("Вернуть рамки и обрезку туда, где они были сразу после открытия клипа").clicked() {
+            self.e.crop = None;
+            self.e.fill_x = 0.5;
+            self.e.default_rects();
+        }
+        if self.e.mode != "split" {
+            return;
+        }
+        ui.add_space(4.0);
+        w::line(ui, p);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Добавить рамку", Kind::Accent).clicked() && !self.e.add_rect() {
                 self.say("Больше четырёх рамок в вертикальный клип не влезет.");
             }
-            if w::button(ui, p, "Убрать рамку", Kind::Soft).clicked() && !self.e.remove_rect() {
+            let extra = self.e.rects.len() > 2 && self.e.active + 1 < self.e.rects.len();
+            if btn_if(ui, p, "Убрать рамку", Kind::Soft, extra).clicked() && !self.e.remove_rect() {
                 self.say("Выбери дополнительную камеру. Камера и игра остаются всегда.");
             }
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Рисую:", 13.0, true);
+        w::label(ui, p, "Какую рамку рисую на ролике", w::T_HINT, true);
+        {
             let names: Vec<String> = self.e.rects.iter().map(|r| r.name.clone()).collect();
             let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
             let mut a = self.e.active;
             if w::seg(ui, p, ("rects", names.len()), &refs, &mut a) {
                 self.e.active = a;
             }
-        });
+        }
         ui.horizontal(|ui| {
-            w::label(ui, p, "Доля в клипе", 13.0, true);
+            w::form_label(ui, p, "Доля в клипе", TOOL_LABEL, true);
             let mut v = self.e.shares()[self.e.active.min(self.e.rects.len() - 1)];
             if w::stepper(ui, p, &mut v, 5.0, 10.0, 90.0, 0, " %") {
                 self.e.set_share(self.e.active, v);
             }
             let mut s = v as f32;
+            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
             if ui.add(egui::Slider::new(&mut s, 10.0..=90.0).show_value(false)).changed() {
                 self.e.set_share(self.e.active, s as f64);
-            }
-            for q in [30.0, 50.0, 70.0] {
-                if w::button(ui, p, &format!("{q:.0}"), Kind::Soft).clicked() {
-                    self.e.set_share(self.e.active, q);
-                }
             }
         });
         ui.horizontal(|ui| {
@@ -1061,12 +1357,16 @@ impl EditorUi {
                     self.make_blur();
                 }
             }
-            w::label(ui, p, "края заполнит размытое зеркало", 12.5, true);
         });
         let hs = self.e.heights(self.e.main_h());
         let parts: Vec<String> = self.e.rects.iter().zip(hs).zip(self.e.shares()).map(|((r, h), s)| format!("{} {s:.0}% ({h} px)", r.name.to_lowercase())).collect();
-        let sd = if self.e.has_sdvg() { format!(" {} ещё СДВГ-видео {} px.", if self.e.sdvg_top { "Сверху" } else { "Снизу" }, self.e.sdvg_h) } else { String::new() };
-        w::wrap(ui, p, format!("Сверху вниз: {}.{sd} Доля — сколько высоты клипа занимает выбранная рамка. Границу между рамками можно тянуть мышью на окне «Что получится». Там же можно тянуть мышью саму картинку в рамке, а колесом мыши приблизить или отдалить её.", parts.join(", ")), 12.5, true);
+        let sd = if self.e.has_sdvg() { format!(" {} ещё фоновое видео {} px.", if self.e.sdvg_top { "Сверху" } else { "Снизу" }, self.e.sdvg_h) } else { String::new() };
+        hint_help(
+            ui,
+            p,
+            &format!("Сверху вниз: {}.{sd}", parts.join(", ")),
+            "Доля — сколько высоты клипа занимает выбранная рамка. Границу между рамками можно тянуть мышью на окне «Что получится». Там же можно тянуть саму картинку в рамке, а колесом мыши приблизить или отдалить её.",
+        );
     }
 
     fn tool_texts(&mut self, ui: &mut Ui, p: &Pal) {
@@ -1075,8 +1375,11 @@ impl EditorUi {
             Some(Layer::Text(i)) if i < self.e.texts.len() => Some(i),
             _ => None,
         };
-        ui.horizontal(|ui| {
-            let r = w::input(ui, p, &mut self.text_input, "текст надписи", ui.available_width() - 110.0);
+        {
+            let mut add = false;
+            let r = w::input_row(ui, p, &mut self.text_input, "текст надписи", |ui| {
+                add = w::button(ui, p, "Добавить", Kind::Accent).clicked();
+            });
             if r.changed() {
                 if let Some(i) = sel_text {
                     if !self.text_input.trim().is_empty() {
@@ -1085,11 +1388,11 @@ impl EditorUi {
                 }
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if w::button_sized(ui, p, "Добавить", Kind::Accent, 100.0).clicked() || enter {
+            if add || enter {
                 if self.text_input.trim().is_empty() {
                     self.say("Впиши текст надписи.");
                 } else if fonts.is_empty() {
-                    self.say("Не нашёл шрифтов Windows.");
+                    self.say("Не нашёл системных шрифтов.");
                 } else {
                     let n = self.e.texts.len();
                     let at = if self.player.now_pos() > self.e.a + 0.3 { ((self.player.now_pos() - self.e.a) * 10.0).round() / 10.0 } else { 0.0 };
@@ -1106,9 +1409,9 @@ impl EditorUi {
                     self.e.layer = Some(Layer::Text(n));
                 }
             }
-        });
+        }
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Шрифт", 13.0, true);
+            w::form_label(ui, p, "Шрифт", TOOL_LABEL, true);
             if font_picker(ui, p, "tfont", &mut self.text_font, 200.0) {
                 if let Some(i) = sel_text {
                     self.e.texts[i].font = self.text_font.clone();
@@ -1119,37 +1422,53 @@ impl EditorUi {
             }
         });
         ui.horizontal(|ui| {
-            w::label(ui, p, "Цвет", 13.0, true);
-            let names: Vec<&str> = paint::COLORS.iter().map(|c| c.0).collect();
-            if w::seg(ui, p, "tcolor", &names, &mut self.text_color) {
-                if let Some(i) = sel_text {
-                    self.e.texts[i].color = names[self.text_color].into();
-                }
-            }
+            w::form_label(ui, p, "Цвет", TOOL_LABEL, true);
+            // кружки, как у субтитров: двенадцать названий в ряд не помещались и уходили за край.
+            // В узкой колонке кружки переносятся на вторую строку под первой, а не под подписью
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    for (k, c) in paint::COLORS.iter().enumerate() {
+                        if swatch(ui, p, c.1, self.text_color == k, c.0).clicked() {
+                            self.text_color = k;
+                            if let Some(i) = sel_text {
+                                self.e.texts[i].color = c.0.into();
+                            }
+                        }
+                    }
+                });
+            });
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Размер", 13.0, true);
+        ui.horizontal_wrapped(|ui| {
+            w::form_label(ui, p, "Размер", TOOL_LABEL, true);
             if ui.add(egui::Slider::new(&mut self.text_size, 30.0..=180.0).max_decimals(0)).changed() {
                 if let Some(i) = sel_text {
                     self.e.texts[i].size = self.text_size;
                 }
             }
-            if w::button(ui, p, "По центру", Kind::Soft).clicked() {
-                if let Some(i) = sel_text {
-                    self.e.texts[i].x = 0.5;
+        });
+        ui.horizontal_wrapped(|ui| {
+            w::form_label(ui, p, "", TOOL_LABEL, true);
+            if btn_if(ui, p, "По центру", Kind::Soft, sel_text.is_some()).on_hover_text("Поставить выбранную надпись посередине по ширине").clicked() {
+                match sel_text {
+                    Some(i) => self.e.texts[i].x = 0.5,
+                    None => self.say("Сначала кликни по надписи на окне «Что получится»."),
                 }
             }
-            if w::button(ui, p, "Удалить", Kind::Ghost).clicked() {
-                if let Some(i) = sel_text {
-                    self.e.texts.remove(i);
-                    self.e.layer = None;
-                    // дальше в этом же кадре строка «Анимация» читала texts[i] — после удаления это вылет
-                    sel_text = None;
+            if btn_if(ui, p, "Удалить", Kind::Ghost, sel_text.is_some()).on_hover_text("Удалить выбранную надпись: клавиша Delete").clicked() {
+                match sel_text {
+                    Some(i) => {
+                        self.e.texts.remove(i);
+                        self.e.layer = None;
+                        // дальше в этом же кадре строка «Анимация» читала texts[i] — после удаления это вылет
+                        sel_text = None;
+                    }
+                    None => self.say("Сначала кликни по надписи на окне «Что получится»."),
                 }
             }
         });
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Анимация", 13.0, true);
+            w::form_label(ui, p, "Анимация", TOOL_LABEL, true);
             egui::ComboBox::from_id_salt("tanim").selected_text(TEXT_ANIMS[self.text_anim]).width(170.0).show_ui(ui, |ui| {
                 for (k, a) in TEXT_ANIMS.iter().enumerate() {
                     if ui.selectable_value(&mut self.text_anim, k, *a).changed() {
@@ -1159,8 +1478,10 @@ impl EditorUi {
                     }
                 }
             });
+        });
+        ui.horizontal_wrapped(|ui| {
             if let Some(i) = sel_text {
-                w::label(ui, p, "Появляется на", 13.0, true);
+                w::form_label(ui, p, "Появляется", TOOL_LABEL, true);
                 let span = self.e.span().max(0.5);
                 let mut at = self.e.texts[i].at;
                 if ui.add(egui::Slider::new(&mut at, 0.0..=(span - 0.2).max(0.1)).suffix(" с").step_by(0.1).max_decimals(1)).changed() {
@@ -1178,34 +1499,59 @@ impl EditorUi {
                 }
             }
         });
-        w::wrap(ui, p, "Надпись двигается мышью прямо на окне «Что получится». Кликни по надписи, чтобы её поменять. Анимацию видно при просмотре и в сохранённом клипе. Свои шрифты: «Добавить шрифт…» или положи файлы в «Папку шрифтов».", 12.5, true);
+        hint_help(
+            ui,
+            p,
+            if sel_text.is_some() { "Поля меняют выбранную надпись." } else { "Надпись двигается мышью на окне «Что получится»." },
+            "Кликни по надписи на окне «Что получится» или на дорожке «надписи», чтобы её поменять. Полоску на дорожке можно тянуть: это момент, когда надпись появится. Анимацию видно при просмотре и в сохранённом клипе. Свои шрифты: «Добавить шрифт…» или положи файлы в папку шрифтов, список обновится сам.",
+        );
     }
 
     fn tool_subs(&mut self, ui: &mut Ui, p: &Pal) {
-        ui.horizontal(|ui| {
-            if w::button(ui, p, if self.sub_busy { "Остановить" } else { "Распознать речь" }, Kind::Accent).clicked() {
+        // 1. распознать речь; качество и длина фраз спрятаны под «Ещё»
+        ui.horizontal_wrapped(|ui| {
+            if w::button(ui, p, if self.sub_busy { "Остановить" } else { "Распознать речь" }, Kind::Accent).on_hover_text("Приложение послушает выбранный отрезок клипа и расставит фразы по времени").clicked() {
                 self.recognize();
             }
-            let q: Vec<&str> = subs::MODELS.iter().map(|m| m.0).collect();
-            w::seg(ui, p, "subq", &q, &mut self.sub_quality);
-            egui::ComboBox::from_id_salt("sublang").selected_text(subs::LANGS[self.sub_lang].0).width(130.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("sublang").selected_text(subs::LANGS[self.sub_lang].0).width(104.0).show_ui(ui, |ui| {
                 for (i, l) in subs::LANGS.iter().enumerate() {
                     ui.selectable_value(&mut self.sub_lang, i, l.0);
                 }
             });
-            w::label(ui, p, "Слов во фразе", 13.0, true);
-            let before = self.sub_per;
-            egui::ComboBox::from_id_salt("subper").selected_text((self.sub_per + 1).to_string()).width(50.0).show_ui(ui, |ui| {
-                for i in 0..5 {
-                    ui.selectable_value(&mut self.sub_per, i, (i + 1).to_string());
-                }
-            });
-            if before != self.sub_per {
-                self.rechunk();
+            if w::button(ui, p, if self.sub_more { "Скрыть" } else { "Ещё" }, Kind::Soft).on_hover_text("Качество распознавания и сколько слов во фразе").clicked() {
+                self.sub_more = !self.sub_more;
             }
         });
-        ui.label(egui::RichText::new(&self.sub_note.0).font(w::f(12.5)).color(if self.sub_note.1 { p.danger } else { p.muted }));
-        // фразы: текст правится прямо в строке
+        if self.sub_more {
+            ui.horizontal_wrapped(|ui| {
+                w::form_label(ui, p, "Качество", TOOL_LABEL, true);
+                let q: Vec<&str> = subs::MODELS.iter().map(|m| m.0).collect();
+                w::seg(ui, p, "subq", &q, &mut self.sub_quality);
+            });
+            ui.horizontal_wrapped(|ui| {
+                w::form_label(ui, p, "Слов во фразе", TOOL_LABEL, true);
+                let before = self.sub_per;
+                egui::ComboBox::from_id_salt("subper").selected_text((self.sub_per + 1).to_string()).width(50.0).show_ui(ui, |ui| {
+                    for i in 0..5 {
+                        ui.selectable_value(&mut self.sub_per, i, (i + 1).to_string());
+                    }
+                });
+                if before != self.sub_per {
+                    self.rechunk();
+                }
+            });
+        }
+        if !self.sub_note.0.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(&self.sub_note.0).font(w::f(w::T_HINT)).color(if self.sub_note.1 { p.danger } else { p.muted })).wrap());
+        }
+        // 2. как выглядят субтитры
+        self.sub_style(ui, p);
+        // 3. фразы: текст правится прямо в строке
+        if self.scroll_tools {
+            self.scroll_tools = false;
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        ui.label(egui::RichText::new(if self.e.subs.is_empty() { "Фразы".to_string() } else { format!("Фразы · {}", self.e.subs.len()) }).font(w::fb(w::T_TEXT)).color(p.muted));
         let pos = self.player.now_pos();
         let mut seek = None;
         let mut remove = None;
@@ -1213,10 +1559,13 @@ impl EditorUi {
         egui::Frame::new().fill(p.card).corner_radius(10).inner_margin(6).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if self.e.subs.is_empty() {
-                w::label(ui, p, "Фраз пока нет. Распознай речь или добавь фразу на текущем кадре.", 13.0, true);
+                w::wrap(ui, p, "Субтитров пока нет. Нажми «Распознать речь» или добавь фразу вручную.", w::T_HINT, true);
+                return;
             }
-            let h = self.sub_list_h;
-            egui::ScrollArea::vertical().id_salt("subrows").min_scrolled_height(h).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+            // высота списка кратна строке (40 + отступ 8): последняя видимая фраза не режется пополам
+            let h = self.sub_list_h.min(ui.available_height());
+            let h = (((h + 8.0) / 48.0).floor().max(2.0) * 48.0 - 8.0).max(88.0);
+            egui::ScrollArea::vertical().id_salt("subrows").max_height(h).auto_shrink([false, true]).show(ui, |ui| {
                 for i in 0..self.e.subs.len() {
                     let playing_now = self.e.subs[i].t0 <= pos && pos < self.e.subs[i].t1;
                     let on = self.sub_sel == Some(i);
@@ -1226,16 +1575,16 @@ impl EditorUi {
                         ui.horizontal(|ui| {
                             let ph = &self.e.subs[i];
                             let time = format!("{} – {}", t_fmt(ph.t0), t_fmt(ph.t1));
-                            if ui.add(egui::Label::new(egui::RichText::new(time).font(w::f(12.0)).color(p.muted)).sense(Sense::click())).clicked() {
+                            if ui.add(egui::Label::new(egui::RichText::new(time).font(w::f(w::T_HINT)).color(p.muted)).sense(Sense::click())).clicked() {
                                 select = Some(i);
                                 seek = Some(ph.t0 + 0.02);
                             }
-                            let wdt = (ui.available_width() - 100.0).max(120.0);
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.e.subs[i].text).desired_width(wdt).font(w::f(14.0)).margin(vec2(8.0, 5.0)));
+                            let wdt = (ui.available_width() - 100.0).max(90.0);
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.e.subs[i].text).desired_width(wdt).min_size(vec2(0.0, w::CTL_H)).vertical_align(egui::Align::Center).font(w::f(w::T_TEXT)).margin(vec2(8.0, 5.0)));
                             if r.gained_focus() {
                                 select = Some(i);
                             }
-                            if w::button_sized(ui, p, "▸", Kind::Soft, 34.0).on_hover_text("Перейти к фразе").clicked() {
+                            if w::button_sized(ui, p, "▸", Kind::Soft, 34.0).on_hover_text("К фразе").clicked() {
                                 select = Some(i);
                                 seek = Some(self.e.subs[i].t0 + 0.02);
                             }
@@ -1247,15 +1596,17 @@ impl EditorUi {
                 }
             });
         });
-        // ручка: тянешь вниз — список выше
-        let (hr, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::drag());
-        let hot = hresp.hovered() || hresp.dragged();
-        ui.painter().rect_filled(Rect::from_center_size(hr.center(), vec2(56.0, 4.0)), CornerRadius::same(2), if hot { p.accent } else { p.soft_hover });
-        if hot {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        if hresp.dragged() {
-            self.sub_list_h = (self.sub_list_h + hresp.drag_delta().y).clamp(120.0, 1200.0);
+        // ручка: тянешь вниз — список выше. Нужна, только когда фразы не помещаются
+        if self.e.subs.len() > 4 {
+            let (hr, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::drag());
+            let hot = hresp.hovered() || hresp.dragged();
+            ui.painter().rect_filled(Rect::from_center_size(hr.center(), vec2(56.0, 4.0)), CornerRadius::same(2), if hot { p.accent } else { p.soft_hover });
+            if hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if hresp.dragged() {
+                self.sub_list_h = (self.sub_list_h + hresp.drag_delta().y).clamp(120.0, 1200.0);
+            }
         }
         if let Some(i) = select {
             self.sub_sel = Some(i);
@@ -1267,8 +1618,8 @@ impl EditorUi {
             self.e.subs.remove(i);
             self.sub_sel = None;
         }
-        ui.horizontal(|ui| {
-            if w::button(ui, p, "Добавить фразу на текущем кадре", Kind::Soft).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if w::button(ui, p, "Добавить фразу", Kind::Soft).on_hover_text("Новая фраза встанет там, где сейчас стоит просмотр").clicked() {
                 let pos = self.player.now_pos();
                 let next = self.e.subs.iter().map(|x| x.t0).filter(|t| *t > pos).fold(self.e.dur, f64::min);
                 let r2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -1276,31 +1627,43 @@ impl EditorUi {
                 self.e.subs.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
                 self.sub_sel = self.e.subs.iter().position(|x| (x.t0 - r2(pos)).abs() < 0.001);
             }
-            if let Some(i) = self.sub_sel.filter(|i| *i + 1 < self.e.subs.len()) {
-                if w::button(ui, p, "Склеить со следующей", Kind::Soft).clicked() {
-                    let nx = self.e.subs.remove(i + 1);
-                    let ph = &mut self.e.subs[i];
-                    ph.text = format!("{} {}", ph.text, nx.text);
-                    ph.t1 = nx.t1;
+            let pair = self.sub_sel.filter(|i| *i + 1 < self.e.subs.len());
+            if btn_if(ui, p, "Склеить со следующей", Kind::Soft, pair.is_some()).on_hover_text("Выбранная фраза и следующая за ней станут одной").clicked() {
+                match pair {
+                    Some(i) => {
+                        let nx = self.e.subs.remove(i + 1);
+                        let ph = &mut self.e.subs[i];
+                        ph.text = format!("{} {}", ph.text, nx.text);
+                        ph.t1 = nx.t1;
+                    }
+                    None => self.say("Сначала выбери фразу в списке, после которой есть ещё одна."),
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, "Убрать все", Kind::Ghost).clicked() {
-                    self.e.subs.clear();
-                    self.e.words.clear();
-                    self.sub_sel = None;
-                    self.sub_note = ("Субтитры убраны.".into(), false);
-                }
-            });
+            let any = !self.e.subs.is_empty();
+            if btn_if(ui, p, "Убрать все", Kind::Ghost, any).on_hover_text("Убрать все субтитры. Одну выбранную фразу убирает клавиша Delete").clicked() && any {
+                self.e.subs.clear();
+                self.e.words.clear();
+                self.sub_sel = None;
+                self.sub_note = ("Субтитры убраны. Вернуть их можно кнопкой «Отменить».".into(), false);
+            }
         });
     }
 
-    /// Вид субтитров: шрифт, цвет, размер, анимация. Живёт рядом с роликом, под «Вид клипа»:
-    /// меняешь настройку и сразу видишь её на ролике, не листая вниз.
+    /// Вид субтитров: шрифт, цвет, размер, анимация. Стоит в панели «Субтитры» между распознаванием и списком фраз,
+    /// сворачивается кликом по заголовку, чтобы список фраз был ближе.
     fn sub_style(&mut self, ui: &mut Ui, p: &Pal) {
         let total = ui.available_width();
-        ui.label(egui::RichText::new("Вид субтитров").font(w::fb(13.5)).color(p.muted));
-        ui.add_space(2.0);
+        let head = format!("{}  Вид субтитров", if self.sub_style_open { '\u{e136}' } else { '\u{e13a}' });
+        let hr = ui.add(egui::Label::new(egui::RichText::new(head).font(w::fb(w::T_TEXT)).color(p.muted)).sense(Sense::click())).on_hover_text("Шрифт, цвет, размер и анимация субтитров. Клик сворачивает блок");
+        if hr.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if hr.clicked() {
+            self.sub_style_open = !self.sub_style_open;
+        }
+        if !self.sub_style_open {
+            return;
+        }
         egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(10)).inner_margin(10).show(ui, |ui| {
             let inner = total - 20.0;
             ui.set_width(inner);
@@ -1309,19 +1672,25 @@ impl EditorUi {
             let cw = (inner - lw - 8.0).max(90.0);
             let lab = |ui: &mut Ui, t: &str| {
                 let (r, _) = ui.allocate_exact_size(vec2(lw, 28.0), Sense::hover());
-                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, t, w::f(13.0), p.muted);
+                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, t, w::f(w::T_TEXT), p.muted);
             };
             ui.horizontal(|ui| {
                 lab(ui, "Шрифт");
                 font_picker(ui, p, "subfont", &mut self.e.sub.font, cw);
             });
-            ui.horizontal_wrapped(|ui| {
+            // кружки переносятся на вторую строку под первой, а не под подписью
+            ui.horizontal(|ui| {
                 lab(ui, "Цвет");
-                for c in paint::COLORS {
-                    if swatch(ui, p, c.1, self.e.sub.color == c.0, c.0).clicked() {
-                        self.e.sub.color = c.0.into();
-                    }
-                }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                        for c in paint::COLORS {
+                            if swatch(ui, p, c.1, self.e.sub.color == c.0, c.0).clicked() {
+                                self.e.sub.color = c.0.into();
+                            }
+                        }
+                    });
+                });
             });
             ui.horizontal(|ui| {
                 lab(ui, "Размер");
@@ -1336,13 +1705,18 @@ impl EditorUi {
                     }
                 });
             });
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 lab(ui, "Подсветка");
-                for c in paint::COLORS.iter().filter(|c| c.0 != "Чёрный") {
-                    if swatch(ui, p, c.1, self.e.sub.hi == c.0, c.0).clicked() {
-                        self.e.sub.hi = c.0.into();
-                    }
-                }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                        for c in paint::COLORS.iter().filter(|c| c.0 != "Чёрный") {
+                            if swatch(ui, p, c.1, self.e.sub.hi == c.0, c.0).clicked() {
+                                self.e.sub.hi = c.0.into();
+                            }
+                        }
+                    });
+                });
             });
             w::check(ui, p, &mut self.e.sub.upper, "ЗАГЛАВНЫМИ");
             w::check(ui, p, &mut self.e.sub.plate, "Плашка под текстом");
@@ -1381,75 +1755,68 @@ impl EditorUi {
     }
 
     fn tool_banner(&mut self, ui: &mut Ui, p: &Pal) {
-        ui.horizontal(|ui| {
-            let names = if self.banner_files.is_empty() { vec!["в папке пусто".to_string()] } else { self.banner_files.clone() };
-            egui::ComboBox::from_id_salt("bfile").selected_text(names.get(self.banner_pick).cloned().unwrap_or_default()).width(220.0).show_ui(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let names = if self.banner_files.is_empty() { vec!["баннеров пока нет".to_string()] } else { self.banner_files.clone() };
+            let cw = (ui.available_width() - w::button_width(ui, "Добавить в клип") - ui.spacing().item_spacing.x - 16.0).clamp(120.0, 240.0);
+            egui::ComboBox::from_id_salt("bfile").selected_text(names.get(self.banner_pick).cloned().unwrap_or_default()).width(cw).show_ui(ui, |ui| {
                 for (i, n) in names.iter().enumerate() {
                     ui.selectable_value(&mut self.banner_pick, i, n);
                 }
             });
-            if w::button(ui, p, "Вшить", Kind::Accent).clicked() {
+            if btn_if(ui, p, "Добавить в клип", Kind::Accent, !self.banner_files.is_empty()).on_hover_text("Поставить выбранный баннер в клип").clicked() {
                 self.add_banner();
             }
-            if w::button(ui, p, "Добавить картинку…", Kind::Soft).on_hover_text("Выбрать картинку или видео на компьютере и сразу вшить в клип").clicked() {
+            if w::button(ui, p, "Добавить картинку…", Kind::Soft).on_hover_text("Выбрать картинку или видео на компьютере и сразу добавить в клип").clicked() {
                 self.pick_picture();
             }
-            if w::button(ui, p, "Открыть папку", Kind::Soft).clicked() {
+            if w::button_compact(ui, p, "Открыть папку", Kind::Soft, true).clicked() {
                 crate::app::open_path(&folder(&self.store, "баннеры").to_string_lossy());
             }
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Настраиваю", 13.0, true);
-            let cur = self.sel_banner();
-            let label = cur.map(|i| format!("{}. {}", i + 1, Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy())).unwrap_or("следующий баннер".into());
-            egui::ComboBox::from_id_salt("bpick").selected_text(label).width(300.0).show_ui(ui, |ui| {
-                if ui.selectable_label(cur.is_none(), "следующий баннер").clicked() {
-                    self.e.layer = None;
-                }
-                for i in 0..self.e.banners.len() {
-                    let n = format!("{}. {}", i + 1, Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy());
-                    if ui.selectable_label(cur == Some(i), n).clicked() {
-                        self.e.layer = Some(Layer::Banner(i));
-                    }
-                }
-            });
-        });
         let span = (self.e.span() - 0.5).max(0.0);
         let idx = self.sel_banner();
+        // настройки относятся к баннеру, по которому кликнули; пока ни один не выбран — к следующему
+        let whose = match idx {
+            Some(i) => format!("Настройки баннера «{}».", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
+            None if self.e.banners.is_empty() => "Настройки для баннера, который добавишь.".to_string(),
+            None => "Настройки для следующего баннера. Чтобы поменять уже добавленный, кликни по нему на клипе.".to_string(),
+        };
+        w::wrap(ui, p, whose, w::T_HINT, true);
         let mut bn = idx.map(|i| self.e.banners[i].clone()).unwrap_or(self.bn_next.clone());
         let mut changed = false;
         ui.horizontal(|ui| {
-            w::label(ui, p, "Размер", 13.0, true);
+            w::form_label(ui, p, "Размер", TOOL_LABEL, true);
             let mut v = bn.w * 100.0;
             if w::stepper(ui, p, &mut v, 5.0, 5.0, 100.0, 0, " %") {
                 bn.w = v / 100.0;
                 changed = true;
             }
             let mut s = (bn.w * 100.0) as f32;
+            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
             if ui.add(egui::Slider::new(&mut s, 5.0..=100.0).show_value(false)).changed() {
                 bn.w = s as f64 / 100.0;
                 changed = true;
             }
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Появится на", 13.0, true);
+        ui.horizontal_wrapped(|ui| {
+            w::form_label(ui, p, "Появится на", TOOL_LABEL, true);
             if w::stepper(ui, p, &mut bn.t, 0.5, 0.0, span.max(0.5), 1, " с") {
                 changed = true;
             }
-            if w::button(ui, p, "Там, где сейчас кадр", Kind::Soft).clicked() {
+            if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Баннер появится там, где сейчас стоит просмотр").clicked() {
                 bn.t = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
                 changed = true;
             }
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Длится", 13.0, true);
+        ui.horizontal_wrapped(|ui| {
+            w::form_label(ui, p, "Длится", TOOL_LABEL, true);
             if w::stepper(ui, p, &mut bn.d, 0.5, 0.5, bn.max.max(0.5), 1, " с") {
                 changed = true;
             }
-            w::label(ui, p, if idx.is_none() { "у видео-баннера: до конца его ролика".to_string() } else if bn.video { format!("в ролике баннера {:.1} с", bn.max) } else { "картинка, до 60 с".into() }, 12.5, true);
+            w::label(ui, p, if idx.is_none() { "видео: целиком".to_string() } else if bn.video { format!("в ролике {:.1} с", bn.max) } else { "картинка, до 60 с".into() }, w::T_HINT, true);
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Анимация", 13.0, true);
+        ui.horizontal_wrapped(|ui| {
+            w::form_label(ui, p, "Анимация", TOOL_LABEL, true);
             egui::ComboBox::from_id_salt("banim").selected_text(bn.anim.clone()).width(170.0).show_ui(ui, |ui| {
                 for a in edit::BANNER_ANIMS {
                     if ui.selectable_label(bn.anim == *a, *a).clicked() && bn.anim != *a {
@@ -1469,22 +1836,23 @@ impl EditorUi {
             }
         });
         ui.horizontal(|ui| {
-            w::label(ui, p, "Уход", 13.0, true);
-            egui::ComboBox::from_id_salt("bout").selected_text(bn.out.clone()).width(190.0).show_ui(ui, |ui| {
+            w::form_label(ui, p, "Уход", TOOL_LABEL, true);
+            egui::ComboBox::from_id_salt("bout").selected_text(bn.out.clone()).width(170.0).show_ui(ui, |ui| {
                 for a in edit::BANNER_OUTS {
                     if ui.selectable_label(bn.out == *a, *a).clicked() && bn.out != *a {
                         bn.out = a.to_string();
                         changed = true;
                     }
                 }
-            });
-            w::label(ui, p, "как баннер уходит в конце", 12.5, true);
+            })
+            .response
+            .on_hover_text("Как баннер уходит в конце");
         });
         if idx.is_none() || bn.video {
             ui.horizontal(|ui| {
-                w::label(ui, p, "Звук баннера", 13.0, true);
+                w::form_label(ui, p, "Звук баннера", TOOL_LABEL, true);
                 if idx.is_some() && !bn.sound {
-                    w::label(ui, p, "в этом ролике нет звука", 12.5, true);
+                    w::label(ui, p, "в этом ролике нет звука", w::T_HINT, true);
                 } else {
                     let mut v = (bn.vol * 100.0).round() as f64;
                     if w::stepper(ui, p, &mut v, 10.0, 0.0, 200.0, 0, " %") {
@@ -1492,34 +1860,37 @@ impl EditorUi {
                         changed = true;
                     }
                     let mut sl = bn.vol * 100.0;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
                     if ui.add(egui::Slider::new(&mut sl, 0.0..=200.0).show_value(false)).changed() {
                         bn.vol = (sl / 5.0).round() * 5.0 / 100.0;
                         changed = true;
                     }
-                    w::label(ui, p, if idx.is_none() { "для видео-баннеров" } else { "слышно в сохранённом клипе" }, 12.5, true);
                 }
             });
         }
-        ui.horizontal(|ui| {
-            if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт баннер").changed() {
+        ui.horizontal_wrapped(|ui| {
+            if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт баннер").on_hover_text("Клип замирает на этом кадре, пока идёт баннер, и становится длиннее на время баннера").changed() {
                 changed = true;
             }
             if bn.pause && w::check(ui, p, &mut bn.blur, "и размывать фон").on_hover_text("Пока клип стоит ради баннера, кадр под баннером размыт").changed() {
                 changed = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, "Удалить", Kind::Ghost).clicked() {
-                    if let Some(i) = idx {
+        });
+        ui.horizontal_wrapped(|ui| {
+            if w::button(ui, p, "По центру", Kind::Soft).on_hover_text("Поставить баннер посередине по ширине").clicked() {
+                bn.x = 0.5;
+                changed = true;
+            }
+            if btn_if(ui, p, "Удалить", Kind::Ghost, idx.is_some()).on_hover_text("Убрать выбранный баннер из клипа: клавиша Delete").clicked() {
+                match idx {
+                    Some(i) => {
                         self.e.banners.remove(i);
                         self.e.layer = None;
                         changed = false;
                     }
+                    None => self.say("Сначала кликни по баннеру на клипе."),
                 }
-                if w::button(ui, p, "По центру", Kind::Soft).clicked() {
-                    bn.x = 0.5;
-                    changed = true;
-                }
-            });
+            }
         });
         if changed {
             let blur_now = bn.pause && bn.blur;
@@ -1532,10 +1903,15 @@ impl EditorUi {
                 self.make_blur();
             }
         }
-        w::wrap(ui, p, "«Добавить картинку…» — выбрать картинку (png, jpg, webp) или видео на компьютере, она сразу встанет в клип. Ещё можно положить файлы в папку «баннеры», выбрать и нажать «Вшить». У каждого баннера своя анимация появления и ухода. У видео-баннера со звуком есть своя громкость: она слышна в сохранённом клипе, в окне просмотра баннер идёт без звука. На окне «Что получится» баннер двигается мышью, а за уголок меняется размер. Полоску под шкалой времени можно таскать: это момент, когда баннер появится. С галочкой клип замирает на этом кадре, пока идёт баннер, и становится длиннее на время баннера.", 12.5, true);
+        hint_help(
+            ui,
+            p,
+            "Баннер двигается мышью на окне «Что получится», за уголок меняется размер.",
+            "«Добавить картинку…» берёт картинку (png, jpg, webp) или видео с компьютера и сразу ставит в клип. Ещё можно положить файлы в папку «баннеры», выбрать в списке и нажать «Добавить в клип». Полоску на дорожке «баннеры» можно тянуть: это момент, когда баннер появится. У видео-баннера со звуком своя громкость: она слышна в сохранённом клипе, в окне просмотра баннер идёт без звука.",
+        );
     }
 
-    /// «Добавить картинку…»: файл с компьютера копируется в папку «баннеры» и сразу вшивается.
+    /// «Добавить картинку…»: файл с компьютера копируется в папку «баннеры» и сразу встаёт в клип.
     fn pick_picture(&mut self) {
         let Some(f) = rfd::FileDialog::new().add_filter("Картинки и видео", &[edit::IMG_EXT, edit::VID_EXT].concat()).add_filter("Картинки", edit::IMG_EXT).pick_file() else {
             return;
@@ -1552,13 +1928,13 @@ impl EditorUi {
         if let Some(i) = self.banner_files.iter().position(|n| *n == name) {
             self.banner_pick = i;
             self.add_banner();
-            self.say("Картинка вшита. Двигай её мышью на «Что получится», уголок меняет размер.");
+            self.say("Картинка добавлена в клип. Двигай её мышью на «Что получится», уголок меняет размер.");
         }
     }
 
     fn add_banner(&mut self) {
         let Some(name) = self.banner_files.get(self.banner_pick).cloned() else {
-            self.say("Положи видео или картинку в папку «баннеры» (кнопка «Открыть папку»), потом нажми «Вшить».");
+            self.say("Баннеров пока нет. Нажми «Добавить картинку…» или положи файлы в папку «баннеры» (кнопка с папкой).");
             return;
         };
         let path = folder(&self.store, "баннеры").join(&name).to_string_lossy().to_string();
@@ -1597,26 +1973,27 @@ impl EditorUi {
     }
 
     fn tool_sdvg(&mut self, ui: &mut Ui, p: &Pal) {
-        ui.horizontal(|ui| {
-            w::label(ui, p, "СДВГ-видео", 14.0, false);
+        ui.horizontal_wrapped(|ui| {
+            w::label(ui, p, "Фоновое видео", w::T_TEXT, false);
             let mut on = self.e.sdvg;
             if w::toggle(ui, p, &mut on).changed() {
                 if on && self.e.stock.is_none() {
                     self.refresh_assets();
                 }
                 if on && self.e.stock.is_none() {
-                    self.say("Сначала скачай сток или добавь свой файл.");
+                    self.say("Сначала скачай видео или добавь свой файл.");
                 } else {
                     if on && self.e.mode == "frame" {
-                        self.say("В виде «Как в рамке» СДВГ-видео не добавляется: выбери другой вид клипа.");
+                        self.say("В виде «Вырезать область» фоновое видео не добавляется: выбери другой вид клипа.");
                     }
                     self.e.sdvg = on;
                     self.e.refit();
                 }
             }
-            let cur = self.e.stock.as_ref().and_then(|s| Path::new(s).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or("стоков нет".into());
+            let cur = self.e.stock.as_ref().and_then(|s| Path::new(s).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or("видео пока нет".into());
             let mut pick = None;
-            egui::ComboBox::from_id_salt("stock").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+            let cw = (ui.available_width() - 16.0).clamp(140.0, 220.0);
+            egui::ComboBox::from_id_salt("stock").selected_text(cur).width(cw).show_ui(ui, |ui| {
                 for f in &self.stock_files {
                     if ui.selectable_label(false, f).clicked() {
                         pick = Some(f.clone());
@@ -1627,27 +2004,27 @@ impl EditorUi {
                 self.pick_stock(&f);
             }
         });
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("stockdl").selected_text(extra::STOCK_QUERIES[self.stock_dl].0).width(190.0).show_ui(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("stockdl").selected_text(extra::STOCK_QUERIES[self.stock_dl].0).width(170.0).show_ui(ui, |ui| {
                 for (i, s) in extra::STOCK_QUERIES.iter().enumerate() {
                     ui.selectable_value(&mut self.stock_dl, i, s.0);
                 }
             });
-            if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать сток" }, Kind::Accent).clicked() && !self.stock_busy {
+            if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать видео" }, Kind::Accent).on_hover_text("Ролик без авторских прав с YouTube на выбранную тему: первые 4 минуты, каждый раз новый").clicked() && !self.stock_busy {
                 self.stock_busy = true;
                 let name = extra::STOCK_QUERIES[self.stock_dl].0.to_string();
-                self.say(format!("Скачиваю сток «{name}»… Это займёт минуту-две."));
+                self.say(format!("Скачиваю видео «{name}»… Это займёт минуту-две."));
                 let (dir, eng) = (folder(&self.store, "стоки"), self.eng.clone());
                 std::thread::spawn(move || {
                     let stop = AtomicBool::new(false);
                     let e2 = eng.clone();
-                    let r = extra::ensure_ytdlp(&|t| e2.emit(Event::Say(t))).and_then(|_| extra::stock_download(&name, &dir, &stop, |f| eng.emit(Event::Say(format!("Скачиваю сток «{name}»… {:.0}%", f * 100.0)))));
+                    let r = extra::ensure_ytdlp(&|t| e2.emit(Event::Say(t))).and_then(|_| extra::stock_download(&name, &dir, &stop, |f| eng.emit(Event::Say(format!("Скачиваю видео «{name}»… {:.0}%", f * 100.0)))));
                     eng.emit(Event::Stock(r));
                 });
             }
             if w::button(ui, p, if self.stock_busy { "Качаю набор…" } else { "Скачать набор" }, Kind::Soft).on_hover_text("По одному ролику каждой темы, по три сразу").clicked() && !self.stock_busy {
                 self.stock_busy = true;
-                self.say("Качаю набор стоков: по ролику каждой темы, по три сразу…");
+                self.say("Качаю набор видео: по ролику каждой темы, по три сразу…");
                 let (dir, eng) = (folder(&self.store, "стоки"), self.eng.clone());
                 std::thread::spawn(move || {
                     let e2 = eng.clone();
@@ -1662,12 +2039,12 @@ impl EditorUi {
                         let stop = AtomicBool::new(false);
                         let r = extra::stock_download(name, &dir, &stop, |_| {});
                         let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        eng.emit(Event::Say(format!("Набор стоков: готово {k} из {total}")));
+                        eng.emit(Event::Say(format!("Набор видео: готово {k} из {total}")));
                         r
                     });
                     let ok = res.iter().filter(|r| r.is_ok()).count();
-                    let last = res.into_iter().rev().find(|r| r.is_ok()).unwrap_or(Err(format!("ни один сток не скачался")));
-                    eng.emit(Event::Say(format!("Набор стоков скачан: {ok} из {total}")));
+                    let last = res.into_iter().rev().find(|r| r.is_ok()).unwrap_or(Err(format!("ни одно видео не скачалось")));
+                    eng.emit(Event::Say(format!("Набор видео скачан: {ok} из {total}")));
                     eng.emit(Event::Stock(last));
                 });
             }
@@ -1679,74 +2056,108 @@ impl EditorUi {
                     }
                     self.refresh_assets();
                     self.pick_stock(&dst.file_name().unwrap_or_default().to_string_lossy());
-                    self.say("Файл добавлен в стоки.");
+                    self.say("Файл добавлен в фоновые видео.");
                 }
             }
-            if w::button(ui, p, "Папка", Kind::Soft).clicked() {
+            if w::button_compact(ui, p, "Открыть папку", Kind::Soft, true).clicked() {
                 crate::app::open_path(&folder(&self.store, "стоки").to_string_lossy());
             }
         });
-        ui.horizontal(|ui| {
-            w::label(ui, p, "Где", 13.0, true);
+        ui.horizontal_wrapped(|ui| {
+            w::label(ui, p, "Где", w::T_TEXT, true);
             let mut i = self.e.sdvg_top as usize;
             if w::seg(ui, p, "sdvgpos", &["Снизу", "Сверху"], &mut i) {
                 self.e.sdvg_top = i == 1;
                 self.e.refit();
             }
-            w::label(ui, p, "Высота", 13.0, true);
+            if w::button(ui, p, "По центру", Kind::Soft).on_hover_text("Показать середину фонового видео").clicked() {
+                self.e.sdvg_pan = [0.5, 0.5];
+            }
+        });
+        ui.horizontal(|ui| {
+            w::label(ui, p, "Высота", w::T_TEXT, true);
             let mut h = self.e.sdvg_h as f32 * 100.0 / 1920.0;
+            ui.spacing_mut().slider_width = (ui.available_width() - 76.0).clamp(60.0, 180.0);
             if ui.add(egui::Slider::new(&mut h, 25.0..=50.0).suffix("%").max_decimals(0)).changed() {
                 self.e.sdvg_h = edit::even(1920.0 * h as f64 / 100.0);
                 self.e.refit();
             }
-            if w::button(ui, p, "По центру", Kind::Soft).clicked() {
-                self.e.sdvg_pan = [0.5, 0.5];
-            }
         });
-        w::wrap(ui, p, "Снизу или сверху клипа идёт залипательное видео (паркур в Minecraft, чистка ковров и т. п.). Его можно двигать мышью в окне «Что получится»: тяни, чтобы выбрать, какая часть стока видна, а если перетащить на другую половину клипа, оно переедет наверх или вниз. Сток крутится по кругу, звук остаётся от стрима. «Скачать сток» берёт ролик без авторских прав с YouTube (первые 4 минуты, за 15–45 секунд), каждый раз новый. «Скачать набор» качает по ролику каждой темы, три сразу.", 12.5, true);
+        hint_help(
+            ui,
+            p,
+            "Снизу или сверху клипа идёт залипательное видео: паркур, чистка ковров и т. п.",
+            "Видео можно двигать мышью в окне «Что получится»: тяни, чтобы выбрать, какая его часть видна. Если перетащить на другую половину клипа, оно переедет наверх или вниз. Видео крутится по кругу, звук остаётся от стрима. «Скачать видео» берёт ролик без авторских прав с YouTube (первые 4 минуты, за 15–45 секунд), каждый раз новый. «Скачать набор» качает по ролику каждой темы, три сразу.",
+        );
     }
 
     // ---------- «Что получится» ----------
 
     fn right(&mut self, ui: &mut Ui, p: &Pal) {
-        w::title(ui, p, "Что получится", 15.0);
+        w::title(ui, p, "Что получится", w::T_HEAD);
         let (ow, oh) = self.e.out_size();
         let maxw = ui.available_width();
-        let maxh = (ui.available_height() - 200.0).max(240.0);
+        let maxh = (ui.available_height() - RIGHT_REST + 24.0).max(180.0);
         let k = (maxw / ow as f32).min(maxh / oh as f32);
         let (rw, rh) = (ow as f32 * k, oh as f32 * k);
         let (cell, resp) = ui.allocate_exact_size(vec2(maxw, rh), Sense::click_and_drag());
         let r = Rect::from_min_size(pos2(cell.left() + (maxw - rw) / 2.0, cell.top()), vec2(rw, rh));
         self.result_view(ui, p, r, &resp);
-        ui.add_space(8.0);
-        w::label(ui, p, "Описание: название и хештеги", 12.5, true);
-        let dr = ui.add(egui::TextEdit::multiline(&mut self.desc).desired_rows(3).desired_width(f32::INFINITY).font(w::f(13.0)));
+        ui.add_space(4.0);
+        w::label(ui, p, "Описание: название и хештеги", w::T_HINT, true);
+        let dr = ui.add(egui::TextEdit::multiline(&mut self.desc).desired_rows(2).desired_width(f32::INFINITY).font(w::f(w::T_TEXT)));
         if dr.lost_focus() {
             self.save_desc();
         }
         ui.horizontal(|ui| {
-            if w::button(ui, p, "Скопировать", Kind::Soft).clicked() {
-                ui.ctx().copy_text(self.desc.trim().to_string());
-                self.save_desc();
-                self.say("Описание скопировано.");
+            let has_desc = !self.desc.trim().is_empty();
+            if btn_if(ui, p, "Скопировать", Kind::Soft, has_desc).on_hover_text("Скопировать описание").clicked() {
+                if has_desc {
+                    ui.ctx().copy_text(self.desc.trim().to_string());
+                    self.save_desc();
+                    self.say("Описание скопировано.");
+                } else {
+                    self.say("Описание пока пустое.");
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, if self.exporting { "Сохраняю…" } else { "Сохранить клип" }, Kind::Accent).clicked() && !self.exporting {
+                if w::button(ui, p, if self.exporting { "Сохраняю…" } else { "Сохранить клип" }, Kind::Accent).on_hover_text("Ctrl+S").clicked() && !self.exporting {
                     self.export();
                 }
             });
         });
-        if w::button_sized(ui, p, "Показать в папке сохранённый клип", Kind::Soft, ui.available_width()).clicked() {
-            match self.last_saved.clone().filter(|f| Path::new(f).exists()) {
-                Some(f) => crate::app::reveal(&f),
-                None => {
-                    let root = self.store.lock().unwrap().cfg.edited_root();
-                    let _ = std::fs::create_dir_all(&root);
-                    crate::app::open_path(&root.to_string_lossy());
-                    self.say("Здесь пока ничего не сохраняли в этот раз, открыл папку «Отредактированные».");
+        self.presets_row(ui, p);
+        self.saved_block(ui, p);
+    }
+
+    /// Блок под кнопкой сохранения: до сохранения он серый, после — «Клип сохранён» и куда идти дальше.
+    fn saved_block(&mut self, ui: &mut Ui, p: &Pal) {
+        let file = self.last_saved.clone().filter(|f| Path::new(f).exists());        let ok = self.saved_ok && file.is_some();
+        let k = ui.ctx().animate_bool_with_time(egui::Id::unique("fc_saved_ok"), ok, 0.25);
+        egui::Frame::new().fill(w::lerp(p.field, w::lerp(p.field, p.ok, 0.22), k)).corner_radius(CornerRadius::same(10)).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (text, col) = if self.exporting {
+                ("Сохраняю клип…", p.muted)
+            } else if ok {
+                ("\u{e182}  Клип сохранён", p.ok)
+            } else if file.is_some() {
+                ("Есть несохранённые правки", p.muted)
+            } else {
+                ("Клип ещё не сохранён", p.muted)
+            };
+            ui.label(egui::RichText::new(text).font(w::fb(w::T_TEXT)).color(col));
+            ui.horizontal(|ui| {
+                if btn_if(ui, p, "Показать в папке", Kind::Soft, file.is_some()).on_hover_text("Открыть папку с сохранённым клипом").clicked() {
+                    match &file {
+                        Some(f) => crate::app::reveal(f),
+                        None => self.say("Сначала сохрани клип: кнопка «Сохранить клип» или Ctrl+S."),
+                    }
                 }
-            }
-        }
+                if w::button(ui, p, "К списку клипов", Kind::Soft).on_hover_text("Открыть вкладку «Клипы»").clicked() {
+                    self.want_clips = true;
+                }
+            });
+        });
     }
 
     fn save_desc(&mut self) {
@@ -2025,7 +2436,7 @@ impl EditorUi {
                     ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                 }
                 // колесо над картинкой в рамке: ближе или дальше
-                let wheel: f32 = ui.input(|i| i.raw.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None }).sum());
+                let wheel: f32 = ui.input(|i| i.raw.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. } = e { Some(delta.y) } else { None }).sum());
                 if let (Some((i, _, _)), true) = (foot, wheel.abs() > 0.5) {
                     if self.e.zoom_footage(i, if wheel > 0.0 { 0.92 } else { 1.0 / 0.92 }) && self.e.mode == "split" {
                         self.e.active = i;
@@ -2075,6 +2486,8 @@ impl EditorUi {
         let desc = self.desc.trim().to_string();
         let tx = self.eng.tx.clone();
         self.exporting = true;
+        self.saved_ok = false;
+        self.export_stamp = stamp(&self.e);
         self.say("Сохраняю клип…");
         std::thread::spawn(move || {
             let r = e.export(&out).map(|dur| {
@@ -2167,48 +2580,67 @@ impl EditorUi {
         self.player.set_volume(1.0);
     }
 
-    /// Открывает инструмент, не прокручивая экран: видно верх редактора.
+    /// Открывает инструмент: панель видна с самого верха.
     pub fn tool_top_test(&mut self, tool: usize) {
         self.tool = tool;
         self.tool_t0 = -10.0;
-        self.scale = 1.0;
         self.scroll_tools = false;
     }
 
-    pub fn tool_test(&mut self, tool: usize, scale: f32) {
+    /// Открывает инструмент. У субтитров панель прокручена к списку фраз.
+    /// Масштаба рабочей области больше нет: колонки сами делят окно, число оставлено ради прежнего вызова.
+    pub fn tool_test(&mut self, tool: usize, _scale: f32) {
         self.tool = tool;
         self.tool_t0 = -10.0;
-        self.scale = scale;
         self.scroll_tools = tool == 2;
     }
 }
 
 /// Кружок цвета: выбранный обведён кольцом.
 fn swatch(ui: &mut Ui, p: &Pal, rgb: [u8; 3], on: bool, tip: &str) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
-    let k = ui.ctx().animate_bool(resp.id, on);
-    let pnt = ui.painter();
-    pnt.circle_filled(r.center(), 9.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    pnt.circle_stroke(r.center(), 9.0, Stroke::new(1.0, p.muted.gamma_multiply(0.55)));
-    if k > 0.01 {
-        pnt.circle_stroke(r.center(), 12.5, Stroke::new(2.0, p.accent.gamma_multiply(k)));
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(tip)
+    w::swatch(ui, p, Color32::from_rgb(rgb[0], rgb[1], rgb[2]), on, tip)
 }
 
 /// Кнопка вида клипа: на всю ширину колонки, выбранная подсвечена, подсветка плавная.
-fn mode_button(ui: &mut Ui, p: &Pal, text: &str, on: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+fn mode_button(ui: &mut Ui, p: &Pal, text: &str, key: &str, on: bool, width: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     let s = ui.ctx().animate_bool_with_time(resp.id.with("s"), on, 0.2);
     let base = w::lerp(p.soft, p.soft_hover, h);
-    let fill = w::lerp(base, if p.dark { p.accent } else { p.sel }, s);
+    let fill = w::lerp(base, p.accent, s);
     ui.painter().rect_filled(r, CornerRadius::same(9), fill);
-    let fg = if p.dark { w::lerp(p.text, p.on_accent, s) } else { p.text };
-    ui.painter().text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, text, w::fb(13.5), fg);
+    let fg = w::lerp(p.text, p.on_accent, s);
+    // схема: маленький вертикальный клип и что в нём окажется
+    let pnt = ui.painter();
+    let ph = Rect::from_min_size(pos2(r.left() + 12.0, r.center().y - 18.0), vec2(21.0, 36.0));
+    let (strong, weak) = (fg.gamma_multiply(0.9), fg.gamma_multiply(0.3));
+    let rad = CornerRadius::same(3);
+    match key {
+        "fill" => {
+            pnt.rect_filled(ph, rad, strong);
+        }
+        "split" => {
+            let cut = ph.top() + 13.0;
+            pnt.rect_filled(Rect::from_min_max(ph.min, pos2(ph.right(), cut - 1.0)), rad, strong);
+            pnt.rect_filled(Rect::from_min_max(pos2(ph.left(), cut + 1.0), ph.max), rad, fg.gamma_multiply(0.55));
+        }
+        "fit" => {
+            pnt.rect_filled(ph, rad, weak);
+            pnt.rect_filled(Rect::from_center_size(ph.center(), vec2(21.0, 12.0)), CornerRadius::ZERO, strong);
+        }
+        _ => {
+            pnt.rect_stroke(ph, rad, Stroke::new(1.0, weak), StrokeKind::Inside);
+            let cut = Rect::from_center_size(ph.center(), vec2(15.0, 14.0));
+            pnt.rect_filled(cut, CornerRadius::same(1), strong);
+            for q in [cut.left_top(), cut.right_top(), cut.left_bottom(), cut.right_bottom()] {
+                pnt.rect_filled(Rect::from_center_size(q, vec2(4.0, 4.0)), CornerRadius::same(1), fg);
+            }
+        }
+    }
+    // в узкой колонке длинное название пишется чуть мельче, чтобы не упираться в край кнопки
+    let room = r.right() - ph.right() - 16.0;
+    let wide = pnt.layout_no_wrap(text.to_string(), w::fb(w::T_TEXT), fg).size().x > room;
+    pnt.text(pos2(ph.right() + 9.0, r.center().y), Align2::LEFT_CENTER, text, w::fb(if wide { 12.0 } else { w::T_TEXT }), fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2251,9 +2683,9 @@ fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> 
                 let head = match group {
                     0 => "Основные",
                     1 => "Свои шрифты",
-                    _ => "Шрифты Windows",
+                    _ => "Системные шрифты",
                 };
-                ui.label(egui::RichText::new(head).font(w::fb(12.0)).color(p.muted));
+                ui.label(egui::RichText::new(head).font(w::fb(w::T_HINT)).color(p.muted));
             }
             let label = if e.cyr { e.name.clone() } else { format!("{} · без кириллицы", e.name) };
             if ui.selectable_label(*cur == e.name, label).clicked() && *cur != e.name {
@@ -2275,12 +2707,9 @@ fn font_buttons(ui: &mut Ui, p: &Pal) -> Option<String> {
             note = Some(if n > 0 { format!("Добавлено шрифтов: {n}. Они в начале списка, в разделе «Свои шрифты».") } else { "Не получилось скопировать шрифт.".into() });
         }
     }
-    if w::button(ui, p, "Папка шрифтов", Kind::Soft).on_hover_text("Положи туда свои шрифты и нажми «Обновить»").clicked() {
+    // список шрифтов перечитывается сам, когда в папке что-то меняется: кнопка «Обновить» больше не нужна
+    if w::button_compact(ui, p, "Папка шрифтов", Kind::Soft, true).on_hover_text("Положи туда свои шрифты: они появятся в списке сами").clicked() {
         crate::app::open_path(&paint::user_fonts_dir().to_string_lossy());
-    }
-    if w::button(ui, p, "Обновить", Kind::Soft).clicked() {
-        let n = paint::rescan();
-        note = Some(format!("Список шрифтов обновлён: {n}."));
     }
     note
 }

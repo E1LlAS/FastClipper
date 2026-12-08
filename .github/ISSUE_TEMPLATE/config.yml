@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Частые вопросы
+    url: https://github.com/E1LlAS/FastClipper#частые-вопросы
+    about: Долгая первая обработка, предупреждение при запуске, обновление, удаление. Возможно, ответ уже есть.
+  - name: Уязвимость
+    url: https://github.com/E1LlAS/FastClipper/blob/main/SECURITY.md
+    about: Об уязвимостях пиши на почту, открытое обращение для этого не заводи.
+  - name: Telegram-канал
+    url: https://t.me/Fast_Clipper
+    about: Новости и обновления FastClipper.

@@ -6,6 +6,7 @@ mod edit;
 mod editor_ui;
 mod engine;
 mod extra;
+mod logo;
 mod ff;
 mod paint;
 mod player;
@@ -48,7 +49,7 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba: px, width: s, height: s }
 }
 
-struct Root(app::App, Option<selftest::Test>);
+struct Root(app::App, Option<selftest::Test>, Option<egui::Pos2>);
 
 impl eframe::App for Root {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
@@ -59,6 +60,33 @@ impl eframe::App for Root {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+    }
+
+    /// Зажатое колёсико прокручивает то, что под курсором, а не работает как левая кнопка.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let mut out = Vec::with_capacity(raw.events.len());
+        let mods = egui::Modifiers::default();
+        for ev in raw.events.drain(..) {
+            match ev {
+                egui::Event::PointerButton { button: egui::PointerButton::Middle, pressed, pos, .. } => {
+                    self.2 = pressed.then_some(pos);
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(last) = self.2 {
+                        let delta = pos - last;
+                        self.2 = Some(pos);
+                        out.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: mods });
+                    }
+                    out.push(egui::Event::PointerMoved(pos));
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    self.2 = None;
+                    out.push(ev);
+                }
+                ev => out.push(ev),
+            }
+        }
+        raw.events = out;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -196,7 +224,7 @@ fn main() -> eframe::Result {
         vb = vb.with_position([-4000.0, -4000.0]).with_taskbar(false);
     }
     let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
-    eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test)))))
+    eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None)))))
 }
 
 /// Проверка сборки без окна: ffmpeg, шрифты, Twitch, при желании распознавание речи на файле.

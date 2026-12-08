@@ -142,8 +142,9 @@ impl Engine {
         self.emit(Event::Clips);
     }
 
-    fn out_base(&self, login: &str, tag: &str) -> PathBuf {
-        let folder = Path::new(&self.cfg().out_dir).join(store::safe_name(login));
+    /// Куда класть клип: общая папка / категория (Клипы, Записи, YouTube, Фильмы) / кто / файл.
+    fn out_base(&self, cat: &str, login: &str, tag: &str) -> PathBuf {
+        let folder = Path::new(&self.cfg().out_dir).join(cat).join(store::safe_name(login));
         let _ = std::fs::create_dir_all(&folder);
         folder.join(format!("{}_{}", store::safe_name(login), tag))
     }
@@ -290,7 +291,7 @@ impl Engine {
                     continue;
                 }
                 let tag = format!("twitch_{}_{}_{sc}", c.created.chars().take(10).collect::<String>(), c.slug.chars().take(12).collect::<String>());
-                match self.save_clip(&path.to_string_lossy(), &self.out_base(&login, &store::safe_name(&tag)), None, None) {
+                match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
                     Ok((files, src)) => {
                         let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
                         Self::write_desc(&files, &desc);
@@ -359,7 +360,7 @@ impl Engine {
         }
         self.progress("Клип Twitch: сохраняю", 0.85);
         let tag = format!("twitch_{}_{}", c.created.chars().take(10).collect::<String>(), c.slug.chars().take(12).collect::<String>());
-        match self.save_clip(&path.to_string_lossy(), &self.out_base(&login, &store::safe_name(&tag)), None, None) {
+        match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
             Ok((files, src)) => {
                 let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
                 Self::write_desc(&files, &desc);
@@ -454,7 +455,7 @@ impl Engine {
                 let st = stamp(start);
                 let part = work.join(format!("cut{i}.mp4"));
                 let saved = extra::yt_cut(&url, start, len, &part, cfg.quality, &self.stop)
-                    .and_then(|p| self.save_clip(&p.to_string_lossy(), &self.out_base(&who, &store::safe_name(&format!("yt{}_{start:06}_{sc}", info.id))), None, None));
+                    .and_then(|p| self.save_clip(&p.to_string_lossy(), &self.out_base("YouTube", &who, &store::safe_name(&format!("yt{}_{start:06}_{sc}", info.id))), None, None));
                 let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 self.progress(format!("YouTube: готово клипов {k} из {total}"), 0.5 + 0.5 * k as f64 / total.max(1) as f64);
                 match saved {
@@ -581,7 +582,7 @@ impl Engine {
                 let (start, len) = score::context_bounds(Some(lv.as_slice()), ev, pre, post, 8, length, cfg.context);
                 let start = start.min((length as u64).saturating_sub(len));
                 let st = stamp(start);
-                let base_out = self.out_base(&who, &format!("{start:06}_{sc}"));
+                let base_out = self.out_base("Фильмы", &who, &format!("{start:06}_{sc}"));
                 // по ссылке берём отрезок в хорошем качестве, если сайт отдаёт; иначе режем из того, что есть
                 let mut cut: Option<PathBuf> = None;
                 if is_url {
@@ -808,7 +809,7 @@ impl Engine {
                 let (start, len) = score::context_bounds(audio.as_deref(), ev, pre, post, 8, length, cfg.context);
                 let st = stamp(start);
                 let tag = format!("vod{id}_{start:06}_{sc}");
-                match self.save_clip(&video_url, &self.out_base(&login, &tag), Some(start as f64), Some(len as f64)) {
+                match self.save_clip(&video_url, &self.out_base("Клипы", &login, &tag), Some(start as f64), Some(len as f64)) {
                     Ok((files, src)) => {
                         let desc = extra::describe(&login, &info.name, "", "", &tag);
                         Self::write_desc(&files, &desc);
@@ -1087,7 +1088,7 @@ fn finish(e: &Engine, m: Pending, snap: &[(f64, bool)], audio: &[(f64, f64)], se
     }
     let when = chrono::DateTime::from_timestamp(event as i64, 0).map(|d| d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
     let tag = format!("{}_{sc}", when.format("%Y%m%d_%H%M%S"));
-    match e.save_clip(&tmp.to_string_lossy(), &e.out_base(login, &tag), None, None) {
+    match e.save_clip(&tmp.to_string_lossy(), &e.out_base("Записи", login, &tag), None, None) {
         Ok((files, src)) => {
             let dur = ff::media_duration(&files[0]).round();
             let desc = extra::describe(login, &info.name, &info.game, "", &tag);

@@ -66,6 +66,11 @@ pub struct Config {
     pub editor_scale: f32,
     /// Границы своего клипа подстраиваются под звук: начало с начала фразы, конец когда реакция стихла.
     pub context: bool,
+    /// Пользователь уже выбрал, где лежит папка FastClipper (спрашиваем один раз при первом запуске).
+    pub setup_done: bool,
+    /// Свой цвет акцента и лого, шесть знаков hex. Пусто — родной фиолетовый; пустой цвет лого — как акцент.
+    pub accent: String,
+    pub logo_color: String,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -100,6 +105,9 @@ impl Default for Config {
             yt_chat_rect: None,
             editor_scale: 1.0,
             context: true,
+            setup_done: false,
+            accent: String::new(),
+            logo_color: String::new(),
             rest: Map::new(),
         }
     }
@@ -190,7 +198,13 @@ impl Store {
             let _ = copy_dir(&old, &dir);
         }
         let _ = std::fs::create_dir_all(&dir);
+        // у кого программа уже стояла, тот папку давно выбрал: приветственное окно ему не показываем,
+        // настройки, папки и скачанные инструменты остаются как были
+        let had = dir.join("config.json").is_file();
         let mut cfg: Config = read_json(&dir.join("config.json")).unwrap_or_default();
+        if had {
+            cfg.setup_done = true;
+        }
         if cfg.out_dir.trim().is_empty() {
             cfg.out_dir = Config::default().out_dir;
         }
@@ -231,6 +245,15 @@ pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Папки внутри общей папки FastClipper: по вкладкам программы и для заготовок редактора.
+pub const CATEGORIES: &[&str] = &["Клипы", "Записи", "YouTube", "Фильмы", "Отредактированные", "баннеры", "стоки"];
+
+/// Общая папка внутри выбранной пользователем: если он выбрал саму «FastClipper», вторую внутри не заводим.
+pub fn root_in(picked: &Path) -> PathBuf {
+    let same = picked.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("FastClipper")).unwrap_or(false);
+    if same { picked.to_path_buf() } else { picked.join("FastClipper") }
 }
 
 pub fn base_path() -> PathBuf {
