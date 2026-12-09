@@ -194,7 +194,11 @@ const PLAN: &[S] = &[
     S::Wait(0.8),
     S::Shot("12_youtube_more"),
     S::Wait(0.2),
-    S::Do(|a, _, _| {
+    S::Do(|a, ctx, _| {
+        // FC_SHOT_THEME: настройки снимаются в указанной теме, а не в тёмной (проверка кружков цвета по темам)
+        if let Ok(t) = std::env::var("FC_SHOT_THEME") {
+            a.test_theme(ctx, &t);
+        }
         a.test_page(0, a.now());
         a.go_tab(5, a.now());
     }),
