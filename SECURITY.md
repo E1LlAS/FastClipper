@@ -28,4 +28,4 @@
 
 ## Откуда брать программу
 
-Официальных источников два: [релизы этого репозитория](https://github.com/E1LlAS/FastClipper/releases) и канал [@Fast_Clipper](https://t.me/Fast_Clipper). Файл из любого другого места может быть изменён.
+Официальных источников два: [релизы этого репозитория](https://github.com/E1LlAS/FastClipper/releases) и канал [@FastClipperApp](https://t.me/FastClipperApp). Файл из любого другого места может быть изменён.

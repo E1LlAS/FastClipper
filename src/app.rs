@@ -2733,7 +2733,7 @@ pub fn human(n: u64) -> String {
 pub const TOKEN_SITE: &str = "https://twitchtokengenerator.com/";
 
 /// Telegram-канал приложения: кнопка под названием и в настройках.
-pub const TG_CHANNEL: &str = "https://t.me/Fast_Clipper";
+pub const TG_CHANNEL: &str = "https://t.me/FastClipperApp";
 
 /// Папку с клипами стираем целиком, только если программа завела её сама (в ней лежит метка) и путь безопасен:
 /// полный, без «..», не корень диска, не домашняя папка и не «Видео», «Рабочий стол», «Документы», «Загрузки»,
