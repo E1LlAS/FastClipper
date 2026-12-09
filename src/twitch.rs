@@ -662,25 +662,34 @@ pub fn clip_duration(token: &str, client: &str, id: &str) -> Option<f64> {
 }
 
 /// Создаёт клип на Twitch от имени владельца токена.
-pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Option<u32>) -> R<TwClip> {
+/// `title` – название клипа на Twitch (только при создании: переименовать клип потом Twitch не даёт),
+/// `extra` – сколько секунд прошло на распознавание речи: Twitch берёт последние секунды, клип просим длиннее.
+pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Option<u32>, title: Option<&str>, extra: f64) -> R<TwClip> {
     // просим с запасом на то, что Twitch срежет; длиннее 60 с он клипы не делает
     let short = CLIP_SHORT.load(Ordering::Relaxed) as f64 / 10.0;
     // Twitch берёт последние секунды перед запросом, а запрос уходит через LATE секунд после конца момента:
     // без этой добавки у клипа на Twitch срезалось начало момента
     const LATE: f64 = 6.0;
-    let asked = duration.map(|d| (d as f64 + LATE + short).clamp(5.0, 60.0));
-    let call = |with_dur: bool| {
+    let asked = duration.map(|d| (d as f64 + LATE + short + extra.max(0.0)).clamp(5.0, 60.0));
+    let call = |with_dur: bool, with_title: bool| {
         let mut url = format!("https://api.twitch.tv/helix/clips?broadcaster_id={broadcaster}");
         if let (true, Some(d)) = (with_dur, asked) {
             url += &format!("&duration={d:.1}");
         }
+        if let (true, Some(t)) = (with_title, title.filter(|t| !t.trim().is_empty())) {
+            url += &format!("&{}", query(&[("title", t)]));
+        }
         agent().post(&url).header("Authorization", &format!("Bearer {token}")).header("Client-Id", client).send_empty()
     };
-    let mut r = call(true).map_err(|e| e.to_string())?;
+    let mut r = call(true, true).map_err(|e| e.to_string())?;
+    // Twitch не принял название (например, запрещённые слова): клип важнее, создаём без него
+    if r.status().as_u16() == 400 && title.is_some() {
+        r = call(true, false).map_err(|e| e.to_string())?;
+    }
     // Twitch не принял длину: клип выйдет своей длины по умолчанию, по нему запас подстраивать нельзя
     let mut asked = asked;
     if r.status().as_u16() == 400 && duration.is_some() {
-        r = call(false).map_err(|e| e.to_string())?;
+        r = call(false, false).map_err(|e| e.to_string())?;
         asked = None;
     }
     let code = r.status().as_u16();

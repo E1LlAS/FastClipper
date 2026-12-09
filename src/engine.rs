@@ -252,6 +252,12 @@ impl Engine {
             let Some((c, fast)) = job else { return };
             match fast {
                 // первый проход: быстрая модель, если есть; точную ставим в очередь следом
+                None if c.rest.contains_key("speech_fast") => {
+                    if crate::subs::have_model("Точнее") {
+                        let t = c.title.clone();
+                        QUEUE.lock().unwrap().1.push_back((c, t));
+                    }
+                }
                 None => {
                     let quick = crate::subs::have_model("Быстро");
                     let acc = crate::subs::have_model("Точнее");
@@ -1486,17 +1492,6 @@ fn finish(e: &Engine, m: Pending, snap: &[(f64, bool)], audio: &[(f64, f64)], se
     if ids.len() < 2 {
         return;
     }
-    let mut tw = None;
-    // клип с аккаунта зрителя создаётся только на Twitch
-    if !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login) {
-        match twitch::create_clip(&cfg.token, &cfg.token_client, &info.id, Some(cfg.pre + cfg.post)) {
-            Ok(c) => {
-                e.log(format!("{login}: создал клип на Twitch с аккаунта {}", cfg.token_login));
-                tw = Some(c);
-            }
-            Err(x) => e.log(format!("{login}: клип на Twitch не создан ({x})")),
-        }
-    }
     let tmp = buf.join(format!("cut_{}.ts", event as i64));
     if let Ok(mut out) = std::fs::File::create(&tmp) {
         for i in &ids {
@@ -1505,20 +1500,50 @@ fn finish(e: &Engine, m: Pending, snap: &[(f64, bool)], audio: &[(f64, f64)], se
             }
         }
     }
+    let want_tw = !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login);
+    // название по речи до клипа на Twitch: переименовать его потом Twitch не даёт. Быстрая модель,
+    // не дольше нескольких секунд; если она занята или не скачана, клип создаётся как раньше
+    let t_speech = std::time::Instant::now();
+    let speech = if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        // слушаем только сам момент (12 с до него и всё после): так распознавание идёт вдвое быстрее
+        crate::subs::transcribe_now(&tmp.to_string_lossy(), (cfg.pre as f64 - 12.0).max(0.0), b - a, "Быстро", "auto", &NEVER).ok().and_then(|w| crate::subs::title_from(&w))
+    } else {
+        None
+    };
+    let spent = t_speech.elapsed().as_secs_f64();
+    let mut tw = None;
+    // клип с аккаунта зрителя создаётся только на Twitch
+    if want_tw {
+        match twitch::create_clip(&cfg.token, &cfg.token_client, &info.id, Some(cfg.pre + cfg.post), speech.as_deref(), spent) {
+            Ok(c) => {
+                e.log(format!("{login}: создал клип на Twitch с аккаунта {}", cfg.token_login));
+                tw = Some(c);
+            }
+            Err(x) => e.log(format!("{login}: клип на Twitch не создан ({x})")),
+        }
+    }
     let when = chrono::DateTime::from_timestamp(event as i64, 0).map(|d| d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
     let tag = format!("{}_{sc}", when.format("%Y%m%d_%H%M%S"));
     match e.save_clip(&tmp.to_string_lossy(), &e.out_base("Записи", login, &tag), None, None) {
         Ok((files, src)) => {
             let dur = ff::media_duration(&files[0]).round();
-            let desc = extra::describe(login, &info.name, &info.game, "", &tag);
+            let desc = extra::describe(login, &info.name, &info.game, speech.as_deref().unwrap_or(""), &tag);
             Engine::write_desc(&files, &desc);
+            let mut rest = serde_json::Map::new();
+            // быстрое название уже есть: повторно быстрой моделью не проходим, только точной
+            if speech.is_some() {
+                rest.insert("speech_fast".into(), true.into());
+            }
+            let title = speech.clone().unwrap_or_else(|| format!("{} · {}", info.title.chars().take(60).collect::<String>(), when.format("%H:%M")));
             e.add_clip(Clip {
                 files,
                 src,
                 desc,
                 login: login.clone(),
                 source: "Эфир".into(),
-                title: format!("{} · {}", info.title.chars().take(60).collect::<String>(), when.format("%H:%M")),
+                title,
+                rest,
                 duration: dur,
                 score: sc,
                 why,
