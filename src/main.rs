@@ -55,6 +55,12 @@ struct Root(app::App, Option<selftest::Test>, Option<egui::Pos2>);
 
 impl eframe::App for Root {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        if let Some(t) = self.1.as_mut().filter(|t| t.emoji) {
+            if selftest::emoji(ui, t) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
         self.0.frame(ui);
         if let Some(t) = self.1.as_mut() {
             ui.ctx().request_repaint();

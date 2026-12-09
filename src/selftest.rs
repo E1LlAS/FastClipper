@@ -8,11 +8,14 @@ pub struct Test {
     pub wait_until: f64,
     pub log: Vec<String>,
     pub t0: std::time::Instant,
+    pub emoji: bool,                                 // FC_EMOJI: вместо тура снимаем кадры эмодзи
+    pub got: std::sync::Arc<std::sync::atomic::AtomicUsize>, // сколько снимков уже записано
+    pub asked: usize,
 }
 
 impl Test {
     pub fn new(dir: String) -> Self {
-        Self { dir: dir.into(), step: 0, wait_until: 0.0, log: vec![], t0: std::time::Instant::now() }
+        Self { dir: dir.into(), step: 0, wait_until: 0.0, log: vec![], t0: std::time::Instant::now(), emoji: std::env::var_os("FC_EMOJI").is_some(), got: Default::default(), asked: 0 }
     }
 }
 
@@ -261,5 +264,62 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         }
     }
     t.step += 1;
+    false
+}
+
+/// FC_EMOJI: кадры эмодзи с Фастиком. Клетки по 8 штук на снимке, каждый кадр дважды: на чёрном и на белом,
+/// из пары потом восстанавливается прозрачность. Возвращает true, когда всё снято.
+pub fn emoji(ui: &mut egui::Ui, t: &mut Test) -> bool {
+    use crate::logo::{emoji_frame, EMOJI};
+    use std::sync::atomic::Ordering;
+    const PER: usize = 8; // 4 x 2 клетки
+    const FPS: f32 = 30.0;
+    const PT: f32 = 80.0; // шаг сетки в точках; клетка эмодзи меньше и стоит по центру
+    let ctx = ui.ctx().clone();
+    let scale = 320.0 / PT; // 80 точек = 320 пикселей
+    if (ctx.pixels_per_point() - scale).abs() > 0.01 {
+        ctx.set_pixels_per_point(scale);
+        ctx.request_repaint();
+        return false;
+    }
+    let frames = EMOJI.iter().map(|e| (e.dur * FPS).round() as usize).max().unwrap_or(1);
+    let batches = EMOJI.len().div_ceil(PER);
+    let total = batches * 2 * frames;
+    // снимок предыдущего шага ещё не записан: рисуем тот же кадр и ждём
+    let done = t.got.load(Ordering::Relaxed);
+    let cur = if t.asked > done { t.asked - 1 } else { t.asked };
+    if cur >= total {
+        let list: Vec<String> = EMOJI.iter().enumerate().map(|(k, e)| format!("{k} {} {} {}", e.name, e.cell, (e.dur * FPS).round() as usize)).collect();
+        let _ = std::fs::write(t.dir.join("emoji.txt"), list.join("\n"));
+        return true;
+    }
+    let (batch, rest) = (cur / (2 * frames), cur % (2 * frames));
+    let (white, f) = (rest / frames == 1, rest % frames);
+    let bg = if white { egui::Color32::WHITE } else { egui::Color32::BLACK };
+    let mut p = crate::w::palette("dark");
+    p.dark = false; // «z» во сне с тёмной обводкой: видны и на светлой теме
+    let pnt = ctx.layer_painter(egui::LayerId::background());
+    pnt.rect_filled(ctx.content_rect(), 0.0, bg);
+    for n in 0..PER {
+        let k = batch * PER + n;
+        let Some(e) = EMOJI.get(k) else { break };
+        let c = egui::pos2((n % 4) as f32 * PT + PT / 2.0, (n / 4) as f32 * PT + PT / 2.0);
+        let cell = egui::Rect::from_center_size(c, egui::vec2(e.cell, e.cell));
+        let tt = (f as f32 / FPS).min(e.dur - 1.0 / FPS);
+        emoji_frame(&pnt, cell, &p, k, tt);
+    }
+    if t.asked == done {
+        let path = t.dir.join(format!("b{batch}_{}_{f:03}.png", if white { "w" } else { "k" }));
+        let got = t.got.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+            let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+            if let Some(im) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw) {
+                let _ = im.save(&path);
+            }
+            got.fetch_add(1, Ordering::Relaxed);
+        })));
+        t.asked += 1;
+    }
+    ctx.request_repaint();
     false
 }

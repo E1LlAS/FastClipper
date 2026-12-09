@@ -319,6 +319,10 @@ struct State {
     nudge_v: Vec2,   // весь сдвиг в точках egui
     nudge_acc: Vec2, // остаток дробных пикселей
     bseed: u32, // рисунок трещин этого взрыва
+    // только для эмодзи (FC_EMOJI): 1 – глаза-сердечки, 2 – слёзы ручьём, 3 – тёмные очки; в программе всегда 0
+    fx: u8,
+    fx_k: f32, // насколько проявилось, 0..1
+    fx_t: f32, // время эффекта, с
     hit: Vec2,  // откуда они расходятся, доли размера от центра
 }
 
@@ -1848,8 +1852,9 @@ impl State {
                     // веки сходятся сверху и снизу поровну и срезают пилюлю ровно: глаз становится
                     // прямоугольной щёлкой. При 32 px это 4.8 x 7.8 px вблизи и 7.0 px на далёкий курсор –
                     // не чёрточка и не круглая точка, как у стеснения
-                    t.h = 0.68 - 0.07 * ((pdist - 1.5) / 6.0).clamp(0.0, 1.0);
-                    t.w = 1.15;
+                    // щурится заметно: щёлка шире, чем выше (при 38 px около 7 x 5.5 px), иначе прищур не читается
+                    t.h = 0.42 - 0.05 * ((pdist - 1.5) / 6.0).clamp(0.0, 1.0);
+                    t.w = 1.4;
                     t.squint = 1.0;
                 }
             }
@@ -2186,6 +2191,7 @@ impl State {
                 pnt.add(Shape::ellipse_filled(cc, vec2(0.085, 0.05) * size, BLUSH.gamma_multiply(0.85 * bl)));
             }
         }
+        let mut eyes_at = [Rect::NOTHING; 2];
         for (k, fx) in [0.38_f32, 0.64].into_iter().enumerate() {
             if !face {
                 break;
@@ -2202,6 +2208,19 @@ impl State {
                 body.center().y + (self.gaze.y * GAZE_Y + p.low) * size + dy + sp.y,
             );
             let eye = Rect::from_center_size(c, vec2(w, h));
+            eyes_at[k] = eye;
+            if self.fx == 1 && self.fx_k > 0.02 {
+                // влюблён: глаз сжимается, на его месте вырастает сердечко и бьётся двойным ударом
+                let fk = self.fx_k;
+                if fk < 0.98 {
+                    let e2 = Rect::from_center_size(c, vec2(w, h) * (1.0 - fk));
+                    pnt.rect_filled(e2, CornerRadius::same((e2.width() * 0.5).ceil() as u8), Color32::WHITE);
+                }
+                let ph = (self.fx_t * 1.25).fract();
+                let beat = (-ph * 9.0).exp() * (ph * 40.0).min(1.0) + 0.6 * (-(ph - 0.22).max(0.0) * 9.0).exp() * if ph > 0.22 { 1.0 } else { 0.0 };
+                paint_heart(pnt, c + vec2(0.0, -0.01 * size), size * 0.135 * fk * (1.0 + 0.2 * beat));
+                continue;
+            }
             pnt.rect_filled(eye, CornerRadius::same(lerp(w.min(h) * 0.5, 0.8, p.squint).ceil() as u8), Color32::WHITE);
             // радость: вырезаем низ кругом цвета лого – остаётся дужка «∩» толщиной около 2 px
             if ha > 0.05 {
@@ -2218,6 +2237,60 @@ impl State {
                     bg,
                     Stroke::NONE,
                 ));
+            }
+        }
+        if self.fx_k > 0.02 && face {
+            let fk = self.fx_k;
+            if self.fx == 1 {
+                // щёчки влюблённого
+                for sd in [-1.0_f32, 1.0] {
+                    let cc = pos2(body.center().x + sd * 0.33 * sx * size, body.center().y + 0.22 * sy * size);
+                    pnt.add(Shape::ellipse_filled(cc, vec2(0.1, 0.06) * size, BLUSH.gamma_multiply(0.8 * fk)));
+                }
+            }
+            if self.fx == 2 {
+                // слёзы ручьём: от глаза до низа лица, по ручью бегут блики
+                const TEAR: Color32 = Color32::from_rgb(0x7f, 0xd4, 0xff);
+                for e in eyes_at {
+                    let top = e.bottom() - 1.0;
+                    let bot = lerp(top, body.bottom() - 0.03 * size, fk);
+                    let tw = e.width() * 0.92;
+                    let st = Rect::from_min_max(pos2(e.center().x - tw * 0.5, top), pos2(e.center().x + tw * 0.5, bot));
+                    pnt.rect_filled(st, CornerRadius { nw: 0, ne: 0, sw: (tw * 0.5) as u8, se: (tw * 0.5) as u8 }, TEAR);
+                    for j in 0..2 {
+                        let q = (self.fx_t * 1.3 + j as f32 * 0.5).fract();
+                        let y = lerp(top + 1.0, bot - 2.5, q);
+                        if bot - top > 5.0 {
+                            pnt.rect_filled(Rect::from_center_size(pos2(e.center().x - tw * 0.12, y), vec2(tw * 0.3, 2.2)), CornerRadius::same(1), Color32::WHITE.gamma_multiply(0.8 * (1.0 - (2.0 * q - 1.0).abs()).min(1.0)));
+                        }
+                    }
+                }
+            }
+            if self.fx == 3 {
+                // тёмные очки съезжают сверху на глаза; по стёклам пробегает блик
+                const GLASS: Color32 = Color32::from_rgb(0x15, 0x15, 0x1c);
+                let drop = vec2(0.0, -(1.0 - fk) * 0.75 * size);
+                let cy = (eyes_at[0].center().y + eyes_at[1].center().y) * 0.5 + 0.01 * size;
+                let (lw, lh) = (0.33 * size, 0.27 * size);
+                let cx = [eyes_at[0].center().x - 0.02 * size, eyes_at[1].center().x + 0.02 * size];
+                let col = GLASS.gamma_multiply(smooth(fk * 2.5));
+                // дужка-перекладина и переносица
+                pnt.rect_filled(Rect::from_min_max(pos2(cx[0] - lw * 0.5, cy - lh * 0.5), pos2(cx[1] + lw * 0.5, cy - lh * 0.5 + 0.07 * size)).translate(drop), CornerRadius::same(2), col);
+                for x in cx {
+                    let lens = Rect::from_center_size(pos2(x, cy), vec2(lw, lh)).translate(drop);
+                    let rr = (lh * 0.42) as u8;
+                    pnt.rect_filled(lens, CornerRadius { nw: 2, ne: 2, sw: rr, se: rr }, col);
+                    // блик: косая полоска, раз за цикл проходит по стеклу слева направо
+                    let q = (self.fx_t * 0.9 - 0.35).fract();
+                    if q < 0.45 && fk > 0.95 {
+                        let u = q / 0.45;
+                        let gx = lerp(lens.left() + 0.16 * lw, lens.right() - 0.16 * lw, u);
+                        let (t0, b0) = (lens.top() + 0.14 * lh, lens.bottom() - 0.2 * lh);
+                        let sk = 0.1 * lw;
+                        let a = (std::f32::consts::PI * u).sin();
+                        pnt.add(Shape::convex_polygon(vec![pos2(gx + sk - 1.3, t0), pos2(gx + sk + 1.3, t0), pos2(gx - sk + 1.3, b0), pos2(gx - sk - 1.3, b0)], Color32::WHITE.gamma_multiply(0.75 * a), Stroke::NONE));
+                    }
+                }
             }
         }
         if hat && face {
@@ -3004,4 +3077,307 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 fn smooth(u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
+}
+
+// ---------- эмодзи: кадры для пака (FC_EMOJI) ----------
+// Фастик проигрывает свои настоящие реакции: ввод подделывается (курсор, наведение, клики), а всё остальное
+// считает тот же код, что и в программе. Состояние каждый раз считается с нуля, поэтому кадр зависит только от времени.
+
+pub struct Emoji {
+    pub name: &'static str,
+    pub cell: f32,  // сторона клетки в точках; лого в ней всегда 38
+    pub dur: f32,   // длина ролика, с
+    pub speed: f32, // во сколько раз сценарий идёт быстрее настоящего времени
+    pub festive: bool,
+    pub off: (f32, f32),
+}
+
+const fn em(name: &'static str, cell: f32, dur: f32, speed: f32, off: (f32, f32)) -> Emoji {
+    Emoji { name, cell, dur, speed, festive: false, off }
+}
+
+pub const EMOJI: &[Emoji] = &[
+    em("look", 52.0, 2.6, 1.0, (0.0, 0.0)),
+    em("blink", 52.0, 2.6, 1.0, (0.0, 0.0)),
+    em("happy", 52.0, 2.4, 1.0, (0.0, 2.0)),
+    em("wow", 52.0, 2.5, 1.0, (0.0, 2.0)),
+    em("dizzy", 52.0, 3.0, 1.1, (0.0, 2.0)),
+    em("annoyed", 52.0, 2.4, 1.0, (0.0, 0.0)),
+    em("rage", 58.0, 3.0, 1.37, (0.0, 0.0)),
+    em("boom", 68.0, 3.0, 1.47, (0.0, 0.0)),
+    em("shy", 52.0, 2.8, 1.0, (0.0, 0.0)),
+    em("sad", 52.0, 3.0, 1.13, (0.0, 1.0)),
+    em("sleep", 60.0, 2.7, 1.0, (-6.0, 7.0)),
+    em("wake", 68.0, 3.0, 1.23, (0.0, 5.0)),
+    em("sorry", 52.0, 2.4, 1.0, (0.0, 0.0)),
+    em("laugh", 52.0, 2.1, 1.0, (0.0, 1.0)),
+    em("peer", 52.0, 2.6, 1.0, (0.0, 0.0)),
+    em("dance1", 74.0, 3.0, 1.35, (0.0, 3.0)),
+    em("dance2", 74.0, 3.0, 1.35, (0.0, 3.0)),
+    em("dance3", 74.0, 3.0, 1.35, (0.0, 3.0)),
+    em("love", 52.0, 2.6, 1.0, (0.0, 2.0)),
+    em("cry", 52.0, 2.8, 1.0, (0.0, 1.0)),
+    em("cool", 54.0, 2.8, 1.0, (0.0, 3.0)),
+    em("heart", 62.0, 3.0, 1.7, (0.0, -1.0)),
+    em("plane", 68.0, 3.0, 1.8, (-5.0, 3.0)),
+    Emoji { name: "newyear", cell: 62.0, dur: 2.6, speed: 1.0, festive: true, off: (1.0, 6.0) },
+    Emoji { name: "newyear_dance", cell: 74.0, dur: 3.0, speed: 1.35, festive: true, off: (-2.0, 7.0) },
+];
+
+/// Кадр эмодзи номер `k` на секунде ролика `t`.
+pub fn emoji_frame(pnt: &Painter, cell: Rect, p: &Pal, k: usize, t: f32) {
+    const S: f32 = 38.0;
+    const H: f64 = 1.0 / 60.0;
+    const PRE: f64 = 1.5; // разгон: к началу ролика всё успокоилось
+    let e = &EMOJI[k];
+    NUDGE_ON.store(false, Ordering::Relaxed);
+    WAKE_USED.store(true, Ordering::Relaxed);
+    PLANE_LAST.store(0f64.to_bits(), Ordering::Relaxed);
+    let c = cell.center() + vec2(e.off.0, e.off.1);
+    let r = Rect::from_center_size(c, vec2(S, S));
+    let win = Rect::from_center_size(c, vec2(4000.0, 4000.0));
+    let mut s = State::default();
+    let steps = ((PRE + (t * e.speed) as f64) / H).round() as i64;
+    let mut prev = -PRE as f32 - 1.0;
+    for j in 0..=steps {
+        let tt = (j as f64 * H - PRE) as f32;
+        // 189 = 0.9 * 210: «z» во сне начинают цикл ровно с начала ролика
+        let mut i = Inp { ptr: Some(c), hovered: false, down: false, clicked: false, c, size: S, now: 189.0 + j as f64 * H - PRE, seed: 77 + k as u32, win, focused: true, busy: false, ppp: 1.0 };
+        if j > 0 {
+            s.scene(e.name, &mut i, tt, prev);
+        }
+        s.think(&i, j as u64 + 1, false);
+        prev = tt;
+    }
+    // эффекты, которых в программе нет: проявляются после 0.25 с и уходят к концу ролика, чтобы круг замыкался
+    let fx = match e.name {
+        "love" => 1,
+        "cry" => 2,
+        "cool" => 3,
+        _ => 0,
+    };
+    if fx > 0 {
+        let k = smooth((t - 0.25) / 0.35) * (1.0 - smooth((t - (e.dur - 0.6)) / 0.35));
+        s.fx = fx;
+        s.fx_k = k;
+        s.fx_t = t;
+        match fx {
+            2 => {
+                s.pose.brow = -0.85 * k;
+                s.pose.low = 0.02 * k;
+            }
+            3 => s.pose.h = lerp(1.0, 0.5, k),
+            _ => {}
+        }
+    }
+    let pnt = pnt.with_clip_rect(cell);
+    s.paint(&pnt, r, S, p.logo, e.festive);
+    if s.pl && s.pl_t >= T_THROW {
+        s.paint_flight(&pnt, S);
+    }
+    s.paint_air(&pnt, r, S, p);
+}
+
+impl State {
+    fn blink_now(&mut self, dbl: bool) {
+        self.blinking = true;
+        self.blink_ph = 0.0;
+        self.dbl = dbl;
+    }
+
+    /// Поддельный ввод сценария на шаге `tt` (секунды сценария; меньше нуля – разгон). `prev` – время прошлого шага.
+    fn scene(&mut self, name: &str, i: &mut Inp, tt: f32, prev: f32) {
+        let at = |x: f32| prev < x && tt >= x;
+        let within = |a: f32, b: f32| tt >= a && tt < b;
+        let sz = i.size;
+        // случайной жизни в ролике нет: моргания, танцы и самолётики только по сценарию
+        if self.blink_in > 0.5 {
+            self.blink_in = 9.0;
+        }
+        self.dn_in = 999.0;
+        self.peer_in = 99.0;
+        self.pl_at = 999.0;
+        self.revenge = 0.0;
+        let mut hold = true; // не отворачиваться от скуки
+        let mut click = false;
+        match name {
+            "look" => {
+                let k = smooth(tt.min(2.6 - tt) / 0.4);
+                let a = tt / 2.6 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                i.ptr = Some(i.c + vec2(a.cos(), a.sin()) * sz * 4.0 * k);
+            }
+            "blink" => {
+                if within(0.35, 1.05) {
+                    i.ptr = Some(i.c + vec2(-4.0, 0.5) * sz);
+                } else if within(1.25, 1.95) {
+                    i.ptr = Some(i.c + vec2(4.0, 0.5) * sz);
+                }
+                if at(0.2) || at(1.15) {
+                    self.blink_now(false);
+                }
+                if at(2.05) {
+                    self.blink_now(true);
+                }
+            }
+            "happy" | "newyear" => click = at(0.25) || at(1.15),
+            "wow" => click = at(0.2) || at(0.5) || at(0.8),
+            "dizzy" => click = at(0.15) || at(0.4) || at(0.65) || at(0.9) || at(1.15),
+            "annoyed" => {
+                if at(0.2) {
+                    self.set_emo(Emo::Annoyed, 1.5);
+                    self.shake(0.06);
+                }
+            }
+            "rage" => {
+                if at(0.1) {
+                    self.set_emo(Emo::Annoyed, 9.0);
+                    self.shake(0.06);
+                }
+                click = at(0.3) || at(0.55) || at(0.8) || at(1.05);
+                if at(3.3) {
+                    self.emo_dur = 0.0;
+                }
+            }
+            "boom" => {
+                if at(0.1) {
+                    self.set_emo(Emo::Annoyed, 9.0);
+                    self.shake(0.06);
+                }
+                click = at(0.25) || at(0.45) || at(0.65) || at(0.85) || at(1.05);
+                // пустое место держим недолго: в ролике три секунды
+                if self.burst && self.burst_t > T_GONE + 0.35 && self.burst_t < T_BACK - 0.2 {
+                    self.burst_t = T_BACK - 0.15;
+                }
+                if !self.burst && self.emo == Emo::Sorry && self.emo_dur > 0.5 {
+                    self.emo_dur = 0.5;
+                }
+            }
+            "shy" => {
+                if within(0.2, 1.9) {
+                    i.hovered = true;
+                    i.ptr = Some(i.c + vec2(0.25, 0.15) * sz);
+                }
+                if at(0.25) {
+                    self.hover_t = SHY_AT + 0.01;
+                }
+            }
+            "sad" => {
+                if within(0.3, 2.3) {
+                    hold = false;
+                    self.still_t = self.still_t.max(SAD_AT + 0.2);
+                }
+                if at(0.9) {
+                    self.sigh_in = 0.0;
+                }
+                if at(2.3) {
+                    i.ptr = Some(i.c + vec2(5.0, 0.0)); // про него вспомнили
+                }
+            }
+            "sleep" => {
+                hold = false;
+                self.still_t = self.still_t.max(ASLEEP_AT + 1.0);
+            }
+            "wake" => {
+                if tt < 0.3 {
+                    hold = false;
+                    self.still_t = self.still_t.max(ASLEEP_AT + 1.0);
+                }
+                if at(0.3) {
+                    self.wk = true;
+                    self.wk_t = 0.0;
+                    self.wk_wait = 0.0;
+                    self.wk_long = false;
+                }
+            }
+            "startled" => {
+                if within(0.2, 0.3) {
+                    i.ptr = Some(i.c + vec2(5.0, -3.0) * sz);
+                } else if within(0.3, 1.3) {
+                    i.hovered = true;
+                    i.ptr = Some(i.c + vec2(0.3, -0.2) * sz);
+                }
+            }
+            "caught" => {
+                if at(0.0) {
+                    self.away_at = 0.3;
+                }
+                hold = !within(0.0, 1.5);
+                if at(1.5) {
+                    i.ptr = Some(i.c + vec2(5.0, 0.0));
+                }
+            }
+            "sorry" => {
+                if at(0.2) {
+                    self.away_dir = -1.0;
+                    self.set_emo(Emo::Sorry, 1.3);
+                }
+            }
+            "love" => {
+                if at(0.4) || at(1.2) {
+                    self.pop(0.07);
+                }
+            }
+            "cry" => {
+                if at(0.7) || at(1.5) {
+                    self.sigh_t = 0.0;
+                    self.kick(vec2(0.0, 0.03));
+                }
+            }
+            "cool" => {
+                if at(0.75) {
+                    self.kick(vec2(0.0, 0.035));
+                }
+            }
+            "laugh" => {
+                if at(0.2) {
+                    self.laugh();
+                }
+            }
+            "peer" => {
+                if within(0.15, 1.9) {
+                    i.ptr = Some(i.c + vec2(9.0, 4.0) * sz);
+                }
+                if at(0.3) {
+                    self.peer_left = 1.3;
+                    self.peer_dur = 1.3;
+                    self.peer_take = true;
+                }
+            }
+            "dance1" | "dance2" | "dance3" | "newyear_dance" => {
+                if at(0.15) {
+                    self.dn = true;
+                    self.dn_t = 0.0;
+                    self.dn_var = match name {
+                        "dance2" => 1,
+                        "dance3" => 2,
+                        _ => 0,
+                    };
+                }
+            }
+            "heart" => {
+                i.ptr = Some(i.c + vec2(3.0, 2.0) * sz);
+                if at(0.1) {
+                    self.heart_start(i);
+                    self.ht_hide = HT_SHY + 0.1;
+                }
+            }
+            "plane" => {
+                i.ptr = Some(i.c + vec2(3.0, -1.0) * sz);
+                if at(0.1) {
+                    self.plane_start(i, false);
+                    self.pl_trick = 0;
+                    self.pl_dur = trick_dur(0, (self.pl_target - self.pl_from).length());
+                    self.pl_t = 0.0;
+                }
+            }
+            _ => {}
+        }
+        if click {
+            i.clicked = true;
+            i.hovered = true;
+        }
+        if hold {
+            self.still_t = 0.0;
+        }
+    }
 }
