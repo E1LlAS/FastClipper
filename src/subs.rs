@@ -183,8 +183,26 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
 }
 
 /// Слова отрезка [a, b] ролика, время в секундах от начала ролика.
+/// Готовы ли программа распознавания и модель (без докачки).
+pub fn ready(quality: &str) -> bool {
+    let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
+    have_model(quality) && find_cli(&whisper_dir(), if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }).is_some()
+}
+
+/// То же, что `transcribe`, но если модель сейчас занята другим клипом – сразу ошибка, без ожидания.
+/// Для эфира: клип на Twitch ждать нельзя.
+pub fn transcribe_now(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool) -> R<Vec<Word>> {
+    let g = LOCK.try_lock().map_err(|_| "распознавание занято")?;
+    transcribe_locked(g, path, a, b, quality, lang, stop, &|_| {})
+}
+
 pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
-    let _g = LOCK.lock().unwrap();
+    let g = LOCK.lock().unwrap();
+    transcribe_locked(g, path, a, b, quality, lang, stop, step)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
     let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
     let cli = ensure_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }, step)?;
     let model = ensure_model(quality, stop, step)?;

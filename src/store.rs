@@ -69,6 +69,9 @@ pub struct Config {
     pub gpu_encode: bool,
     /// название клипа по тому, что в нём говорят
     pub speech_title: bool,
+    /// версия значений по умолчанию для секунд до и после момента: у старых настроек её нет (0)
+    #[serde(default)]
+    pub margins_v: u32,
     pub vod_top: u32,
     pub token: String,
     pub token_login: String,
@@ -108,8 +111,8 @@ impl Default for Config {
             format: "vertical".into(),
             quality: 1080,
             vertical_mode: "fill".into(),
-            pre: 25,
-            post: 15,
+            pre: 10,
+            post: 10,
             min_score: 45,
             sensitivity: 3,
             use_chat: true,
@@ -123,6 +126,7 @@ impl Default for Config {
             ready_remember: true,
             gpu_encode: true,
             speech_title: true,
+            margins_v: 1,
             vod_top: 10,
             token: String::new(),
             token_login: String::new(),
@@ -240,6 +244,14 @@ impl Store {
         let mut cfg: Config = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         if old_cfg {
             cfg.setup_done = true;
+        }
+        // было 25 с до момента и 15 после, стало по 10: короче и под ограничение Twitch в 60 с.
+        // Меняем только тем, кто прежние значения не трогал
+        if cfg.margins_v < 1 {
+            if cfg.pre == 25 && cfg.post == 15 {
+                (cfg.pre, cfg.post) = (10, 10);
+            }
+            cfg.margins_v = 1;
         }
         if cfg.out_dir.trim().is_empty() {
             cfg.out_dir = Config::default().out_dir;

@@ -2759,10 +2759,16 @@ impl App {
                     });
                     ui.end_row();
                     w::form_label(ui, p, "Секунд до момента", w::FORM_LABEL, false);
-                    w::slider_u32(ui, &mut cfg.pre, 10, 60, " с");
+                    w::slider_u32(ui, &mut cfg.pre, 3, 60, " с");
                     ui.end_row();
                     w::form_label(ui, p, "Секунд после момента", w::FORM_LABEL, false);
-                    w::slider_u32(ui, &mut cfg.post, 5, 30, " с");
+                    ui.horizontal(|ui| {
+                        w::slider_u32(ui, &mut cfg.post, 3, 30, " с");
+                        // клип на Twitch не длиннее 60 с, а программа просит с запасом на задержку и распознавание речи
+                        if !cfg.token.is_empty() && cfg.twitch_clips && cfg.pre + cfg.post > 40 {
+                            w::label(ui, p, "на Twitch начало клипа может срезаться: там не длиннее 60 с", w::T_HINT, true);
+                        }
+                    });
                     ui.end_row();
                     w::form_label(ui, p, "Учитывать контекст", w::FORM_LABEL, false);
                     w::check(ui, p, &mut cfg.context, "начинать клип с начала фразы и ждать, пока реакция стихнет").on_hover_text("Работает в записях стримов, YouTube и фильмах. Начало сдвигается назад до паузы в речи, конец — вперёд до тишины, каждое не больше чем на 8 секунд.");
