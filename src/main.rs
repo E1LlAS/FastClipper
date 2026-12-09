@@ -2,6 +2,7 @@
 //! FastClipper: находит лучшие моменты стримов Twitch и YouTube, режет клипы и даёт их отредактировать.
 mod app;
 mod audio;
+mod camfind;
 mod edit;
 mod editor_ui;
 mod engine;
@@ -126,6 +127,54 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // --subtest ролик качество файл: только распознавание речи, слова и фразы со временем пишутся в файл
+    // --camrender папка файл...: как клип выйдет после автоматических рамок (по секунде из середины)
+    if args.len() > 3 && args[1] == "--camrender" {
+        let dir = std::path::PathBuf::from(&args[2]);
+        let _ = std::fs::create_dir_all(&dir);
+        for f in &args[3..] {
+            let mut e = edit::Edit::open(f);
+            let l = camfind::analyze(f, e.dur);
+            e.apply_layout(&l);
+            e.a = (e.dur * 0.5).max(0.0);
+            e.b = (e.a + 1.0).min(e.dur);
+            let name = std::path::Path::new(f).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let out = dir.join(format!("{name}.mp4"));
+            let r = e.export(&out);
+            let _ = ff::run(&["-y", "-v", "error", "-i", &out.to_string_lossy(), "-frames:v", "1", "-vf", "scale=360:640", &dir.join(format!("{name}.jpg")).to_string_lossy()]);
+            let _ = std::fs::remove_file(&out);
+            println!("{name}: {:?} {} {:?}", l, e.mode, r.map(|_| ()));
+        }
+        return Ok(());
+    }
+    // --camtest отчёт.json файл...: где вебка на каждом клипе
+    if args.len() > 3 && args[1] == "--camtest" {
+        let mut out = vec![];
+        for f in &args[3..] {
+            let t0 = std::time::Instant::now();
+            let d = ff::probe(f).0;
+            let r = camfind::analyze(f, d);
+            out.push(format!("{{\"file\": {:?}, \"sec\": {:.1}, \"res\": {:?}}}", f, t0.elapsed().as_secs_f32(), format!("{r:?}")));
+        }
+        let _ = std::fs::write(&args[2], format!("[{}]", out.join(",
+")));
+        return Ok(());
+    }
+    // --grabclips папка ник...: самый просматриваемый клип недели у каждого стримера, 720p (для проверок)
+    if args.len() > 3 && args[1] == "--grabclips" {
+        let dir = std::path::PathBuf::from(&args[2]);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut out = vec![];
+        for l in &args[3..] {
+            let r = twitch::top_clips(l, "LAST_WEEK", 1).and_then(|v| v.into_iter().next().ok_or("нет клипов".into())).and_then(|c| {
+                let p = dir.join(format!("{l}.mp4"));
+                twitch::clip_download_url_q(&c.slug, 720).and_then(|u| twitch::download(&u, &p, None, |_| {})).map(|_| c.title)
+            });
+            out.push(format!("{l}: {r:?}"));
+        }
+        let _ = std::fs::write(dir.join("grab.txt"), out.join("
+"));
+        return Ok(());
+    }
     // --titleflow отчёт.txt файл: клип добавляется как обычно, в отчёт пишется, когда и на что менялось название
     if args.len() > 3 && args[1] == "--titleflow" {
         let store: store::Shared = std::sync::Arc::new(std::sync::Mutex::new(store::Store::load()));
