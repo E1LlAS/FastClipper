@@ -5,7 +5,7 @@ use crate::twitch::{self, R};
 /// Репозиторий, где выходят версии. Обновления берутся только отсюда.
 pub const REPO: &str = "E1LlAS/FastClipper";
 /// Версия для показа и сравнения. Если понадобится четвёртая цифра (мелкая правка), её дописывают здесь: Cargo четыре числа не принимает.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".1");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".2");
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,

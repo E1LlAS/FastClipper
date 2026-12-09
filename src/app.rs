@@ -2215,7 +2215,7 @@ impl App {
     fn tab_movies(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         {
             let (mut go, mut file) = (false, false);
-            let r = w::input_row(ui, p, &mut self.movie_text, "ссылка на серию или фильм (YouTube, VK Видео, Rutube…) или путь к файлу", |ui| {
+            let r = w::input_row(ui, p, &mut self.movie_text, "ссылка (YouTube, VK Видео, Rutube…) или файл: фильм, серия, запись стрима", |ui| {
                 go = w::button(ui, p, "Найти моменты", Kind::Accent).clicked();
                 file = w::button(ui, p, "Файл…", Kind::Soft).on_hover_text("Выбрать видео на компьютере").clicked();
             });
@@ -2229,6 +2229,9 @@ impl App {
                 let text = self.movie_text.trim().trim_matches('"').to_string();
                 if text.is_empty() {
                     self.say_hint("Вставь ссылку или выбери файл.");
+                } else if text.contains("t.me/") || text.contains("telegram.me/") {
+                    // Telegram не отдаёт видео из каналов без входа в аккаунт, а вход в программе мы не делаем
+                    self.say_hint("Telegram не отдаёт программам видео из каналов. Скачай запись в самом Telegram и выбери её кнопкой «Файл…».");
                 } else if text.starts_with("http") || std::path::Path::new(&text).exists() {
                     self.say("Начинаю разбор, это может занять несколько минут…");
                     self.job_started(4);
