@@ -215,8 +215,92 @@ impl Engine {
     }
 
     pub fn add_clip(&self, c: Clip) {
-        self.store.lock().unwrap().add_clip(c);
+        let c = self.store.lock().unwrap().add_clip(c);
         self.emit(Event::Clips);
+        // название по речи: для клипов, которые режет сама программа; у клипов зрителей название дали люди.
+        // Модель не качаем ради этого: если её ещё нет, остаётся прежнее название
+        if self.cfg().speech_title && c.source != "Клип зрителей" && !c.edited() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
+            self.title_queue(c);
+        }
+    }
+
+    /// Очередь названий по речи: сначала быстрая модель для всех новых клипов (секунды),
+    /// потом точная проходит их ещё раз в фоне. Один поток на всё: модели не делят процессор.
+    fn title_queue(&self, c: Clip) {
+        use std::collections::VecDeque;
+        static QUEUE: Mutex<(VecDeque<Clip>, VecDeque<(Clip, String)>, bool)> = Mutex::new((VecDeque::new(), VecDeque::new(), false));
+        let mut q = QUEUE.lock().unwrap();
+        q.0.push_back(c);
+        if q.2 {
+            return;
+        }
+        q.2 = true;
+        drop(q);
+        let e = self.clone();
+        std::thread::spawn(move || loop {
+            let job = {
+                let mut q = QUEUE.lock().unwrap();
+                if let Some(c) = q.0.pop_front() {
+                    Some((c, None))
+                } else if let Some((c, fast)) = q.1.pop_front() {
+                    Some((c, Some(fast)))
+                } else {
+                    q.2 = false;
+                    None
+                }
+            };
+            let Some((c, fast)) = job else { return };
+            match fast {
+                // первый проход: быстрая модель, если есть; точную ставим в очередь следом
+                None => {
+                    let quick = crate::subs::have_model("Быстро");
+                    let acc = crate::subs::have_model("Точнее");
+                    let got = if quick { e.speech_title(&c, "Быстро", None) } else { None };
+                    if acc {
+                        QUEUE.lock().unwrap().1.push_back((c, got.unwrap_or_default()));
+                    }
+                }
+                // второй проход: точная модель меняет название, только если его не трогали после быстрого
+                Some(fast) => {
+                    e.speech_title(&c, "Точнее", Some(&fast));
+                }
+            }
+        });
+    }
+
+    /// Ставит клипу название по речи моделью `q`. `only_if` – менять, только если сейчас стоит это название
+    /// (пустое – если быстрого прохода не было: тогда только если название ещё исходное).
+    fn speech_title(&self, c: &Clip, q: &str, only_if: Option<&str>) -> Option<String> {
+        let file = if !c.src.is_empty() && Path::new(&c.src).is_file() { c.src.clone() } else { c.files.first().cloned().unwrap_or_default() };
+        if file.is_empty() {
+            return None;
+        }
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        let words = crate::subs::transcribe(&file, 0.0, c.duration.max(1.0), q, "auto", &NEVER, &|_| {}).ok()?;
+        let title = crate::subs::title_from(&words)?;
+        {
+            let mut s = self.store.lock().unwrap();
+            let k = s.clips.iter_mut().find(|k| k.id == c.id)?;
+            let expect = match only_if {
+                Some(f) if !f.is_empty() => f.to_string(),
+                _ => c.title.clone(),
+            };
+            // человек уже переименовал клип: его название главнее
+            if k.title != expect {
+                return None;
+            }
+            // описание начинается с названия: меняем и его, если человек его ещё не трогал
+            if k.desc.starts_with(&k.title) {
+                k.desc = format!("{title}{}", &k.desc[k.title.len()..]);
+                for f in &k.files {
+                    let _ = std::fs::write(Path::new(f).with_extension("txt"), &k.desc);
+                }
+            }
+            k.title = title.clone();
+            s.save();
+        }
+        self.emit(Event::Clips);
+        Some(title)
     }
 
     /// Куда класть клип: общая папка / категория (Клипы, Записи, YouTube, Фильмы) / кто / файл.
@@ -364,7 +448,7 @@ impl Engine {
                 self.progress(format!("{login}: смотрю клип {} из {total}", i + 1), 0.95 * i as f64 / total as f64);
                 let slug: String = c.slug.chars().take(40).collect();
                 let path = work.join(format!("{}.mp4", store::safe_name(&slug)));
-                let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |_| {}));
+                let dl = twitch::clip_download_url_q(&c.slug, cfg.ready_quality).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |_| {}));
                 if let Err(err) = dl {
                     if self.stopped() {
                         continue;
@@ -427,9 +511,9 @@ impl Engine {
             scored.sort_by(|a, b| b.0.cmp(&a.0));
             let mut kept = 0;
             let n = scored.len();
-            let want = scored.iter().filter(|s| s.0 >= cfg.min_score as i32).count().min(cfg.ready_keep as usize);
+            let want = scored.iter().filter(|s| s.0 >= cfg.ready_min as i32).count().min(cfg.ready_keep as usize);
             for (sc, why, c, path) in scored {
-                if kept >= cfg.ready_keep as usize || sc < cfg.min_score as i32 {
+                if kept >= cfg.ready_keep as usize || sc < cfg.ready_min as i32 {
                     continue;
                 }
                 // «Стоп» во время сохранения: уже сохранённые клипы остаются, остальные не делаем

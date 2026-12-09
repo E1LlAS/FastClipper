@@ -309,6 +309,102 @@ impl Default for SubStyle {
     }
 }
 
+/// Картинка клипа: цвет, сглаживание кожи на вебке и чёткость нейросетью. Ползунки цвета от -100 до 100.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Look {
+    pub bright: i32,
+    pub contrast: i32,
+    pub sat: i32,
+    pub warm: i32,
+    pub skin: bool,
+    pub skin_k: u32,
+    pub sharp: bool,
+}
+
+impl Look {
+    pub fn color_on(&self) -> bool {
+        self.bright != 0 || self.contrast != 0 || self.sat != 0 || self.warm != 0
+    }
+
+    pub fn reset_color(&mut self) {
+        (self.bright, self.contrast, self.sat, self.warm) = (0, 0, 0, 0);
+    }
+
+    /// Ключи ffmpeg для цвета. eq работает в яркости и цвете, colorbalance сдвигает средние тона.
+    pub fn color_filter(&self) -> Option<String> {
+        if !self.color_on() {
+            return None;
+        }
+        let (b, c, s, w) = (self.bright as f32 / 100.0, self.contrast as f32 / 100.0, self.sat as f32 / 100.0, self.warm as f32 / 100.0);
+        let mut f = format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}", b * 0.2, 1.0 + c * 0.5, (1.0 + s * 0.8).max(0.0));
+        if self.warm != 0 {
+            f += &format!(",colorbalance=rm={:.3}:bm={:.3}", w * 0.12, -w * 0.12);
+        }
+        Some(f)
+    }
+
+    /// Сглаживание кожи: размывает только ровные места (кожу), края и детали остаются.
+    pub fn skin_filter(&self) -> Option<String> {
+        if !self.skin || self.skin_k == 0 {
+            return None;
+        }
+        let k = self.skin_k.min(100) as f32 / 100.0;
+        Some(format!("smartblur=lr={:.2}:ls={:.2}:lt={:.1}:cr={:.2}:cs={:.2}:ct={:.1}", 1.5 + 3.0 * k, 0.3 + 0.7 * k, 4.0 + 12.0 * k, 1.0 + 2.0 * k, 0.2 + 0.5 * k, 3.0 + 8.0 * k))
+    }
+
+    /// То же для превью: меняет кадр RGB прямо в памяти. `skin_rect` – доли кадра, где сглаживать.
+    pub fn apply_rgb(&self, w: usize, h: usize, rgb: &mut [u8], skin_rect: Option<Rect4>) {
+        if self.color_on() {
+            let (b, c, s, wm) = (self.bright as f32 / 100.0 * 0.2, 1.0 + self.contrast as f32 / 100.0 * 0.5, (1.0 + self.sat as f32 / 100.0 * 0.8).max(0.0), self.warm as f32 / 100.0 * 0.06);
+            for px in rgb.chunks_exact_mut(3) {
+                let (r, g, bl) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+                let y = 0.299 * r + 0.587 * g + 0.114 * bl;
+                let y2 = (y - 0.5) * c + 0.5 + b;
+                let f = |v: f32, d: f32| (((y2 + (v - y) * s) + d).clamp(0.0, 1.0) * 255.0) as u8;
+                px[0] = f(r, wm);
+                px[1] = f(g, 0.0);
+                px[2] = f(bl, -wm);
+            }
+        }
+        if let (Some(rc), true) = (skin_rect, self.skin && self.skin_k > 0) {
+            let k = self.skin_k.min(100) as f32 / 100.0;
+            let (x0, y0) = ((rc[0] * w as f64) as usize, (rc[1] * h as f64) as usize);
+            let (x1, y1) = (((rc[2] * w as f64) as usize).min(w), ((rc[3] * h as f64) as usize).min(h));
+            if x1 <= x0 + 4 || y1 <= y0 + 4 {
+                return;
+            }
+            let src: Vec<u8> = rgb.to_vec();
+            let rad = (1.0 + 2.0 * k) as i32;
+            let th = 10.0 + 30.0 * k;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 3;
+                    let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+                    for dy in -rad..=rad {
+                        for dx in -rad..=rad {
+                            let (xx, yy) = ((x as i32 + dx).clamp(x0 as i32, x1 as i32 - 1) as usize, (y as i32 + dy).clamp(y0 as i32, y1 as i32 - 1) as usize);
+                            let j = (yy * w + xx) * 3;
+                            // только похожие соседи: так размывается кожа, а края лица и глаз остаются
+                            let d = (src[j] as f32 - src[i] as f32).abs() + (src[j + 1] as f32 - src[i + 1] as f32).abs() + (src[j + 2] as f32 - src[i + 2] as f32).abs();
+                            if d < th {
+                                for c in 0..3 {
+                                    sum[c] += src[j + c] as f32;
+                                }
+                                n += 1.0;
+                            }
+                        }
+                    }
+                    for c in 0..3 {
+                        let v = sum[c] / n;
+                        rgb[i + c] = (src[i + c] as f32 * (1.0 - k * 0.85) + v * k * 0.85) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Сохранённая настройка редактора: как стоят рамки, вид клипа, СДВГ, субтитры, надписи, баннеры.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -327,6 +423,7 @@ pub struct Preset {
     pub texts: Vec<Text>,
     pub banners: Vec<Banner>,
     pub volume: f32,
+    pub look: Look,
 }
 
 /// Файл пресетов: список и какой ставить каждому новому клипу.
@@ -427,6 +524,10 @@ pub struct Edit {
     /// Вырезанные и заглушённые участки.
     pub ranges: Vec<Range>,
     pub music: Option<Music>,
+    /// цвет, кожа, чёткость
+    pub look: Look,
+    /// с какой секунды файла читать отрезок при сохранении (None – с начала отрезка `a`)
+    pub src_ss: Option<f64>,
 }
 
 impl Default for Edit {
@@ -458,6 +559,8 @@ impl Default for Edit {
             volume: 1.0,
             ranges: vec![],
             music: None,
+            look: Look::default(),
+            src_ss: None,
         };
         e.default_rects();
         e
@@ -716,6 +819,7 @@ impl Edit {
             texts: self.texts.clone(),
             banners: self.banners.clone(),
             volume: self.volume,
+            look: self.look.clone(),
         }
     }
 
@@ -754,6 +858,7 @@ impl Edit {
             }
         }
         self.texts = p.texts.clone();
+        self.look = p.look.clone();
         let span0 = self.span();
         for t in &mut self.texts {
             if !fonts.contains(&t.font) {
@@ -1161,6 +1266,15 @@ duration {:.5}
 
     // ---------- сборка для ffmpeg ----------
 
+    /// Где сглаживать кожу: рамка «Камера» (или первая) в виде «Вебка + игра», иначе видимая часть кадра.
+    pub fn skin_rect(&self) -> Rect4 {
+        match self.mode.as_str() {
+            "split" => self.rects.iter().find(|r| r.name.to_lowercase().contains("камер")).or(self.rects.first()).map(|r| r.rect).unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            "fill" => self.fill_rect(),
+            _ => self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]),
+        }
+    }
+
     fn px(&self, r: Rect4) -> String {
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         let cw = (((r[2] - r[0]) * w) as u32 / 2 * 2).max(2);
@@ -1173,9 +1287,11 @@ duration {:.5}
         let mh = self.main_h();
         let mut inputs: Vec<String> = vec![];
         let mut chain = match self.mode.as_str() {
-            "fill" => format!("[0:v]{},scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect())),
+            "fill" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
             "split" => {
                 let n = self.rects.len();
+                let cam = self.rects.iter().position(|r| r.name.to_lowercase().contains("камер")).unwrap_or(0);
+                let skin = |k: usize| if k == cam { self.look.skin_filter().map(|f| f + ",").unwrap_or_default() } else { String::new() };
                 let mut parts = vec![format!("[0:v]split={n}{}", (0..n).map(|k| format!("[i{k}]")).collect::<String>())];
                 for (k, (r, h)) in self.rects.iter().zip(self.heights(mh)).enumerate() {
                     if r.free {
@@ -1183,11 +1299,12 @@ duration {:.5}
                         // boxblur не берёт радиус больше половины меньшей стороны, поэтому фон не ниже 32 точек
                         let q = even(h as f64 / 4.0).max(32);
                         parts.push(format!(
-                            "[i{k}]{},split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale=1080:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:(H-h)/2,setsar=1[p{k}]",
-                            self.px(r.rect)
+                            "[i{k}]{},{}split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale=1080:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:(H-h)/2,setsar=1[p{k}]",
+                            self.px(r.rect),
+                            skin(k)
                         ));
                     } else {
-                        parts.push(format!("[i{k}]{},scale=1080:{h}:flags=lanczos,setsar=1[p{k}]", self.px(r.rect)));
+                        parts.push(format!("[i{k}]{},{}scale=1080:{h}:flags=lanczos,setsar=1[p{k}]", self.px(r.rect), skin(k)));
                     }
                 }
                 parts.push(format!("{}vstack=inputs={n}[m]", (0..n).map(|k| format!("[p{k}]")).collect::<String>()));
@@ -1196,13 +1313,14 @@ duration {:.5}
             "fit" => {
                 let pre = self.crop.map(|c| format!("{},", self.px(c))).unwrap_or_default();
                 format!(
-                    "[0:v]{pre}split[a][b];[a]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},boxblur=6:2,scale=1080:{mh}:flags=bilinear,eq=brightness=-0.08[bg];[b]scale=1080:{mh}:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[m]",
-                    q = mh / 4
+                    "[0:v]{pre}{sk}split[a][b];[a]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},boxblur=6:2,scale=1080:{mh}:flags=bilinear,eq=brightness=-0.08[bg];[b]scale=1080:{mh}:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[m]",
+                    q = mh / 4,
+                    sk = self.look.skin_filter().map(|f| f + ",").unwrap_or_default()
                 )
             }
             _ => {
                 let pre = self.crop.map(|c| format!("{},", self.px(c))).unwrap_or_default();
-                format!("[0:v]{pre}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[m]")
+                format!("[0:v]{pre}{}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[m]", self.look.skin_filter().map(|f| f + ",").unwrap_or_default())
             }
         };
         // вырезка: кадры и звук вырезанных участков выбрасываются в самом начале, дальше вся цепочка
@@ -1213,6 +1331,9 @@ duration {:.5}
         let between = |v: &[(f64, f64)]| v.iter().map(|(a, b)| format!("gte(t,{a:.3}-0.001)*lt(t,{b:.3}-0.001)")).collect::<Vec<_>>().join("+");
         if !cuts.is_empty() {
             chain = format!("[0:v]fps=30,select='not({})',setpts=N/(30*TB)[cv];{}", between(&cuts), chain.replace("[0:v]", "[cv]"));
+        }
+        if let Some(cf) = self.look.color_filter() {
+            chain = format!("[0:v]{cf}[cc];{}", chain.replace("[0:v]", "[cc]"));
         }
         let mutes = self.mutes();
         let mut abase = "[0:a]".to_string();
@@ -1556,6 +1677,27 @@ duration {:.5}
 
     /// Сохраняет клип. Работает долго, вызывать в фоне. Возвращает путь и длину итогового клипа.
     pub fn export(&self, out: &Path) -> Result<f64, String> {
+        self.export_with(out, &|_| {})
+    }
+
+    /// Сохранение со строкой хода работы: её видно, пока нейросеть улучшает кадры.
+    pub fn export_with(&self, out: &Path, step: &dyn Fn(String)) -> Result<f64, String> {
+        if self.look.sharp {
+            // сначала отрезок вдвое чётче, потом обычная сборка из него: рамки заданы долями кадра и не съезжают
+            let work = std::env::temp_dir().join(format!("fc_up_{:08x}", rand::random::<u32>()));
+            std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+            let r = crate::upscale::segment(&self.path, self.a, self.span(), &work, step).and_then(|(up, w, h)| {
+                let mut e2 = self.clone();
+                e2.look.sharp = false;
+                e2.path = up.to_string_lossy().to_string();
+                e2.size = (w, h);
+                e2.src_ss = Some(0.0);
+                step("Сохраняю клип…".into());
+                e2.export(out)
+            });
+            let _ = std::fs::remove_dir_all(&work);
+            return r.map_err(|e| if e == "остановлено" { e } else { format!("чёткость нейросетью не получилась: {e}") });
+        }
         let work = std::env::temp_dir().join(format!("fc_edit_{:08x}", rand::random::<u32>()));
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         // картинки баннеров: у видео-баннера своя дорожка, у картинки — сам файл
@@ -1568,23 +1710,33 @@ duration {:.5}
         }
         let gf = work.join("graph.txt");
         std::fs::write(&gf, &graph).map_err(|e| e.to_string())?;
-        let mut head: Vec<String> = vec!["-ss".into(), format!("{:.2}", self.a), "-t".into(), format!("{:.2}", self.span()), "-i".into(), self.path.clone()];
+        let mut head: Vec<String> = vec!["-ss".into(), format!("{:.2}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.2}", self.span()), "-i".into(), self.path.clone()];
         head.extend(inputs);
-        let tail: Vec<String> = [
-            "-map", "[v]", "-map", &amap, "-t", &format!("{dur:.2}"), "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart", &out.to_string_lossy(),
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let tail_for = |gpu: bool| -> (Vec<String>, bool) {
+            let (v, used) = ff::video_args(18, false, gpu);
+            let mut t: Vec<String> = ["-map", "[v]", "-map", &amap, "-t", &format!("{dur:.2}")].iter().map(|s| s.to_string()).collect();
+            t.extend(v);
+            t.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", &out.to_string_lossy()].iter().map(|s| s.to_string()));
+            (t, used)
+        };
+        let (mut tail, mut on_gpu) = tail_for(true);
         let mut last = String::new();
         let mut ok = false;
         // цепочку отдаём файлом: в командной строке Windows длинная не помещается; старый ffmpeg знает другой ключ
         for way in [vec!["-/filter_complex".to_string(), gf.to_string_lossy().into()], vec!["-filter_complex_script".into(), gf.to_string_lossy().into()], vec!["-filter_complex".into(), graph.clone()]] {
             let mut args = head.clone();
-            args.extend(way);
+            args.extend(way.clone());
             args.extend(tail.clone());
-            let r = ff::run(&args);
+            let mut r = ff::run(&args);
+            // видеокарта не справилась: тот же клип на процессоре
+            if on_gpu && !(ff::ok(&r) && out.exists()) {
+                on_gpu = false;
+                tail = tail_for(false).0;
+                let mut args = head.clone();
+                args.extend(way.clone());
+                args.extend(tail.clone());
+                r = ff::run(&args);
+            }
             if ff::ok(&r) && out.exists() {
                 ok = true;
                 break;

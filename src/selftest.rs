@@ -244,6 +244,28 @@ const PLAN: &[S] = &[
     S::Wait(0.2),
     S::Do(|a, _, log| log.push(a.editor.queue_test(2))),
     S::Wait(0.8),
+    // вкладка «Картинка»: цвет, кожа и чёткость у сохранения
+    S::Do(|a, _, _| {
+        a.editor.look_test();
+        a.editor.tool_top_test(5);
+    }),
+    S::Wait(1.2),
+    S::Shot("19l_look"),
+    S::Wait(0.2),
+    // окно «Собрать клипы зрителей» в обычном окне и в самом маленьком
+    S::Do(|a, _, _| a.test_ready(true)),
+    S::Wait(0.8),
+    S::Shot("19_ready"),
+    S::Wait(0.2),
+    S::Do(|_, ctx, _| ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)))),
+    S::Wait(1.0),
+    S::Shot("20_ready_small"),
+    S::Wait(0.2),
+    S::Do(|a, ctx, _| {
+        a.test_ready(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.0, 820.0)));
+    }),
+    S::Wait(0.5),
 ];
 
 /// Один шаг сценария. Возвращает true, когда пора закрыться.

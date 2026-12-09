@@ -351,6 +351,11 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
 }
 
 pub fn clip_download_url(slug: &str) -> R<String> {
+    clip_download_url_q(slug, 0)
+}
+
+/// То же, но не выше `max_h` пикселей по высоте (0 – лучшее). Если ниже ничего нет, берётся самое низкое.
+pub fn clip_download_url_q(slug: &str, max_h: u32) -> R<String> {
     if slug.starts_with(crate::kick::CLIP_PREFIX) {
         return crate::kick::clip_download_url(slug);
     }
@@ -363,8 +368,9 @@ pub fn clip_download_url(slug: &str) -> R<String> {
     }
     let num = |v: &Value| s(v, "quality").chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0);
     q.sort_by(|a, b| num(b).cmp(&num(a)));
+    let pick = if max_h == 0 { 0 } else { q.iter().position(|v| num(v) <= max_h).unwrap_or(q.len() - 1) };
     let t = &c["playbackAccessToken"];
-    Ok(format!("{}?{}", s(&q[0], "sourceURL"), query(&[("sig", &s(t, "signature")), ("token", &s(t, "value"))])))
+    Ok(format!("{}?{}", s(&q[pick], "sourceURL"), query(&[("sig", &s(t, "signature")), ("token", &s(t, "value"))])))
 }
 
 /// Скачивает файл по ссылке. progress(доля) вызывается по ходу.

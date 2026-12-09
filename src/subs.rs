@@ -539,6 +539,73 @@ fn ends_sentence(s: &str) -> bool {
 }
 
 /// Собирает слова во фразы по per слов. Фраза кончается раньше на паузе, конце предложения или запятой.
+/// Название клипа по речи: самая содержательная фраза из сказанного. Слова-паразиты не считаются,
+/// громкость не важна. None – если сказано слишком мало.
+pub fn title_from(words: &[Word]) -> Option<String> {
+    const FILLER: &[&str] = &[
+        "ну", "а", "и", "э", "эм", "ээ", "мм", "вот", "короче", "типа", "блин", "как", "бы", "это", "так", "да", "нет", "ой", "ах", "о", "же", "уже", "там", "тут", "щас", "сейчас", "просто", "вообще", "кстати",
+    ];
+    let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    // фразы: по знакам конца предложения и по паузам в речи
+    let mut sents: Vec<Vec<&Word>> = vec![];
+    let mut cur: Vec<&Word> = vec![];
+    for (i, w) in words.iter().enumerate() {
+        if let Some(prev) = i.checked_sub(1).map(|j| &words[j]) {
+            if w.t0 - prev.t1 > 0.7 && !cur.is_empty() {
+                sents.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(w);
+        if w.text.trim_end().ends_with(['.', '!', '?', '…']) {
+            sents.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        sents.push(cur);
+    }
+    let meaningful = |s: &[&Word]| s.iter().filter(|w| {
+        let c = clean(&w.text);
+        c.chars().count() > 2 && !FILLER.contains(&c.as_str())
+    }).count();
+    let best = sents
+        .iter()
+        .filter(|s| meaningful(s) >= 2)
+        // лучше всего фраза в 3–10 слов: длинные режутся, короткие мало говорят
+        .max_by_key(|s| {
+            let n = s.len();
+            let fit = if (3..=10).contains(&n) { 3 } else if n < 3 { 1 } else { 2 };
+            (fit, meaningful(s))
+        })?;
+    let mut out = String::new();
+    for w in best.iter() {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if out.chars().count() + t.chars().count() + 1 > 60 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    // хвост без висящих предлогов и союзов («…одним из») и без точки: у названий её не ставят
+    const TAIL: &[&str] = &["из", "в", "во", "на", "с", "со", "и", "а", "но", "к", "ко", "по", "о", "об", "у", "за", "от", "до", "для", "что", "чтобы", "как", "или", "не"];
+    let mut ws: Vec<&str> = out.split(' ').collect();
+    while ws.len() > 2 && TAIL.contains(&clean(ws[ws.len() - 1]).as_str()) {
+        ws.pop();
+    }
+    let out = ws.join(" ");
+    let out = out.trim_end_matches([',', ';', ':', '-', '–', ' ', '.']).trim().to_string();
+    if out.chars().filter(|c| c.is_alphanumeric()).count() < 4 {
+        return None;
+    }
+    let mut ch = out.chars();
+    let first = ch.next()?;
+    Some(first.to_uppercase().collect::<String>() + ch.as_str())
+}
+
 pub fn chunk(words: &[Word], per: usize) -> Vec<Phrase> {
     let gap = 0.7;
     let mut out: Vec<Phrase> = vec![];
@@ -636,5 +703,30 @@ mod parakeet_tests {
         assert_eq!(w[1].text, "Лва");
         assert!((w[0].t0 - 12.88).abs() < 0.001, "{}", w[0].t0);
         assert!(w[0].t1 <= w[1].t0 + 0.001 && w[1].t0 > 13.5);
+    }
+}
+
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+    fn w(t0: f64, text: &str) -> Word {
+        Word { t0, t1: t0 + 0.3, text: text.into() }
+    }
+
+    #[test]
+    fn picks_meaningful_phrase() {
+        let words = vec![w(0.0, "ну"), w(0.3, "короче"), w(0.6, "вот."), w(2.0, "я"), w(2.3, "взяла"), w(2.6, "аегис"), w(2.9, "прямо"), w(3.2, "из-под"), w(3.5, "носа!"), w(5.0, "да")];
+        assert_eq!(title_from(&words).as_deref(), Some("Я взяла аегис прямо из-под носа!"));
+    }
+
+    #[test]
+    fn too_little_speech() {
+        assert_eq!(title_from(&[w(0.0, "ну"), w(0.3, "да")]), None);
+        let t = title_from(&[w(0.0, "удивить"), w(0.3, "своим"), w(0.6, "талантом"), w(0.9, "одним"), w(1.2, "из")]);
+        assert_eq!(t.as_deref(), Some("Удивить своим талантом одним"));
+        let t = title_from(&[w(0.0, "я"), w(0.3, "удивлен,"), w(0.6, "он"), w(0.9, "купил"), w(1.2, "коврик.")]);
+        assert_eq!(t.as_deref(), Some("Я удивлен, он купил коврик"));
+        assert_eq!(title_from(&[]), None);
     }
 }

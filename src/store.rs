@@ -58,6 +58,17 @@ pub struct Config {
     pub ready_period: String,
     pub ready_top: u32,
     pub ready_keep: u32,
+    /// качество скачивания клипов зрителей: 0 – лучшее, иначе высота не больше этой
+    pub ready_quality: u32,
+    /// клипы зрителей сохраняются с оценкой от этой (свой порог, не общий)
+    pub ready_min: u32,
+    /// у кого собирать: запомненный выбор стримеров в окне сбора
+    pub ready_pick: Vec<String>,
+    pub ready_remember: bool,
+    /// сохранять клипы на видеокарте, если она есть
+    pub gpu_encode: bool,
+    /// название клипа по тому, что в нём говорят
+    pub speech_title: bool,
     pub vod_top: u32,
     pub token: String,
     pub token_login: String,
@@ -106,6 +117,12 @@ impl Default for Config {
             ready_period: "LAST_DAY".into(),
             ready_top: 10,
             ready_keep: 5,
+            ready_quality: 0,
+            ready_min: 45,
+            ready_pick: vec![],
+            ready_remember: true,
+            gpu_encode: true,
+            speech_title: true,
             vod_top: 10,
             token: String::new(),
             token_login: String::new(),
