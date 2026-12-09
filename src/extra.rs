@@ -32,6 +32,9 @@ fn tag(text: &str) -> String {
 
 /// Описание клипа: название и строка хештегов под ним.
 pub fn describe(login: &str, name: &str, game: &str, title: &str, key: &str) -> String {
+    // стример с Kick хранится как «ник@kick»: в название и хештеги идёт чистый ник и своя площадка
+    let kick = crate::kick::is(login);
+    let (login, name) = (crate::kick::slug(login), crate::kick::slug(name));
     let name = if name.is_empty() { login } else { name };
     let mut title = title.trim().to_string();
     if title.is_empty() {
@@ -41,7 +44,7 @@ pub fn describe(login: &str, name: &str, game: &str, title: &str, key: &str) -> 
     let mut out: Vec<String> = vec![];
     for t in [tag(login), tag(name), tag(game)]
         .into_iter()
-        .chain(["#twitch", "#твич", "#стрим", "#стример", "#нарезка", "#клипы", "#моменты", "#рекомендации"].map(String::from))
+        .chain([if kick { "#kick" } else { "#twitch" }, if kick { "#кик" } else { "#твич" }, "#стрим", "#стример", "#нарезка", "#клипы", "#моменты", "#рекомендации"].map(String::from))
     {
         if !t.is_empty() && !out.contains(&t) {
             out.push(t);

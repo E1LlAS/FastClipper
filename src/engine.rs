@@ -31,6 +31,7 @@ pub enum Event {
     Edited(Result<Clip, String>),
     /// Проверка обновлений: Some — вышла версия новее этой.
     Update(Result<Option<crate::update::Release>, String>),
+    Updated(Result<(), String>),
 }
 
 #[derive(Clone, Default)]
@@ -301,7 +302,7 @@ impl Engine {
                 if kept >= cfg.ready_keep as usize || sc < cfg.min_score as i32 {
                     continue;
                 }
-                let tag = format!("twitch_{}_{}_{sc}", c.created.chars().take(10).collect::<String>(), c.slug.chars().take(12).collect::<String>());
+                let tag = format!("{}_{sc}", crate::kick::file_tag(&c.created, &c.slug));
                 match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
                     Ok((files, src)) => {
                         let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
@@ -339,16 +340,17 @@ impl Engine {
     }
 
     fn clip_link_job(&self, slug: String) {
-        self.progress("Клип Twitch: узнаю, что это за клип", 0.05);
+        let site = crate::kick::clip_site(&slug);
+        self.progress(format!("Клип {site}: узнаю, что это за клип"), 0.05);
         let info = match twitch::clip_info(&slug) {
             Ok(Some(c)) => c,
             Ok(None) => {
-                self.log("Клип Twitch: такого клипа нет. Проверь ссылку.");
+                self.log(format!("Клип {site}: такого клипа нет. Проверь ссылку."));
                 self.progress("Клип не найден", 0.0);
                 return;
             }
             Err(err) => {
-                self.log(format!("Клип Twitch: не получилось узнать про клип ({err})"));
+                self.log(format!("Клип {site}: не получилось узнать про клип ({err})"));
                 self.progress(format!("Не получилось: {err}"), 0.0);
                 return;
             }
@@ -362,15 +364,15 @@ impl Engine {
         let work = store::tmp_dir().join("cliplink");
         let _ = std::fs::create_dir_all(&work);
         let path = work.join(format!("{}.mp4", store::safe_name(&c.slug.chars().take(40).collect::<String>())));
-        self.progress("Клип Twitch: скачиваю", 0.1);
-        let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |p| self.progress(format!("Клип Twitch: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)));
+        self.progress(format!("Клип {site}: скачиваю"), 0.1);
+        let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |p| self.progress(format!("Клип {site}: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)));
         if let Err(err) = dl {
-            self.log(format!("Клип Twitch: не скачался ({err})"));
+            self.log(format!("Клип {site}: не скачался ({err})"));
             self.progress(format!("Не скачался: {err}"), 0.0);
             return;
         }
-        self.progress("Клип Twitch: сохраняю", 0.85);
-        let tag = format!("twitch_{}_{}", c.created.chars().take(10).collect::<String>(), c.slug.chars().take(12).collect::<String>());
+        self.progress(format!("Клип {site}: сохраняю"), 0.85);
+        let tag = crate::kick::file_tag(&c.created, &c.slug);
         match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
             Ok((files, src)) => {
                 let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
@@ -401,7 +403,7 @@ impl Engine {
                 self.progress("Клип добавлен, он в списке «Клипы»", 1.0);
             }
             Err(err) => {
-                self.log(format!("Клип Twitch: не сохранился ({err})"));
+                self.log(format!("Клип {site}: не сохранился ({err})"));
                 self.progress(format!("Не сохранился: {err}"), 0.0);
             }
         }
@@ -1088,7 +1090,8 @@ fn finish(e: &Engine, m: Pending, snap: &[(f64, bool)], audio: &[(f64, f64)], se
         return;
     }
     let mut tw = None;
-    if !cfg.token.is_empty() && cfg.twitch_clips {
+    // клип с аккаунта зрителя создаётся только на Twitch
+    if !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login) {
         match twitch::create_clip(&cfg.token, &cfg.token_client, &info.id, Some(cfg.pre + cfg.post)) {
             Ok(c) => {
                 e.log(format!("{login}: создал клип на Twitch с аккаунта {}", cfg.token_login));
