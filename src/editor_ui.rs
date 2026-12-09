@@ -167,6 +167,8 @@ pub struct EditorUi {
     music_audio: Option<crate::audio::Audio>,
     music_vol: Arc<std::sync::atomic::AtomicU32>,
     time_sel: Option<TimeSel>,
+    /// Куда тянут линию просмотра: линия рисуется здесь сразу, кадр ролика догоняет.
+    scrub: Option<f64>,
     /// картинки, которые не удалось сделать, и когда пробовали: повтор не каждый кадр
     tex_fail: HashMap<String, std::time::Instant>,
     /// какой файл сейчас сохраняется: ответ о сохранении относится к нему, а не к открытому позже клипу
@@ -306,6 +308,7 @@ impl EditorUi {
             music_audio: None,
             music_vol: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             time_sel: None,
+            scrub: None,
             tex_fail: HashMap::new(),
             export_path: String::new(),
         }
@@ -359,6 +362,7 @@ impl EditorUi {
         self.grab = None;
         self.bn_hold = None;
         self.time_sel = None;
+        self.scrub = None;
         self.line_drag = None;
         self.out_drag = None;
         self.div_drag = None;
@@ -485,6 +489,7 @@ impl EditorUi {
         self.grab = None;
         self.bn_hold = None;
         self.time_sel = None;
+        self.scrub = None;
         self.line_drag = None;
         self.out_drag = None;
         self.div_drag = None;
@@ -1045,8 +1050,31 @@ impl EditorUi {
         });
         // действия над куском клипа — отдельным рядом: в ряд с «Конец здесь» они не помещаются
         ui.horizontal(|ui| {
-            if w::button_compact(ui, p, "Вырезать кусок", Kind::Soft, tight).on_hover_text("Убрать кусок из середины клипа: картинку и звук. Кусок на 2 секунды встанет там, где сейчас стоит просмотр, дальше его края тянутся мышью на шкале").clicked() {
+            // линия просмотра стоит внутри куска или он выбран: та же кнопка его возвращает
+            let rel = self.player.now_pos() - self.e.a;
+            let cur = |me: &Self, cut: bool| -> Option<usize> {
+                match me.time_sel {
+                    Some(TimeSel::Range(i)) if me.e.ranges.get(i).is_some_and(|r| r.cut == cut) => Some(i),
+                    _ => me.e.ranges.iter().position(|r| r.cut == cut && rel >= r.t0 && rel < r.t1),
+                }
+            };
+            let (cur_cut, cur_mute) = (cur(self, true), cur(self, false));
+            if let Some(i) = cur_cut {
+                if w::button_compact(ui, p, "Вернуть кусок", Kind::Soft, tight).on_hover_text("Вернуть вырезанный кусок в клип").clicked() {
+                    self.e.ranges.remove(i);
+                    self.time_sel = None;
+                }
+            } else if w::button_compact(ui, p, "Вырезать кусок", Kind::Soft, tight).on_hover_text("Убрать кусок из середины клипа: картинку и звук. Кусок на 2 секунды встанет там, где сейчас стоит просмотр, дальше его края тянутся мышью на шкале").clicked() {
                 self.add_range(true);
+            }
+            // номера могли сдвинуться, если кусок только что вернули: ищем заново
+            let cur_mute = cur_mute.and_then(|_| cur(self, false));
+            if let Some(i) = cur_mute {
+                if w::button_compact(ui, p, "Вернуть звук", Kind::Soft, tight).on_hover_text("Вернуть звук клипа на этом куске").clicked() {
+                    self.e.ranges.remove(i);
+                    self.time_sel = None;
+                }
+                return;
             }
             if w::button_compact(ui, p, "Убрать звук", Kind::Soft, tight).on_hover_text("Картинка идёт как шла, а звука клипа на этом куске нет. Кусок на 2 секунды встанет там, где сейчас стоит просмотр, дальше его края тянутся мышью на шкале").clicked() {
                 self.add_range(false);
@@ -1498,12 +1526,40 @@ impl EditorUi {
         }
         pnt.rect_filled(track, CornerRadius::same(6), p.soft);
         pnt.rect_filled(Rect::from_min_max(pos2(x(self.e.a), track.top()), pos2(x(self.e.b), track.bottom())), CornerRadius::same(6), p.accent.gamma_multiply(0.85));
-        // вырезанное — тёмная «дыра» со штриховкой вместо полосы клипа; без звука — приглушённая нижняя треть
+        // вырезанное — тёмная «дыра» со штриховкой вместо полосы клипа; без звука — приглушённая нижняя треть.
+        // У каждого куска видны края, за которые его тянут, а над ним при наведении — кнопка, которая его убирает
+        let hover0 = resp.hover_pos();
+        let (a0, b0) = (self.e.a, self.e.b);
+        // границы куска на экране и зоны захвата краёв: 12 точек (8 внутрь, 4 наружу), у узкого куска — только наружу
+        let geom = |rg: &edit::Range| -> Option<(f32, f32)> {
+            let (g0, g1) = ((a0 + rg.t0).clamp(a0, b0), (a0 + rg.t1).clamp(a0, b0));
+            (g1 - g0 > 0.01).then(|| (x(g0), x(g1).max(x(g0) + 6.0)))
+        };
+        let range_hit = |px: f32, py: f32, ranges: &[edit::Range]| -> Option<(usize, u8)> {
+            if py < track.top() - 2.0 || py > track.bottom() + 2.0 {
+                return None;
+            }
+            (0..ranges.len()).rev().find_map(|i| {
+                let (x0, x1) = geom(&ranges[i])?;
+                let narrow = x1 - x0 < 24.0;
+                let left = if narrow { px >= x0 - 8.0 && px < x0 } else { px >= x0 - 4.0 && px <= x0 + 8.0 };
+                let right = if narrow { px > x1 && px <= x1 + 8.0 } else { px >= x1 - 8.0 && px <= x1 + 4.0 };
+                if left { Some((i, 1)) } else if right { Some((i, 2)) } else if px >= x0 && px <= x1 { Some((i, 0)) } else { None }
+            })
+        };
+        // кнопка «убрать кусок»: кружок над серединой куска
+        let kill_at = |x0: f32, x1: f32| pos2((x0 + x1) / 2.0, track.top() - 12.0);
+        let hot_range = hover0.and_then(|h| {
+            (0..self.e.ranges.len()).rev().find(|&i| geom(&self.e.ranges[i]).is_some_and(|(x0, x1)| {
+                let zone = Rect::from_min_max(pos2(x0 - 4.0, track.top() - 22.0), pos2(x1 + 4.0, track.bottom() + 2.0));
+                zone.contains(h) && (h.y >= track.top() - 2.0 || (h.x - (x0 + x1) / 2.0).abs() <= 12.0)
+            }))
+        });
         for (i, rg) in self.e.ranges.iter().enumerate() {
-            let x0 = x((self.e.a + rg.t0).clamp(self.e.a, self.e.b));
-            let x1 = x((self.e.a + rg.t1).clamp(self.e.a, self.e.b)).max(x0 + 3.0);
+            let Some((x0, x1)) = geom(rg) else { continue };
             let gr = Rect::from_min_max(pos2(x0, track.top()), pos2(x1, track.bottom()));
             let on = self.time_sel == Some(TimeSel::Range(i));
+            let hot = hot_range == Some(i);
             if rg.cut {
                 pnt.rect_filled(gr, CornerRadius::same(2), w::lerp(p.field, Color32::BLACK, 0.35));
                 let gp = pnt.with_clip_rect(gr);
@@ -1522,13 +1578,51 @@ impl EditorUi {
                     pnt.line_segment([pos2(c.x - 4.0, c.y + 3.0), pos2(c.x + 4.0, c.y - 3.0)], Stroke::new(1.5, Color32::from_white_alpha(170)));
                 }
             }
+            // края: тонкая черта у всех, заметная ручка у выбранного и под мышью
+            for ex in [gr.left(), gr.right()] {
+                if on || hot {
+                    pnt.rect_filled(Rect::from_center_size(pos2(ex, gr.center().y), vec2(4.0, 14.0)), CornerRadius::same(2), p.text);
+                } else {
+                    pnt.line_segment([pos2(ex, gr.top() + 3.0), pos2(ex, gr.bottom() - 3.0)], Stroke::new(2.0, Color32::from_white_alpha(150)));
+                }
+            }
             if on {
                 pnt.rect_stroke(gr, CornerRadius::same(2), Stroke::new(1.5, p.text), StrokeKind::Outside);
-                for ex in [gr.left(), gr.right()] {
-                    pnt.rect_filled(Rect::from_center_size(pos2(ex, gr.center().y), vec2(4.0, gr.height() - 6.0)), CornerRadius::same(2), p.text);
-                }
-                if gr.width() > 34.0 {
+            }
+            // пока тянут край, над куском видно, откуда докуда он и сколько длится; иначе длина внутри куска
+            let dragging_edge = matches!(self.line_drag, Some(LineDrag::Range(j, m, _)) if j == i && m != 0);
+            if dragging_edge {
+                let txt = format!("{:.1}–{:.1} · {:.1} с", rg.t0, rg.t1, rg.t1 - rg.t0);
+                let g = pnt.layout_no_wrap(txt, w::fb(10.5), p.text);
+                let pr = Rect::from_center_size(pos2(gr.center().x.clamp(l + g.size().x / 2.0 + 6.0, rr - g.size().x / 2.0 - 6.0), track.top() - 11.0), g.size() + vec2(10.0, 4.0));
+                pnt.rect_filled(pr, CornerRadius::same(4), p.field);
+                pnt.galley(pr.center() - g.size() / 2.0, g, p.text);
+            } else {
+                if (on || hot) && gr.width() >= 44.0 {
                     pnt.text(gr.center(), Align2::CENTER_CENTER, format!("{:.1} с", rg.t1 - rg.t0), w::fb(10.5), p.text);
+                }
+                if on || hot {
+                    let kc = kill_at(x0, x1);
+                    let over = hover0.is_some_and(|h| h.distance(kc) <= 10.0);
+                    pnt.circle_filled(kc, 9.0, if over { Color32::from_rgb(0xe5, 0x48, 0x4d) } else { Color32::from_rgb(0x2a, 0x2a, 0x2e) });
+                    // тонкий светлый ободок: на тёмной шкале тёмный кружок без него теряется
+                    pnt.circle_stroke(kc, 9.0, Stroke::new(1.0, Color32::from_white_alpha(if over { 0 } else { 110 })));
+                    for (dx, dy) in [(3.5, 3.5), (3.5, -3.5)] {
+                        pnt.line_segment([kc - vec2(dx, dy), kc + vec2(dx, dy)], Stroke::new(1.6, Color32::WHITE));
+                    }
+                    if over {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+            }
+        }
+        // курсор подсказывает, что край куска тянется, а сам кусок двигается
+        if let Some(h) = hover0 {
+            if self.line_drag.is_none() {
+                match range_hit(h.x, h.y, &self.e.ranges) {
+                    Some((_, 0)) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+                    Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                    None => {}
                 }
             }
         }
@@ -1615,15 +1709,42 @@ impl EditorUi {
         for t in [self.e.a, self.e.b] {
             pnt.rect_filled(Rect::from_center_size(pos2(x(t), track.center().y), vec2(8.0, 28.0)), CornerRadius::same(3), p.text);
         }
-        let pos = self.player.now_pos();
+        // линия идёт за мышью сразу, а не ждёт кадра ролика: кадр приходит с задержкой и линия из-за него дёргалась
+        let pos = self.scrub.unwrap_or_else(|| self.player.now_pos());
         let line_end = if self.e.music.is_some() { lane_m.bottom() } else { lane_s.bottom() };
-        pnt.line_segment([pos2(x(pos), ruler + 4.0), pos2(x(pos), line_end)], Stroke::new(2.0, p.live));
-        pnt.circle_filled(pos2(x(pos), ruler + 4.0), 4.0, p.live);
+        let px = x(pos);
+        pnt.line_segment([pos2(px, ruler - 2.0), pos2(px, line_end)], Stroke::new(2.0, p.live));
+        // головка-«капля» 14×18: её видно и за неё удобно браться
+        let head = Rect::from_min_max(pos2(px - 7.0, r.top()), pos2(px + 7.0, r.top() + 12.0));
+        pnt.rect_filled(head, CornerRadius::same(4), p.live);
+        pnt.add(egui::Shape::convex_polygon(vec![pos2(px - 7.0, r.top() + 10.0), pos2(px + 7.0, r.top() + 10.0), pos2(px, r.top() + 18.0)], p.live, Stroke::NONE));
+        if let Some(h) = hover0 {
+            if self.line_drag.is_none() && (h.x - px).abs() <= 7.0 && range_hit(h.x, h.y, &self.e.ranges).is_none() && (h.y < track.top() || h.y > track.bottom()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+        }
+        if self.scrub.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            // время рядом с головкой, пока линию тянут
+            let g = pnt.layout_no_wrap(t_fmt(pos), w::fb(11.0), p.text);
+            let side = if px + 12.0 + g.size().x + 10.0 < rr { 1.0 } else { -1.0 };
+            let pr = Rect::from_center_size(pos2(px + side * (12.0 + g.size().x / 2.0 + 5.0), r.top() + 9.0), g.size() + vec2(10.0, 4.0));
+            pnt.rect_filled(pr, CornerRadius::same(4), p.field);
+            pnt.galley(pr.center() - g.size() / 2.0, g, p.text);
+        }
         if resp.drag_started() || resp.clicked() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 let t = tt(pp.x);
                 let span = dur * 10.0 / r.width() as f64;
                 self.line_drag = None;
+                // кнопка над куском убирает его: видна у выбранного куска и у того, что под мышью
+                let on_head = (pp.x - x(self.player.now_pos())).abs() <= 7.0;
+                let killed = (0..self.e.ranges.len()).rev().find(|&i| !on_head && geom(&self.e.ranges[i]).is_some_and(|(x0, x1)| pp.distance(kill_at(x0, x1)) <= 10.0 && (self.time_sel == Some(TimeSel::Range(i)) || hot_range == Some(i))));
+                if let Some(i) = killed {
+                    self.e.ranges.remove(i);
+                    self.time_sel = None;
+                    return;
+                }
                 let sel_was = self.time_sel.take();
                 if self.e.music.is_some() && pp.y >= lane_m.top() - 2.0 {
                     let at = self.e.music.as_ref().map(|m| m.at).unwrap_or(0.0);
@@ -1669,44 +1790,35 @@ impl EditorUi {
                         }
                     }
                 } else {
-                    // ручки начала и конца клипа важнее куска под ними
-                    // кусок ловится только там, где он нарисован: внутри клипа. После сдвига начала клипа
-                    // кусок может целиком оказаться за его краем — такой мышью не берётся
-                    let hit = (0..self.e.ranges.len()).rev().find(|&i| {
-                        let rg = &self.e.ranges[i];
-                        let (g0, g1) = ((ca + rg.t0).clamp(ca, cb), (ca + rg.t1).clamp(ca, cb));
-                        g1 - g0 > 0.01 && x(g0) - 4.0 <= pp.x && pp.x <= x(g1).max(x(g0) + 3.0) + 4.0 && pp.y >= track.top() - 2.0
-                    });
-                    // у выбранного куска край важнее ручки клипа под ним: иначе кусок у самого начала или конца
-                    // клипа нельзя было взять за край. Невыбранный кусок сначала выбирают кликом по середине
-                    let own_edge = hit.filter(|i| sel_was == Some(TimeSel::Range(*i))).filter(|&i| {
-                        let rg = &self.e.ranges[i];
-                        let (x0, x1) = (x((ca + rg.t0).clamp(ca, cb)), x((ca + rg.t1).clamp(ca, cb)));
-                        (pp.x - x0).abs() < 6.0 || (pp.x - x1).abs() < 6.0
-                    });
-                    self.line_drag = Some(if let Some(i) = own_edge {
-                        let rg = &self.e.ranges[i];
-                        let x0 = x((ca + rg.t0).clamp(ca, cb));
-                        self.time_sel = Some(TimeSel::Range(i));
-                        LineDrag::Range(i, if (pp.x - x0).abs() < 6.0 { 1 } else { 2 }, t - (ca + rg.t0))
+                    // внутри полосы клипа край куска важнее ручки клипа под ним; снаружи полосы и на выступах
+                    // ручки (сверху и снизу) побеждает ручка клипа
+                    let hit = range_hit(pp.x, pp.y, &self.e.ranges);
+                    let inside = pp.x >= x(ca) && pp.x <= x(cb) && pp.y >= track.top() && pp.y <= track.bottom();
+                    let edge = hit.filter(|h| h.1 != 0 && inside);
+                    let pick = |me: &mut Self, (i, mode): (usize, u8)| {
+                        me.time_sel = Some(TimeSel::Range(i));
+                        LineDrag::Range(i, mode, t - (ca + me.e.ranges[i].t0))
+                    };
+                    self.line_drag = Some(if let Some(h) = edge {
+                        pick(self, h)
                     } else if (t - self.e.a).abs() < span {
                         LineDrag::A
                     } else if (t - self.e.b).abs() < span {
                         LineDrag::B
-                    } else if let Some(i) = hit {
-                        let rg = &self.e.ranges[i];
-                        let (x0, x1) = (x((ca + rg.t0).clamp(ca, cb)), x((ca + rg.t1).clamp(ca, cb)));
-                        let mode = if (pp.x - x0).abs() < 6.0 { 1 } else if (pp.x - x1).abs() < 6.0 { 2 } else { 0 };
-                        self.time_sel = Some(TimeSel::Range(i));
-                        LineDrag::Range(i, mode, t - (ca + rg.t0))
+                    } else if let Some(h) = hit {
+                        pick(self, h)
                     } else {
                         LineDrag::Pos
                     });
-                    // перемотка и ручки начала и конца клипа выбор не снимают: иначе кнопки «Здесь» в панели
-                    // куска бесполезны — чтобы переставить просмотр, нужен клик по шкале
-                    if matches!(self.line_drag, Some(LineDrag::Pos | LineDrag::A | LineDrag::B)) {
-                        self.time_sel = sel_was;
-                    }
+                }
+                // пустое место любой дорожки и линейка: линия просмотра прыгает туда и сразу тянется
+                if self.line_drag.is_none() {
+                    self.line_drag = Some(LineDrag::Pos);
+                }
+                // перемотка и ручки начала и конца клипа выбор не снимают: иначе кнопки «Здесь» в панели
+                // куска бесполезны — чтобы переставить просмотр, нужен клик по шкале
+                if matches!(self.line_drag, Some(LineDrag::Pos | LineDrag::A | LineDrag::B)) && self.time_sel.is_none() {
+                    self.time_sel = sel_was;
                 }
             }
         }
@@ -1724,17 +1836,37 @@ impl EditorUi {
                         self.e.b = t.max(self.e.a + 1.0).min(self.e.dur.max(self.e.a));
                         self.seek_soft(self.e.b - 0.1);
                     }
-                    LineDrag::Pos => self.seek_soft(t),
+                    LineDrag::Pos => {
+                        self.scrub = Some(t);
+                        self.seek_soft(t);
+                    }
                     LineDrag::Range(i, mode, off) => {
                         let span = self.e.span();
-                        let snap = |v: f64| (v * 10.0).round() / 10.0;
+                        // прилипание на 8 точек: к линии просмотра, краям клипа и краям соседних кусков
+                        let mut marks: Vec<f64> = vec![0.0, span, self.player.now_pos() - self.e.a];
+                        for (j, o) in self.e.ranges.iter().enumerate() {
+                            if j != i {
+                                marks.extend([o.t0, o.t1]);
+                            }
+                        }
+                        let near = 8.0 * dur / (rr - l).max(1.0) as f64;
+                        let stick = |v: f64| marks.iter().copied().filter(|m| (m - v).abs() < near).min_by(|a, b| (a - v).abs().partial_cmp(&(b - v).abs()).unwrap());
+                        let snap = |v: f64| (stick(v).unwrap_or(v) * 100.0).round() / 100.0;
                         if let (true, Some(rg)) = (resp.dragged(), self.e.ranges.get_mut(i)) {
                             let len = rg.t1 - rg.t0;
                             match mode {
-                                1 => rg.t0 = snap((t - self.e.a).clamp(0.0, (rg.t1 - 0.2).max(0.0))),
-                                2 => rg.t1 = snap((t - self.e.a).clamp(rg.t0 + 0.2, span.max(rg.t0 + 0.2))),
+                                1 => rg.t0 = snap(t - self.e.a).clamp(0.0, (rg.t1 - 0.1).max(0.0)),
+                                2 => rg.t1 = snap(t - self.e.a).clamp(rg.t0 + 0.1, span.max(rg.t0 + 0.1)),
                                 _ => {
-                                    rg.t0 = snap((t - off - self.e.a).clamp(0.0, (span - len).max(0.0)));
+                                    // кусок целиком: прилипает началом или концом, что ближе
+                                    let raw = t - off - self.e.a;
+                                    let v = match (stick(raw), stick(raw + len)) {
+                                        (Some(a), Some(b)) => if (a - raw).abs() <= (b - raw - len).abs() { a } else { b - len },
+                                        (Some(a), None) => a,
+                                        (None, Some(b)) => b - len,
+                                        (None, None) => (raw * 100.0).round() / 100.0,
+                                    };
+                                    rg.t0 = v.clamp(0.0, (span - len).max(0.0));
                                     rg.t1 = rg.t0 + len;
                                 }
                             }
@@ -1775,6 +1907,12 @@ impl EditorUi {
         if resp.drag_stopped() || resp.clicked() {
             if let Some(LineDrag::Sub(..)) = self.line_drag {
                 self.e.subs.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+            }
+            // линию отпустили: одна точная перемотка туда, где она стоит
+            if let Some(t) = self.scrub.take() {
+                self.pending_seek = None;
+                self.last_seek = std::time::Instant::now();
+                self.player.seek(t);
             }
             self.line_drag = None;
         }
@@ -2092,6 +2230,19 @@ impl EditorUi {
         }
         if !self.sub_note.0.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(&self.sub_note.0).font(w::f(w::T_HINT)).color(if self.sub_note.1 { p.danger } else { p.muted })).wrap());
+            // модель не скачалась: даём прямой путь к архиву с ней и к инструкции, куда его положить
+            if self.sub_note.1 && self.sub_note.0.contains("модель не скачалась") {
+                ui.horizontal_wrapped(|ui| {
+                    if w::button(ui, p, "Скачать модель вручную", Kind::Soft).on_hover_text("Откроет в браузере страницу с архивом модели и инструкцией, куда его положить").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(subs::models_page()));
+                    }
+                    if w::button(ui, p, "Открыть папку моделей", Kind::Soft).on_hover_text("Сюда кладётся файл .bin из архива").clicked() {
+                        let dir = store::tools_dir().join("whisper");
+                        let _ = std::fs::create_dir_all(&dir);
+                        crate::app::open_path(&dir.to_string_lossy());
+                    }
+                });
+            }
         }
         // 2. как выглядят субтитры
         self.sub_style(ui, p);
