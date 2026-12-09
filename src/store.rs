@@ -76,6 +76,8 @@ pub struct Config {
     pub logo_color: String,
     /// Лого изредка запускает в стоящий курсор бумажный самолётик; при попадании курсор сдвигается на несколько пикселей.
     pub logo_nudge: bool,
+    /// Когда программу запускали в прошлый раз, секунды Unix. 0 – ещё ни разу.
+    pub last_seen: i64,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -114,6 +116,7 @@ impl Default for Config {
             accent: String::new(),
             logo_color: String::new(),
             logo_nudge: true,
+            last_seen: 0,
             rest: Map::new(),
         }
     }
@@ -198,10 +201,13 @@ fn write_json<T: Serialize>(p: &Path, v: &T) {
 impl Store {
     pub fn load() -> Self {
         let dir = app_dir();
-        let old = dir.with_file_name("TwitchClipper");
-        if !dir.exists() && old.is_dir() {
-            // так приложение называлось раньше: переносим копией, старая папка остаётся
+        let old = legacy_dir();
+        // Так приложение называлось раньше: переносим копией, старая папка остаётся. Перенос делается один раз:
+        // после него в старой папке остаётся метка. Без неё настройки «оживали» после удаления программы,
+        // и приветственное окно на чистом запуске не появлялось.
+        if !dir.exists() && old.is_dir() && !old.join(MIGRATED_MARK).exists() {
             let _ = copy_dir(&old, &dir);
+            mark_legacy_migrated();
         }
         let _ = std::fs::create_dir_all(&dir);
         // У кого программа стояла до появления приветственного окна, тот папку давно выбрал: в его настройках
@@ -260,6 +266,21 @@ pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
 
 /// Папки внутри общей папки FastClipper: по вкладкам программы и для заготовок редактора.
 pub const CATEGORIES: &[&str] = &["Клипы", "Записи", "YouTube", "Фильмы", "Отредактированные", "баннеры", "стоки"];
+
+/// Папка настроек прежней версии программы (тогда она называлась TwitchClipper).
+pub fn legacy_dir() -> PathBuf {
+    app_dir().with_file_name("TwitchClipper")
+}
+
+const MIGRATED_MARK: &str = ".migrated_to_fastclipper";
+
+/// Помечает старую папку настроек как уже перенесённую: больше её содержимое в новую папку не копируется.
+pub fn mark_legacy_migrated() {
+    let old = legacy_dir();
+    if old.is_dir() {
+        let _ = std::fs::write(old.join(MIGRATED_MARK), "1");
+    }
+}
 
 /// Файл-метка: папку с ним программа завела сама и может стереть целиком при удалении.
 pub const OWN_MARK: &str = ".fastclipper";

@@ -221,6 +221,16 @@ impl App {
         w::setup_fonts(&cc.egui_ctx);
         let pal = { let c = &store.lock().unwrap().cfg; w::palette_with(&theme, &c.accent, &c.logo_color) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+        {
+            // давно не открывали – лого встретит спящим; самый первый запуск не считается
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let mut st = store.lock().unwrap();
+            if st.cfg.last_seen > 0 {
+                crate::logo::set_absence((now - st.cfg.last_seen) as f32 / 86400.0);
+            }
+            st.cfg.last_seen = now;
+            st.save();
+        }
         w::apply_style(&cc.egui_ctx, &pal);
         let first = store.lock().unwrap().cfg.streamers.first().map(|s| s.login.clone()).unwrap_or_default();
         let has_token = !store.lock().unwrap().cfg.token.is_empty();
@@ -1576,6 +1586,8 @@ impl App {
         if settings {
             // дальше на диск ничего не пишем, иначе папка настроек появилась бы снова
             store::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // настройки прежней версии не должны вернуться при следующем запуске
+            store::mark_legacy_migrated();
             if tools {
                 let _ = std::fs::remove_dir_all(&app);
             } else if let Ok(rd) = std::fs::read_dir(&app) {
@@ -1598,7 +1610,7 @@ impl App {
     fn modals(&mut self, ui: &mut Ui, p: &Pal) {
         if let Some(mut target) = self.palette_open {
             let mut close = false;
-            let resp = egui::Modal::new(Id::unique("palette")).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+            let resp = egui::Modal::new(Id::unique("palette")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
                 ui.set_width(760.0);
                 w::title(ui, p, "Свои цвета", w::T_TITLE);
                 ui.add_space(w::GAP_S);
@@ -1667,7 +1679,7 @@ impl App {
         }
         if let Some(mut dir) = self.setup_dir.clone() {
             let mut done = false;
-            egui::Modal::new(Id::unique("setup")).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+            egui::Modal::new(Id::unique("setup")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
                 // 580: подсказки под «Качество видео» и «Ник стримера» помещаются без висячего слова на второй строке
                 ui.set_width(580.0);
                 ui.horizontal(|ui| {
@@ -1700,6 +1712,12 @@ impl App {
                             self.set_cfg(|c| c.accent = if i == 0 { String::new() } else { hx });
                             self.repal(ui.ctx());
                         }
+                    }
+                    // любой свой цвет: то же окно палитры, что в настройках. Пока оно открыто, это окно ждёт
+                    // (self.setup_dir не трогается), после «Готово» оно возвращается с выбранным цветом
+                    ui.add_space(10.0);
+                    if w::button(ui, p, "Палитра", Kind::Soft).on_hover_text("Любой цвет: большая палитра и окно, где сразу видно результат").clicked() {
+                        self.palette_open = Some(0);
                     }
                 });
                 ui.add_space(w::GAP_M);
@@ -1782,7 +1800,7 @@ impl App {
             let own = uninstall_whole_folder(&out);
             let mut close = false;
             let mut go = false;
-            egui::Modal::new(Id::unique("uninstall")).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+            egui::Modal::new(Id::unique("uninstall")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
                 ui.set_width(600.0);
                 // заголовок с предупреждающим значком: действие необратимое
                 ui.horizontal(|ui| {
@@ -1864,7 +1882,7 @@ impl App {
             let n = ids.len();
             let mut close = false;
             let mut go = false;
-            egui::Modal::new(Id::unique("del")).frame(w::card(p).inner_margin(20)).show(ui.ctx(), |ui| {
+            egui::Modal::new(Id::unique("del")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(20)).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
                 w::title(ui, p, if n == 1 { "Удалить клип?" } else { "Удалить клипы?" }, w::T_TITLE);
                 ui.add_space(4.0);
@@ -1888,7 +1906,7 @@ impl App {
         }
         if self.chat_pick.is_some() {
             let mut done = None;
-            egui::Modal::new(Id::unique("chat")).frame(w::card(p).inner_margin(18)).show(ui.ctx(), |ui| {
+            egui::Modal::new(Id::unique("chat")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(18)).show(ui.ctx(), |ui| {
                 let (tex, rect, drag) = self.chat_pick.as_mut().unwrap();
                 w::title(ui, p, "Выдели мышью область, где идёт чат, и нажми «Сохранить».", w::T_HEAD);
                 let sz = tex.size_vec2();

@@ -88,27 +88,28 @@ pub fn palette(theme: &str) -> Pal {
         },
         // временная: видна в списке тем только с 1 декабря по 14 января
         "ny" => Pal {
-            // хвойный тёмно-зелёный фон, красный акцент и тёплый белый текст: ёлка, а не «ещё одна синяя тема»
-            dark: true,
-            bg: hex(0x0b1714),
-            side: hex(0x0e1e1a),
-            card: hex(0x132721),
-            field: hex(0x193229),
-            soft: hex(0x1e3b31),
-            soft_hover: hex(0x29503f),
-            border: hex(0x234235),
-            text: hex(0xf6f4ec),
-            muted: hex(0xa7bcae),
-            accent: hex(0xe63946),
-            accent_hover: hex(0xf2616b),
+            // светлая морозная тема: льдисто-голубой фон, почти белые карточки, тёмно-синий текст и праздничный красный акцент
+            dark: false,
+            bg: hex(0xbfe0ff),
+            side: hex(0xcfe8ff),
+            card: hex(0xe6f3ff),
+            field: hex(0xcfe6fd),
+            soft: hex(0xb4d6f8),
+            soft_hover: hex(0x9cc7f2),
+            border: hex(0x94bde6),
+            text: hex(0x0f2440),
+            muted: hex(0x3f5878),
+            accent: hex(0xd92b3a),
+            accent_hover: hex(0xbf1f2e),
             on_accent: hex(0xffffff),
-            sel: hex(0x5c1f29),
-            danger: hex(0xff9a8a),
-            danger_soft: hex(0x4a2326),
-            ok: hex(0x6fdc9a),
-            live: hex(0xff5a5a),
-            idle: hex(0x4f6a5c),
-            stripe: hex(0x162e26),
+            sel: hex(0xfad4d8),
+            // опасное действие темнее и холоднее акцента, чтобы «Удалить» не путалось с главной кнопкой
+            danger: hex(0x9c1230),
+            danger_soft: hex(0xf3dde3),
+            ok: hex(0x1b7a4a),
+            live: hex(0xe53935),
+            idle: hex(0x86aed6),
+            stripe: hex(0xd6ebff),
             // лого и в новогодней теме остаётся родным фиолетовым
             logo: hex(0x9146ff),
             festive: true,
@@ -175,12 +176,72 @@ pub fn ny_season() -> bool {
 pub fn themes() -> Vec<(&'static str, &'static str)> {
     let mut v = vec![("light", "Светлая"), ("dark", "Тёмная"), ("oled", "OLED")];
     if ny_season() {
-        v.push(("ny", "Новый год"));
+        v.push(("ny", "New Year"));
     }
     v
 }
 
 /// Новогоднее поверх окна: красно-белая гирлянда вдоль верха и снег. Нажатиям не мешает. У лого своя гирлянда и колпак.
+/// Яркость лампочки гирлянды 0..1. Гирлянда живая: режимы сменяются в случайном порядке
+/// и держатся разное время, переход между ними плавный, а у каждой лампочки свой лёгкий «дребезг».
+/// `k` – номер лампочки по ходу провода, `n` – сколько их всего. Гирлянда окна и гирлянда лого
+/// зовут одну функцию с одним временем, поэтому работают в одном режиме.
+pub fn garland_glow(now: f64, k: usize, n: usize) -> f32 {
+    use std::f32::consts::TAU;
+    const SLOT: f64 = 6.5;
+    let h = |a: u32, b: u32| {
+        let mut x = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA6B).wrapping_add(0xC2B2_AE35);
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7FEB_352D);
+        x ^= x >> 15;
+        (x >> 8) as f32 / 16_777_216.0
+    };
+    let x = k as f32 / n.max(2).saturating_sub(1) as f32;
+    let mode = |slot: u32, t: f32| -> f32 {
+        match (h(slot, 7) * 6.0) as u32 {
+            // красные и зелёные по очереди
+            0 => {
+                let ph = (t / 0.85).fract();
+                let on = ((t / 0.85) as usize + k) % 2 == 0;
+                let edge = (ph / 0.18).min(1.0);
+                if on { 0.12 + 0.88 * edge } else { 1.0 - 0.88 * edge }
+            }
+            // загораются одна за другой слева направо, потом так же гаснут обратно
+            1 => {
+                let ph = (t / 2.6).fract();
+                let front = if ph < 0.42 { ph / 0.42 } else if ph < 0.5 { 1.0 } else if ph < 0.92 { 1.0 - (ph - 0.5) / 0.42 } else { 0.0 };
+                0.1 + 0.9 * ((front * 1.15 - x) / 0.07).clamp(0.0, 1.0)
+            }
+            // искры: все тлеют, отдельные лампочки вспыхивают как попало
+            2 => {
+                let step = (t / 0.32) as u32;
+                let ph = (t / 0.32).fract();
+                let spark = |s: u32| if h(k as u32 * 31 + s, slot) > 0.72 { 1.0 } else { 0.0 };
+                0.28 + 0.72 * (spark(step) * (1.0 - ph) + spark(step + 1) * ph)
+            }
+            // дыхание: вся гирлянда медленно разгорается и притухает, с лёгкой волной по проводу
+            3 => 0.2 + 0.8 * (0.5 - 0.5 * (TAU * (t / 3.2 - x * 0.35)).cos()),
+            // бегущие огни: горит каждая третья, огонёк перескакивает дальше
+            4 => {
+                let ph = (t / 0.26).fract();
+                let d = ((k + 300 - (t / 0.26) as usize % 3) % 3) as f32;
+                if d == 0.0 { 1.0 - 0.5 * ph } else if d == 1.0 { 0.12 + 0.5 * ph } else { 0.12 }
+            }
+            // спокойное мерцание: каждая в своём ритме
+            _ => 0.45 + 0.55 * (0.5 + 0.5 * (t * (1.3 + (k % 5) as f32 * 0.23) + k as f32 * 1.7).sin()),
+        }
+    };
+    let slot = (now / SLOT) as u32;
+    let t = (now % SLOT) as f32;
+    // время режима считаем от начала всей серии одинаковых отрезков, чтобы он не дёргался на стыке
+    let cur = mode(slot, t);
+    let fade = ((t - (SLOT as f32 - 1.1)) / 1.1).clamp(0.0, 1.0);
+    let v = if fade > 0.0 { cur + (mode(slot + 1, t - SLOT as f32) - cur) * fade * fade * (3.0 - 2.0 * fade) } else { cur };
+    // живость: у каждой лампочки свой слабый дребезг
+    let jitter = 0.94 + 0.06 * ((now as f32) * (5.0 + (k % 7) as f32) + k as f32 * 2.3).sin();
+    (v * jitter).clamp(0.0, 1.0)
+}
+
 pub fn snow(ctx: &egui::Context, now: f64) {
     let area = ctx.content_rect();
     let pnt = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("snow")));
@@ -200,7 +261,7 @@ pub fn snow(ctx: &egui::Context, now: f64) {
     for k in 1..=(n * 8) {
         let x = area.left() + k as f32 * span / 8.0;
         let p2 = pos2(x, wire_y(x));
-        pnt.line_segment([prev, p2], Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 40, 32, 200)));
+        pnt.line_segment([prev, p2], Stroke::new(1.2, Color32::from_rgba_unmultiplied(18, 84, 52, 230)));
         prev = p2;
     }
     for k in 0..(n * 2) {
@@ -211,26 +272,55 @@ pub fn snow(ctx: &egui::Context, now: f64) {
             continue;
         }
         let (col, rim) = bulbs[k as usize % bulbs.len()];
-        let glow = 0.55 + 0.45 * (t * (1.3 + (k % 5) as f32 * 0.23) + k as f32 * 1.7).sin();
+        let glow = garland_glow(now, k as usize, (n * 2) as usize);
         pnt.circle_filled(c, 9.0, col.gamma_multiply(0.06 + 0.10 * glow));
         pnt.circle_filled(c, 6.0, col.gamma_multiply(0.10 + 0.16 * glow));
         pnt.circle_filled(c, 3.4, rim.gamma_multiply(0.85));
-        pnt.circle_filled(c, 2.8, col.gamma_multiply(0.6 + 0.4 * glow));
+        pnt.circle_filled(c, 2.8, col.gamma_multiply(0.42 + 0.58 * glow));
     }
-    // снег: крупные ближние хлопья падают быстрее и ярче, мелкие дальние медленнее
-    for i in 0..90u32 {
-        let h = |k: u32| ((i.wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503))) >> 8 & 0xffff) as f32 / 65535.0;
-        let depth = h(6);
-        let speed = 14.0 + 46.0 * depth;
-        let y = ((t * speed + h(2) * 2000.0) % (area.height() + 20.0)) - 10.0;
-        let x = h(3) * area.width() + (t * (0.3 + h(4) * 0.8) + h(5) * 6.28).sin() * (8.0 + 14.0 * depth);
-        let r = 0.8 + 2.2 * depth;
+    // снег: у каждой снежинки свой размер, скорость и своё качание из двух синусов, плюс общий ветер,
+    // который медленно меняет направление. После каждого пролёта снежинка появляется в новом месте,
+    // поэтому «столбиков» нет. Много мелких дальних и несколько крупных мягких ближних.
+    // хороший хеш: соседние номера снежинок дают несвязанные числа
+    let hash = |i: u32, k: u32| {
+        let mut x = i.wrapping_mul(0x9E37_79B1) ^ k.wrapping_mul(0x85EB_CA6B).wrapping_add(0xC2B2_AE35);
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7FEB_352D);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846C_A68B);
+        x ^= x >> 16;
+        (x >> 8) as f32 / 16_777_216.0
+    };
+    let (aw, ah) = (area.width().max(1.0), area.height() + 24.0);
+    // ветер: сумма двух медленных волн, направление меняется раз в 10–20 секунд
+    let wind = 70.0 * (t * 0.31).sin() + 45.0 * (t * 0.17 + 1.3).sin();
+    let shade = hex(0x5d82ab);
+    for i in 0..100u32 {
+        let h = |k: u32| hash(i, k);
+        // глубина в квадрате: мелких дальних много, крупных ближних мало
+        let depth = h(1) * h(1);
+        let speed = 16.0 + 52.0 * depth + 8.0 * h(2);
+        let path = t * speed + h(3) * ah * 7.0;
+        let lap = (path / ah).floor();
+        // лёгкие порывы: скорость падения чуть гуляет
+        let y = path - lap * ah - 12.0 + 5.0 * (t * (0.5 + h(4)) + h(5) * 6.283).sin();
+        // на каждом пролёте своё место по ширине
+        let x0 = hash(i.wrapping_add(7919), lap as u32) * aw;
+        let sway = (10.0 + 32.0 * h(6)) * (t * (0.13 + 0.35 * h(7)) + h(8) * 6.283).sin() + (3.0 + 10.0 * h(9)) * (t * (0.6 + 0.9 * h(10)) + h(11) * 6.283).sin();
+        let x = (x0 + sway + wind * (0.35 + 0.9 * depth)).rem_euclid(aw);
+        let r = 1.0 + 2.5 * depth;
         let c = pos2(area.left() + x, area.top() + y);
-        let a = 30.0 + 110.0 * depth;
-        if depth > 0.7 {
-            pnt.circle_filled(c, r * 2.2, Color32::from_white_alpha((a * 0.18) as u8));
+        // над карточкой с содержимым снег бледнее, чтобы не мешал читать
+        let over = x > 300.0 && y > 56.0 && y < ah - 80.0;
+        let k = (0.55 + 0.45 * depth) * if over { 0.5 } else { 1.0 };
+        if depth > 0.55 {
+            // крупная ближняя снежинка мягкая: два полупрозрачных круга вокруг ядра
+            pnt.circle_filled(c, r * 2.1, shade.gamma_multiply(0.10 * k));
+            pnt.circle_filled(c, r * 1.5, Color32::from_white_alpha((110.0 * k) as u8));
         }
-        pnt.circle_filled(c, r, Color32::from_white_alpha(a as u8));
+        // холодная тень под снежинкой: белое ядро читается и на голубом фоне, и на белой карточке
+        pnt.circle_filled(c, r + 0.9, shade.gamma_multiply(0.55 * k));
+        pnt.circle_filled(c, r, Color32::from_white_alpha((250.0 * k.max(0.6)) as u8));
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
@@ -327,6 +417,11 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     let b2 = Rect::from_min_size(pos2(b1.right() + 6.0, b1.top()), vec2(66.0, 22.0));
     pnt.rect_filled(b2, CornerRadius::same(7), p.soft);
     pnt.text(b2.center(), Align2::CENTER_CENTER, "Открыть", fb(10.5), p.text);
+}
+
+/// Затемнение позади открытого окна. В новогодней теме оно синее: чёрное делало голубой фон серым.
+pub fn backdrop(p: &Pal) -> Color32 {
+    if p.festive { Color32::from_rgba_unmultiplied(30, 90, 160, 70) } else { Color32::from_black_alpha(100) }
 }
 
 /// Кружок цвета: выбранный обведён кольцом.
