@@ -194,7 +194,7 @@ pub fn live_master(login: &str) -> R<String> {
     Ok(u)
 }
 
-/// Самые просматриваемые клипы зрителей. period – как у Twitch: LAST_DAY, LAST_WEEK, LAST_MONTH.
+/// Самые просматриваемые клипы зрителей. period – как у Twitch: LAST_DAY, LAST_WEEK, LAST_MONTH, ALL_TIME.
 pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
     let time = match period {
         "LAST_DAY" => "day",

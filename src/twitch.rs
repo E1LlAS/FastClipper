@@ -273,7 +273,7 @@ pub struct TopClip {
     pub stream_title: String,
 }
 
-/// Самые просматриваемые клипы зрителей. period: LAST_DAY, LAST_WEEK, LAST_MONTH.
+/// Самые просматриваемые клипы зрителей. period: LAST_DAY, LAST_WEEK, LAST_MONTH, ALL_TIME.
 pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
     if crate::kick::is(login) {
         return crate::kick::top_clips(login, period, count);

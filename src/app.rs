@@ -1675,7 +1675,7 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(380.0);
-                        w::seg(ui, p, "palette_target", &["Цвет акцента", "Цвет лого"], &mut target);
+                        w::seg(ui, p, "palette_target", &["Цвет акцента", "Цвет Фастика"], &mut target);
                         ui.add_space(8.0);
                         let logo_row = target == 1;
                         let cur = self.cfg(|c| if logo_row { c.logo_color.clone() } else { c.accent.clone() });
@@ -1764,11 +1764,19 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let cur = self.cfg(|c| c.accent.clone());
-                    for (i, (name, v)) in w::ACCENTS.iter().enumerate() {
+                    let theme_col = w::palette(&self.theme).accent;
+                    let theme_hex = w::to_hex(theme_col);
+                    if w::swatch(ui, p, theme_col, cur.is_empty() || cur == theme_hex, "Цвет темы").clicked() {
+                        self.set_cfg(|c| c.accent = String::new());
+                        self.repal(ui.ctx());
+                    }
+                    for (name, v) in w::ACCENTS.iter() {
                         let hx = format!("{v:06x}");
-                        let (col, tip) = if i == 0 { (w::palette(&self.theme).accent, "Цвет темы") } else { (w::parse_hex(&hx).unwrap(), *name) };
-                        if w::swatch(ui, p, col, cur == hx || (i == 0 && cur.is_empty()), tip).clicked() {
-                            self.set_cfg(|c| c.accent = if i == 0 { String::new() } else { hx });
+                        if hx == theme_hex {
+                            continue;
+                        }
+                        if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), cur == hx, name).clicked() {
+                            self.set_cfg(|c| c.accent = hx);
                             self.repal(ui.ctx());
                         }
                     }
@@ -2302,7 +2310,7 @@ impl App {
                     }
                 });
                 // свой цвет акцента и лого: готовые кружки, а кнопка «Палитра» открывает большое окно с превью
-                for (title, logo_row) in [("Цвет акцента", false), ("Цвет лого", true)] {
+                for (title, logo_row) in [("Цвет акцента", false), ("Цвет Фастика", true)] {
                     ui.add_space(w::GAP_XS);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -2311,21 +2319,29 @@ impl App {
                         let cur = if logo_row { cfg.logo_color.clone() } else { cfg.accent.clone() };
                         let mut pick: Option<String> = None;
                         // первый кружок – «как задумано темой»: у лого в праздничной теме это его родной цвет, иначе цвет акцента
-                        let base = w::palette_with(&cfg.theme, &cfg.accent, "");
-                        if logo_row && w::swatch(ui, p, base.logo, cur.is_empty(), if base.festive { "Как в теме" } else { "Как акцент" }).clicked() {
+                        // тема берётся та, что сейчас на экране: кружки должны совпадать с тем, что видит человек
+                        let base = w::palette_with(&self.theme, &cfg.accent, "");
+                        // первый кружок ряда – цвет по умолчанию: у акцента это цвет темы, у лого – его родной цвет
+                        // (в праздничной теме) или цвет акцента. Дальше все готовые цвета, кроме совпавшего с первым:
+                        // два одинаковых кружка путали.
+                        let (base_col, base_tip) = if logo_row { (base.logo, if base.festive { "Как в теме" } else { "Как акцент" }) } else { (w::palette(&self.theme).accent, "Цвет темы") };
+                        let base_hex = w::to_hex(base_col);
+                        let mut drawn = 1;
+                        if w::swatch(ui, p, base_col, cur.is_empty() || cur == base_hex, base_tip).clicked() {
                             pick = Some(String::new());
                         }
-                        for (i, (name, v)) in w::ACCENTS.iter().enumerate() {
+                        for (name, v) in w::ACCENTS.iter() {
                             let hx = format!("{v:06x}");
-                            let on = cur == hx || (!logo_row && i == 0 && cur.is_empty());
-                            // у акцента первый кружок – цвет самой темы (в New Year он красный, а не фиолетовый)
-                            let (col, tip) = if i == 0 && !logo_row { (w::palette(&cfg.theme).accent, "Цвет темы") } else { (w::parse_hex(&hx).unwrap(), *name) };
-                            if w::swatch(ui, p, col, on, tip).clicked() {
-                                pick = Some(if i == 0 && !logo_row { String::new() } else { hx });
+                            if hx == base_hex {
+                                continue;
+                            }
+                            drawn += 1;
+                            if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), cur == hx, name).clicked() {
+                                pick = Some(hx);
                             }
                         }
-                        // в ряду лого на один кружок больше («как акцент»): добираем место в ряду акцента, кнопки встают друг под другом
-                        ui.add_space(if logo_row { 10.0 } else { 10.0 + 28.0 + 2.0 });
+                        // кружков в рядах бывает разное число: добираем место до самого длинного ряда, кнопки встают друг под другом
+                        ui.add_space(10.0 + (w::ACCENTS.len() + 1 - drawn) as f32 * 30.0);
                         if w::button(ui, p, "Палитра", Kind::Soft).on_hover_text("Любой цвет: большая палитра и окно, где сразу видно результат").clicked() {
                             self.palette_open = Some(logo_row as usize);
                         }
@@ -2459,9 +2475,10 @@ impl App {
             "ready" => section(ui, p, "Клипы зрителей", |ui| {
                 egui::Grid::new("readyopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
                     w::form_label(ui, p, "Самые просматриваемые", w::FORM_LABEL, false);
-                    let mut i = if cfg.ready_period == "LAST_WEEK" { 1 } else { 0 };
-                    if w::seg(ui, p, "period", &["За сутки", "За неделю"], &mut i) {
-                        cfg.ready_period = if i == 1 { "LAST_WEEK".into() } else { "LAST_DAY".into() };
+                    const PERIODS: [&str; 4] = ["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"];
+                    let mut i = PERIODS.iter().position(|x| *x == cfg.ready_period).unwrap_or(0);
+                    if w::seg(ui, p, "period", &["За сутки", "За неделю", "За месяц", "За всё время"], &mut i) {
+                        cfg.ready_period = PERIODS[i].into();
                     }
                     ui.end_row();
                     // одна ручка вместо двух: столько клипов остаётся у стримера (ready_keep),
