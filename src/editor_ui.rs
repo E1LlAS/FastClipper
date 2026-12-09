@@ -73,6 +73,10 @@ enum LineDrag {
 }
 
 pub struct EditorUi {
+    /// поиск вебки идёт в фоне: какой файл и откуда придёт ответ
+    cam_job: Option<(String, std::sync::mpsc::Receiver<crate::camfind::Layout>)>,
+    /// найденные раскладки по файлам: повторное открытие клипа не ищет заново
+    cam_cache: HashMap<String, crate::camfind::Layout>,
     /// клипы, открытые в редакторе разом: между ними переключаются стрелками в заголовке
     pub queue: Vec<Clip>,
     /// несохранённые правки клипов очереди, пока открыт другой: клип и его описание по id
@@ -242,6 +246,8 @@ impl EditorUi {
         let fonts = paint::available();
         let font = fonts.first().map(|s| s.to_string()).unwrap_or_default();
         Self {
+            cam_job: None,
+            cam_cache: HashMap::new(),
             queue: vec![],
             stash: HashMap::new(),
             saved_ids: Default::default(),
@@ -387,6 +393,9 @@ impl EditorUi {
         let mut note = None;
         if let Some(pr) = self.presets.auto.clone().and_then(|n| self.presets.get(&n).cloned()) {
             note = Some(self.apply_preset_now(&pr));
+        } else if self.e.mode != "frame" {
+            // свой шаблон не выбран: рамки ставит поиск вебки (вертикальным клипам он не нужен)
+            self.start_cam(&path);
         }
         self.player.open(&path, self.e.size);
         self.player.set_volume(self.e.volume);
@@ -485,6 +494,45 @@ impl EditorUi {
                 format!("вернулся: {}/{} «{}», громкость {} (ждём 1.7)", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
             }
         }
+    }
+
+    /// Запускает поиск вебки для файла; найденное ставится, когда придёт, если рамки ещё не трогали.
+    fn start_cam(&mut self, path: &str) {
+        if let Some(l) = self.cam_cache.get(path).cloned() {
+            self.e.apply_layout(&l);
+            self.cam_job = None;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, dur) = (path.to_string(), self.e.dur);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::camfind::analyze(&p, dur));
+            ctx.request_repaint();
+        });
+        self.cam_job = Some((path.to_string(), rx));
+    }
+
+    /// Пришёл ответ поиска вебки: ставим рамки, только если это тот же клип и его ещё не правили.
+    fn poll_cam(&mut self) {
+        let Some((path, rx)) = &self.cam_job else { return };
+        let Ok(l) = rx.try_recv() else { return };
+        let path = path.clone();
+        self.cam_job = None;
+        self.cam_cache.insert(path.clone(), l.clone());
+        if self.e.path != path || stamp(&self.e) != self.hist_stamp || !self.undo.is_empty() {
+            return;
+        }
+        self.e.apply_layout(&l);
+        // это не правка человека: история начинается с найденной раскладки
+        self.hist_base = self.e.clone();
+        self.hist_stamp = stamp(&self.e);
+        self.say(match l {
+            crate::camfind::Layout::Split { .. } => "Нашёл вебку: рамки «Вебка + игра» стоят сами, их можно поправить.",
+            crate::camfind::Layout::Full => "Вебка на весь кадр: поставил вид «С размытым фоном».",
+            crate::camfind::Layout::NoCam => "Вебки в клипе нет: поставил вид «На весь экран».",
+            crate::camfind::Layout::Unknown => "Вебку найти не удалось: рамки стоят как обычно, поправь их на ролике.",
+        });
     }
 
     pub fn refresh_assets(&mut self) {
@@ -1048,6 +1096,7 @@ impl EditorUi {
                 ui.ctx().request_repaint();
             }
         }
+        self.poll_cam();
         self.pull_frame();
         if self.player.playing {
             ui.ctx().request_repaint();
@@ -3813,6 +3862,23 @@ impl EditorUi {
     }
 
     /// Открывает инструмент: панель видна с самого верха.
+    /// Открыть клип как в первый раз: без шаблона и без найденного раньше, чтобы сработал поиск вебки.
+    pub fn cam_open_test(&mut self, c: &Clip) -> String {
+        self.cam_cache.clear();
+        self.presets.auto = None;
+        self.e = Edit::default();
+        self.clip = None;
+        self.queue = vec![c.clone()];
+        match self.load(c) {
+            Ok(_) => format!("автопоиск: открыт «{}», вид {}", c.title, self.e.mode),
+            Err(e) => e,
+        }
+    }
+
+    pub fn cam_state_test(&self) -> String {
+        format!("автопоиск: вид {}, рамки {:?}", self.e.mode, self.e.rects.iter().map(|r| (r.name.clone(), r.rect.map(|v| (v * 100.0).round() / 100.0), r.weight.round())).collect::<Vec<_>>())
+    }
+
     pub fn look_test(&mut self) {
         self.e.look = edit::Look { bright: 12, contrast: 20, sat: 35, warm: 25, skin: true, skin_k: 60, sharp: true };
     }

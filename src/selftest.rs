@@ -244,6 +244,20 @@ const PLAN: &[S] = &[
     S::Wait(0.2),
     S::Do(|a, _, log| log.push(a.editor.queue_test(2))),
     S::Wait(0.8),
+    // автопоиск вебки при первом открытии клипа: ждём поиск в фоне, смотрим рамки
+    S::Do(|a, _, log| log.push(a.test_cam_open())),
+    S::Wait(8.0),
+    S::Do(|a, _, log| {
+        log.push(a.editor.cam_state_test());
+        log.push(format!("строка состояния: {}", a.test_status()));
+    }),
+    S::Shot("19c_cam_auto"),
+    S::Wait(0.3),
+    // стример в эфире встаёт первым в списке слева
+    S::Do(|a, _, log| log.push(a.test_live_second())),
+    S::Wait(1.0),
+    S::Shot("19d_live_first"),
+    S::Wait(0.3),
     // вкладка «Картинка»: цвет, кожа и чёткость у сохранения
     S::Do(|a, _, _| {
         a.editor.look_test();

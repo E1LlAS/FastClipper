@@ -1121,6 +1121,10 @@ impl App {
         let status = self.eng.status.lock().unwrap().clone();
         let mut remove = None;
         let mut toggle = None;
+        // кто сейчас в эфире, стоит первым: не надо листать и искать. Внутри групп порядок прежний,
+        // по зрителям не сортируем: число меняется, и карточки прыгали бы под мышкой
+        let mut streamers = streamers.clone();
+        streamers.sort_by_key(|s| !status.get(&s.login).is_some_and(|x| x.live));
         for s in &streamers {
             let st = status.get(&s.login);
             let fill = if p.side == p.card { p.field } else { p.card };
@@ -3124,6 +3128,23 @@ impl App {
         } else {
             self.ready_dlg = None;
         }
+    }
+
+    /// Автопоиск вебки на первом клипе списка, как при первом открытии.
+    pub fn test_cam_open(&mut self) -> String {
+        let Some(c) = self.visible(0).into_iter().next() else { return "нет клипов".into() };
+        let r = self.editor.cam_open_test(&c);
+        self.go_tab(1, self.now());
+        r
+    }
+
+    /// Второй стример в списке «в эфире»: он должен встать первым.
+    pub fn test_live_second(&mut self) -> String {
+        let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
+        let Some(l) = logins.get(1).cloned() else { return "мало стримеров".into() };
+        self.eng.status.lock().unwrap().insert(l.clone(), crate::engine::LiveStatus { live: true, viewers: 1234, title: "тест".into(), rec: false });
+        self.go_tab(0, self.now());
+        format!("в эфире: {l}")
     }
 
     pub fn test_status(&self) -> String {

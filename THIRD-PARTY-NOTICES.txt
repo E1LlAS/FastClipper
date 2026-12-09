@@ -3,9 +3,11 @@ THIRD-PARTY NOTICES
 FastClipper is built from the components below. Each keeps its own licence;
 the FastClipper Source-Available License does not apply to them.
 
-1. Fonts
+1. Fonts and models
 
 - Phosphor Icons (assets/Phosphor.ttf): MIT, see assets/Phosphor-LICENSE.txt
+- SeetaFace face detection model (assets/seeta_fd_frontal_v1.0.bin, used through the rustface crate):
+  BSD-2-Clause, (c) 2016 VIPL group, ICT, Chinese Academy of Sciences; see assets/SeetaFace-LICENSE.txt
 - Default interface fonts shipped with the egui library (crate epaint_default_fonts):
   Ubuntu-Light (Ubuntu Font Licence 1.0), Hack (MIT), NotoEmoji and emoji-icon-font (OFL-1.1 / MIT).
   Their licence texts are reproduced in section 3 under epaint_default_fonts.
@@ -17,7 +19,7 @@ the FastClipper Source-Available License does not apply to them.
 - whisper.cpp and its speech models: MIT, https://github.com/ggerganov/whisper.cpp
 - Real-ESRGAN (realesrgan-ncnn-vulkan) and its models: BSD-3-Clause, https://github.com/xinntao/Real-ESRGAN
 
-3. Rust crates compiled into the program (298)
+3. Rust crates compiled into the program (306)
 
 - ab_glyph 0.2.32 | Apache-2.0 | https://github.com/alexheretic/ab-glyph | texts: 4241d3e083
 - ab_glyph_rasterizer 0.1.10 | Apache-2.0 | https://github.com/alexheretic/ab-glyph | texts: 4241d3e083
@@ -47,6 +49,7 @@ the FastClipper Source-Available License does not apply to them.
 - bumpalo 3.20.4 | MIT OR Apache-2.0 | https://github.com/fitzgen/bumpalo | texts: 1a65b73613, 6e0c200600
 - bytemuck 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck | texts: 1a65b73613, 753092aade, 6fe3143119
 - bytemuck_derive 1.12.1 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck | texts: 1a65b73613, 753092aade, 6fe3143119
+- byteorder 1.5.1 | Unlicense OR MIT | https://github.com/BurntSushi/byteorder | texts: 4346523710, 33b5d8ff27, b928afa4b8
 - byteorder-lite 0.1.0 | Unlicense OR MIT | https://github.com/image-rs/byteorder-lite | texts: 33b5d8ff27, b928afa4b8
 - bytes 1.12.2 | MIT | https://github.com/tokio-rs/bytes | texts: 8f5fa37c36
 - bzip2 0.6.1 | MIT OR Apache-2.0 | https://github.com/trifectatechfoundation/bzip2-rs | texts: 1a65b73613, 12c7c0c976
@@ -171,10 +174,15 @@ the FastClipper Source-Available License does not apply to them.
 - nohash-hasher 0.2.0 | Apache-2.0 OR MIT | https://github.com/paritytech/nohash-hasher | texts: 1a65b73613, 6a02bfc0de
 - nom 8.0.0 | MIT | https://github.com/rust-bakery/nom | texts: 1fa5719df7
 - noop_proc_macro 0.3.0 | MIT | https://github.com/lu-zero/noop_proc_macro | texts: 3b555ebc04
+- num 0.3.1 | MIT OR Apache-2.0 | https://github.com/rust-num/num | texts: 1a65b73613, 0a8c387a83
+- num-bigint 0.3.3 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint | texts: 1a65b73613, 0a8c387a83
 - num-bigint 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint | texts: 1a65b73613, 0a8c387a83
+- num-complex 0.3.1 | MIT OR Apache-2.0 | https://github.com/rust-num/num-complex | texts: 1a65b73613, 0a8c387a83
 - num-conv 0.2.2 | MIT OR Apache-2.0 | https://github.com/jhpratt/num-conv | texts: 4241d3e083, 829b92d699
 - num-derive 0.4.2 | MIT OR Apache-2.0 | https://github.com/rust-num/num-derive | texts: 1a65b73613, 0a8c387a83
 - num-integer 0.1.47 | MIT OR Apache-2.0 | https://github.com/rust-num/num-integer | texts: 1a65b73613, 0a8c387a83
+- num-iter 0.1.46 | MIT OR Apache-2.0 | https://github.com/rust-num/num-iter | texts: 1a65b73613, 0a8c387a83
+- num-rational 0.3.2 | MIT OR Apache-2.0 | https://github.com/rust-num/num-rational | texts: 1a65b73613, 0a8c387a83
 - num-rational 0.4.2 | MIT OR Apache-2.0 | https://github.com/rust-num/num-rational | texts: 1a65b73613, 0a8c387a83
 - num-traits 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits | texts: 1a65b73613, 0a8c387a83
 - once_cell 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell | texts: 1a65b73613, 8c2ae25ecb
@@ -214,6 +222,7 @@ the FastClipper Source-Available License does not apply to them.
 - rfd 0.18.0 | MIT | https://github.com/PolyMeilex/rfd | texts: cf52127f14
 - rgb 0.8.53 | MIT | https://github.com/kornelski/rust-rgb | texts: a0b4b62bc1
 - ring 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring | texts: 9654c96d80, 4b31358669, 9b5f40a0d2
+- rustface 0.1.7 | BSD-2-Clause | https://github.com/atomashpolskiy/rustface | texts: 140d82ddb1
 - rustls 0.23.46 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls | texts: 1a65b73613, e95bbaf1d5, b3448afc52
 - rustls-pki-types 1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types | texts: 04fe144fa5, 8c23a83a6e
 - rustls-webpki 0.103.17 | ISC | https://github.com/rustls/webpki | texts: e810526180
@@ -292,6 +301,7 @@ the FastClipper Source-Available License does not apply to them.
 - windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | texts: 0f638fa475, c4db1b358f
 - winit 0.30.13 | Apache-2.0 | https://github.com/rust-windowing/winit | texts: dc75e2f74a
 - winnow 1.0.5 | MIT | https://github.com/winnow-rs/winnow | texts: 8c2ae25ecb
+- winreg 0.56.0 | MIT | https://github.com/gentoo90/winreg-rs | texts: a20af77ef5
 - winresource 0.1.34 | MIT | https://github.com/BenjaminRi/winresource | texts: ffe0a4ca60
 - writeable 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x | texts: 21fb935e1f
 - xml-rs 0.8.29 | MIT | https://github.com/kornelski/xml-rs | texts: 33954773e6
@@ -323,7 +333,7 @@ the FastClipper Source-Available License does not apply to them.
 Identical texts are printed once; the line before each text lists the crates it came from.
 
 ==============================================================================
-[1a65b73613] 113 crate(s): aes 0.9.4, ahash 0.8.15, aligned 0.4.3, arrayvec 0.7.9, as-slice 0.2.1, autocfg 1.5.1, base64 0.23.1, bitflags 2.13.2, bitstream-io 4.10.0, block-buffer 0.10.4, block-buffer 0.12.1, bumpalo 3.20.4, bytemuck 1.25.2, bytemuck_derive 1.12.1, bzip2 0.6.1, cc 1.12.0, cfg-if 1.0.5, chacha20 0.10.2, cipher 0.5.2, cmov 0.5.4, const-oid 0.10.3, cpal 0.15.3, cpubits 0.1.1, cpufeatures 0.2.17, cpufeatures 0.3.1, crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-common 0.1.7, crypto-common 0.2.2, ctutils 0.4.8, digest 0.10.7, digest 0.11.3, displaydoc 0.2.7, document-features 0.2.12, either 1.19.0, equivalent 1.0.3, euclid 0.22.14, find-msvc-tools 0.1.16 ...
+[1a65b73613] 118 crate(s): aes 0.9.4, ahash 0.8.15, aligned 0.4.3, arrayvec 0.7.9, as-slice 0.2.1, autocfg 1.5.1, base64 0.23.1, bitflags 2.13.2, bitstream-io 4.10.0, block-buffer 0.10.4, block-buffer 0.12.1, bumpalo 3.20.4, bytemuck 1.25.2, bytemuck_derive 1.12.1, bzip2 0.6.1, cc 1.12.0, cfg-if 1.0.5, chacha20 0.10.2, cipher 0.5.2, cmov 0.5.4, const-oid 0.10.3, cpal 0.15.3, cpubits 0.1.1, cpufeatures 0.2.17, cpufeatures 0.3.1, crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-common 0.1.7, crypto-common 0.2.2, ctutils 0.4.8, digest 0.10.7, digest 0.11.3, displaydoc 0.2.7, document-features 0.2.12, either 1.19.0, equivalent 1.0.3, euclid 0.22.14, find-msvc-tools 0.1.16 ...
 ==============================================================================
 Apache License
                         Version 2.0, January 2004
@@ -785,7 +795,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 ==============================================================================
-[0a8c387a83] 10 crate(s): bitflags 2.13.2, log 0.4.35, num-bigint 0.4.8, num-derive 0.4.2, num-integer 0.1.47, num-rational 0.4.2, num-traits 0.2.19, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12
+[0a8c387a83] 15 crate(s): bitflags 2.13.2, log 0.4.35, num 0.3.1, num-bigint 0.3.3, num-bigint 0.4.8, num-complex 0.3.1, num-derive 0.4.2, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.3.2, num-rational 0.4.2, num-traits 0.2.19, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12
 ==============================================================================
 Copyright (c) 2014 The Rust Project Developers
 
@@ -1529,6 +1539,59 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+[33b5d8ff27] 4 crate(s): aho-corasick 1.1.5, byteorder 1.5.1, byteorder-lite 0.1.0, memchr 2.8.3
+==============================================================================
+The MIT License (MIT)
+
+Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+==============================================================================
+[b928afa4b8] 4 crate(s): aho-corasick 1.1.5, byteorder 1.5.1, byteorder-lite 0.1.0, memchr 2.8.3
+==============================================================================
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org/>
+
+==============================================================================
 [8779794ba8] 4 crate(s): crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23
 ==============================================================================
 The MIT License (MIT)
@@ -1618,57 +1681,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-[33b5d8ff27] 3 crate(s): aho-corasick 1.1.5, byteorder-lite 0.1.0, memchr 2.8.3
+[4346523710] 3 crate(s): aho-corasick 1.1.5, byteorder 1.5.1, memchr 2.8.3
 ==============================================================================
-The MIT License (MIT)
+This project is dual-licensed under the Unlicense and MIT licenses.
 
-Copyright (c) 2015 Andrew Gallant
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-==============================================================================
-[b928afa4b8] 3 crate(s): aho-corasick 1.1.5, byteorder-lite 0.1.0, memchr 2.8.3
-==============================================================================
-This is free and unencumbered software released into the public domain.
-
-Anyone is free to copy, modify, publish, use, compile, sell, or
-distribute this software, either in source code form or as a compiled
-binary, for any purpose, commercial or non-commercial, and by any
-means.
-
-In jurisdictions that recognize copyright laws, the author or authors
-of this software dedicate any and all copyright interest in the
-software to the public domain. We make this dedication for the benefit
-of the public at large and to the detriment of our heirs and
-successors. We intend this dedication to be an overt act of
-relinquishment in perpetuity of all present and future rights to this
-software under copyright law.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
-OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-
-For more information, please refer to <http://unlicense.org/>
+You may use this code under the terms of either license.
 
 ==============================================================================
 [6a7d5cb4a7] 3 crate(s): either 1.19.0, itertools 0.14.0, itertools 0.15.0
@@ -2125,13 +2142,6 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-==============================================================================
-[4346523710] 2 crate(s): aho-corasick 1.1.5, memchr 2.8.3
-==============================================================================
-This project is dual-licensed under the Unlicense and MIT licenses.
-
-You may use this code under the terms of either license.
 
 ==============================================================================
 [753092aade] 2 crate(s): bytemuck 1.25.2, bytemuck_derive 1.12.1
@@ -9049,6 +9059,21 @@ OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ==============================================================================
+[140d82ddb1] 1 crate(s): rustface 0.1.7
+==============================================================================
+Copyright (c) 2016, Visual Information Processing and Learning (VIPL) group,
+Institute of Computing Technology, Chinese Academy of Sciences, Beijing, China
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
 [e95bbaf1d5] 1 crate(s): rustls 0.23.46
 ==============================================================================
 ISC License (ISC)
@@ -11132,6 +11157,29 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+==============================================================================
+[a20af77ef5] 1 crate(s): winreg 0.56.0
+==============================================================================
+Copyright (c) 2015 Igor Shaula
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ==============================================================================
 [ffe0a4ca60] 1 crate(s): winresource 0.1.34

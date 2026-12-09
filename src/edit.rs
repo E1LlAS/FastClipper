@@ -681,11 +681,86 @@ impl Edit {
 
     pub fn default_rects(&mut self) {
         self.rects = vec![
-            FrameRect { name: "Камера".into(), rect: [0.0, 0.62, 0.36, 1.0], weight: 50.0, free: false },
+            FrameRect { name: "Камера".into(), rect: [0.64, 0.62, 1.0, 1.0], weight: 50.0, free: false },
             FrameRect { name: "Игра".into(), rect: [0.0, 0.0, 1.0, 1.0], weight: 50.0, free: false },
         ];
         self.active = 0;
         self.refit();
+    }
+
+    /// Ставит найденную раскладку. Вебка на весь кадр – «С размытым фоном». Вебка рядом с игрой – «Вебка + игра»:
+    /// камера 1 к 1, если её доля в клипе получается от 20 до 50%, иначе режется по ширине (слишком тонкая)
+    /// или по высоте (слишком узкая) вокруг лица; игра – самая крупная часть кадра нужной формы без вебки.
+    pub fn apply_layout(&mut self, l: &crate::camfind::Layout) {
+        use crate::camfind::Layout;
+        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+        let mh = self.main_h() as f64;
+        match l {
+            Layout::Full => {
+                self.mode = "fit".into();
+                self.crop = None;
+            }
+            Layout::NoCam => {
+                // одно окно на весь экран, по центру кадра
+                self.mode = "fill".into();
+                self.fill_x = 0.5;
+            }
+            Layout::Unknown => {
+                self.mode = "split".into();
+                self.default_rects();
+            }
+            Layout::Split { cam, face } => {
+                let [mut x0, mut y0, mut x1, mut y1] = *cam;
+                let asp = (x1 - x0) * w / ((y1 - y0) * h).max(1.0);
+                let mut share = 1080.0 / asp / mh;
+                let (fcx, fcy) = ((face[0] + face[2]) / 2.0, (face[1] + face[3]) / 2.0);
+                if share < 0.2 {
+                    // вебка слишком тонкая и широкая: режем по ширине вокруг лица
+                    share = 0.2;
+                    let pw = (y1 - y0) * h * (1080.0 / (share * mh)) / w;
+                    let nx0 = (fcx - pw / 2.0).clamp(x0, x1 - pw);
+                    (x0, x1) = (nx0, nx0 + pw);
+                } else if share > 0.5 {
+                    // вебка слишком узкая и высокая: режем по высоте, лицо чуть выше середины
+                    share = 0.5;
+                    let ph = (x1 - x0) * w / (1080.0 / (share * mh)) / h;
+                    let ny0 = (fcy - ph * 0.42).clamp(y0, y1 - ph);
+                    (y0, y1) = (ny0, ny0 + ph);
+                }
+                let cam_r = [x0, y0, x1, y1];
+                // игра: прямоугольник формы своего места, как можно крупнее, без вебки и ближе к середине
+                let ratio = 1080.0 / (mh * (1.0 - share));
+                let (mut gw, mut gh) = (h * ratio / w, 1.0);
+                if gw > 1.0 {
+                    gw = 1.0;
+                    gh = w / ratio / h;
+                }
+                let overlap = |gx: f64, gy: f64| {
+                    let ix = ((gx + gw).min(x1) - gx.max(x0)).max(0.0);
+                    let iy = ((gy + gh).min(y1) - gy.max(y0)).max(0.0);
+                    ix * iy
+                };
+                let mut best = (f64::MAX, f64::MAX, 0.0, 0.0);
+                for i in 0..=100 {
+                    let gx = (1.0 - gw) * i as f64 / 100.0;
+                    for j in 0..=20 {
+                        let gy = (1.0 - gh) * j as f64 / 20.0;
+                        let key = (overlap(gx, gy), (gx + gw / 2.0 - 0.5).abs() + (gy + gh / 2.0 - 0.5).abs());
+                        if key.0 < best.0 - 1e-6 || (key.0 <= best.0 + 1e-6 && key.1 < best.1) {
+                            best = (key.0, key.1, gx, gy);
+                        }
+                    }
+                }
+                let game = [best.2, best.3, best.2 + gw, best.3 + gh];
+                self.rects = vec![
+                    FrameRect { name: "Камера".into(), rect: cam_r, weight: share * 100.0, free: false },
+                    FrameRect { name: "Игра".into(), rect: game, weight: (1.0 - share) * 100.0, free: false },
+                ];
+                self.active = 0;
+                self.mode = "split".into();
+                self.refit();
+            }
+        }
     }
 
     pub fn rename(&mut self) {
@@ -915,7 +990,8 @@ impl Edit {
                 let hs = self.heights(1920);
                 let total: u32 = hs.iter().sum();
                 let mut y = top;
-                for (r, hh) in self.rects.iter().zip(hs) {
+                let last = self.rects.len() - 1;
+                for (idx, (r, hh)) in self.rects.iter().zip(hs).enumerate() {
                     let part = mh * hh as f32 / total as f32;
                     if r.free {
                         // область целиком, по краям её же размытое зеркало
@@ -924,7 +1000,10 @@ impl Edit {
                         let k = (w / pw.max(1.0)).min(part / ph.max(1.0));
                         let (fw, fh) = (pw * k, ph * k);
                         out.push(([0.0, y, w, y + part], Src::Mirror(f(r.rect))));
-                        let (x0, y0) = ((w - fw) / 2.0, y + (part - fh) / 2.0);
+                        // область прижата к соседней части (камера сверху – вниз, к игре; нижняя – вверх),
+                        // размытое заполнение остаётся только с дальней стороны
+                        let y0 = if idx < last { y + part - fh } else { y };
+                        let x0 = (w - fw) / 2.0;
                         out.push(([x0, y0, x0 + fw, y0 + fh], Src::Frame(f(r.rect))));
                     } else {
                         out.push(([0.0, y, w, y + part], Src::Frame(f(r.rect))));
@@ -1293,13 +1372,16 @@ duration {:.5}
                 let cam = self.rects.iter().position(|r| r.name.to_lowercase().contains("камер")).unwrap_or(0);
                 let skin = |k: usize| if k == cam { self.look.skin_filter().map(|f| f + ",").unwrap_or_default() } else { String::new() };
                 let mut parts = vec![format!("[0:v]split={n}{}", (0..n).map(|k| format!("[i{k}]")).collect::<String>())];
+                let last = self.rects.len() - 1;
                 for (k, (r, h)) in self.rects.iter().zip(self.heights(mh)).enumerate() {
                     if r.free {
+                        // прижата к соседней части: камера сверху – вниз, нижняя – вверх
+                        let oy = if k < last { "H-h" } else { "0" };
                         // область целиком по центру, фон — она же: увеличена до краёв, отзеркалена и сильно размыта
                         // boxblur не берёт радиус больше половины меньшей стороны, поэтому фон не ниже 32 точек
                         let q = even(h as f64 / 4.0).max(32);
                         parts.push(format!(
-                            "[i{k}]{},{}split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale=1080:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:(H-h)/2,setsar=1[p{k}]",
+                            "[i{k}]{},{}split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale=1080:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:{oy},setsar=1[p{k}]",
                             self.px(r.rect),
                             skin(k)
                         ));
