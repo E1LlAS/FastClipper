@@ -89,6 +89,25 @@ pub fn have_model(quality: &str) -> bool {
     model_path(quality).is_file()
 }
 
+/// Страница с архивами моделей и инструкцией, как поставить модель вручную.
+pub fn models_page() -> String {
+    format!("https://github.com/{}/releases/tag/models", crate::update::REPO)
+}
+
+/// Контрольные суммы моделей: файл с запасного адреса принимается, только если совпал с настоящим.
+const MODEL_SHA: &[(&str, &str)] = &[
+    ("ggml-parakeet-tdt-0.6b-v3-q8_0.bin", "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e"),
+    ("ggml-large-v3-turbo-q5_0.bin", "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
+];
+
+fn file_sha256(p: &Path) -> Option<String> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut h = sha2::Sha256::new();
+    std::io::copy(&mut f, &mut h).ok()?;
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
     let p = model_path(quality);
     if p.is_file() {
@@ -96,13 +115,71 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
     }
     let (_, file, mb, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
     let repo = if file.contains("parakeet") { "ggml-org/parakeet-GGUF" } else { "ggerganov/whisper.cpp" };
-    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
-    twitch::download(&url, &p, Some(stop), |f| step(format!("Скачиваю модель распознавания, один раз, примерно {mb} МБ… {:.0}%", f * 100.0)))
-        .map_err(|e| format!("модель не скачалась ({e}). Проверь интернет и попробуй ещё раз"))?;
-    for old in OLD_MODELS {
-        let _ = std::fs::remove_file(whisper_dir().join(old));
+    // Hugging Face у части провайдеров закрыт: тогда берём копию из релизов этого репозитория.
+    // Общедоступное зеркало hf-mirror.com не годится: оно само пересылает на huggingface.co
+    // на GitHub модель лежит архивом с говорящим именем: его же человек может скачать и поставить руками
+    let pack = if file.contains("parakeet") { "model-fast_only-if-download-fails.zip" } else { "model-accurate_only-if-download-fails.zip" };
+    let sources = [
+        ("Hugging Face", format!("https://huggingface.co/{repo}/resolve/main/{file}")),
+        ("GitHub", format!("https://github.com/{}/releases/download/models/{pack}", crate::update::REPO)),
+    ];
+    let want = MODEL_SHA.iter().find(|m| m.0 == file).map(|m| m.1);
+    let tmp = p.with_extension("download");
+    let mut errs: Vec<String> = vec![];
+    for (i, (name, url)) in sources.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err("остановлено".into());
+        }
+        let via = if i == 0 { String::new() } else { format!(" ({name})") };
+        let zipped = url.ends_with(".zip");
+        let got = if zipped { p.with_extension("zip") } else { tmp.clone() };
+        let mut r = twitch::download(url, &got, Some(stop), |f| step(format!("Скачиваю модель распознавания{via}, один раз, примерно {mb} МБ… {:.0}%", f * 100.0)));
+        if zipped && r.is_ok() {
+            // из архива нужен один файл модели
+            step("Распаковываю модель…".into());
+            r = (|| -> R<()> {
+                let f = std::fs::File::open(&got).map_err(|e| e.to_string())?;
+                let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+                let mut inner = z.by_name(file).map_err(|_| "в архиве нет файла модели".to_string())?;
+                let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+                std::io::copy(&mut inner, &mut out).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+        }
+        if zipped {
+            let _ = std::fs::remove_file(&got);
+        }
+        match r {
+            Ok(()) => {
+                step("Проверяю скачанную модель…".into());
+                // с первого адреса файл берём как есть только если сумма неизвестна; с запасных без суммы не берём вовсе
+                let ok = match want {
+                    Some(w) => file_sha256(&tmp).as_deref() == Some(w),
+                    None => i == 0,
+                };
+                if ok {
+                    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+                    for old in OLD_MODELS {
+                        let _ = std::fs::remove_file(whisper_dir().join(old));
+                    }
+                    return Ok(p);
+                }
+                let _ = std::fs::remove_file(&tmp);
+                errs.push(format!("{name}: файл скачался, но не совпал с настоящим"));
+            }
+            Err(e) if e == "остановлено" => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                // подробности про curl и совет повторяются у каждого адреса: в общий текст идёт только суть
+                let short = e.split("; через curl").next().unwrap_or(&e).trim_start_matches("нет связи с сервером ").to_string();
+                errs.push(format!("{name}: {short}"));
+            }
+        }
     }
-    Ok(p)
+    Err(format!("модель не скачалась ни с Hugging Face, ни с GitHub ({}). {}. Модель можно поставить вручную: кнопка ниже откроет страницу с архивом и инструкцией", errs.join("; "), twitch::net_hint()))
 }
 
 /// Слова отрезка [a, b] ролика, время в секундах от начала ролика.
