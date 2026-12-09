@@ -39,7 +39,7 @@ out = ["THIRD-PARTY NOTICES", "",
        "2. Programs downloaded at run time (not distributed by the FastClipper authors)", "",
        "- ffmpeg: downloaded from its publishers' builds; GPL/LGPL, https://ffmpeg.org/legal.html",
        "- yt-dlp: Unlicense, https://github.com/yt-dlp/yt-dlp",
-       "- whisper.cpp and its speech models: MIT, https://github.com/ggerganov/whisper.cpp", "",
+       "- whisper.cpp and its speech models: MIT, https://github.com/ggerganov/whisper.cpp", "- Real-ESRGAN (realesrgan-ncnn-vulkan) and its models: BSD-3-Clause, https://github.com/xinntao/Real-ESRGAN", "",
        f"3. Rust crates compiled into the program ({len(rows)})", ""]
 for n, v, lic, repo, found in rows:
     out.append(f"- {n} {v} | {lic} | {repo}" + (f" | texts: {', '.join(found)}" if found else ""))

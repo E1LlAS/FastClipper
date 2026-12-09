@@ -44,6 +44,17 @@ struct Toast {
 }
 
 /// Кадр клипа для просмотра прямо в списке.
+/// Окно сбора клипов зрителей. Настройки правятся в копии и записываются только по «Собрать».
+struct ReadyDlg {
+    list: Vec<(String, String, bool)>, // логин, имя, отмечен
+    period: String,
+    top: u32,
+    keep: u32,
+    quality: u32,
+    min: u32,
+    remember: bool,
+}
+
 enum Thumb {
     Loading,
     Ready(egui::TextureHandle),
@@ -130,6 +141,8 @@ pub struct App {
     lists: [ClipList; 4],
     yt_view: usize,
     confirm_delete: Option<Vec<String>>,
+    /// окно «Собрать клипы зрителей»: выбор стримеров и настройки до запуска
+    ready_dlg: Option<ReadyDlg>,
     /// Открыто окно удаления программы; внутри галочки: настройки, инструменты, клипы.
     confirm_uninstall: Option<[bool; 3]>,
     vod_login: String,
@@ -224,6 +237,16 @@ impl App {
         w::setup_fonts(&cc.egui_ctx);
         let pal = { let c = &store.lock().unwrap().cfg; w::palette_with(&theme, &c.accent, &c.logo_color) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+        crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
+        // видеокарту проверяем заранее в фоне, чтобы первое сохранение и настройки не ждали
+        std::thread::spawn(|| {
+            for _ in 0..120 {
+                if crate::ff::gpu_encoder().is_some() || crate::ff::gpu_known().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
         crate::logo::CALM.store(store.lock().unwrap().cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
         {
             // давно не открывали – лого встретит спящим; самый первый запуск не считается
@@ -273,6 +296,7 @@ impl App {
             sort: None,
             lists: Default::default(),
             confirm_delete: None,
+            ready_dlg: None,
             confirm_uninstall: std::env::var("FC_UNINSTALL").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| [true, true, false]),
             vod_login: first,
             vods: vec![],
@@ -371,6 +395,156 @@ impl App {
         if self.job.is_none() {
             let n = self.store.lock().unwrap().clips.len();
             self.job = Some((tab, n));
+        }
+    }
+
+    /// Открывает окно сбора клипов зрителей. `only` – из карточки стримера: отмечен только он.
+    fn ask_ready(&mut self, only: Option<String>) {
+        let c = self.cfg(|c| c.clone());
+        if c.streamers.is_empty() {
+            self.say_hint("Сначала добавь стримера: впиши ник слева.");
+            return;
+        }
+        let remembered: Vec<&String> = if c.ready_remember { c.ready_pick.iter().filter(|l| c.streamers.iter().any(|s| &s.login == *l)).collect() } else { vec![] };
+        let list = c
+            .streamers
+            .iter()
+            .map(|s| {
+                let on = match &only {
+                    Some(o) => &s.login == o,
+                    None => remembered.is_empty() || remembered.contains(&&s.login),
+                };
+                (s.login.clone(), if s.name.is_empty() { s.login.clone() } else { s.name.clone() }, on)
+            })
+            .collect();
+        self.ready_dlg = Some(ReadyDlg { list, period: c.ready_period, top: c.ready_top.max(c.ready_keep), keep: c.ready_keep, quality: c.ready_quality, min: c.ready_min, remember: c.ready_remember });
+    }
+
+    fn ready_window(&mut self, ui: &mut Ui, p: &Pal) {
+        let Some(mut d) = self.ready_dlg.take() else { return };
+        let (mut go, mut close) = (false, false);
+        egui::Modal::new(Id::unique("ready")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+            const W: f32 = 760.0;
+            const LW: f32 = 230.0;
+            ui.set_width(W);
+            w::title(ui, p, "Клипы зрителей", w::T_TITLE);
+            ui.add_space(w::GAP_S);
+            let rw = W - LW - w::GAP_L;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = w::GAP_L;
+                // слева стримеры: колонка строго в LW, список столбиком
+                ui.allocate_ui_with_layout(vec2(LW, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::new().fill(p.field).corner_radius(CornerRadius::same(12)).inner_margin(12).show(ui, |ui| {
+                    ui.set_width(LW - 24.0);
+                    ui.set_min_height(360.0);
+                    ui.horizontal(|ui| {
+                        w::title(ui, p, "Стримеры", w::T_TEXT);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let all = d.list.iter().all(|x| x.2);
+                            if w::button(ui, p, if all { "Никого" } else { "Все" }, Kind::Soft).clicked() {
+                                for x in d.list.iter_mut() {
+                                    x.2 = !all;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("ready_list").max_height(300.0).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(LW - 30.0);
+                            for x in d.list.iter_mut() {
+                                let name: String = if x.1.chars().count() > 18 { format!("{}…", x.1.chars().take(17).collect::<String>()) } else { x.1.clone() };
+                                w::check(ui, p, &mut x.2, &name).on_hover_text(x.0.clone());
+                            }
+                        });
+                    });
+                });
+                });
+                // справа настройки: подпись над полем, чтобы ничего не вылезало за окно
+                ui.vertical(|ui| {
+                    ui.set_width(rw);
+                    ui.spacing_mut().slider_width = rw - 70.0;
+                    let head = |ui: &mut Ui, t: &str, hint: &str| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(t).font(w::f(w::T_TEXT)).color(p.text));
+                            if !hint.is_empty() {
+                                ui.label(egui::RichText::new(hint).font(w::f(w::T_HINT)).color(p.muted));
+                            }
+                        });
+                    };
+                    head(ui, "Самые просматриваемые", "");
+                    const PERIODS: [&str; 4] = ["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"];
+                    let mut i = PERIODS.iter().position(|x| *x == d.period).unwrap_or(0);
+                    if w::seg(ui, p, "rd_period", &["За сутки", "За неделю", "За месяц", "За всё время"], &mut i) {
+                        d.period = PERIODS[i].into();
+                    }
+                    ui.add_space(w::GAP_S);
+                    head(ui, "Просмотреть у стримера", "самых популярных клипов");
+                    w::slider_u32(ui, &mut d.top, 5, 50, "");
+                    ui.add_space(w::GAP_S);
+                    head(ui, "Оставить лучших", "");
+                    w::slider_u32(ui, &mut d.keep, 1, 20, "");
+                    if d.keep > d.top {
+                        d.top = d.keep;
+                    }
+                    ui.add_space(w::GAP_S);
+                    head(ui, "Качество", "для клипов зрителей");
+                    let q = [480, 720, 1080, 1440, 0];
+                    let mut i = q.iter().position(|x| *x == d.quality).unwrap_or(4);
+                    if w::seg(ui, p, "rd_qual", &["480", "720", "1080", "2K", "Лучшее"], &mut i) {
+                        d.quality = q[i];
+                    }
+                    ui.add_space(w::GAP_S);
+                    head(ui, "Оставлять с оценкой от", "");
+                    w::slider_u32(ui, &mut d.min, 0, 90, "");
+                    let g = crate::score::grade(d.min as i32);
+                    let gt = if g == "Слабый" { "все, даже слабые".to_string() } else { format!("{g} и выше") };
+                    ui.label(egui::RichText::new(gt).font(w::f(w::T_HINT)).color(w::grade_color(p, g)));
+                    if d.min >= 70 && d.period == "LAST_DAY" {
+                        ui.label(egui::RichText::new("При высоком пороге и одних сутках клипов может не остаться").font(w::f(w::T_HINT)).color(w::grade_color(p, "Средний")));
+                    }
+                    ui.add_space(w::GAP_S);
+                    ui.separator();
+                    let n = d.list.iter().filter(|x| x.2).count() as u32;
+                    if n == 0 {
+                        ui.label(egui::RichText::new("Отметь хотя бы одного стримера").font(w::fb(w::T_TEXT)).color(p.muted));
+                    } else {
+                        let who = if n == 1 { "у 1 стримера".to_string() } else { format!("у {n} стримеров") };
+                        ui.label(egui::RichText::new(format!("Просмотрю {} клипов {who}, оставлю до {}", n * d.top, n * d.keep)).font(w::fb(w::T_TEXT)).color(p.text));
+                        let mb = match d.quality { 480 => 5, 720 => 10, 1080 => 20, _ => 25 } * n * d.top;
+                        let min = ((n * d.top * 5) as f32 / 60.0).ceil().max(1.0) as u32;
+                        ui.label(egui::RichText::new(format!("≈ {mb} МБ на время проверки, потом лишнее удалится · около {min} мин")).font(w::f(w::T_HINT)).color(p.muted));
+                    }
+                });
+            });
+            ui.add_space(w::GAP_L);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let any = d.list.iter().any(|x| x.2);
+                if w::button_dim(ui, p, "Собрать", Kind::Accent, any, false).clicked() && any {
+                    go = true;
+                }
+                if w::button(ui, p, "Отмена", Kind::Soft).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    w::check(ui, p, &mut d.remember, "Запомнить выбор стримеров");
+                });
+            });
+        });
+        if go {
+            let logins: Vec<String> = d.list.iter().filter(|x| x.2).map(|x| x.0.clone()).collect();
+            self.set_cfg(|c| {
+                c.ready_period = d.period.clone();
+                c.ready_top = d.top;
+                c.ready_keep = d.keep;
+                c.ready_quality = d.quality;
+                c.ready_min = d.min;
+                c.ready_remember = d.remember;
+                c.ready_pick = if d.remember { logins.clone() } else { vec![] };
+            });
+            self.collect_ready(logins);
+        } else if !close {
+            self.ready_dlg = Some(d);
         }
     }
 
@@ -1045,7 +1219,7 @@ impl App {
             self.say_ok(format!("{l} убран из списка. Его клипы остались."));
         }
         if let Some(l) = collect {
-            self.collect_ready(vec![l]);
+            self.ask_ready(Some(l));
         }
         if no_vods {
             self.say_hint("Kick не отдаёт записи прошедших стримов. Эфир и клипы зрителей с Kick работают.");
@@ -1132,8 +1306,7 @@ impl App {
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if all {
-                    let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
-                    self.collect_ready(logins);
+                    self.ask_ready(None);
                 }
                 if add || enter {
                     let text = self.clip_link.trim().to_string();
@@ -1513,8 +1686,7 @@ impl App {
             col.add(egui::Label::new(egui::RichText::new("Клипы сами появляются во время эфира стримеров, за которыми ты следишь. Получить их сразу можно так:").font(w::f(w::T_TEXT)).color(p.muted)).wrap().halign(egui::Align::Center));
             col.add_space(w::GAP_XS);
             if w::button_sized(&mut col, p, "Собрать клипы зрителей", Kind::Accent, bw).on_hover_text("У всех стримеров из списка: скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked() {
-                let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
-                self.collect_ready(logins);
+                self.ask_ready(None);
             }
             if w::button_sized(&mut col, p, "Разобрать запись стрима", Kind::Soft, bw).on_hover_text("Открыть вкладку «Записи»: выбрать прошедший стрим и найти в нём моменты").clicked() {
                 let now = self.now();
@@ -2044,6 +2216,7 @@ impl App {
             self.confirm_uninstall = if close { None } else { Some(pick) };
             return;
         }
+        self.ready_window(ui, p);
         if let Some(ids) = self.confirm_delete.clone() {
             let n = ids.len();
             let mut close = false;
@@ -2410,7 +2583,7 @@ impl App {
             let before = serde_json::to_string(&cfg).unwrap_or_default();
             let mut open_log = false;
             // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
-            for sec in ["clips", "find", "ready", "folder", "look", "twitch", "update"] {
+            for sec in ["clips", "find", "folder", "look", "twitch", "update"] {
             match sec {
             "look" => section(ui, p, "Оформление", |ui| {
                 ui.horizontal(|ui| {
@@ -2473,6 +2646,7 @@ impl App {
                 crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
                 w::check(ui, p, &mut cfg.logo_calm, "Спокойный Фастик").on_hover_text("Фастик, лого программы, следит глазами и моргает, но не кидает самолётик, не танцует и не показывает сердечко");
                 crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
+                crate::ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
             }),
             "update" => section(ui, p, "Обновления", |ui| {
                 ui.horizontal(|ui| {
@@ -2554,6 +2728,36 @@ impl App {
                         cfg.quality = q[i];
                     }
                     ui.end_row();
+                    w::form_label(ui, p, "Название по речи", w::FORM_LABEL, false);
+                    ui.horizontal(|ui| {
+                        w::toggle(ui, p, &mut cfg.speech_title);
+                        let (fast, acc) = (crate::subs::have_model("Быстро"), crate::subs::have_model("Точнее"));
+                        let note = if fast && acc {
+                            "из того, что сказано в клипе: сразу быстрое, через минуту точное"
+                        } else if acc {
+                            "из того, что сказано в клипе · точная модель, около минуты"
+                        } else if fast {
+                            "из того, что сказано в клипе · быстрая модель"
+                        } else {
+                            "заработает, когда скачается модель для субтитров"
+                        };
+                        w::label(ui, p, note, w::T_HINT, true);
+                    });
+                    ui.end_row();
+                    w::form_label(ui, p, "Сохранять на видеокарте", w::FORM_LABEL, false);
+                    ui.horizontal(|ui| {
+                        w::toggle(ui, p, &mut cfg.gpu_encode);
+                        let note = match crate::ff::gpu_known() {
+                            Some(Some(e)) => format!("{}: сохраняет в 2–5 раз быстрее", crate::ff::gpu_name(e)),
+                            Some(None) => {
+                                let why = crate::ff::gpu_why();
+                                if why.is_empty() { "подходящей видеокарты нет, сохраняю на процессоре".to_string() } else { format!("{why}, пока сохраняю на процессоре") }
+                            }
+                            None => "проверяю видеокарту…".to_string(),
+                        };
+                        w::label(ui, p, &note, w::T_HINT, true);
+                    });
+                    ui.end_row();
                     w::form_label(ui, p, "Секунд до момента", w::FORM_LABEL, false);
                     w::slider_u32(ui, &mut cfg.pre, 10, 60, " с");
                     ui.end_row();
@@ -2585,24 +2789,6 @@ impl App {
                     ui.end_row();
                     w::form_label(ui, p, "Учитывать громкость", w::FORM_LABEL, false);
                     w::toggle(ui, p, &mut cfg.use_audio);
-                    ui.end_row();
-                });
-            }),
-            "ready" => section(ui, p, "Клипы зрителей", |ui| {
-                egui::Grid::new("readyopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
-                    w::form_label(ui, p, "Самые просматриваемые", w::FORM_LABEL, false);
-                    const PERIODS: [&str; 4] = ["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"];
-                    let mut i = PERIODS.iter().position(|x| *x == cfg.ready_period).unwrap_or(0);
-                    if w::seg(ui, p, "period", &["За сутки", "За неделю", "За месяц", "За всё время"], &mut i) {
-                        cfg.ready_period = PERIODS[i].into();
-                    }
-                    ui.end_row();
-                    // одна ручка вместо двух: столько клипов остаётся у стримера (ready_keep),
-                    // а проверяется вдвое больше, но не меньше десяти (ready_top), чтобы было из чего выбрать лучшие
-                    w::form_label(ui, p, "Сколько клипов брать у стримера", w::FORM_LABEL, false);
-                    if w::slider_u32(ui, &mut cfg.ready_keep, 1, 10, "") || cfg.ready_top != (cfg.ready_keep * 2).max(10) {
-                        cfg.ready_top = (cfg.ready_keep * 2).max(10);
-                    }
                     ui.end_row();
                 });
             }),
@@ -2921,6 +3107,16 @@ impl App {
                 format!("очередь: открыто {}", two.len())
             }
             Err(e) => e,
+        }
+    }
+
+    /// Окно сбора клипов зрителей: открыть (все стримеры) или закрыть.
+    pub fn test_ready(&mut self, open: bool) {
+        if open {
+            self.go_tab(0, self.now());
+            self.ask_ready(None);
+        } else {
+            self.ready_dlg = None;
         }
     }
 

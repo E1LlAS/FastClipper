@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео"];
+const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео", "Картинка"];
 /// Ширина колонки подписей в панелях инструментов: поля встают ровно друг под другом.
 const TOOL_LABEL: f32 = 92.0;
 /// Ниже этой высоты «Что получится» не сжимается: дальше прокручивается то, что стоит под ним.
@@ -86,6 +86,9 @@ pub struct EditorUi {
     clip: Option<Clip>,
     player: Player,
     frame_img: Option<(usize, usize, Vec<u8>)>,
+    /// кадр до цвета и кожи: на паузе ползунки «Картинки» перерисовывают его заново
+    frame_raw: Option<(usize, usize, Vec<u8>)>,
+    look_seen: (edit::Look, Rect4),
     frame_tex: Option<TextureHandle>,
     blur_tex: Option<TextureHandle>,
     stock_tex: Option<TextureHandle>,
@@ -207,7 +210,7 @@ fn hint_help(ui: &mut Ui, p: &Pal, line: &str, tip: &str) {
 
 /// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
 fn stamp(e: &Edit) -> String {
-    format!("{:?}", ((e.a, e.b, &e.mode, e.crop, e.fill_x, &e.rects), (&e.texts, &e.banners), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume), (&e.ranges, &e.music)))
+    format!("{:?}", ((e.a, e.b, &e.mode, e.crop, e.fill_x, &e.rects), (&e.texts, &e.banners), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume), (&e.ranges, &e.music), &e.look))
 }
 
 fn folder(store: &Shared, name: &str) -> PathBuf {
@@ -249,6 +252,8 @@ impl EditorUi {
             clip: None,
             player: Player::default(),
             frame_img: None,
+            frame_raw: None,
+            look_seen: Default::default(),
             frame_tex: None,
             blur_tex: None,
             stock_tex: None,
@@ -949,7 +954,24 @@ impl EditorUi {
     fn pull_frame(&mut self) {
         self.banner_hold();
         self.media_tick();
-        if let Some(f) = self.player.poll() {
+        let mut fresh = self.player.poll().map(|f| {
+            self.frame_raw = Some((f.w, f.h, f.rgb.clone()));
+            f
+        });
+        // на паузе передвинули ползунок цвета или кожи: тот же кадр заново
+        let now_look = (self.e.look.clone(), self.e.skin_rect());
+        if fresh.is_none() && now_look != self.look_seen {
+            if let Some((w, h, rgb)) = self.frame_raw.clone() {
+                fresh = Some(crate::player::Frame { generation: 0, pos: 0.0, w, h, rgb });
+            }
+        }
+        self.look_seen = now_look;
+        if let Some(mut f) = fresh {
+            // цвет и кожа видны сразу: кадр правится до того, как попасть на экран
+            if self.e.look.color_on() || (self.e.look.skin && self.e.look.skin_k > 0) {
+                let r = self.e.skin_rect();
+                self.e.look.apply_rgb(f.w, f.h, &mut f.rgb, Some(r));
+            }
             let ci = ColorImage::from_rgb([f.w, f.h], &f.rgb);
             match &mut self.frame_tex {
                 Some(t) if t.size() == [f.w, f.h] => t.set(ci, TextureOptions::LINEAR),
@@ -1129,7 +1151,8 @@ impl EditorUi {
                         1 => self.tool_texts(ui, p),
                         2 => self.tool_subs(ui, p),
                         3 => self.tool_banner(ui, p),
-                        _ => self.tool_sdvg(ui, p),
+                        4 => self.tool_sdvg(ui, p),
+                        _ => self.tool_look(ui, p),
                     }
                 }
             });
@@ -2950,6 +2973,49 @@ impl EditorUi {
         }
     }
 
+    /// «Картинка»: цвет всего клипа и сглаживание кожи на вебке. Видно сразу в «Что получится».
+    fn tool_look(&mut self, ui: &mut Ui, p: &Pal) {
+        let lw = 118.0;
+        ui.spacing_mut().slider_width = (ui.available_width() - lw - 70.0).max(120.0);
+        ui.horizontal(|ui| {
+            w::title(ui, p, "Цвет", w::T_HEAD);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if btn_if(ui, p, "Сбросить", Kind::Soft, self.e.look.color_on()).on_hover_text("Вернуть цвет как в исходнике").clicked() {
+                    self.e.look.reset_color();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let look = &mut self.e.look;
+        for (name, v, tip) in [
+            ("Яркость", &mut look.bright, "Темнее или светлее"),
+            ("Контраст", &mut look.contrast, "Мягче или резче переход от тёмного к светлому"),
+            ("Насыщенность", &mut look.sat, "Бледнее или ярче цвета"),
+            ("Теплее", &mut look.warm, "Вправо: теплее и желтее, влево: холоднее и синее"),
+        ] {
+            ui.horizontal(|ui| {
+                w::form_label(ui, p, name, lw, false);
+                ui.add(egui::Slider::new(v, -100..=100).custom_formatter(|x, _| if x > 0.0 { format!("+{x:.0}") } else { format!("{x:.0}") })).on_hover_text(tip);
+            });
+        }
+        ui.add_space(w::GAP_S);
+        ui.separator();
+        ui.add_space(w::GAP_S);
+        let where_ = if self.e.mode == "split" { "только в рамке «Камера»" } else { "во всём кадре клипа" };
+        w::check(ui, p, &mut self.e.look.skin, "Сгладить кожу на вебке").on_hover_text("Мягко размывает ровные места кожи, края лица и глаза остаются чёткими");
+        ui.label(egui::RichText::new(where_).font(w::f(w::T_HINT)).color(p.muted));
+        if self.e.look.skin && self.e.look.skin_k == 0 {
+            self.e.look.skin_k = 40;
+        }
+        let on = self.e.look.skin;
+        ui.add_enabled_ui(on, |ui| {
+            ui.horizontal(|ui| {
+                w::form_label(ui, p, "Сила", lw, !on);
+                ui.add(egui::Slider::new(&mut self.e.look.skin_k, 0..=100));
+            });
+        });
+    }
+
     fn tool_sdvg(&mut self, ui: &mut Ui, p: &Pal) {
         ui.horizontal_wrapped(|ui| {
             w::label(ui, p, "Фоновое видео", w::T_TEXT, false);
@@ -3145,16 +3211,49 @@ impl EditorUi {
                         self.say("Описание пока пустое.");
                     }
                 }
+                // с чёткостью сохранение долгое: время видно на самой кнопке заранее
+                let mins = self.sharp_minutes();
+                let save_text = if self.exporting {
+                    "Сохраняю…".to_string()
+                } else if self.e.look.sharp {
+                    format!("Сохранить клип (~{mins} мин)")
+                } else {
+                    "Сохранить клип".to_string()
+                };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if w::button(ui, p, if self.exporting { "Сохраняю…" } else { "Сохранить клип" }, Kind::Accent).on_hover_text("Ctrl+S").clicked() && !self.exporting {
+                    if w::button(ui, p, &save_text, Kind::Accent).on_hover_text("Ctrl+S").clicked() && !self.exporting {
                         self.export();
                     }
                 });
             });
+            self.sharp_row(ui, p);
             self.presets_row(ui, p);
             self.saved_block(ui, p);
         });
         self.right_low = out.content_size.y;
+    }
+
+    /// Сколько минут займёт чёткость нейросетью для этого клипа (оценка).
+    fn sharp_minutes(&self) -> u32 {
+        let frames = (self.e.span() - self.e.cut_total()).max(0.0) * 30.0;
+        (crate::upscale::estimate(frames, self.e.size.1) / 60.0).ceil().max(1.0) as u32
+    }
+
+    /// Переключатель «Чётче нейросетью» под сохранением: о долгой обработке человек узнаёт до нажатия.
+    fn sharp_row(&mut self, ui: &mut Ui, p: &Pal) {
+        let h = self.e.size.1;
+        ui.horizontal(|ui| {
+            w::check(ui, p, &mut self.e.look.sharp, "Чётче нейросетью").on_hover_text(
+                "Нейросеть увеличивает каждый кадр вдвое и дорисовывает детали. Нужна видеокарта (NVIDIA, AMD или Intel). Работает только при сохранении, на слабых видеокартах это несколько минут.",
+            );
+            if self.e.look.sharp {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("≈ {} мин", self.sharp_minutes())).font(w::fb(w::T_HINT)).color(w::grade_color(p, "Средний")));
+                });
+            }
+        });
+        let first = if crate::upscale::exe().is_none() { " · скачается 45 МБ" } else { "" };
+        ui.add(egui::Label::new(egui::RichText::new(format!("{h}p → {}p · нужна видеокарта{first}", h * 2)).font(w::f(w::T_HINT)).color(p.muted)).truncate());
     }
 
     /// Блок под кнопкой сохранения: до сохранения он серый, после — «Клип сохранён» и куда идти дальше.
@@ -3163,7 +3262,12 @@ impl EditorUi {
         let k = ui.ctx().animate_bool_with_time(egui::Id::unique("fc_saved_ok"), ok, 0.25);
         egui::Frame::new().fill(w::lerp(p.field, w::lerp(p.field, p.ok, 0.22), k)).corner_radius(CornerRadius::same(10)).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (text, col) = if self.exporting {
+            let (total, done) = (crate::upscale::TOTAL.load(Ordering::Relaxed), crate::upscale::DONE.load(Ordering::Relaxed));
+            let upscaling = self.exporting && self.e.look.sharp && total > 0 && done < total;
+            let prog = format!("Чёткость: кадр {done} из {total}");
+            let (text, col) = if upscaling {
+                (prog.as_str(), p.muted)
+            } else if self.exporting {
                 ("Сохраняю клип…", p.muted)
             } else if ok {
                 ("\u{e182}  Клип сохранён", p.ok)
@@ -3173,6 +3277,12 @@ impl EditorUi {
                 ("Клип ещё не сохранён", p.muted)
             };
             ui.label(egui::RichText::new(text).font(w::fb(w::T_TEXT)).color(col));
+            if self.exporting && self.e.look.sharp {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                if w::button(ui, p, "Отменить", Kind::Soft).on_hover_text("Остановить улучшение кадров, клип не сохранится").clicked() {
+                    crate::upscale::STOP.store(true, Ordering::SeqCst);
+                }
+            }
             ui.horizontal(|ui| {
                 if btn_if(ui, p, "Показать в папке", Kind::Soft, file.is_some()).on_hover_text("Открыть папку с сохранённым клипом").clicked() {
                     match &file {
@@ -3604,7 +3714,11 @@ impl EditorUi {
         self.say("Сохраняю клип…");
         std::thread::spawn(move || {
             // паника в сборке клипа не должна оставить «Сохраняю…» навсегда: она приходит как обычная ошибка
-            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.export(&out))).unwrap_or_else(|_| {
+            let say_tx = tx.clone();
+            let step = move |s: String| {
+                let _ = say_tx.send(Event::Say(s));
+            };
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.export_with(&out, &step))).unwrap_or_else(|_| {
                 let _ = std::fs::remove_file(&out);
                 Err("при сборке клипа случился сбой. Попробуй ещё раз; если повторится, убери последнюю правку.".into())
             });
@@ -3699,6 +3813,10 @@ impl EditorUi {
     }
 
     /// Открывает инструмент: панель видна с самого верха.
+    pub fn look_test(&mut self) {
+        self.e.look = edit::Look { bright: 12, contrast: 20, sat: 35, warm: 25, skin: true, skin_k: 60, sharp: true };
+    }
+
     pub fn tool_top_test(&mut self, tool: usize) {
         self.tool = tool;
         self.tool_t0 = -10.0;

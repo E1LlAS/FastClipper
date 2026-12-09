@@ -315,8 +315,18 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, start: Option<f64>, dura
     if fmt == "vertical" || fmt == "both" {
         let vert = format!("{}_9x16.mp4", out_base.to_string_lossy());
         let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
-        let r = run(&["-i", &horiz, "-filter_complex", graph, "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-                      "-crf", "19", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", &vert]);
+        let enc_run = |gpu: bool| {
+            let (v, used) = video_args(19, true, gpu);
+            let mut a: Vec<String> = ["-i", horiz.as_str(), "-filter_complex", graph, "-map", "[v]", "-map", "0:a?"].map(String::from).to_vec();
+            a.extend(v);
+            a.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", vert.as_str()].map(String::from));
+            (run(&a), used)
+        };
+        let (mut r, used) = enc_run(true);
+        // видеокарта отказалась (драйвер, занята, нет поддержки размера) – тот же клип на процессоре
+        if used && (!ok(&r) || !Path::new(&vert).exists()) {
+            r = enc_run(false).0;
+        }
         if !ok(&r) || !Path::new(&vert).exists() {
             return Err(format!("ffmpeg не смог сделать вертикальный клип: {}", err_text(&r)));
         }
@@ -367,4 +377,72 @@ pub fn chat_motion(src: &str, rect: [f32; 4], stop: Option<&AtomicBool>, mut on_
 /// Путь для параметра фильтра ffmpeg: прямые слэши, двоеточие и кавычка экранированы.
 pub fn filter_path(p: &str) -> String {
     p.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'")
+}
+
+
+// ---------- кодирование на видеокарте ----------
+
+/// Сохранять на видеокарте, если она умеет (переключатель в настройках).
+pub static GPU_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Какой кодировщик H.264 видеокарты реально работает на этом компьютере: проверяется один раз коротким пробным кадром.
+static GPU_ENC: std::sync::Mutex<Option<Option<&'static str>>> = std::sync::Mutex::new(None);
+/// почему видеокарта не подошла, если причина понятна (например, старый драйвер)
+static GPU_WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn gpu_why() -> String {
+    GPU_WHY.lock().unwrap().clone()
+}
+
+pub fn gpu_encoder() -> Option<&'static str> {
+    if let Some(v) = *GPU_ENC.lock().unwrap() {
+        return v;
+    }
+    // ffmpeg ещё не скачан: проверять нечем, ответ не запоминаем
+    ffmpeg()?;
+    let mut found = None;
+    for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+        let r = run(&["-hide_banner", "-f", "lavfi", "-i", "color=black:s=320x240:d=0.3", "-pix_fmt", "yuv420p", "-c:v", enc, "-f", "null", "-"]);
+        if ok(&r) {
+            found = Some(enc);
+            break;
+        }
+        // карта есть, но драйвер старше, чем нужно этой сборке ffmpeg: это стоит сказать человеку
+        let e = String::from_utf8_lossy(&r.stderr);
+        if let Some(i) = e.find("minimum required Nvidia driver for nvenc is ") {
+            let v: String = e[i + 44..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            *GPU_WHY.lock().unwrap() = format!("NVIDIA: нужен драйвер {} или новее", v.trim_end_matches(".00").trim_end_matches('.'));
+        }
+    }
+    *GPU_ENC.lock().unwrap() = Some(found);
+    found
+}
+
+/// Уже известный ответ без проверки: None – ещё не проверяли.
+pub fn gpu_known() -> Option<Option<&'static str>> {
+    *GPU_ENC.lock().unwrap()
+}
+
+/// Название видеокарты для подписи в настройках.
+pub fn gpu_name(enc: &str) -> &'static str {
+    match enc {
+        "h264_nvenc" => "NVIDIA",
+        "h264_amf" => "AMD",
+        "h264_qsv" => "Intel",
+        _ => "",
+    }
+}
+
+/// Ключи кодирования видео: видеокарта, если включено и она есть, иначе процессор. `crf` – качество как у x264,
+/// `fast` – быстрый пресет процессора. Второе значение – true, если это видеокарта (при сбое повторяем на процессоре).
+pub fn video_args(crf: u32, fast: bool, gpu: bool) -> (Vec<String>, bool) {
+    let enc = if gpu && GPU_ON.load(std::sync::atomic::Ordering::Relaxed) { gpu_encoder() } else { None };
+    let q = crf.to_string();
+    let v: Vec<&str> = match enc {
+        Some("h264_nvenc") => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &q, "-b:v", "0", "-pix_fmt", "yuv420p"],
+        Some("h264_amf") => vec!["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-pix_fmt", "yuv420p"],
+        Some("h264_qsv") => vec!["-c:v", "h264_qsv", "-global_quality", &q, "-pix_fmt", "nv12"],
+        _ => vec!["-c:v", "libx264", "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
+    };
+    (v.into_iter().map(String::from).collect(), enc.is_some())
 }

@@ -17,6 +17,7 @@ mod selftest;
 mod store;
 mod subs;
 mod twitch;
+mod upscale;
 mod update;
 mod w;
 
@@ -108,6 +109,10 @@ impl eframe::App for Root {
 }
 
 fn main() -> eframe::Result {
+    // FC_NO_GPU: проверка сохранения на процессоре
+    if std::env::var_os("FC_NO_GPU").is_some() {
+        ff::GPU_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // системный прокси Windows: до любых потоков и запросов
     let proxy = proxy::init();
     let args: Vec<String> = std::env::args().collect();
@@ -121,6 +126,59 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // --subtest ролик качество файл: только распознавание речи, слова и фразы со временем пишутся в файл
+    // --titleflow отчёт.txt файл: клип добавляется как обычно, в отчёт пишется, когда и на что менялось название
+    if args.len() > 3 && args[1] == "--titleflow" {
+        let store: store::Shared = std::sync::Arc::new(std::sync::Mutex::new(store::Store::load()));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let eng = engine::Engine::new(store.clone(), tx);
+        let d = ff::probe(&args[3]).0;
+        let c = store::Clip { files: vec![args[3].clone()], login: "test".into(), source: "Эфир".into(), title: "Название стрима".into(), desc: "Название стрима
+#test".into(), duration: d, ..Default::default() };
+        let t0 = std::time::Instant::now();
+        eng.add_clip(c);
+        let id = store.lock().unwrap().clips[0].id.clone();
+        let mut out = vec![format!("0.0 с: {}", "Название стрима")];
+        let mut last = "Название стрима".to_string();
+        while t0.elapsed().as_secs() < 400 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let t = store.lock().unwrap().clips.iter().find(|k| k.id == id).map(|k| k.title.clone()).unwrap_or_default();
+            if t != last {
+                out.push(format!("{:.1} с: {t}", t0.elapsed().as_secs_f32()));
+                last = t;
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        let desc = store.lock().unwrap().clips.iter().find(|k| k.id == id).map(|k| k.desc.clone()).unwrap_or_default();
+        out.push(format!("описание: {desc:?}"));
+        store.lock().unwrap().clips.retain(|k| k.id != id);
+        store.lock().unwrap().save();
+        let _ = std::fs::write(&args[2], out.join("
+"));
+        return Ok(());
+    }
+    // --titletest отчёт.txt файл...: название клипа по речи для каждого файла
+    if args.len() > 3 && args[1] == "--titletest" {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut out = vec![];
+        for f in &args[3..] {
+            let d = ff::probe(f).0;
+            let q = std::env::var("FC_TITLE_Q").unwrap_or("Точнее".into());
+            let r = subs::transcribe(f, 0.0, d, &q, "auto", &never, &|_| {});
+            let line = match r {
+                Ok(w) => format!("{f}
+  речь: {}
+  название: {:?}", w.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" "), subs::title_from(&w)),
+                Err(e) => format!("{f}
+  ошибка: {e}"),
+            };
+            out.push(line);
+        }
+        let _ = std::fs::write(&args[2], out.join("
+"));
+        return Ok(());
+    }
     if args.len() > 4 && args[1] == "--subtest" {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let d = ff::media_duration(&args[2]);
@@ -416,6 +474,28 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     let r5 = e5.export(&out5);
     let real5 = ff::probe(&out5.to_string_lossy());
     lines.push(format!("сохранение 4 (только своё аудио): {:?}, в файле {:.2} с, звук {}", r5, real5.0, real5.2));
+    // «Картинка»: цвет и сглаживание кожи в виде «Вебка + игра», и то же в «На весь экран»
+    let mut e8 = e7.clone();
+    e8.ranges.clear();
+    e8.look = crate::edit::Look { bright: 20, contrast: 30, sat: 40, warm: 30, skin: true, skin_k: 70, sharp: false };
+    let out8 = dir.join("edit7_look.mp4");
+    let r8 = e8.export(&out8);
+    lines.push(format!("сохранение 7 (цвет и кожа, вид {}): {:?}", e8.mode, r8));
+    let mut e9 = e8.clone();
+    e9.mode = "fill".into();
+    let out9 = dir.join("edit8_look_fill.mp4");
+    let r9 = e9.export(&out9);
+    lines.push(format!("сохранение 8 (цвет и кожа, вид fill): {:?}", r9));
+    // FC_SHARP=1: ещё и чёткость нейросетью (нужен скачанный инструмент и видеокарта)
+    if std::env::var_os("FC_SHARP").is_some() {
+        let mut e10 = e8.clone();
+        e10.look.sharp = true;
+        e10.b = (e10.a + 3.0).min(e10.b);
+        let out10 = dir.join("edit9_sharp.mp4");
+        let t0 = std::time::Instant::now();
+        let r10 = e10.export_with(&out10, &|s| eprintln!("{s}"));
+        lines.push(format!("сохранение 9 (чёткость, 3 с): {:?} за {:.0} с", r10, t0.elapsed().as_secs_f32()));
+    }
     // границы клипа с учётом контекста: тишина на 68-й и 127-й секундах
     let mut lv = vec![-20.0f64; 200];
     lv[68] = -45.0;
