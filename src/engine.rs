@@ -51,6 +51,9 @@ pub struct Engine {
     pub status: Arc<Mutex<HashMap<String, LiveStatus>>>,
     /// разбудить опрос статусов раньше минуты (добавили стримера или выключили слежение)
     pub poke: Arc<AtomicBool>,
+    /// Процессы записи эфира (кто пишется → номер процесса): при выходе их завершаем сразу, не дожидаясь,
+    /// пока поток слежения сам дойдёт до остановки. Иначе запись могла остаться работать без программы.
+    pub recs: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 fn now() -> f64 {
@@ -78,6 +81,7 @@ impl Engine {
             watchers: Default::default(),
             status: Default::default(),
             poke: Arc::new(AtomicBool::new(false)),
+            recs: Default::default(),
         }
     }
 
@@ -223,6 +227,13 @@ impl Engine {
         self.stop.store(true, Ordering::SeqCst);
         for f in self.watchers.lock().unwrap().values() {
             f.store(true, Ordering::SeqCst);
+        }
+        // запись эфира останавливаем сами и вместе с потомками
+        let pids: Vec<u32> = self.recs.lock().unwrap().drain().map(|(_, pid)| pid).collect();
+        for pid in pids {
+            let mut c = std::process::Command::new("taskkill");
+            ff::hide(&mut c);
+            let _ = c.args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
     }
 
@@ -903,6 +914,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>) -> Result<(), St
         false,
     )
     .map_err(|x| x.to_string())?;
+    e.recs.lock().unwrap().insert(login.clone(), rec.id());
     e.log(format!("{login}: в эфире, слежу"));
     let emotes = if cfg.use_chat { twitch::seventv_emotes(&info.id) } else { HashSet::new() };
     let chat: Arc<Mutex<VecDeque<(f64, bool)>>> = Default::default();
@@ -1004,6 +1016,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>) -> Result<(), St
     };
     let _ = rec.kill();
     let _ = rec.wait();
+    e.recs.lock().unwrap().remove(&login);
     chat_stop.store(true, Ordering::SeqCst);
     e.set_status(&login, |st| st.rec = false);
     std::thread::sleep(Duration::from_secs(1));
