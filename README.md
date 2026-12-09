@@ -14,7 +14,7 @@
   &nbsp;·&nbsp;
   <a href="https://github.com/E1LlAS/FastClipper/releases/latest">Что нового в версии</a>
   &nbsp;·&nbsp;
-  <a href="https://t.me/Fast_Clipper">Telegram-канал</a>
+  <a href="https://t.me/FastClipperApp">Telegram-канал</a>
 </p>
 
 <p align="center">
@@ -198,4 +198,4 @@ fastclipper.exe --nettest отчёт.txt                      # связь со 
 
 Юридическую силу имеет английский текст в файле [LICENSE](LICENSE). Сторонние компоненты и их лицензии перечислены в [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). Письменные обращения и запросы разрешений: fastclipperapp@gmail.com.
 
-Официальных источников программы два: этот репозиторий и канал [@Fast_Clipper](https://t.me/Fast_Clipper). За копии из других мест авторы не отвечают.
+Официальных источников программы два: этот репозиторий и канал [@FastClipperApp](https://t.me/FastClipperApp). За копии из других мест авторы не отвечают.
