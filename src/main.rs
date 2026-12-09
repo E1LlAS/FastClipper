@@ -8,6 +8,7 @@ mod engine;
 mod extra;
 mod logo;
 mod ff;
+mod kick;
 mod paint;
 mod player;
 mod score;
@@ -189,6 +190,46 @@ fn main() -> eframe::Result {
             lines.push(format!("клип: {} | {} | {:?}", c.title, c.score, c.files));
         }
         let _ = std::fs::write(&args[3], lines.join("\n"));
+        return Ok(());
+    }
+    // --kicktest ник папка: проверка Kick на живом канале – канал, клипы, скачивание клипа, плейлист эфира, чат
+    if args.len() > 3 && args[1] == "--kicktest" {
+        let dir = std::path::PathBuf::from(&args[3]);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut lines = vec![];
+        let login = twitch::parse_login(&format!("kick.com/{}", args[2])).unwrap_or_default();
+        lines.push(format!("логин: {login}"));
+        let info = twitch::user_info(&login);
+        lines.push(format!("канал: {info:?}"));
+        let clips = twitch::top_clips(&login, "LAST_WEEK", 3);
+        lines.push(format!("клипы недели: {:?}", clips.as_ref().map(|v| v.iter().map(|c| (c.slug.clone(), c.views, c.duration)).collect::<Vec<_>>())));
+        if let Ok(Some(c)) = clips.map(|v| v.into_iter().next()) {
+            lines.push(format!("слаг из ссылки: {:?}", twitch::parse_clip_slug(&c.url)));
+            lines.push(format!("клип по слагу: {:?}", twitch::clip_info(&c.slug).map(|x| x.map(|(c, l)| (l, c.title)))));
+            let out = dir.join("clip.mp4");
+            let t0 = std::time::Instant::now();
+            let r = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &out, None, |_| {}));
+            lines.push(format!("скачивание клипа: {r:?}, {} байт за {:.1} с", std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0), t0.elapsed().as_secs_f32()));
+        }
+        if info.as_ref().is_ok_and(|i| i.as_ref().is_some_and(|i| i.live)) {
+            lines.push(format!("эфир: {:?}", twitch::live_urls(&login, 1080).map(|(v, a)| (v.map(|u| u.chars().take(60).collect::<String>()), a.is_some()))));
+            let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let g2 = got.clone();
+            twitch::live_chat(login.clone(), stop.clone(), move |t| g2.lock().unwrap().push(t.to_string()));
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let g = got.lock().unwrap();
+            lines.push(format!("чат за 20 с: {} сообщений, примеры: {:?}", g.len(), g.iter().take(5).collect::<Vec<_>>()));
+            if let Ok(Some(i)) = &info {
+                lines.push(format!("смайлики 7TV: {}", twitch::seventv_emotes(&i.id).len()));
+            }
+        } else {
+            lines.push("эфир: канал не в эфире, плейлист и чат не проверены".into());
+        }
+        lines.push(format!("через curl: {}", kick::VIA_CURL.load(std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::write(dir.join("report.txt"), lines.join("
+"));
         return Ok(());
     }
     // --dltest ссылка файл_отчёта: скорость скачивания

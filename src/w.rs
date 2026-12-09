@@ -114,6 +114,31 @@ pub fn palette(theme: &str) -> Pal {
             logo: hex(0x9146ff),
             festive: true,
         },
+        "ny_dark" => Pal {
+            // зимняя ночь: тёмно-синий, тот же праздничный красный
+            dark: true,
+            bg: hex(0x0b1626),
+            side: hex(0x0f1c30),
+            card: hex(0x13233b),
+            field: hex(0x0d1a2c),
+            soft: hex(0x1c3150),
+            soft_hover: hex(0x264168),
+            border: hex(0x27405f),
+            text: hex(0xe8f1fb),
+            muted: hex(0x8ea5c2),
+            accent: hex(0xe23b48),
+            accent_hover: hex(0xc92a37),
+            on_accent: hex(0xffffff),
+            sel: hex(0x4a1c28),
+            danger: hex(0xff7a88),
+            danger_soft: hex(0x3a1823),
+            ok: hex(0x3ecf80),
+            live: hex(0xff4a3a),
+            idle: hex(0x3b5373),
+            stripe: hex(0x10203a),
+            logo: hex(0x9146ff),
+            festive: true,
+        },
         "oled" => Pal {
             dark: true,
             bg: hex(0x000000),
@@ -177,6 +202,7 @@ pub fn themes() -> Vec<(&'static str, &'static str)> {
     let mut v = vec![("light", "Светлая"), ("dark", "Тёмная"), ("oled", "OLED")];
     if ny_season() {
         v.push(("ny", "New Year"));
+        v.push(("ny_dark", "New Year Dark"));
     }
     v
 }
@@ -242,42 +268,245 @@ pub fn garland_glow(now: f64, k: usize, n: usize) -> f32 {
     (v * jitter).clamp(0.0, 1.0)
 }
 
+/// Хеш для раскладки гирлянды: одно и то же число для одной пары, от кадра не зависит.
+fn garland_hash(a: u32, b: u32) -> f32 {
+    let mut x = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA6B).wrapping_add(0xC2B2_AE35);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x >> 8) as f32 / 16_777_216.0
+}
+
+/// Точки подвеса вдоль одной стороны: от `from` до `to`, пролёты разной длины `min..min+var`.
+/// Раскладка идёт от `from`, поэтому при изменении размера окна меняется только дальний конец.
+/// `first` > 0 – первый пролёт заданной длины (зона лого).
+fn garland_stops(out: &mut Vec<f32>, from: f32, to: f32, first: f32, min: f32, var: f32, seed: u32) {
+    out.clear();
+    out.push(from);
+    let mut x = from;
+    if first > 0.0 && from + first + min * 0.6 < to {
+        x = from + first;
+        out.push(x);
+    }
+    loop {
+        let len = min + var * garland_hash(seed, out.len() as u32);
+        if x + len + min * 0.6 > to {
+            break;
+        }
+        x += len;
+        out.push(x);
+    }
+    // остаток у дальнего угла слишком длинный – делим пополам
+    if to - x > min + var {
+        out.push((x + to) * 0.5);
+    }
+    out.push(to);
+}
+
+/// Гирлянда по периметру окна, будто её развесили руками: провод идёт по часовой стрелке от левого
+/// верхнего угла (верх, правый бок, низ, левый бок), пролёты разной длины и провиса, в точках подвеса
+/// гвоздики, кое-где провод обмотан петелькой. Лампочки красные и зелёные строго по очереди, у каждой
+/// своё место, длина ножки, размер и наклон, они едва заметно покачиваются. Яркость – из `garland_glow`.
+/// Рамка тонкая: сверху до ~14 px, по бокам и снизу до ~10 px. В зоне лого лампочек нет.
+fn garland_frame(ctx: &egui::Context, pnt: &egui::Painter, area: Rect, now: f64) {
+    use egui::Pos2;
+    use std::f32::consts::TAU;
+    if area.width() < 240.0 || area.height() < 240.0 {
+        return;
+    }
+    #[derive(Clone, Copy)]
+    struct Span {
+        a: Pos2,
+        b: Pos2,
+        /// куда и насколько провисает середина
+        sag: Vec2,
+        skew: f32,
+        /// 0 верх, 1 правый бок, 2 низ, 3 левый бок
+        side: u8,
+        seed: u32,
+        bulbs: u8,
+    }
+    let t = now as f32;
+    let dark = ctx.global_style().visuals.dark_mode;
+    let h = garland_hash;
+    let (l, r, tp, bt) = (area.left() + 4.0, area.right() - 4.0, area.top() + 3.5, area.bottom() - 5.0);
+
+    // ---- раскладка: пролёты по ходу провода ----
+    let mut spans: Vec<Span> = Vec::with_capacity(72);
+    let mut st: Vec<f32> = Vec::with_capacity(32);
+    let count = |len: f32, pitch: f32| (len / pitch).round().clamp(1.0, 6.0) as u8;
+    // характер пролёта: изредка заметно слабее натянут или почти в струну
+    let slack = |seed: u32| {
+        let v = h(seed, 2);
+        if v < 0.18 { 1.45 } else if v > 0.85 { 0.35 } else { 1.0 }
+    };
+
+    // верх: слева направо; первый пролёт над лого, короткий провис и без лампочек
+    garland_stops(&mut st, l, r, 72.0, 56.0, 78.0, 11);
+    let n = st.len();
+    let ny = |i: usize| if i == 0 || i == n - 1 { tp } else { area.top() + 1.0 + 3.2 * h(12, i as u32).powi(2) };
+    for i in 0..n - 1 {
+        let (a, b) = (pos2(st[i], ny(i)), pos2(st[i + 1], ny(i + 1)));
+        let (len, seed) = (b.x - a.x, 1000 + i as u32);
+        let logo = i == 0 && n > 2;
+        let depth = if logo { 1.6 } else { ((2.2 + 3.6 * h(seed, 1)) * (len / 95.0).clamp(0.7, 1.15) * slack(seed)).min(area.top() + 9.3 - a.y.max(b.y)).min(6.2) };
+        spans.push(Span { a, b, sag: vec2(0.0, depth), skew: 0.84 + 0.36 * h(seed, 3), side: 0, seed, bulbs: if logo { 0 } else { count(len, 38.0 + 22.0 * h(seed, 4)) } });
+    }
+    // правый бок: сверху вниз, провод слегка выгибается внутрь окна, ниже середины
+    garland_stops(&mut st, tp, bt, 0.0, 54.0, 52.0, 21);
+    let n = st.len();
+    let nx = |i: usize| if i == 0 || i == n - 1 { r } else { area.right() - 1.5 - 1.8 * h(22, i as u32) };
+    for i in 0..n - 1 {
+        let (a, b) = (pos2(nx(i), st[i]), pos2(nx(i + 1), st[i + 1]));
+        let (len, seed) = (b.y - a.y, 2000 + i as u32);
+        let depth = ((0.8 + 3.2 * h(seed, 1)) * slack(seed)).min(4.6);
+        spans.push(Span { a, b, sag: vec2(-depth, 0.0), skew: 1.15 + 0.3 * h(seed, 3), side: 1, seed, bulbs: count(len, 38.0 + 18.0 * h(seed, 4)) });
+    }
+    // низ: раскладка от левого угла, провод идёт справа налево и лежит на раме: у гвоздиков приподнят, между ними ложится плашмя
+    garland_stops(&mut st, l, r, 0.0, 84.0, 70.0, 31);
+    let n = st.len();
+    let ny = |i: usize| if i == 0 || i == n - 1 { bt } else { area.bottom() - 3.5 - 3.0 * h(32, i as u32) };
+    for i in (0..n - 1).rev() {
+        let (a, b) = (pos2(st[i + 1], ny(i + 1)), pos2(st[i], ny(i)));
+        let (len, seed) = (a.x - b.x, 3000 + i as u32);
+        let depth = 3.0 + 6.0 * h(seed, 1);
+        spans.push(Span { a, b, sag: vec2(0.0, depth), skew: 0.84 + 0.36 * h(seed, 3), side: 2, seed, bulbs: count(len, 50.0 + 22.0 * h(seed, 4)) });
+    }
+    // левый бок: раскладка от верхнего угла, провод идёт снизу вверх; верхний пролёт рядом с лого без лампочек
+    garland_stops(&mut st, tp, bt, 62.0, 54.0, 52.0, 41);
+    let n = st.len();
+    let nx = |i: usize| if i == 0 || i == n - 1 { l } else { area.left() + 1.5 + 1.8 * h(42, i as u32) };
+    for i in (0..n - 1).rev() {
+        let (a, b) = (pos2(nx(i + 1), st[i + 1]), pos2(nx(i), st[i]));
+        let (len, seed) = (a.y - b.y, 4000 + i as u32);
+        let logo = i == 0 && n > 2;
+        let depth = if logo { 1.2 } else { ((0.8 + 3.2 * h(seed, 1)) * slack(seed)).min(4.6) };
+        spans.push(Span { a, b, sag: vec2(depth, 0.0), skew: 0.9 - 0.2 * h(seed, 3), side: 3, seed, bulbs: if logo { 0 } else { count(len, 38.0 + 18.0 * h(seed, 4)) } });
+    }
+
+    let floor = area.bottom() - 1.8;
+    let at = |s: &Span, f: f32| -> Pos2 {
+        let g = f.powf(s.skew);
+        let mut p = s.a + (s.b - s.a) * f + s.sag * (4.0 * g * (1.0 - g));
+        if s.side == 2 {
+            p.y = p.y.min(floor - 0.6 * (f * 9.0 + s.seed as f32).sin().abs());
+        }
+        p
+    };
+
+    // ---- провод одной ломаной ----
+    let wire = if dark { Color32::from_rgba_unmultiplied(44, 132, 88, 235) } else { Color32::from_rgba_unmultiplied(18, 84, 52, 235) };
+    let wire_st = Stroke::new(1.2, wire);
+    let mut line: Vec<Pos2> = Vec::with_capacity(spans.len() * 9 + 2);
+    for s in &spans {
+        let seg = (((s.b - s.a).length() / 11.0).ceil() as usize).clamp(5, 12);
+        for j in 0..seg {
+            line.push(at(s, j as f32 / seg as f32));
+        }
+    }
+    line.push(spans[0].a);
+    pnt.add(egui::Shape::line(line, wire_st));
+
+    // ---- подвес: петельки и гвоздики, в правом верхнем углу хвостик ----
+    let inward = [vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0), vec2(1.0, 0.0)];
+    let (pin, pin_rim) = (hex(0xe2bd62), hex(0x3b2a10));
+    for (i, s) in spans.iter().enumerate() {
+        let corner = i == 0 || spans[i - 1].side != s.side;
+        if !corner && s.bulbs > 0 && h(s.seed, 9) < 0.2 {
+            // провод обмотан вокруг гвоздика
+            pnt.circle_stroke(s.a + inward[s.side as usize] * 2.3, 2.1, wire_st);
+        }
+        if corner && s.side == 1 {
+            // свободный конец провода свисает в углу и чуть качается
+            let sw = 0.9 * (t * 0.8 + 1.0).sin();
+            let (p1, p2, p3) = (s.a + vec2(-3.4, 3.2), s.a + vec2(-5.4 + sw * 0.4, 7.5), s.a + vec2(-5.0 + sw, 12.0));
+            pnt.line_segment([s.a, p1], wire_st);
+            pnt.line_segment([p1, p2], wire_st);
+            pnt.line_segment([p2, p3], wire_st);
+            // вилка на конце
+            pnt.rect_filled(Rect::from_center_size(p3 + vec2(0.0, 2.0), vec2(3.6, 4.6)), 1.0, if dark { hex(0x2f7d55) } else { hex(0x0e3d27) });
+        }
+        if corner && s.side == 3 {
+            // запас провода смотан колечком в левом нижнем углу
+            pnt.circle_stroke(s.a + vec2(3.6, -4.0), 3.0, wire_st);
+            pnt.circle_stroke(s.a + vec2(4.6, -3.2), 2.3, wire_st);
+        }
+        pnt.circle_filled(s.a, 1.9, pin_rim.gamma_multiply(0.9));
+        pnt.circle_filled(s.a, 1.2, pin);
+    }
+
+    // ---- лампочки ----
+    let total: usize = spans.iter().map(|s| s.bulbs as usize).sum();
+    let cw: usize = spans.iter().filter(|s| s.side < 2).map(|s| s.bulbs as usize).sum();
+    // цвет на верху и правом боку считаем от левого верхнего угла по ходу провода, на низу и левом боку –
+    // от того же угла против хода: при изменении размера окна цвета не перескакивают. Если на стыке
+    // в правом нижнем углу встретились два одинаковых, первую лампочку низа пропускаем.
+    let skip = if cw > 0 && total > cw && (cw - 1) % 2 == (total - cw) % 2 { cw } else { usize::MAX };
+    // те же лампочки, что на гирлянде лого: цвет и тёмный ободок
+    let bulbs = [(hex(0xff4a3a), hex(0x52060e)), (hex(0x3de66a), hex(0x05341a))];
+    let socket = Stroke::new(1.7, if dark { hex(0x1d5a3c) } else { hex(0x0e3d27) });
+    let mut k = 0usize;
+    for s in &spans {
+        for j in 0..s.bulbs as u32 {
+            let idx = k;
+            k += 1;
+            if idx == skip {
+                continue;
+            }
+            let bs = s.seed * 8 + j;
+            let hb = |q: u32| h(bs, q);
+            let f = (j as f32 + 0.5 + (hb(1) - 0.5) * 0.7) / s.bulbs as f32;
+            let p = at(s, f);
+            // наклон ножки: сверху и по бокам лампочка висит, внизу лежит на раме
+            let sway = (0.10 * (t * (0.55 + 0.5 * hb(2)) + hb(3) * TAU).sin() + 0.04 * (t * (1.3 + 0.8 * hb(4)) + hb(5) * TAU).sin()) * if s.side == 2 { 0.3 } else { 1.0 };
+            let d = match s.side {
+                0 => Vec2::angled(TAU * 0.25 + (hb(6) - 0.5) * 0.8 + sway),
+                1 => Vec2::angled(TAU * 0.25 + 0.15 + 0.5 * hb(6) + sway),
+                3 => Vec2::angled(TAU * 0.25 - 0.15 - 0.5 * hb(6) + sway),
+                _ => {
+                    let a = (0.75 + 0.45 * hb(6)) * if hb(7) < 0.5 { -1.0 } else { 1.0 } + sway;
+                    vec2(a.sin(), -a.cos())
+                }
+            };
+            let rad = 2.5 + 0.8 * hb(8);
+            let stem = if s.side == 2 { 2.6 + 1.0 * hb(9) } else { 2.9 + 1.5 * hb(9) };
+            let mut c = p + d * stem;
+            // рамка тонкая: лампочка не уходит вглубь окна и не обрезается краем
+            c.x = c.x.clamp(area.left() + rad + 0.6, area.right() - rad - 0.6);
+            c.y = c.y.clamp(area.top() + rad + 0.6, area.bottom() - rad - 0.6);
+            match s.side {
+                0 => c.y = c.y.min(area.top() + 11.0),
+                1 => c.x = c.x.max(area.right() - 7.5),
+                2 => c.y = c.y.max(area.bottom() - 7.0),
+                _ => c.x = c.x.min(area.left() + 7.5),
+            }
+            let par = if idx < cw { idx % 2 } else { (total - idx) % 2 };
+            let (col, rim) = bulbs[par];
+            let glow = garland_glow(now, idx, total);
+            let halo = if s.side == 0 { 1.0 } else { 0.85 };
+            pnt.circle_filled(c, 9.0 * halo, col.gamma_multiply(0.06 + 0.10 * glow));
+            pnt.circle_filled(c, 6.0 * halo, col.gamma_multiply(0.10 + 0.16 * glow));
+            pnt.line_segment([p, c], socket);
+            // колба каплей: круг и носик поменьше по направлению ножки
+            let tip = c + d * (rad * 0.62);
+            pnt.circle_filled(c, rad + 0.6, rim.gamma_multiply(0.85));
+            pnt.circle_filled(tip, rad * 0.66 + 0.6, rim.gamma_multiply(0.85));
+            let lit = col.gamma_multiply(0.42 + 0.58 * glow);
+            pnt.circle_filled(c, rad, lit);
+            pnt.circle_filled(tip, rad * 0.66, lit);
+            pnt.circle_filled(c + vec2(-0.8, -0.8), 0.75, Color32::from_white_alpha((40.0 + 90.0 * glow) as u8));
+        }
+    }
+}
+
 pub fn snow(ctx: &egui::Context, now: f64) {
     let area = ctx.content_rect();
     let pnt = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("snow")));
     let t = now as f32;
-    // гирлянда вдоль верха окна: провод провисает между креплениями, лампочки красные и зелёные по очереди,
-    // светятся и мигают каждая в своём ритме
-    // те же лампочки, что на гирлянде лого: цвет, тёмный ободок, ядро 2.8 px
-    let bulbs = [(hex(0xff4a3a), hex(0x52060e)), (hex(0x3de66a), hex(0x05341a))];
-    let (span, sag) = (92.0_f32, 5.0_f32);
-    let n = (area.width() / span).ceil() as i32;
-    let wire_y = |x: f32| {
-        let u = (x - area.left()) / span;
-        let f = u - u.floor();
-        area.top() + 1.5 + sag * 4.0 * f * (1.0 - f)
-    };
-    let mut prev = pos2(area.left(), wire_y(area.left()));
-    for k in 1..=(n * 8) {
-        let x = area.left() + k as f32 * span / 8.0;
-        let p2 = pos2(x, wire_y(x));
-        pnt.line_segment([prev, p2], Stroke::new(1.2, Color32::from_rgba_unmultiplied(18, 84, 52, 230)));
-        prev = p2;
-    }
-    for k in 0..(n * 2) {
-        let x = area.left() + (k as f32 + 0.5) * span / 2.0;
-        let c = pos2(x, wire_y(x) + 4.0);
-        // над лого лампочек нет: там его собственный колпак
-        if x - area.left() < 72.0 {
-            continue;
-        }
-        let (col, rim) = bulbs[k as usize % bulbs.len()];
-        let glow = garland_glow(now, k as usize, (n * 2) as usize);
-        pnt.circle_filled(c, 9.0, col.gamma_multiply(0.06 + 0.10 * glow));
-        pnt.circle_filled(c, 6.0, col.gamma_multiply(0.10 + 0.16 * glow));
-        pnt.circle_filled(c, 3.4, rim.gamma_multiply(0.85));
-        pnt.circle_filled(c, 2.8, col.gamma_multiply(0.42 + 0.58 * glow));
-    }
+    // гирлянда по всему периметру окна
+    garland_frame(ctx, &pnt, area, now);
     // снег: у каждой снежинки свой размер, скорость и своё качание из двух синусов, плюс общий ветер,
     // который медленно меняет направление. После каждого пролёта снежинка появляется в новом месте,
     // поэтому «столбиков» нет. Много мелких дальних и несколько крупных мягких ближних.
@@ -322,7 +551,10 @@ pub fn snow(ctx: &egui::Context, now: f64) {
         pnt.circle_filled(c, r + 0.9, shade.gamma_multiply(0.55 * k));
         pnt.circle_filled(c, r, Color32::from_white_alpha((250.0 * k.max(0.6)) as u8));
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    // окно не в фокусе или свёрнуто – снег и гирлянда замирают и компьютер не грузят
+    if ctx.input(|i| i.focused) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
 }
 
 /// Готовые цвета акцента и лого, как цветные темы в Discord. Первый — родной фиолетовый.
@@ -421,7 +653,7 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
 
 /// Затемнение позади открытого окна. В новогодней теме оно синее: чёрное делало голубой фон серым.
 pub fn backdrop(p: &Pal) -> Color32 {
-    if p.festive { Color32::from_rgba_unmultiplied(30, 90, 160, 70) } else { Color32::from_black_alpha(100) }
+    if p.festive && !p.dark { Color32::from_rgba_unmultiplied(30, 90, 160, 70) } else { Color32::from_black_alpha(100) }
 }
 
 /// Кружок цвета: выбранный обведён кольцом.
@@ -812,24 +1044,32 @@ pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, k
     }
 }
 
+// Контур самолётика Telegram в координатах значка 24x24 и его разбиение на треугольники.
+#[rustfmt::skip]
+const TG_PTS: [[f32; 2]; 165] = [[16.906, 7.224], [16.939, 7.224], [16.979, 7.227], [17.023, 7.231], [17.071, 7.239], [17.122, 7.249], [17.174, 7.264], [17.226, 7.282], [17.277, 7.304], [17.326, 7.332], [17.371, 7.364], [17.542, 7.689], [17.547, 7.720], [17.552, 7.758], [17.556, 7.801], [17.561, 7.848], [17.564, 7.898], [17.566, 7.950], [17.568, 8.003], [17.568, 8.057], [17.566, 8.110], [17.562, 8.161], [17.491, 8.806], [17.390, 9.583], [17.264, 10.460], [17.120, 11.406], [16.964, 12.389], [16.801, 13.380], [16.637, 14.346], [16.479, 15.257], [16.332, 16.081], [16.202, 16.788], [16.147, 17.040], [16.083, 17.259], [16.011, 17.445], [15.933, 17.601], [15.849, 17.730], [15.761, 17.832], [15.669, 17.910], [15.574, 17.965], [15.478, 18.001], [15.382, 18.018], [15.178, 18.020], [14.982, 17.992], [14.792, 17.935], [14.607, 17.856], [14.424, 17.757], [14.242, 17.643], [14.059, 17.518], [13.872, 17.386], [13.680, 17.250], [13.482, 17.116], [13.178, 16.915], [12.896, 16.728], [12.632, 16.549], [12.378, 16.378], [12.131, 16.210], [11.885, 16.042], [11.635, 15.872], [11.375, 15.696], [11.100, 15.512], [10.804, 15.316], [10.505, 15.092], [10.311, 14.885], [10.210, 14.692], [10.188, 14.508], [10.235, 14.331], [10.338, 14.156], [10.485, 13.980], [10.662, 13.799], [10.859, 13.609], [11.062, 13.406], [11.196, 13.278], [11.468, 13.024], [11.843, 12.675], [12.285, 12.262], [12.759, 11.817], [13.230, 11.369], [13.662, 10.950], [14.019, 10.591], [14.267, 10.323], [14.369, 10.176], [14.373, 10.148], [14.372, 10.105], [14.365, 10.056], [14.357, 10.031], [14.346, 10.007], [14.332, 9.984], [14.313, 9.964], [14.291, 9.948], [14.267, 9.936], [14.243, 9.928], [14.217, 9.924], [14.164, 9.923], [14.112, 9.930], [14.064, 9.940], [13.985, 9.980], [13.811, 10.085], [13.542, 10.256], [13.178, 10.493], [12.719, 10.795], [12.166, 11.162], [11.517, 11.595], [10.774, 12.093], [9.936, 12.656], [9.003, 13.285], [8.860, 13.379], [8.721, 13.463], [8.584, 13.536], [8.449, 13.599], [8.318, 13.652], [8.189, 13.695], [8.063, 13.728], [7.940, 13.751], [7.819, 13.763], [7.701, 13.765], [7.561, 13.756], [7.402, 13.735], [7.225, 13.704], [7.036, 13.664], [6.838, 13.617], [6.634, 13.564], [6.428, 13.506], [6.224, 13.446], [6.026, 13.385], [5.836, 13.325], [5.616, 13.255], [5.407, 13.189], [5.214, 13.125], [5.040, 13.061], [4.886, 12.994], [4.757, 12.922], [4.654, 12.843], [4.582, 12.754], [4.542, 12.652], [4.539, 12.536], [4.555, 12.471], [4.588, 12.406], [4.636, 12.340], [4.701, 12.274], [4.783, 12.208], [4.880, 12.142], [4.994, 12.075], [5.124, 12.008], [5.270, 11.941], [5.432, 11.873], [6.446, 11.431], [7.391, 11.021], [8.265, 10.642], [9.070, 10.293], [9.805, 9.976], [10.470, 9.691], [11.064, 9.436], [11.590, 9.212], [12.045, 9.020], [12.430, 8.859], [13.353, 8.477], [14.132, 8.158], [14.781, 7.896], [15.315, 7.687], [15.748, 7.525], [16.095, 7.404], [16.370, 7.319], [16.587, 7.264], [16.761, 7.234]];
+#[rustfmt::skip]
+const TG_TRI: [[u16; 3]; 163] = [[164, 0, 1], [164, 1, 2], [164, 2, 3], [164, 3, 4], [164, 4, 5], [164, 5, 6], [164, 6, 7], [164, 7, 8], [164, 8, 9], [164, 9, 10], [164, 10, 11], [164, 11, 12], [164, 12, 13], [164, 13, 14], [164, 14, 15], [164, 15, 16], [164, 16, 17], [164, 17, 18], [164, 18, 19], [164, 19, 20], [164, 20, 21], [164, 21, 22], [164, 22, 23], [164, 23, 24], [164, 24, 25], [164, 25, 26], [164, 26, 27], [164, 27, 28], [164, 28, 29], [164, 29, 30], [164, 30, 31], [164, 31, 32], [164, 32, 33], [164, 33, 34], [164, 34, 35], [164, 35, 36], [164, 36, 37], [164, 37, 38], [164, 38, 39], [164, 39, 40], [164, 40, 41], [164, 41, 42], [164, 42, 43], [164, 43, 44], [164, 44, 45], [164, 45, 46], [164, 46, 47], [164, 47, 48], [164, 48, 49], [164, 49, 50], [164, 50, 51], [164, 51, 52], [164, 52, 53], [164, 53, 54], [164, 54, 55], [164, 55, 56], [164, 56, 57], [164, 57, 58], [164, 58, 59], [164, 59, 60], [164, 60, 61], [164, 61, 62], [62, 63, 64], [62, 64, 65], [62, 65, 66], [62, 66, 67], [62, 67, 68], [62, 68, 69], [62, 69, 70], [62, 70, 71], [62, 71, 72], [62, 72, 73], [62, 73, 74], [62, 74, 75], [62, 75, 76], [62, 76, 77], [62, 77, 78], [62, 78, 79], [62, 79, 80], [164, 62, 80], [164, 80, 81], [164, 81, 82], [164, 82, 83], [164, 83, 84], [164, 84, 85], [164, 85, 86], [164, 86, 87], [164, 87, 88], [164, 88, 89], [164, 89, 90], [164, 90, 91], [164, 91, 92], [164, 92, 93], [164, 93, 94], [164, 94, 95], [164, 95, 96], [164, 96, 97], [164, 97, 98], [164, 98, 99], [164, 99, 100], [164, 100, 101], [164, 101, 102], [164, 102, 103], [164, 103, 104], [164, 104, 105], [164, 105, 106], [164, 106, 107], [164, 107, 108], [164, 108, 109], [164, 109, 110], [164, 110, 111], [164, 111, 112], [164, 112, 113], [164, 113, 114], [164, 114, 115], [164, 115, 116], [164, 116, 117], [164, 117, 118], [164, 118, 119], [164, 119, 120], [164, 120, 121], [164, 121, 122], [164, 122, 123], [164, 123, 124], [164, 124, 125], [164, 125, 126], [164, 126, 127], [164, 127, 128], [164, 128, 129], [164, 129, 130], [164, 130, 131], [164, 131, 132], [164, 132, 133], [164, 133, 134], [164, 134, 135], [164, 135, 136], [164, 136, 137], [164, 137, 138], [164, 138, 139], [164, 139, 140], [164, 140, 141], [164, 141, 142], [164, 142, 143], [164, 143, 144], [164, 144, 145], [164, 145, 146], [164, 146, 147], [164, 147, 148], [164, 148, 149], [164, 149, 150], [164, 150, 151], [164, 151, 152], [164, 152, 153], [164, 153, 154], [164, 154, 155], [164, 155, 156], [164, 156, 157], [164, 157, 158], [164, 158, 159], [164, 159, 160], [164, 160, 161], [164, 161, 162], [162, 163, 164]];
+
 /// Квадратная кнопка с самолётиком: открывает Telegram-канал приложения.
 pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     ui.painter().rect_filled(r, CornerRadius::same((size * 0.28) as u8), lerp(p.soft, p.soft_hover, h));
-    // залитый самолётик, как в значке Telegram: крыло, корпус и хвост, между крылом и корпусом тонкая складка
-    let fill = lerp(p.soft, p.soft_hover, h);
-    // 0.62: при 0.56 самолётик в квадрате 32 px выходил мелким рядом с лого
-    let s = size * 0.62 / 24.0;
-    let o = r.center() - vec2(12.4 * s, 11.6 * s);
-    let at = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);
+    // самолётик из значка Telegram: тот же контур со складкой, залит одним цветом.
+    // Контур вогнутый, поэтому рисуется заранее разбитым на треугольники, а тонкая линия по краю сглаживает его.
+    let s = size * 0.56 / 13.03;
+    let o = r.center() - vec2(11.05 * s, 12.62 * s);
     let col = p.text;
-    let poly = |pts: Vec<egui::Pos2>, col: Color32| egui::Shape::convex_polygon(pts, col, Stroke::NONE);
-    let (tip, wing, notch, mid, belly, tail) = (at(22.0, 3.0), at(2.0, 10.9), at(9.4, 14.3), at(12.6, 16.7), at(17.8, 20.6), at(9.8, 19.9));
-    ui.painter().add(poly(vec![wing, tip, notch], col));
-    ui.painter().add(poly(vec![tip, belly, mid, notch], col));
-    ui.painter().add(poly(vec![notch, mid, tail], col.gamma_multiply(0.6)));
-    ui.painter().line_segment([notch, at(20.6, 4.6)], Stroke::new((size / 32.0).max(1.0), fill));
+    let mut mesh = egui::Mesh::default();
+    for q in TG_PTS {
+        mesh.colored_vertex(pos2(o.x + q[0] * s, o.y + q[1] * s), col);
+    }
+    for t in TG_TRI {
+        mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+    }
+    let outline: Vec<egui::Pos2> = TG_PTS.iter().map(|q| pos2(o.x + q[0] * s, o.y + q[1] * s)).collect();
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().add(egui::Shape::closed_line(outline, Stroke::new(0.7, col)));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

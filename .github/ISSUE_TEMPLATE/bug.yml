@@ -21,7 +21,7 @@ body:
     attributes:
       label: Где случилось
       options:
-        - Эфир Twitch
+        - Эфир Twitch или Kick
         - Записи стримов
         - Клипы зрителей или клип по ссылке
         - YouTube

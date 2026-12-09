@@ -84,6 +84,9 @@ fn n(v: &Value, k: &str) -> u64 {
 
 /// Логин из ника или ссылки twitch.tv/ник.
 pub fn parse_login(text: &str) -> Option<String> {
+    if let Some(k) = crate::kick::parse_login(text) {
+        return Some(k);
+    }
     let t = text.trim();
     let t = regex::Regex::new(r"twitch\.tv/([A-Za-z0-9_]+)").unwrap().captures(t).map(|m| m[1].to_string()).unwrap_or(t.to_string());
     let t = t.trim_start_matches('@').to_lowercase();
@@ -102,6 +105,9 @@ pub struct UserInfo {
 }
 
 pub fn user_info(login: &str) -> R<Option<UserInfo>> {
+    if crate::kick::is(login) {
+        return crate::kick::user_info(login);
+    }
     let q = "query($login:String!){user(login:$login){id login displayName stream{id title viewersCount createdAt game{name}}}}";
     let d = gql(q, json!({"login": login}))?;
     let u = &d["user"];
@@ -187,6 +193,9 @@ fn rnd() -> String {
 
 /// Ссылки на эфир: (видео, только звук).
 pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
+    if crate::kick::is(login) {
+        return Ok(pick(variants(&crate::kick::live_master(login)?)?, max_h));
+    }
     let (v, sig) = token(Some(login), None)?;
     let q = query(&[("sig", &sig), ("token", &v), ("allow_source", "true"), ("allow_audio_only", "true"), ("fast_bread", "true"), ("player", "twitchweb"), ("p", &rnd())]);
     Ok(pick(variants(&format!("https://usher.ttvnw.net/api/channel/hls/{login}.m3u8?{q}"))?, max_h))
@@ -212,6 +221,9 @@ pub struct Vod {
 }
 
 pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
+    if crate::kick::is(login) {
+        return Err("Kick пока не отдаёт записи прошедших стримов. Эфир и клипы зрителей работают.".into());
+    }
     let q = "query($login:String!,$n:Int!){user(login:$login){videos(first:$n,type:ARCHIVE,sort:TIME){edges{node{id title lengthSeconds publishedAt viewCount game{name}}}}}}";
     let d = gql(q, json!({"login": login, "n": count}))?;
     let mut out = vec![];
@@ -263,6 +275,9 @@ pub struct TopClip {
 
 /// Самые просматриваемые клипы зрителей. period: LAST_DAY, LAST_WEEK, LAST_MONTH.
 pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
+    if crate::kick::is(login) {
+        return crate::kick::top_clips(login, period, count);
+    }
     let q = "query($login:String!,$n:Int!,$p:ClipsPeriod!){user(login:$login){clips(first:$n,criteria:{period:$p,sort:VIEWS_DESC}){edges{node{slug title viewCount durationSeconds createdAt url game{name} broadcast{title}}}}}}";
     let d = gql(q, json!({"login": login, "n": count, "p": period}))?;
     Ok(d["user"]["clips"]["edges"]
@@ -288,6 +303,12 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
 
 /// Слаг клипа из ссылки: clips.twitch.tv/Слаг, twitch.tv/ник/clip/Слаг или сам слаг.
 pub fn parse_clip_slug(text: &str) -> Option<String> {
+    if let Some(k) = crate::kick::parse_clip_slug(text) {
+        return Some(k);
+    }
+    if text.contains("kick.com") {
+        return None;
+    }
     let t = text.trim();
     // clips.twitch.tv/embed?clip=Слаг
     if let Some(m) = regex::Regex::new(r"[?&]clip=([A-Za-z0-9_-]{4,})").unwrap().captures(t) {
@@ -304,6 +325,9 @@ pub fn parse_clip_slug(text: &str) -> Option<String> {
 
 /// Один клип по слагу: (данные клипа, логин стримера). None — клипа нет.
 pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
+    if slug.starts_with(crate::kick::CLIP_PREFIX) {
+        return crate::kick::clip_info(slug);
+    }
     let q = "query($slug:ID!){clip(slug:$slug){slug title viewCount durationSeconds createdAt url game{name} broadcast{title} broadcaster{login}}}";
     let d = gql(q, json!({"slug": slug}))?;
     let x = &d["clip"];
@@ -327,6 +351,9 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
 }
 
 pub fn clip_download_url(slug: &str) -> R<String> {
+    if slug.starts_with(crate::kick::CLIP_PREFIX) {
+        return crate::kick::clip_download_url(slug);
+    }
     let q = r#"query($slug:ID!){clip(slug:$slug){playbackAccessToken(params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){signature value} videoQualities{quality sourceURL}}}"#;
     let d = gql(q, json!({"slug": slug}))?;
     let c = &d["clip"];
@@ -342,6 +369,10 @@ pub fn clip_download_url(slug: &str) -> R<String> {
 
 /// Скачивает файл по ссылке. progress(доля) вызывается по ходу.
 pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<()> {
+    // клипы Kick лежат плейлистом, а не одним файлом
+    if url.split('?').next().is_some_and(|u| u.ends_with(".m3u8")) {
+        return crate::kick::download_hls(url, path, stop, progress);
+    }
     let r = agent_long().get(url).call().map_err(|e| e.to_string())?;
     if !r.status().is_success() {
         return Err(format!("сервер ответил {}", r.status().as_u16()));
@@ -426,9 +457,13 @@ pub fn vod_chat_range(id: &str, start: u64, end: u64, stop: &AtomicBool) -> Vec<
 // ---------- смайлики 7TV ----------
 
 pub fn seventv_emotes(user_id: &str) -> HashSet<String> {
+    let (site, user_id) = match user_id.strip_prefix(crate::kick::CLIP_PREFIX) {
+        Some(id) => ("kick", id),
+        None => ("twitch", user_id),
+    };
     let mut names = HashSet::new();
     for (url, path) in [
-        (format!("https://7tv.io/v3/users/twitch/{user_id}"), vec!["emote_set", "emotes"]),
+        (format!("https://7tv.io/v3/users/{site}/{user_id}"), vec!["emote_set", "emotes"]),
         ("https://7tv.io/v3/emote-sets/global".to_string(), vec!["emotes"]),
     ] {
         if let Ok(mut d) = get_json(&url) {
@@ -450,6 +485,9 @@ pub fn seventv_emotes(user_id: &str) -> HashSet<String> {
 
 /// Анонимное чтение чата в отдельном потоке. on_message вызывается на каждое сообщение.
 pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
+    if crate::kick::is(&login) {
+        return crate::kick::live_chat(login, stop, on_message);
+    }
     std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             let _ = chat_loop(&login, &stop, &on_message);
@@ -572,4 +610,26 @@ pub fn clip_exists(token: &str, client: &str, id: &str) -> bool {
         .ok()
         .and_then(|mut r| (r.status().as_u16() == 200).then(|| r.body_mut().read_json::<Value>().ok()).flatten())
         .is_some_and(|d| d["data"].as_array().is_some_and(|a| !a.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logins() {
+        assert_eq!(parse_login("https://www.twitch.tv/Buster").as_deref(), Some("buster"));
+        assert_eq!(parse_login("@evelone2004").as_deref(), Some("evelone2004"));
+        assert_eq!(parse_login("kick.com/xqc").as_deref(), Some("xqc@kick"));
+        assert_eq!(parse_login("ник кириллицей"), None);
+    }
+
+    #[test]
+    fn clip_slugs() {
+        assert_eq!(parse_clip_slug("https://clips.twitch.tv/FunnySlug-abc123").as_deref(), Some("FunnySlug-abc123"));
+        assert_eq!(parse_clip_slug("https://www.twitch.tv/buster/clip/FunnySlug-abc123?x=1").as_deref(), Some("FunnySlug-abc123"));
+        assert_eq!(parse_clip_slug("https://kick.com/xqc/clips/clip_01M93WF7FRB2T6ZQGR31Q8T63Q").as_deref(), Some("kick:clip_01M93WF7FRB2T6ZQGR31Q8T63Q"));
+        assert_eq!(parse_clip_slug("https://kick.com/xqc"), None);
+        assert_eq!(parse_clip_slug("просто текст"), None);
+    }
 }

@@ -76,6 +76,10 @@ pub struct Config {
     pub logo_color: String,
     /// Лого изредка запускает в стоящий курсор бумажный самолётик; при попадании курсор сдвигается на несколько пикселей.
     pub logo_nudge: bool,
+    /// спокойное лого: без самолётика, танца и сердечка
+    pub logo_calm: bool,
+    /// обновляться прямо из программы, без браузера (выключено по умолчанию: антивирус может ругаться)
+    pub direct_update: bool,
     /// Когда программу запускали в прошлый раз, секунды Unix. 0 – ещё ни разу.
     pub last_seen: i64,
     #[serde(flatten)]
@@ -116,6 +120,8 @@ impl Default for Config {
             accent: String::new(),
             logo_color: String::new(),
             logo_nudge: true,
+            logo_calm: false,
+            direct_update: false,
             last_seen: 0,
             rest: Map::new(),
         }

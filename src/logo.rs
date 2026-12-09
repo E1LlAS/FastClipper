@@ -58,16 +58,31 @@ const PL_AIM: f32 = PL_RAISE + 0.4; // прицеливается, щуритс�
 const PL_WIND: f32 = PL_AIM + 0.35; // замах
 const T_THROW: f32 = PL_WIND + 0.25; // бросок; дальше полёт pl_dur секунд
 const PL_AFTER: f32 = 1.75; // после попадания: смех, выдох, руки прячутся
-const PL_MISS: f32 = 1.0; // после промаха: досада, руки прячутся
+const PL_MISS: f32 = 2.2;
+const TRAIL: usize = 28; // точек в следе погони // после промаха: досада, руки прячутся
 const LAUGH: f32 = 1.3; // смех: 9–10 толчков на 7.5 Гц, затухают
 const PL_GAP: f64 = 180.0; // не чаще раза в три минуты
 /// Настройка «Лого может подталкивать курсор самолётиком». Ставит app.rs при загрузке и смене настроек.
 pub static NUDGE_ON: AtomicBool = AtomicBool::new(true);
+/// «Спокойное лого» из настроек: следит глазами, моргает, грустит и спит, но номеров не показывает
+/// (самолётик, танец, сердечко, сон при запуске).
+pub static CALM: AtomicBool = AtomicBool::new(false);
 /// Когда самолётик запускали в последний раз (f64 в битах): общий для всех экземпляров лого.
 static PLANE_LAST: AtomicU64 = AtomicU64::new(0);
 // Танец: изредка, сам по себе. Ритм 120 ударов в минуту.
 const BEAT: f32 = 0.5;
 const DANCE: f32 = 3.5; // семь долей
+// Сердечко: изредка складывает из розового листа сердечко, показывает его, смущается и прячет за спину.
+const HT_OUT: f32 = 0.35; // руки выезжают из-за спины
+const HT_FRONT: f32 = 0.6; // сошлись перед собой, появился лист
+const HT_FOLD: f32 = 0.3; // один сгиб; их три
+const HT_RAISE: f32 = HT_FRONT + 3.0 * HT_FOLD; // сердечко готово, протягивает его зрителю
+const HT_SHOW: f32 = HT_RAISE + 0.35; // держит перед собой, сердечко дважды «тукает»
+const HT_BLUSH: f32 = HT_SHOW + 0.85; // проступают щёчки
+const HT_SHY: f32 = HT_SHOW + 1.3; // отводит взгляд в сторону и вниз, прижимает сердечко к себе
+const HT_HIDE: f32 = HT_SHY + 0.7; // прячет за спину
+const HT_TAIL: f32 = 1.5; // после этого: руки убраны, щёчки тают, два быстрых моргания
+const BLUSH: Color32 = Color32::from_rgb(0xff, 0x6e, 0x9c);
 // Пробуждение, если программу давно не открывали: два медленных моргания, потягивание с зевком, радость.
 const WK_BLINK: f32 = 0.9;
 const WK_HAPPY: f32 = 0.9;
@@ -140,6 +155,11 @@ fn plane_demo() -> bool {
 fn dance_demo() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FC_LOGO_DEMO").is_some_and(|v| v == "dance"))
+}
+
+fn heart_demo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FC_LOGO_DEMO").is_some_and(|v| v == "heart"))
 }
 
 fn wake_demo() -> bool {
@@ -257,6 +277,14 @@ struct State {
     dn_var: u8, // 0 «качается и машет», 1 «диско», 2 «трясётся и крутится»
     dn_in: f32, // через сколько секунд следующий
     wink: f32,  // правый глаз подмигивает
+    // сердечко
+    ht: bool,
+    ht_t: f32,
+    ht_hide: f32,    // с какого момента прячет: HT_HIDE или раньше, если застали
+    ht_dir: f32,     // в какой стороне зритель (курсор): -1 слева, 1 справа
+    ht_hs: f32,      // за какой бок прячет сердечко
+    ht_caught: bool, // навели курсор или кликнули посреди номера
+    act_last: u8,    // какой спонтанный номер был прошлым: 1 танец, 2 сердечко
     // пробуждение после долгого отсутствия
     wk: bool,
     wk_t: f32, // меньше нуля – ещё спит
@@ -280,7 +308,8 @@ struct State {
     ch_t: f32,       // сколько уже гонится
     ch_acc: f32,
     ch_n: u8,
-    ch_tr: [Pos2; 14], // след погони, свежие точки в начале
+    ch_tr: [Pos2; TRAIL], // след погони, свежие точки в начале
+    ch_total: u32,        // сколько точек пути записано за всю погоню
     quiet_t: f32,    // сколько курсор почти не двигается
     pl_at: f32,      // сколько секунд покоя ждать
     revenge: f32,    // после взрыва столько секунд ищет случай отомстить
@@ -427,11 +456,12 @@ impl State {
             self.dn_in = 240.0 + 240.0 * self.rnd();
             if !demo && !WAKE_USED.swap(true, Ordering::Relaxed) {
                 let days = f32::from_bits(ABSENCE.load(Ordering::Relaxed));
-                if days >= 3.0 {
+                // не открывали хотя бы час: встречает спящим
+                if days >= 1.0 / 24.0 && !CALM.load(Ordering::Relaxed) {
                     // давно не виделись: встречает спящим
                     self.wk = true;
                     self.wk_t = -1.0;
-                    self.wk_long = days >= 14.0;
+                    self.wk_long = days >= 3.0;
                     self.mode = Mode::Asleep;
                     self.still_t = ASLEEP_AT + 1.0;
                     self.pose.shut = 1.0;
@@ -494,6 +524,23 @@ impl State {
             self.blink_in = 9.0;
             self.peer_in = 9.0;
             i.ptr = None;
+        } else if demo && heart_demo() {
+            // показ сердечка: секунда номера; 99 – обычное лого
+            const T: [f32; 13] = [0.34, 0.72, 1.02, 1.32, 1.68, 2.0, HT_SHOW + 0.46, 2.95, 3.5, HT_HIDE + 0.09, HT_HIDE + 0.2, HT_HIDE + 0.6, 99.0];
+            let k = ((i.now / DEMO_STEP) as usize).min(T.len() - 1);
+            self.mode = Mode::Watch;
+            i.ptr = Some(pos2(520.0, 300.0));
+            i.hovered = false;
+            i.down = false;
+            i.clicked = false;
+            self.ht = T[k] < 99.0;
+            if self.ht {
+                self.heart_start(&i);
+                self.ht_t = T[k];
+            }
+            self.blinking = false;
+            self.blink_in = 9.0;
+            self.peer_in = 9.0;
         } else if demo && wake_demo() {
             // показ пробуждения: -1 спит (летят z), дальше секунды номера; 99 – обычное лого
             const T: [f32; 13] = [-1.0, -1.0, 0.4, 1.1, 1.6, 2.0, 2.5, 2.9, 99.0, 99.0, 99.0, 99.0, 99.0];
@@ -576,7 +623,7 @@ impl State {
             // пока стоит один контур, кадр нужен только к возвращению; всё остальное – каждый кадр
             let t = self.burst_t;
             if t > T_GONE + 0.5 && t < T_BACK { T_BACK - t + 0.005 } else { 0.0 }
-        } else if self.swell > 0.01 || self.rage > 0 || self.pl || self.dn || self.wk && self.wk_t >= 0.0 || self.hands > 0.005 || self.nudge_n > 0 {
+        } else if self.swell > 0.01 || self.rage > 0 || self.pl || self.dn || self.ht || self.wk && self.wk_t >= 0.0 || self.hands > 0.005 || self.nudge_n > 0 {
             0.0
         } else {
             rest
@@ -787,6 +834,11 @@ impl State {
                     self.nudge_acc = Vec2::ZERO;
                 }
             }
+            if !self.pl_hit && before < timp && self.pl_t >= timp {
+                // не попал: плечи падают, тяжёлый вздох
+                self.kick(vec2(0.0, 0.06));
+                self.sigh_t = 0.0;
+            }
             if self.pl_hit && before < timp + LAUGH && self.pl_t >= timp + LAUGH {
                 self.sigh_t = 0.0; // отсмеялся – довольный выдох
             }
@@ -831,6 +883,40 @@ impl State {
                 self.wake_sync();
             }
             self.was_hov = i.hovered;
+            return;
+        }
+        // --- сердечко: навели курсор или кликнули – пугается, краснеет и сразу прячет его за спину ---
+        if self.ht {
+            let before = self.ht_t;
+            self.ht_t += el;
+            self.still_t = 0.0;
+            self.hover_t = 0.0;
+            self.was_hov = i.hovered;
+            let t = self.ht_t;
+            if before < self.ht_hide && (i.hovered || i.clicked || i.down) {
+                self.ht_hide = t;
+                self.ht_caught = true;
+                self.kick(i.dir().map_or(vec2(0.0, -0.06), |d| -d * 0.06));
+                self.shake(0.025);
+            } else if t < self.ht_hide {
+                if before < HT_SHOW && t >= HT_SHOW {
+                    self.pop(0.05); // «вот!»
+                }
+                if before < HT_SHY && t >= HT_SHY {
+                    // застеснялось: подаётся в сторону от зрителя и чуть оседает
+                    self.kick(vec2(-self.ht_dir * 0.035, 0.02));
+                }
+            }
+            let h = self.ht_hide;
+            if before < h + 1.0 && t >= h + 1.0 {
+                // смаргивает смущение: два быстрых моргания
+                self.blinking = true;
+                self.blink_ph = 0.0;
+                self.dbl = true;
+            }
+            if t >= h + HT_TAIL {
+                self.ht = false;
+            }
             return;
         }
         // --- танцует: навели курсор или кликнули – смущается и прячет руки ---
@@ -1003,7 +1089,7 @@ impl State {
             self.enter(mode, i.dir());
         }
         // --- не пора ли запустить самолётик: курсор давно стоит в окне, в стороне от лого, человек ничем не занят ---
-        let ok = i.focused && !i.busy && !i.hovered && i.ptr.is_some_and(|pp| i.win.shrink(8.0).contains(pp) && (pp - i.c).length() > i.size * 1.5);
+        let ok = !CALM.load(Ordering::Relaxed) && i.focused && !i.busy && !i.hovered && i.ptr.is_some_and(|pp| i.win.shrink(8.0).contains(pp) && (pp - i.c).length() > i.size * 1.5);
         if ok && (self.emo == Emo::None || self.revenge > 0.0 && self.emo != Emo::Sorry) && self.rage == 0 && self.peer_left <= 0.0 {
             let last = f64::from_bits(PLANE_LAST.load(Ordering::Relaxed));
             let due = self.mode == Mode::Away && self.still_t > self.pl_at && i.now - last > PL_GAP;
@@ -1107,17 +1193,121 @@ impl State {
         NUDGE_ON.load(Ordering::Relaxed) && i.focused && !i.busy && !i.down && i.ptr.is_some_and(|pp| i.win.contains(pp) && i.win.shrink(6.0).contains(pp + d))
     }
 
-    /// Не пора ли потанцевать: раз в 4–8 минут, когда окно в фокусе и лого никто не трогает.
+    /// Начало номера с сердечком: запоминаем, в какой стороне зритель.
+    fn heart_start(&mut self, i: &Inp) {
+        self.ht = true;
+        self.ht_t = 0.0;
+        self.ht_hide = HT_HIDE;
+        self.ht_caught = false;
+        self.ht_dir = if i.dir().is_some_and(|d| d.x < 0.0) { -1.0 } else { 1.0 };
+        // прячет за дальний от зрителя бок; но если с той стороны край окна вплотную – за другой, иначе
+        // сердечко по пути обрезалось бы
+        let room = if self.ht_dir > 0.0 { i.c.x - i.win.left() } else { i.win.right() - i.c.x };
+        self.ht_hs = if room < i.size * 1.4 { self.ht_dir } else { -self.ht_dir };
+    }
+
+    /// Щёчки 0..1: плавно проступают к концу показа (если застали – сразу) и тают, когда сердечко спрятано.
+    fn blush(&self) -> f32 {
+        if !self.ht {
+            return 0.0;
+        }
+        let (t, h) = (self.ht_t, self.ht_hide);
+        let up = smooth((t.min(h) - HT_BLUSH) / 0.45).max(if self.ht_caught { smooth((t - h) / 0.12) } else { 0.0 });
+        up * (1.0 - smooth((t - h - 0.85) / 0.55))
+    }
+
+    /// Где сердечко, пока его показывают (доли размера от центра тела), и его масштаб.
+    fn ht_heart(&self, t: f32) -> (Vec2, f32) {
+        let fold = vec2(0.0, 0.27);
+        if t < HT_RAISE {
+            return (fold, 1.0);
+        }
+        // протягивает зрителю: сердечко выезжает вперёд (растёт) и чуть в сторону курсора
+        let show = vec2(self.ht_dir * 0.05, 0.43);
+        let k = smooth((t - HT_RAISE) / (HT_SHOW - HT_RAISE));
+        // «тук-тук»: два удара
+        let mut beat = 0.0;
+        for at in [HT_SHOW + 0.35, HT_SHOW + 0.8] {
+            let x = (t - at) / 0.24;
+            if (0.0..1.0).contains(&x) {
+                beat = (std::f32::consts::PI * x).sin().powi(2);
+            }
+        }
+        // смутилось: сердечко опускается и «сдувается» до обычного размера, щёчки над ним остаются на виду
+        let shy = smooth((t - HT_SHY) / 0.3);
+        let c = fold + (show - fold) * k + (vec2(0.0, 0.45) - show) * shy;
+        (c, 1.0 + 0.25 * k + 0.17 * beat - 0.22 * shy)
+    }
+
+    /// Рука в номере с сердечком до того, как оно спрятано.
+    fn ht_hand(&self, s: f32, t: f32) -> (Vec2, bool) {
+        let rest = vec2(s * 0.66, 0.05);
+        let front = vec2(s * 0.29, 0.35);
+        if t < HT_OUT {
+            (rest, false)
+        } else if t < HT_FRONT {
+            (rest + (front - rest) * smooth((t - HT_OUT) / (HT_FRONT - HT_OUT)), true)
+        } else if t < HT_RAISE {
+            // сгибает так же, как самолётик: руки по очереди сходятся к середине листа
+            let ph = (t - HT_FRONT) / HT_FOLD;
+            let k = ph.fract();
+            let tap = if k < 0.45 { (std::f32::consts::PI * k / 0.45).sin() } else { 0.0 };
+            let lead = if (ph as i32 % 2 == 0) == (s < 0.0) { 1.0 } else { 0.45 };
+            (front + vec2(-s * 0.12, -0.07) * (tap * lead), true)
+        } else {
+            // держит сердечко с боков, чуть ниже середины
+            let (c, sc) = self.ht_heart(t);
+            let hold = c + vec2(s * (0.10 + 0.16 * sc), 0.05);
+            (front + (hold - front) * smooth((t - HT_RAISE) / (HT_SHOW - HT_RAISE)), true)
+        }
+    }
+
+    /// Что сейчас в руках: место (доли размера от центра тела), масштаб, стадия (0 лист, 1 и 2 – сгибы,
+    /// 3 – сердечко), рисовать ли поверх лица, сплющивание в момент сгиба.
+    fn ht_item(&self) -> Option<(Vec2, f32, usize, bool, f32)> {
+        let (t, h) = (self.ht_t, self.ht_hide);
+        let tt = t.min(h);
+        if !self.ht || tt < HT_FRONT - 0.08 {
+            return None; // листа ещё нет: если застали так рано, прятать нечего
+        }
+        let ph = ((tt - HT_FRONT) / HT_FOLD).max(0.0);
+        let stage = if tt < HT_RAISE { (ph as usize).min(2) } else { 3 };
+        let (c, sc) = self.ht_heart(tt);
+        if t < h {
+            let k = ph.fract();
+            let sq = if stage < 3 && t >= HT_FRONT && k < 0.3 { 1.0 - 0.45 * (std::f32::consts::PI * k / 0.3).sin() } else { 1.0 };
+            return Some((c, sc, stage, true, sq));
+        }
+        // прячет: сердечко уезжает вместе с рукой вбок и за спину
+        let hs = self.ht_hs;
+        let k = smooth((t - h) / 0.14);
+        let (hp, top) = self.hand(hs);
+        let off = (c - self.ht_hand(hs, h).0) * (1.0 - k);
+        let hd = self.hands.clamp(0.0, 1.0);
+        Some((hp + off - vec2(hs * 0.12 * (1.0 - hd), 0.0), lerp(sc, 0.85, k), stage, top, 1.0))
+    }
+
+    /// Не пора ли выкинуть спонтанный номер (танец или сердечко): раз в 4–8 минут, когда окно в фокусе
+    /// и лого никто не трогает.
     fn dance_due(&mut self, i: &Inp, el: f32) {
         self.dn_in -= el;
-        if self.dn_in > 0.0 {
+        if self.dn_in > 0.0 || CALM.load(Ordering::Relaxed) {
             return;
         }
         let ok = !self.pl && !self.burst && i.focused && !i.busy && !i.hovered && self.emo == Emo::None && self.rage == 0 && matches!(self.mode, Mode::Watch | Mode::Away | Mode::Idle);
         if ok {
-            self.dn = true;
-            self.dn_t = 0.0;
-            self.dn_var = ((self.rnd() * 3.0) as u8).min(2);
+            // таймер у танца и сердечка общий, поэтому подряд они не идут. Номера чередуются, но не строго:
+            // после танца чаще сердечко, после сердечка чаще танец
+            let heart = self.rnd() < match self.act_last { 1 => 0.65, 2 => 0.25, _ => 0.4 };
+            if heart {
+                self.heart_start(i);
+                self.act_last = 2;
+            } else {
+                self.dn = true;
+                self.dn_t = 0.0;
+                self.dn_var = ((self.rnd() * 3.0) as u8).min(2);
+                self.act_last = 1;
+            }
             self.dn_in = 240.0 + 240.0 * self.rnd();
         } else {
             self.dn_in = 20.0; // сейчас не до танцев, попробует позже
@@ -1168,9 +1358,10 @@ impl State {
         self.ch_acc += dt;
         if self.ch_acc >= 0.03 {
             self.ch_acc = 0.0;
-            self.ch_tr.copy_within(0..13, 1);
+            self.ch_tr.copy_within(0..TRAIL - 1, 1);
             self.ch_tr[0] = self.ch_p;
-            self.ch_n = (self.ch_n + 1).min(14);
+            self.ch_n = (self.ch_n + 1).min(TRAIL as u8);
+            self.ch_total = self.ch_total.wrapping_add(1);
         }
     }
 
@@ -1312,6 +1503,19 @@ impl State {
                 _ => vec2(s * 0.68 * self.dance().2.abs(), 0.02 + 0.13 * (TAU * t * 2.0 + s).sin()),
             };
             return (hidden + (pose - hidden) * k, false);
+        }
+        if self.ht {
+            let (t, h) = (self.ht_t, self.ht_hide);
+            let (mut pose, mut on_top) = self.ht_hand(s, t.min(h));
+            if t >= h {
+                // прячет: одна рука уносит сердечко вбок, вторая просто уходит к боку;
+                // за спину обе втягивает уже `hands`
+                let k = smooth((t - h) / 0.14);
+                let side = if s == self.ht_hs { vec2(s * 0.7, 0.1) } else { rest };
+                pose += (side - pose) * k;
+                on_top = on_top && k < 0.9;
+            }
+            return (hidden + (pose - hidden) * self.hands.clamp(0.0, 1.0), on_top);
         }
         if self.wk {
             // потягивается: руки вверх и в стороны
@@ -1526,6 +1730,21 @@ impl State {
             // глаза ходят вместе с телом
             tgt = vec2((self.dance().0.x * 9.0).clamp(-0.8, 0.8), -0.1);
         }
+        if self.ht {
+            // складывает – смотрит на руки; показывает – на зрителя; смутилось – в сторону и вниз
+            let (t, h) = (self.ht_t, self.ht_hide);
+            if t < HT_RAISE.min(h) {
+                tgt = vec2(0.0, 0.95);
+            } else if self.ht_caught && t < h + 0.2 || t < HT_BLUSH.min(h) {
+                tgt = at_ptr;
+            } else if t < HT_SHY.min(h) {
+                // щёчки проступили: взгляд забегал – то на зрителя, то в сторону
+                tgt = if ((t - HT_BLUSH) / 0.2) as i32 % 2 == 0 { vec2(-self.ht_dir * 0.75, 0.3) } else { at_ptr };
+            } else if t < h + 0.9 {
+                // смутилось: прячет глаза вбок и вниз, один раз робко подглядывает
+                tgt = if heart_peek(t) { at_ptr * 0.6 } else { vec2(-self.ht_dir * 0.8, 0.45) };
+            }
+        }
         if self.wk && self.wk_t >= 0.0 && self.emo == Emo::None {
             tgt = if self.wk_t < WK_BLINK { vec2(0.0, 0.4) } else { vec2(0.0, -0.35) };
         }
@@ -1651,7 +1870,8 @@ impl State {
                 let rg = (self.rage as f32 / (RAGE_MAX - 1) as f32).min(1.0);
                 t = Pose { h: 0.7 + 0.22 * rg, w: 1.6 + 0.15 * rg, brow: 0.9 + 0.1 * rg, spread: 0.02, ..NEUTRAL }
             }
-            Emo::Sorry => t = Pose { h: 0.72, w: 1.15, ..NEUTRAL },
+            // расстроен: брови домиком, глаза опущены
+            Emo::Sorry => t = Pose { h: 0.74, w: 1.22, brow: -0.85, low: 0.09, ..NEUTRAL },
             // смеётся: те же дужки, что у радости, чуть шире расставлены
             Emo::Laugh => t = Pose { happy: 1.0, spread: 0.05, ..NEUTRAL },
             Emo::None => {}
@@ -1668,18 +1888,34 @@ impl State {
             }
         }
         if self.dn {
-            // на акцентах глаза дужками; под конец обычные – чтобы было видно подмигивание
+            // на акцентах глаза дужками; в финале тоже – довольный, оба глаза одинаковые
             let (ph, beat) = ((self.dn_t / BEAT).fract(), (self.dn_t / BEAT) as i32);
             let accent = beat % 2 == 1 && ph < 0.6 || self.dn_var == 0 && beat >= 6;
-            t = if accent && self.dn_t < DANCE - 0.6 { Pose { happy: 1.0, spread: 0.04, ..NEUTRAL } } else { NEUTRAL };
+            t = if accent || self.dn_t >= DANCE - 0.6 { Pose { happy: 1.0, spread: 0.04, ..NEUTRAL } } else { NEUTRAL };
+        }
+        if self.ht {
+            let (ht, h) = (self.ht_t, self.ht_hide);
+            t = if self.ht_caught && ht >= h && ht < h + 0.22 {
+                Pose { h: 1.18, w: 1.25, ..NEUTRAL } // «ой!»
+            } else if ht >= HT_SHY.min(h) && ht < h + 0.9 {
+                // смущение: зажмуривается в дужки и опускает глаза; на миг подглядывает маленькими круглыми глазами
+                if heart_peek(ht) { Pose { h: 0.6, w: 1.15, low: 0.04, ..NEUTRAL } } else { Pose { happy: 1.0, w: 1.0, low: 0.06, spread: 0.035, ..NEUTRAL } }
+            } else {
+                NEUTRAL
+            };
         }
         if self.wk && self.wk_t >= WK_BLINK && self.emo == Emo::None {
             t = Pose { shut: 1.0, w: 1.25, ..NEUTRAL }; // зевает, зажмурившись
         }
-        let wink_to = if self.dn && self.dn_t > DANCE - 0.6 && self.dn_t < DANCE - 0.08 { 1.0 } else { 0.0 };
+        // подмигивание убрано: один сжатый глаз рядом с открытым выглядел как у пьяного
+        let wink_to = 0.0;
         self.wink += (wink_to - self.wink) * (1.0 - (-dt * 20.0).exp());
-        let hands_to = if self.pl && self.pl_t < T_THROW + self.pl_dur + self.pl_after() - 0.3 || self.dn && self.dn_t < DANCE - 0.3 || self.wake_k() > 0.03 { 1.0 } else { 0.0 };
+        let hands_to = if self.pl && self.pl_t < T_THROW + self.pl_dur + self.pl_after() - 0.3 || self.dn && self.dn_t < DANCE - 0.3 || self.ht && self.ht_t < self.ht_hide + 0.4 || self.wake_k() > 0.03 { 1.0 } else { 0.0 };
         self.hands += (hands_to - self.hands) * (1.0 - (-dt * 12.0).exp());
+        if self.ht && self.ht_t >= self.ht_hide {
+            // сердечко прячет быстро и по часам, а не пружиной: руки уходят за спину за четверть секунды
+            self.hands = self.hands.min(1.0 - smooth((self.ht_t - self.ht_hide - 0.1) / 0.22));
+        }
         if i.down {
             t.h *= 0.75; // жмурится под нажатием
         }
@@ -1759,6 +1995,7 @@ impl State {
             || self.sigh_t < SIGH + 0.1
             || self.pl
             || self.dn
+            || self.ht
             || self.wink > 0.01
             || self.wk && self.wk_t >= 0.0
             || self.hands > 0.005
@@ -1897,6 +2134,10 @@ impl State {
                     paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), false);
                 }
             }
+            // сердечко уже уносят за спину: оно позади тела
+            if let Some((c, sc, stage, false, sq)) = self.ht_item() {
+                paint_heart_paper(pnt, body.center() + c * size, size, stage, sc, sq);
+            }
         }
         pnt.rect_filled(body, CornerRadius::same((size * 0.28) as u8), bg);
         if hat {
@@ -1932,6 +2173,18 @@ impl State {
         let face = turn >= 0.12; // в обороте спиной лица не видно
         if hat && face {
             pnt.circle_filled(nose, size * 0.14, NOSE.gamma_multiply(0.30));
+        }
+        // щёчки: два мягких розовых пятна под глазами, по краям лица – подальше от красного носа оленя
+        let bl = self.blush();
+        if bl > 0.01 && face {
+            for s in [-1.0_f32, 1.0] {
+                let cc = pos2(
+                    body.center().x + (s * 0.3 * sx + self.gaze.x * GAZE_X * 0.6) * turn * size,
+                    body.center().y + (0.2 * sy + self.gaze.y * GAZE_Y * 0.6) * size,
+                );
+                pnt.add(Shape::ellipse_filled(cc, vec2(0.115, 0.075) * size, BLUSH.gamma_multiply(0.38 * bl)));
+                pnt.add(Shape::ellipse_filled(cc, vec2(0.085, 0.05) * size, BLUSH.gamma_multiply(0.85 * bl)));
+            }
         }
         for (k, fx) in [0.38_f32, 0.64].into_iter().enumerate() {
             if !face {
@@ -1992,6 +2245,10 @@ impl State {
                     paint_plane(pnt, c, (size * 0.46).max(14.0), dir.y.atan2(dir.x) * lift, 1.0, 1.0);
                 }
             }
+            // лист и сердечко в руках
+            if let Some((c, sc, stage, true, sq)) = self.ht_item() {
+                paint_heart_paper(pnt, body.center() + c * size, size, stage, sc, sq);
+            }
             for s in [-1.0_f32, 1.0] {
                 let (hp, on_top) = self.hand(s);
                 if on_top {
@@ -2029,17 +2286,19 @@ impl State {
             for j in 0..3 {
                 // новая «z» каждые 0.9 с, живёт 2.2 с; размеры по кругу: маленькая, средняя, большая
                 let idx = n - j;
-                let a = ((now - idx as f64 * 0.9) / 2.2) as f32;
+                let a = ((now - idx as f64 * 0.9) / 2.6) as f32;
                 if !(0.0..1.0).contains(&a) {
                     continue;
                 }
                 let h = (2.5 + idx.rem_euclid(3) as f32) * (0.8 + 0.5 * a) * (size / 38.0).max(0.8);
                 let ph = idx.rem_euclid(7) as f32;
                 // над правым верхним углом, в основном вправо, по пологой S: выше названия приложения и ниже края окна
-                let pos = r.right_top() + vec2(-6.0 + 15.0 * a + (a * 6.3 + ph).sin() * 2.5, -1.0 - 5.0 * a);
+                // улетают высоко вверх и вправо; у самого края окна не обрезаются, а скользят вдоль него
+                let mut pos = r.right_top() + vec2(-6.0 + 20.0 * a + (a * 6.3 + ph).sin() * 3.0, 2.0 - 34.0 * a);
+                pos.y = pos.y.max(pnt.clip_rect().top() + h + 3.0);
                 let (sn, cs) = (-0.25 + 0.2 * (a * 4.0 + ph).sin()).sin_cos();
                 let at = |x: f32, y: f32| pos + vec2(x * cs - y * sn, x * sn + y * cs);
-                let alpha = 0.7 * smooth(a / 0.15) * (1.0 - smooth((a - 0.6) / 0.4));
+                let alpha = 0.75 * smooth(a / 0.12) * (1.0 - smooth((a - 0.65) / 0.35));
                 let zig = vec![at(-h * 0.8, -h), at(h * 0.8, -h), at(-h * 0.8, h), at(h * 0.8, h)];
                 if !p.dark {
                     pnt.add(Shape::line(zig.clone(), Stroke::new(3.0, Color32::from_black_alpha((70.0 * alpha) as u8))));
@@ -2053,8 +2312,11 @@ impl State {
     fn paint_flight(&self, pnt: &Painter, size: f32) {
         let t = self.pl_t - T_THROW;
         let len = (size * 0.46).max(16.0);
+        // пунктирный след: штрихи стоят на месте, пока самолётик улетает, и тают к хвосту
         let trail = |a: Pos2, b: Pos2, k: f32| {
-            pnt.line_segment([a, b], Stroke::new(1.4, Color32::WHITE.gamma_multiply(0.4 * (1.0 - k))));
+            let fade = (1.0 - k).clamp(0.0, 1.0);
+            pnt.line_segment([a, b], Stroke::new(1.6, Color32::from_black_alpha((60.0 * fade) as u8)));
+            pnt.line_segment([a, b], Stroke::new(1.1, Color32::WHITE.gamma_multiply(0.75 * fade * fade.sqrt())));
         };
         if plane_demo() {
             // в показе курсор виртуальный: отмечаем его колечком
@@ -2069,7 +2331,10 @@ impl State {
                 let n = self.ch_n as usize;
                 let mut prev = self.ch_p;
                 for (k, q) in self.ch_tr[..n].iter().enumerate() {
-                    trail(prev, *q, k as f32 / 14.0);
+                    // чётность считаем от общего числа точек пути, чтобы штрихи не ползли за самолётиком
+                    if (self.ch_total as usize + 200 - k) % 2 == 0 {
+                        trail(prev, *q, k as f32 / TRAIL as f32);
+                    }
                     prev = *q;
                 }
                 let d = vec2(self.ch_a.cos(), self.ch_a.sin());
@@ -2084,9 +2349,18 @@ impl State {
                 let pos = self.plane_path(e);
                 let tan = self.plane_path((e + 0.012).min(1.0)) - self.plane_path((e - 0.012).max(0.0));
                 // след идёт по настоящему пути: петля оставляет петлю
-                for k in 1..=16 {
-                    let (e0, e1) = ((e - 0.024 * k as f32).max(0.0), (e - 0.024 * (k - 1) as f32).max(0.0));
-                    trail(self.plane_path(e0), self.plane_path(e1), k as f32 / 17.0);
+                const STEP: f32 = 0.016;
+                let head = (e / STEP).floor() as i32;
+                for k in 0..34 {
+                    let j = head - k;
+                    if j < 0 {
+                        break;
+                    }
+                    // штрихи привязаны к пути, а не к самолётику: каждый второй отрезок пуст
+                    if j % 2 == 0 {
+                        let (e0, e1) = (j as f32 * STEP, ((j + 1) as f32 * STEP).min(e));
+                        trail(self.plane_path(e0), self.plane_path(e1), k as f32 / 34.0);
+                    }
                 }
                 // нос самолётика, а не его середина, приходит в цель
                 let ang = tan.y.atan2(tan.x) + (t * 21.0).sin() * 0.05;
@@ -2417,6 +2691,80 @@ fn paint_paper(pnt: &Painter, c: Pos2, size: f32, stage: usize, sq: f32) {
             pnt.line_segment([at(0.0, -0.14), at(0.0, 0.14)], Stroke::new(0.9, PAPER_LINE.gamma_multiply(0.5)));
         }
     }
+}
+
+/// Миг, когда смутившееся лого подглядывает на зрителя.
+fn heart_peek(t: f32) -> bool {
+    t >= HT_SHY + 0.36 && t < HT_SHY + 0.56
+}
+
+const HEART: Color32 = Color32::from_rgb(0xff, 0x5c, 0x86);
+const HEART_DARK: Color32 = Color32::from_rgb(0xe2, 0x35, 0x66);
+const HEART_BACK: Color32 = Color32::from_rgb(0xff, 0xc9, 0xd8); // изнанка листа
+const HEART_LINE: Color32 = Color32::from_rgb(0x7d, 0x16, 0x3a);
+
+/// Розовый лист в руках: лист, «галстук» с подогнутыми нижними углами, угловатое сердечко с загнутыми
+/// верхними углами и готовое сердечко. `sc` – масштаб, `sq` – сплющивание по вертикали в момент сгиба.
+fn paint_heart_paper(pnt: &Painter, c: Pos2, size: f32, stage: usize, sc: f32, sq: f32) {
+    if stage >= 3 {
+        paint_heart(pnt, c, (size * 0.175).max(6.0) * sc);
+        return;
+    }
+    let at = |x: f32, y: f32| c + vec2(x, y * sq) * (size * sc);
+    let line = Stroke::new(0.9, HEART_LINE);
+    let fill = |pts: Vec<Pos2>, col: Color32| {
+        let mut ring = pts.clone();
+        ring.push(pts[0]);
+        pnt.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+        pnt.add(Shape::line(ring, line));
+    };
+    match stage {
+        0 => {
+            fill(vec![at(-0.22, -0.14), at(0.22, -0.14), at(0.22, 0.14), at(-0.22, 0.14)], HEART);
+            pnt.line_segment([at(0.0, -0.14), at(0.0, 0.14)], Stroke::new(0.9, HEART_LINE.gamma_multiply(0.5)));
+        }
+        // нижние углы подогнуты к середине: остриё вниз, на сгибах видна светлая изнанка
+        1 => {
+            fill(vec![at(-0.22, -0.14), at(0.22, -0.14), at(0.22, 0.0), at(0.0, 0.17), at(-0.22, 0.0)], HEART);
+            pnt.add(Shape::convex_polygon(vec![at(-0.22, 0.0), at(0.0, 0.0), at(0.0, 0.17)], HEART_BACK, Stroke::NONE));
+            pnt.add(Shape::convex_polygon(vec![at(0.22, 0.0), at(0.0, 0.0), at(0.0, 0.17)], HEART_BACK.gamma_multiply(0.85), Stroke::NONE));
+            pnt.line_segment([at(-0.22, 0.0), at(0.22, 0.0)], line);
+        }
+        // верхние углы загнуты, сверху вырез: уже сердечко, но ещё угловатое
+        _ => {
+            fill(vec![at(0.0, -0.08), at(-0.08, -0.15), at(-0.18, -0.15), at(-0.23, -0.04), at(0.0, 0.17)], HEART);
+            fill(vec![at(0.0, -0.08), at(0.08, -0.15), at(0.18, -0.15), at(0.23, -0.04), at(0.0, 0.17)], HEART_DARK);
+        }
+    }
+}
+
+/// Сердечко: две круглые доли и клин к острию, правая половина темнее – как сложенная пополам бумага.
+/// Сначала тёмный ободок, потом заливка: читается и на теле лого, и на тёмном, и на светлом фоне.
+/// `c` – точка между долями, `hw` – полуширина.
+fn paint_heart(pnt: &Painter, c: Pos2, hw: f32) {
+    for grow in [1.0_f32, 0.0] {
+        let r = 0.53 * hw + grow;
+        let tip = c + vec2(0.0, 0.92 * hw + grow * 1.5);
+        let mid = c + vec2(0.0, -0.3 * hw);
+        for s in [-1.0_f32, 1.0] {
+            let cc = c + vec2(s * 0.47, -0.3) * hw;
+            // точка, где клин касается доли
+            let v = tip - cc;
+            let a = v.y.atan2(v.x) - s * (r / v.length()).min(1.0).acos();
+            let tan = cc + vec2(a.cos(), a.sin()) * r;
+            let col = if grow > 0.0 {
+                HEART_LINE
+            } else if s < 0.0 {
+                HEART
+            } else {
+                HEART_DARK
+            };
+            pnt.circle_filled(cc, r, col);
+            pnt.add(Shape::convex_polygon(vec![tip, tan, cc, mid], col, Stroke::NONE));
+        }
+    }
+    // блик на светлой доле
+    pnt.circle_filled(c + vec2(-0.55, -0.48) * hw, (0.13 * hw).max(0.7), Color32::WHITE.gamma_multiply(0.85));
 }
 
 /// Бумажный самолётик-стрела: светлое крыло и тёмный киль, нос смотрит по углу `ang`. `c` – середина.

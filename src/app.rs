@@ -144,6 +144,9 @@ pub struct App {
     update: Option<crate::update::Release>,
     /// Проверку обновлений запустил сам пользователь: тогда о результате пишем в любом случае.
     update_asked: bool,
+    /// обновление прямо из программы: 0 – не начато, 1 – скачивается, 2 – поставлено, ждёт перезапуска
+    update_state: u8,
+    update_failed: bool,
     /// Открыто окно палитры: что красим, 0 — акцент, 1 — лого.
     palette_open: Option<usize>,
     /// Папка, которую пользователь выбирает при первом запуске; None — уже выбрана.
@@ -192,7 +195,7 @@ impl App {
         let st = Store::load();
         // новогодняя тема временная: после сезона программа сама возвращается к тёмной
         let mut st = st;
-        if st.cfg.theme == "ny" && !w::ny_season() {
+        if st.cfg.theme.starts_with("ny") && !w::ny_season() {
             st.cfg.theme = "dark".into();
         }
         let theme = st.cfg.theme.clone();
@@ -221,6 +224,7 @@ impl App {
         w::setup_fonts(&cc.egui_ctx);
         let pal = { let c = &store.lock().unwrap().cfg; w::palette_with(&theme, &c.accent, &c.logo_color) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+        crate::logo::CALM.store(store.lock().unwrap().cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
         {
             // давно не открывали – лого встретит спящим; самый первый запуск не считается
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -232,7 +236,7 @@ impl App {
             st.save();
         }
         w::apply_style(&cc.egui_ctx, &pal);
-        let first = store.lock().unwrap().cfg.streamers.first().map(|s| s.login.clone()).unwrap_or_default();
+        let first = store.lock().unwrap().cfg.streamers.iter().find(|s| !crate::kick::is(&s.login)).map(|s| s.login.clone()).unwrap_or_default();
         let has_token = !store.lock().unwrap().cfg.token.is_empty();
         let editor = EditorUi::new(store.clone(), eng.clone());
         // при первом запуске спрашиваем, где завести папку FastClipper; при самопроверке окно не мешает (FC_SETUP его включает)
@@ -280,6 +284,8 @@ impl App {
             clip_link: String::new(),
             update: None,
             update_asked: false,
+            update_state: 0,
+            update_failed: false,
             palette_open: std::env::var("FC_PALETTE").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| 0),
             setup_dir,
             card_y: (0.0, 0.0),
@@ -541,7 +547,7 @@ impl App {
                         });
                         self.add_text.clear();
                         self.eng.sync_watchers();
-                        if self.vod_login.is_empty() {
+                        if self.vod_login.is_empty() && !crate::kick::is(&u.login) {
                             self.vod_login = u.login.clone();
                         }
                         self.say_ok(format!("{} добавлен. Слежу за эфиром.", u.name));
@@ -580,6 +586,17 @@ impl App {
                         _ => {}
                     }
                 }
+                Event::Updated(r) => match r {
+                    Ok(()) => {
+                        self.update_state = 2;
+                        self.say_ok("Новая версия поставлена. Нажми «Перезапустить», чтобы открыть её.");
+                    }
+                    Err(e) => {
+                        self.update_state = 0;
+                        self.update_failed = true;
+                        self.say_err(format!("Обновление не поставилось: {e}. Кнопка «Обновить» теперь откроет страницу скачивания."));
+                    }
+                },
                 Event::Token(r) => {
                     self.token_state = match r {
                         Err(e) => (format!("Twitch не ответил: {e}"), false),
@@ -702,7 +719,7 @@ impl App {
         });
         self.modals(ui, &p);
         self.show_toast(ui.ctx(), &p, now);
-        if self.theme == "ny" {
+        if self.theme.starts_with("ny") {
             w::snow(ui.ctx(), now);
         }
         // «К списку клипов» из редактора: открыть вкладку и сразу показать отредактированные
@@ -831,21 +848,45 @@ impl App {
             ui.add_space(if card_top > 0.0 { gap.max(2.0) } else { 8.0 });
             // обновление из GitHub: кнопка появляется, только когда вышла версия новее
             if let Some(rel) = self.update.clone() {
-                // Новую версию человек скачивает сам, через браузер. Когда программа качала exe и подменяла
-                // им себя, Защитник Windows принимал её за загрузчик вирусов и удалял.
-                if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Откроется страница скачивания и папка с программой: скачай новый файл и положи вместо старого. Настройки и клипы останутся.", crate::update::VERSION)).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{}/releases/latest", crate::update::REPO)));
-                    if let Ok(me) = std::env::current_exe() {
-                        reveal(&me.to_string_lossy());
+                // после неудачной попытки кнопка ведёт в браузер, а не повторяет ту же ошибку
+                let direct = self.cfg(|c| c.direct_update) && !rel.url.is_empty() && !self.update_failed;
+                if direct && self.update_state == 0 {
+                    if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Новая версия скачается с GitHub и встанет на место этой. Настройки и клипы останутся.", crate::update::VERSION)).clicked() {
+                        self.update_state = 1;
+                        self.say(format!("Скачиваю версию {}…", rel.version));
+                        let tx = self.eng.tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Event::Updated(crate::update::install(&rel, |_| {})));
+                        });
                     }
-                    self.say_hint(format!("Скачай версию {} со страницы в браузере, закрой программу и положи новый файл вместо старого. Настройки и клипы останутся.", rel.version));
+                } else if self.update_state == 1 {
+                    ui.label(egui::RichText::new(format!("Скачиваю версию {}…", rel.version)).font(w::f(w::T_HINT)).color(p.muted));
+                } else if self.update_state == 2 {
+                    if w::button_sized(ui, p, "Перезапустить", Kind::Accent, 268.0).on_hover_text("Закрыть программу и открыть новую версию").clicked() {
+                        // как при обычном выходе: остановить слежение и запись, сохранить настройки
+                        self.eng.stop_all();
+                        self.editor.leave();
+                        self.store.lock().unwrap().save();
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        crate::update::restart();
+                    }
+                } else {
+                    // Новую версию человек скачивает сам, через браузер. Когда программа качала exe и подменяла
+                    // им себя, Защитник Windows принимал её за загрузчик вирусов и удалял.
+                    if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Откроется страница скачивания и папка с программой: скачай новый файл и положи вместо старого. Настройки и клипы останутся.", crate::update::VERSION)).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{}/releases/latest", crate::update::REPO)));
+                        if let Ok(me) = std::env::current_exe() {
+                            reveal(&me.to_string_lossy());
+                        }
+                        self.say_hint(format!("Скачай версию {} со страницы в браузере, закрой программу и положи новый файл вместо старого. Настройки и клипы останутся.", rel.version));
+                    }
                 }
                 ui.add_space(6.0);
             }
             ui.label(egui::RichText::new("Стримеры").font(w::fb(w::T_TEXT)).color(p.muted));
             let mut add = false;
             let r = w::input_row(ui, p, &mut self.add_text, "ник или ссылка", |ui| {
-                add = w::button(ui, p, "Добавить", Kind::Accent).on_hover_text("Ник латиницей или ссылка вида twitch.tv/ник").clicked();
+                add = w::button(ui, p, "Добавить", Kind::Accent).on_hover_text("Ник с Twitch или ссылка: twitch.tv/ник, kick.com/ник").clicked();
             });
             if add || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                 self.add_streamer(None);
@@ -893,6 +934,7 @@ impl App {
         }
         let now = self.now();
         let mut collect = None;
+        let mut no_vods = false;
         let mut ask = None;
         let status = self.eng.status.lock().unwrap().clone();
         let mut remove = None;
@@ -905,13 +947,19 @@ impl App {
                 ui.horizontal(|ui| {
                     let live = st.is_some_and(|x| x.live);
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
+                    // огонёк стоит по середине строчных букв имени, а не по середине строки: иначе он висит выше текста
+                    let r = r.translate(vec2(0.0, 2.5));
                     if live {
                         let t = (ui.input(|i| i.time) * 2.2).sin() as f32 * 0.5 + 0.5;
                         ui.painter().circle_filled(r.center(), 4.0 + 3.0 * t, p.live.gamma_multiply(0.25 * (1.0 - t)));
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     w::dot(ui, r.center(), 4.5, if live { p.live } else { p.idle });
-                    ui.label(egui::RichText::new(if s.name.is_empty() { &s.login } else { &s.name }).font(w::fb(w::T_HEAD)).color(p.text));
+                    ui.label(egui::RichText::new(if s.name.is_empty() { crate::kick::slug(&s.login) } else { &s.name }).font(w::fb(w::T_HEAD)).color(p.text));
+                    if crate::kick::is(&s.login) {
+                        // пометка площадки: без неё тёзки с Twitch и Kick выглядели бы одинаково
+                        ui.label(egui::RichText::new("Kick").font(w::fb(w::T_HINT)).color(p.ok)).on_hover_text("Стример с Kick. Эфир и клипы зрителей работают, записей прошедших стримов Kick не отдаёт");
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // ✕ живёт в шапке карточки рядом с переключателем: в нижнем ряду он наезжал на «Записи»
                         // крестик сразу не удаляет: первый клик превращает его в «Удалить?», второй убирает стримера
@@ -951,12 +999,18 @@ impl App {
                     let (a, b) = ("Клипы зрителей", "Записи");
                     let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
                     let extra = (ui.available_width() - ui.spacing().item_spacing.x - wa - wb) / 2.0;
-                    if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Скачать самые просматриваемые клипы, которые зрители сделали на Twitch, и оставить лучшие").clicked() {
+                    if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked() {
                         collect = Some(s.login.clone());
                     }
-                    if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text("Показать записи прошедших стримов и найти в них моменты").clicked() {
-                        self.vod_login = s.login.clone();
-                        self.go_tab(2, now);
+                    let kick = crate::kick::is(&s.login);
+                    let tip = if kick { "Kick не отдаёт записи прошедших стримов. Эфир и клипы зрителей работают" } else { "Показать записи прошедших стримов и найти в них моменты" };
+                    if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text(tip).clicked() {
+                        if kick {
+                            no_vods = true;
+                        } else {
+                            self.vod_login = s.login.clone();
+                            self.go_tab(2, now);
+                        }
                     }
                 });
             });
@@ -978,31 +1032,35 @@ impl App {
             self.set_cfg(|c| c.streamers.retain(|s| s.login != l));
             self.eng.sync_watchers();
             if self.vod_login == l {
-                self.vod_login = self.cfg(|c| c.streamers.first().map(|s| s.login.clone()).unwrap_or_default());
+                self.vod_login = self.cfg(|c| c.streamers.iter().find(|s| !crate::kick::is(&s.login)).map(|s| s.login.clone()).unwrap_or_default());
             }
             self.say_ok(format!("{l} убран из списка. Его клипы остались."));
         }
         if let Some(l) = collect {
             self.collect_ready(vec![l]);
         }
+        if no_vods {
+            self.say_hint("Kick не отдаёт записи прошедших стримов. Эфир и клипы зрителей с Kick работают.");
+        }
     }
 
     fn add_streamer(&mut self, login: Option<String>) {
         let Some(login) = login.or_else(|| twitch::parse_login(&self.add_text)) else {
-            self.say_hint("Впиши ник латиницей или ссылку вида twitch.tv/ник.");
+            self.say_hint("Впиши ник с Twitch или ссылку: twitch.tv/ник, kick.com/ник.");
             return;
         };
         if self.cfg(|c| c.streamers.iter().any(|s| s.login == login)) {
             self.say_hint(format!("{login} уже в списке."));
             return;
         }
-        self.say(format!("Ищу {login} на Twitch…"));
+        let site = if crate::kick::is(&login) { "Kick" } else { "Twitch" };
+        self.say(format!("Ищу {} на {site}…", crate::kick::slug(&login)));
         let tx = self.eng.tx.clone();
         std::thread::spawn(move || {
             let r = match twitch::user_info(&login) {
                 Ok(Some(u)) => Ok(u),
-                Ok(None) => Err(format!("Канал {login} на Twitch не найден.")),
-                Err(e) => Err(format!("Twitch не ответил: {e}")),
+                Ok(None) => Err(format!("Канал {} на {site} не найден.", crate::kick::slug(&login))),
+                Err(e) => Err(format!("{site} не ответил: {e}")),
             };
             let _ = tx.send(Event::Added(r, true));
         });
@@ -1057,7 +1115,7 @@ impl App {
         if mode == 0 {
             {
                 let (mut add, mut all) = (false, false);
-                let r = w::input_row(ui, p, &mut self.clip_link, "ссылка на готовый клип Twitch: twitch.tv/ник/clip/… или clips.twitch.tv/…", |ui| {
+                let r = w::input_row(ui, p, &mut self.clip_link, "ссылка на готовый клип с Twitch или Kick", |ui| {
                     all = w::button(ui, p, "Собрать клипы зрителей", Kind::Accent).on_hover_text("У всех стримеров из списка: скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked();
                     add = w::button(ui, p, "Добавить клип", Kind::Accent).on_hover_text("Скачать клип по ссылке из поля слева и положить в список").clicked();
                 });
@@ -1074,7 +1132,7 @@ impl App {
                     match crate::twitch::parse_clip_slug(&text) {
                         _ if text.is_empty() => {
                             self.focus_clip_link = true;
-                            self.say_hint("Вставь ссылку на клип Twitch в поле слева и нажми «Добавить клип».");
+                            self.say_hint("Вставь ссылку на клип с Twitch или Kick в поле слева и нажми «Добавить клип».");
                         }
                         Some(slug) if !self.eng.is_busy() => {
                             self.job_started(0);
@@ -1083,7 +1141,7 @@ impl App {
                             self.say("Скачиваю клип. Он появится в этом списке.");
                         }
                         Some(_) => self.say_hint("Сейчас идёт другая работа. Дождись её конца или останови, потом добавь клип."),
-                        None => self.say_err("Это не похоже на ссылку клипа Twitch. Нужна ссылка вида twitch.tv/ник/clip/Название или clips.twitch.tv/Название."),
+                        None => self.say_err("Это не похоже на ссылку клипа. Подходят twitch.tv/ник/clip/Название, clips.twitch.tv/Название и kick.com/ник/clips/clip_…"),
                     }
                 }
             }
@@ -1134,7 +1192,7 @@ impl App {
                     None => self.say_hint("Сначала выбери клип в списке: кнопка покажет его файл в папке."),
                 }
             }
-            if w::button_dim(ui, p, match mode { 2 => "Источник", 3 => "На YouTube", _ => "На Twitch" }, Kind::Soft, has, compact).on_hover_text("Открыть страницу, откуда взят клип").clicked() {
+            if w::button_dim(ui, p, match mode { 2 => "Источник", 3 => "На YouTube", _ if one.as_ref().is_some_and(|c| c.slug.starts_with(crate::kick::CLIP_PREFIX) || crate::kick::is(&c.login)) => "На Kick", _ => "На Twitch" }, Kind::Soft, has, compact).on_hover_text("Открыть страницу, откуда взят клип").clicked() {
                 match one.as_ref().filter(|c| !c.url.is_empty()) {
                     Some(c) => ui.ctx().open_url(egui::OpenUrl::new_tab(&c.url)),
                     None if one.is_some() && mode == 2 => self.say_hint("Этот клип вырезан из файла на компьютере, ссылки у него нет."),
@@ -1223,7 +1281,7 @@ impl App {
         let title = if n_sel > 1 { format!("{title}  ·  и ещё {} выбрано", n_sel - 1) } else { title };
         text_clip.text(pos2(x, cy - 24.0), Align2::LEFT_CENTER, title, w::fb(w::T_HEAD), fade(p.text));
         let when = match (c.created.get(8..10), c.created.get(5..7), c.created.get(11..16)) { (Some(d), Some(m), Some(t)) => format!("{d}.{m} {t}"), _ => c.created.clone() };
-        let meta: Vec<String> = [c.login.clone(), c.source.clone(), fmt_len(c.duration), when].into_iter().filter(|s| !s.is_empty()).collect();
+        let meta: Vec<String> = [crate::kick::show(&c.login), c.source.clone(), fmt_len(c.duration), when].into_iter().filter(|s| !s.is_empty()).collect();
         text_clip.text(pos2(x, cy), Align2::LEFT_CENTER, meta.join("  ·  "), w::f(w::T_TEXT), fade(p.muted));
         let grade = if c.grade.is_empty() { crate::score::grade(c.score).to_string() } else { c.grade.clone() };
         let gc = fade(w::grade_color(p, &grade));
@@ -1425,7 +1483,7 @@ impl App {
                     }
                     let (text, color, font) = match col.0 {
                         Col::Score => (String::new(), gc, w::fb(w::T_TEXT)),
-                        Col::Login => (c.login.clone(), p.text, w::f(w::T_TEXT)),
+                        Col::Login => (crate::kick::show(&c.login), p.text, w::f(w::T_TEXT)),
                         Col::Source => (c.source.clone(), p.muted, w::f(w::T_TEXT)),
                         Col::Title => (c.title.clone(), p.text, w::f(w::T_TEXT)),
                         Col::Dur => (fmt_len(c.duration), p.muted, w::f(w::T_TEXT)),
@@ -1652,7 +1710,7 @@ impl App {
                         w::label(ui, p, "Как это будет выглядеть", w::T_HINT, true);
                         w::theme_preview(ui, &self.pal);
                         ui.add_space(10.0);
-                        w::wrap(ui, p, "Цвет меняется сразу во всей программе. Лого можно покрасить отдельно или оставить как акцент.".to_string(), w::T_HINT, true);
+                        w::wrap(ui, p, "Цвет меняется сразу во всей программе. Фастика можно покрасить отдельно или оставить как акцент.".to_string(), w::T_HINT, true);
                     });
                 });
                 ui.add_space(w::GAP_L);
@@ -1708,7 +1766,8 @@ impl App {
                     let cur = self.cfg(|c| c.accent.clone());
                     for (i, (name, v)) in w::ACCENTS.iter().enumerate() {
                         let hx = format!("{v:06x}");
-                        if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), cur == hx || (i == 0 && cur.is_empty()), name).clicked() {
+                        let (col, tip) = if i == 0 { (w::palette(&self.theme).accent, "Цвет темы") } else { (w::parse_hex(&hx).unwrap(), *name) };
+                        if w::swatch(ui, p, col, cur == hx || (i == 0 && cur.is_empty()), tip).clicked() {
                             self.set_cfg(|c| c.accent = if i == 0 { String::new() } else { hx });
                             self.repal(ui.ctx());
                         }
@@ -1746,7 +1805,7 @@ impl App {
                 ui.add_space(w::GAP_M);
                 w::title(ui, p, "Ник стримера, с которого начнём", w::T_TEXT);
                 w::label(ui, p, "Необязательно. Программа добавит его и сразу соберёт лучшие клипы его зрителей.", w::T_HINT, true);
-                let nick = w::input(ui, p, &mut self.setup_nick, "ник на Twitch или ссылка вида twitch.tv/ник", ui.available_width());
+                let nick = w::input(ui, p, &mut self.setup_nick, "ник на Twitch или ссылка: twitch.tv/ник, kick.com/ник", ui.available_width());
                 let bad_nick = !self.setup_nick.trim().is_empty() && twitch::parse_login(&self.setup_nick).is_none();
                 if bad_nick {
                     w::label(ui, p, "Ник пишется латиницей, без пробелов.", w::T_HINT, false);
@@ -1976,7 +2035,8 @@ impl App {
     }
 
     fn tab_vods(&mut self, ui: &mut Ui, p: &Pal) {
-        let logins: Vec<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
+        // записи есть только у Twitch: стримеров с Kick в этом списке нет
+        let logins: Vec<String> = self.cfg(|c| c.streamers.iter().filter(|s| !crate::kick::is(&s.login)).map(|s| s.login.clone()).collect());
         ui.horizontal(|ui| {
             w::label(ui, p, "Стример", w::T_TEXT, false);
             egui::ComboBox::from_id_salt("vodwho").selected_text(if self.vod_login.is_empty() { "нет стримеров".to_string() } else { self.vod_login.clone() }).width(200.0).show_ui(ui, |ui| {
@@ -2250,13 +2310,17 @@ impl App {
                         w::form_label(ui, p, title, 141.0, false);
                         let cur = if logo_row { cfg.logo_color.clone() } else { cfg.accent.clone() };
                         let mut pick: Option<String> = None;
-                        if logo_row && w::swatch(ui, p, p.accent, cur.is_empty(), "Как акцент").clicked() {
+                        // первый кружок – «как задумано темой»: у лого в праздничной теме это его родной цвет, иначе цвет акцента
+                        let base = w::palette_with(&cfg.theme, &cfg.accent, "");
+                        if logo_row && w::swatch(ui, p, base.logo, cur.is_empty(), if base.festive { "Как в теме" } else { "Как акцент" }).clicked() {
                             pick = Some(String::new());
                         }
                         for (i, (name, v)) in w::ACCENTS.iter().enumerate() {
                             let hx = format!("{v:06x}");
                             let on = cur == hx || (!logo_row && i == 0 && cur.is_empty());
-                            if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), on, name).clicked() {
+                            // у акцента первый кружок – цвет самой темы (в New Year он красный, а не фиолетовый)
+                            let (col, tip) = if i == 0 && !logo_row { (w::palette(&cfg.theme).accent, "Цвет темы") } else { (w::parse_hex(&hx).unwrap(), *name) };
+                            if w::swatch(ui, p, col, on, tip).clicked() {
                                 pick = Some(if i == 0 && !logo_row { String::new() } else { hx });
                             }
                         }
@@ -2273,8 +2337,10 @@ impl App {
                     });
                 }
                 ui.add_space(w::GAP_XS);
-                w::check(ui, p, &mut cfg.logo_nudge, "Лого может подталкивать курсор самолётиком").on_hover_text("Когда курсор долго стоит на месте, лого иногда складывает бумажный самолётик и запускает в него. При попадании курсор сдвигается на несколько пикселей. Выключите – самолётик будет прилетать, но курсор останется на месте.");
+                w::check(ui, p, &mut cfg.logo_nudge, "Фастик может подталкивать курсор самолётиком").on_hover_text("Когда курсор долго стоит на месте, Фастик (лого программы) иногда складывает бумажный самолётик и запускает в него. При попадании курсор сдвигается на несколько пикселей. Выключите – самолётик будет прилетать, но курсор останется на месте.");
                 crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+                w::check(ui, p, &mut cfg.logo_calm, "Спокойный Фастик").on_hover_text("Фастик, лого программы, следит глазами и моргает, но не кидает самолётик, не танцует и не показывает сердечко");
+                crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
             }),
             "update" => section(ui, p, "Обновления", |ui| {
                 ui.horizontal(|ui| {
@@ -2291,6 +2357,8 @@ impl App {
                         }
                     });
                 });
+                ui.add_space(w::GAP_S);
+                w::check(ui, p, &mut cfg.direct_update, "Обновляться прямо из программы, без браузера").on_hover_text("Программа сама скачает новую версию с GitHub, сверит контрольную сумму и поставит на место старой. Антивирус может принять такую замену за подозрительную и удалить программу, поэтому по умолчанию выключено");
             }),
             "folder" => section(ui, p, "Папка FastClipper", |ui| {
                 w::label(ui, p, "Здесь лежит всё: найденные клипы, записи, YouTube, фильмы и клипы после редактора. Папки внутри программа заводит сама.", w::T_HINT, true);
