@@ -28,6 +28,40 @@ pub const TEXT_ANIMS: &[&str] = &["Без анимации", "Проявляет
 pub const TEXT_IN: f64 = 0.45;
 pub const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "webp"];
 pub const VID_EXT: &[&str] = &["mp4", "mov", "mkv", "webm"];
+pub const AUD_EXT: &[&str] = &["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"];
+
+/// Участок клипа, который вырезается целиком или остаётся без звука. Секунды от начала отрезка.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Range {
+    pub t0: f64,
+    pub t1: f64,
+    /// true — участок вырезан из клипа, false — картинка идёт, звука нет.
+    pub cut: bool,
+}
+
+/// Своё аудио под клип.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Music {
+    pub path: String,
+    /// Громкость трека: 1.0 — как в файле.
+    pub vol: f32,
+    /// С какой секунды клипа трек начинает играть.
+    pub at: f64,
+    /// Сколько секунд от начала трека пропустить.
+    pub from: f64,
+    /// Длина файла в секундах.
+    pub dur: f64,
+    /// Играть по кругу, если аудио короче клипа. Голосовому или звуку это не нужно, музыке — бывает.
+    pub repeat: bool,
+}
+
+impl Music {
+    /// Сколько секунд аудио звучит с места включения: без повтора — до конца файла.
+    pub fn plays(&self) -> f64 {
+        // длина неизвестна (ffmpeg её не назвал): считаем, что аудио хватит до конца клипа
+        if self.repeat || self.dur <= 0.0 { f64::INFINITY } else { (self.dur - self.from).max(0.0) }
+    }
+}
 
 pub fn hint(mode: &str) -> &'static str {
     match mode {
@@ -390,6 +424,9 @@ pub struct Edit {
     pub sub: SubStyle,
     /// Громкость клипа: 1.0 — как в исходнике.
     pub volume: f32,
+    /// Вырезанные и заглушённые участки.
+    pub ranges: Vec<Range>,
+    pub music: Option<Music>,
 }
 
 impl Default for Edit {
@@ -419,6 +456,8 @@ impl Default for Edit {
             words: vec![],
             sub: SubStyle::default(),
             volume: 1.0,
+            ranges: vec![],
+            music: None,
         };
         e.default_rects();
         e
@@ -726,7 +765,7 @@ impl Edit {
         let span = self.span();
         self.banners = p.banners.iter().filter(|b| Path::new(&b.path).is_file()).cloned().map(|mut b| { b.t = b.t.min((span - 0.5).max(0.0)); b.sound = b.video && ff::probe(&b.path).2; b }).collect();
         if self.banners.len() < p.banners.len() {
-            miss.push("часть баннеров".into());
+            miss.push("часть медиа".into());
         }
         self.volume = if p.volume > 0.0 { p.volume } else { 1.0 };
         self.layer = None;
@@ -1033,12 +1072,67 @@ duration {:.5}
         im
     }
 
+    // ---------- вырезанные и заглушённые участки ----------
+
+    /// Участки одного вида внутри отрезка, по порядку, пересекающиеся склеены.
+    fn merged(&self, cut: bool) -> Vec<(f64, f64)> {
+        let span = self.span();
+        let mut v: Vec<(f64, f64)> = self.ranges.iter().filter(|r| r.cut == cut).map(|r| (r.t0.clamp(0.0, span), r.t1.clamp(0.0, span))).filter(|r| r.1 - r.0 > 0.04).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut out: Vec<(f64, f64)> = vec![];
+        for (a, b) in v {
+            match out.last_mut() {
+                Some(l) if a <= l.1 + 0.01 => l.1 = l.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    pub fn cuts(&self) -> Vec<(f64, f64)> {
+        self.merged(true)
+    }
+
+    pub fn mutes(&self) -> Vec<(f64, f64)> {
+        self.merged(false)
+    }
+
+    pub fn cut_total(&self) -> f64 {
+        self.cuts().iter().map(|c| c.1 - c.0).sum()
+    }
+
+    /// Секунда отрезка → секунда клипа после вырезки: всё, что вырезано раньше, вычитается.
+    /// Место внутри вырезанного участка попадает на его стык.
+    pub fn cm(&self, t: f64) -> f64 {
+        t - self.cuts().iter().map(|(a, b)| (t.min(*b) - a).max(0.0)).sum::<f64>()
+    }
+
+    /// Вырезан ли этот момент отрезка; если да — где участок кончается.
+    pub fn cut_at(&self, t: f64) -> Option<f64> {
+        self.cuts().into_iter().find(|(a, b)| t >= *a && t < *b - 0.02).map(|c| c.1)
+    }
+
+    /// Попало ли начало медиа внутрь вырезанного куска. Ровно на его начале — нет: в готовом клипе это стык,
+    /// и медиа, поставленное туда кнопкой «Здесь», должно остаться.
+    pub fn cut_inside(&self, t: f64) -> bool {
+        self.cuts().iter().any(|(a, b)| t > *a + 0.02 && t < *b - 0.02)
+    }
+
+    pub fn muted_at(&self, t: f64) -> bool {
+        self.mutes().iter().any(|(a, b)| t >= *a && t < *b)
+    }
+
+    /// Сколько длится готовый клип: отрезок без вырезанного плюс остановки под медиа.
+    pub fn out_dur(&self) -> f64 {
+        self.span() - self.cut_total() + self.stop_total()
+    }
+
     // ---------- баннеры и остановки ----------
 
     /// Остановки клипа под баннеры: [(секунда отрезка, сколько стоим)], совпавшие склеены.
     pub fn pauses(&self) -> Vec<(f64, f64)> {
         let span = self.span();
-        let mut v: Vec<(f64, f64)> = self.banners.iter().filter(|b| b.pause && b.t < span).map(|b| (b.t, b.d)).collect();
+        let mut v: Vec<(f64, f64)> = self.banners.iter().filter(|b| b.pause && b.t < span && !self.cut_inside(b.t)).map(|b| (b.t, b.d)).collect();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mut out: Vec<(f64, f64)> = vec![];
         for (t, d) in v {
@@ -1062,7 +1156,7 @@ duration {:.5}
     pub fn shift(&self, k: usize) -> f64 {
         let me = (self.banners[k].t, k);
         let span = self.span();
-        self.banners.iter().enumerate().filter(|(j, b)| *j != k && b.pause && b.t < span && (b.t, *j) < me).map(|(_, b)| b.d).sum()
+        self.banners.iter().enumerate().filter(|(j, b)| *j != k && b.pause && b.t < span && !self.cut_inside(b.t) && (b.t, *j) < me).map(|(_, b)| b.d).sum()
     }
 
     // ---------- сборка для ffmpeg ----------
@@ -1111,6 +1205,47 @@ duration {:.5}
                 format!("[0:v]{pre}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[m]")
             }
         };
+        // вырезка: кадры и звук вырезанных участков выбрасываются в самом начале, дальше вся цепочка
+        // живёт во времени уже урезанного клипа, а секунды отрезка переводятся в него через cm
+        let cuts = self.cuts();
+        // полуоткрытый интервал с запасом на округление: between берёт обе границы, и на каждой вырезке
+        // пропадал лишний кадр — картинка уезжала вперёд звука
+        let between = |v: &[(f64, f64)]| v.iter().map(|(a, b)| format!("gte(t,{a:.3}-0.001)*lt(t,{b:.3}-0.001)")).collect::<Vec<_>>().join("+");
+        if !cuts.is_empty() {
+            chain = format!("[0:v]fps=30,select='not({})',setpts=N/(30*TB)[cv];{}", between(&cuts), chain.replace("[0:v]", "[cv]"));
+        }
+        let mutes = self.mutes();
+        let mut abase = "[0:a]".to_string();
+        if self.has_audio && (!cuts.is_empty() || !mutes.is_empty()) {
+            // сначала глушим (время ещё исходное), потом вырезаем
+            let mute = if mutes.is_empty() { "anull".to_string() } else { format!("volume=0:enable='{}'", between(&mutes)) };
+            // оставшиеся куски звука режутся точно по отсчётам и склеиваются: aselect выбрасывал звук целыми
+            // кадрами по ~23 мс, и на каждой вырезке звук расходился с картинкой
+            let mut keep: Vec<(f64, f64)> = vec![];
+            let mut from = 0.0;
+            for (a, b) in &cuts {
+                if *a - from > 0.001 {
+                    keep.push((from, *a));
+                }
+                from = *b;
+            }
+            if self.span() - from > 0.001 {
+                keep.push((from, self.span()));
+            }
+            if cuts.is_empty() || keep.is_empty() {
+                chain += &format!(";[0:a]{mute}[ab]");
+            } else if keep.len() == 1 {
+                chain += &format!(";[0:a]{mute},atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[ab]", keep[0].0, keep[0].1);
+            } else {
+                let n = keep.len();
+                chain += &format!(";[0:a]{mute},asplit={n}{}", (0..n).map(|i| format!("[ck{i}]")).collect::<String>());
+                for (i, (a, b)) in keep.iter().enumerate() {
+                    chain += &format!(";[ck{i}]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS[cp{i}]");
+                }
+                chain += &format!(";{}concat=n={n}:v=0:a=1[ab]", (0..n).map(|i| format!("[cp{i}]")).collect::<String>());
+            }
+            abase = "[ab]".into();
+        }
         let mut cur = "m".to_string();
         if let (true, Some(stock)) = (self.has_sdvg(), &self.stock) {
             let sh = self.sdvg_h;
@@ -1122,8 +1257,9 @@ duration {:.5}
         }
         let (ow, oh) = self.out_size();
         let span = self.span();
-        let pauses = self.pauses();
-        let mut amap = "0:a?".to_string();
+        let span_out = span - self.cut_total();
+        let pauses: Vec<(f64, f64)> = self.pauses().into_iter().map(|(t, d)| (self.cm(t), d)).collect();
+        let mut amap = if abase == "[0:a]" { "0:a?".to_string() } else { abase.clone() };
         if !pauses.is_empty() {
             // клип замирает на кадре, где начинается баннер: кадр повторяется, пока идёт баннер
             let (mut loops, mut acc) = (vec![], 0.0);
@@ -1136,7 +1272,7 @@ duration {:.5}
             cur = "fz".into();
             if self.has_audio {
                 let n = pauses.len();
-                chain += &format!(";[0:a]asplit={}{}", n + 1, (0..=n).map(|i| format!("[q{i}]")).collect::<String>());
+                chain += &format!(";{abase}asplit={}{}", n + 1, (0..=n).map(|i| format!("[q{i}]")).collect::<String>());
                 let mut prev = 0.0;
                 for (i, (t, d)) in pauses.iter().enumerate() {
                     let end = (prev + 0.05f64).max(*t);
@@ -1153,9 +1289,9 @@ duration {:.5}
             .banners
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.pause && b.blur && b.t < span)
+            .filter(|(_, b)| b.pause && b.blur && b.t < span && !self.cut_inside(b.t))
             .map(|(k, b)| {
-                let t0 = b.t + self.shift(k);
+                let t0 = self.cm(b.t) + self.shift(k);
                 format!("between(t,{:.2},{:.2})", t0, t0 + b.d)
             })
             .collect();
@@ -1172,14 +1308,15 @@ duration {:.5}
         let mut bsound: Vec<String> = vec![];
         for (k, bn) in self.banners.iter().enumerate() {
             let Some(Some(img)) = banner_imgs.get(k) else { continue };
-            if bn.t >= span {
+            // медиа, которое начинается внутри вырезанного куска, вырезано вместе с ним
+            if bn.t >= span || self.cut_inside(bn.t) {
                 continue;
             }
             let bw = even(bn.w * ow as f64);
             let bh = even(bw as f64 / bn.aspect.max(0.01));
             let x = (bn.x * ow as f64 - bw as f64 / 2.0) as i64;
             let y = (bn.y * oh as f64 - bh as f64 / 2.0) as i64;
-            let t0 = bn.t + self.shift(k);
+            let t0 = self.cm(bn.t) + self.shift(k);
             let t1 = t0 + bn.d;
             let idx = 1 + inputs.iter().filter(|a| *a == "-i").count();
             let anim = bn.anim.as_str();
@@ -1240,9 +1377,13 @@ duration {:.5}
         let count_inputs = |v: &Vec<String>| v.iter().filter(|a| *a == "-i").count();
         // надписи: кадры с анимацией одной дорожкой (без анимации это одна картинка на весь клип)
         let stops_all: Vec<(f64, f64)> = pauses.iter().map(|(t, d)| (*t, Self::frames(*d))).collect();
-        let late_all = |rel: f64| rel + stops_all.iter().filter(|(t, _)| *t < rel).map(|x| x.1).sum::<f64>();
+        // секунда отрезка → секунда готового клипа: минус вырезанное раньше, плюс остановки раньше
+        let late_all = |rel: f64| {
+            let r = self.cm(rel);
+            r + stops_all.iter().filter(|(t, _)| *t < r).map(|x| x.1).sum::<f64>()
+        };
         if !self.texts.is_empty() {
-            let total = span + stops_all.iter().map(|x| x.1).sum::<f64>();
+            let total = span_out + stops_all.iter().map(|x| x.1).sum::<f64>();
             if let Some(list) = self.text_frames(work, ow, oh, total, &late_all) {
                 let idx = 1 + count_inputs(&inputs);
                 inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
@@ -1253,14 +1394,51 @@ duration {:.5}
         // субтитры: готовые картинки одной дорожкой
         if !self.subs.is_empty() && !paint::available().is_empty() {
             let stops: Vec<(f64, f64)> = pauses.iter().map(|(t, d)| (*t, Self::frames(*d))).collect();
-            let late = |rel: f64| rel + stops.iter().filter(|(t, _)| *t < rel).map(|x| x.1).sum::<f64>();
-            if let Some(list) = self.sub_frames(work, ow, span + stops.iter().map(|x| x.1).sum::<f64>(), &late) {
+            let late = |rel: f64| {
+                let r = self.cm(rel);
+                r + stops.iter().filter(|(t, _)| *t < r).map(|x| x.1).sum::<f64>()
+            };
+            if let Some(list) = self.sub_frames(work, ow, span_out + stops.iter().map(|x| x.1).sum::<f64>(), &late) {
                 let sh = self.sub_strip_h(ow) as i64;
                 let sy = ((self.sub.y * oh as f64) as i64 - sh / 2).clamp(0, (oh as i64 - sh).max(0));
                 let idx = 1 + count_inputs(&inputs);
                 inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
                 chain += &format!(";[{idx}:v]fps=30,format=rgba[sbt];[{cur}][sbt]overlay=0:{sy}:eof_action=pass:format=auto[sv]");
                 cur = "sv".into();
+            }
+        }
+        // своё аудио: идёт по кругу до конца клипа, начинается со своей секунды, подмешивается к звуку клипа
+        // файл могли подменить другим без звука: проверяем ещё раз, иначе ffmpeg упадёт с непонятной ошибкой
+        if let Some(m) = self.music.as_ref().filter(|m| m.vol > 0.005 && Path::new(&m.path).is_file() && ff::probe(&m.path).2) {
+            let total = span_out + stops_all.iter().map(|x| x.1).sum::<f64>();
+            let at = late_all(m.at.clamp(0.0, span));
+            if at < total - 0.1 {
+                let idx = 1 + count_inputs(&inputs);
+                if m.repeat {
+                    inputs.extend(["-stream_loop".into(), "-1".into()]);
+                }
+                inputs.extend(["-i".into(), m.path.clone()]);
+                chain += &format!(
+                    ";[{idx}:a]atrim=start={:.2},asetpts=PTS-STARTPTS,volume={:.2},adelay={}:all=1,atrim=0:{total:.2}[mus]",
+                    m.from.max(0.0),
+                    m.vol.clamp(0.0, 3.0),
+                    (at * 1000.0).round() as u64
+                );
+                if amap != "0:a?" {
+                    // звук уже собран раньше (клип, остановки, звук медиа): подмешиваем к нему, иначе та ветка повисала
+                    // без звука в исходнике аудио может кончиться раньше клипа: дотягиваем тишиной до его длины
+                    if !self.has_audio {
+                        chain += &format!(";[mus]apad=whole_dur={total:.2}[musp]");
+                    }
+                    let mus = if self.has_audio { "[mus]" } else { "[musp]" };
+                    let dur = if self.has_audio { "first" } else { "longest" };
+                    chain += &format!(";{amap}{mus}amix=inputs=2:duration={dur}:dropout_transition=0:normalize=0,alimiter=limit=0.97[amu]");
+                } else if self.has_audio {
+                    chain += ";[0:a][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.97[amu]";
+                } else {
+                    chain += &format!(";[mus]apad=whole_dur={total:.2}[amu]");
+                }
+                amap = "[amu]".into();
             }
         }
         chain += &format!(";[{cur}]fps=30,format=yuv420p[v]");
@@ -1383,7 +1561,11 @@ duration {:.5}
         // картинки баннеров: у видео-баннера своя дорожка, у картинки — сам файл
         let imgs: Vec<Option<String>> = self.banners.iter().map(|b| Some(b.path.clone())).collect();
         let (graph, inputs, amap) = self.graph(&work, &imgs);
-        let dur = self.span() + self.stop_total();
+        let dur = self.out_dur();
+        if self.span() - self.cut_total() < 0.5 {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err("вырезано почти всё: в клипе ничего не осталось. Убери или укороти вырезанные куски".into());
+        }
         let gf = work.join("graph.txt");
         std::fs::write(&gf, &graph).map_err(|e| e.to_string())?;
         let mut head: Vec<String> = vec!["-ss".into(), format!("{:.2}", self.a), "-t".into(), format!("{:.2}", self.span()), "-i".into(), self.path.clone()];
@@ -1422,5 +1604,28 @@ duration {:.5}
             let _ = std::fs::remove_file(out);
             Err(if last.is_empty() { "видео не удалось обработать".into() } else { last })
         }
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_map_time() {
+        let mut e = Edit { a: 10.0, b: 30.0, ..Default::default() };
+        e.ranges = vec![Range { t0: 5.0, t1: 8.0, cut: true }, Range { t0: 7.0, t1: 9.0, cut: true }, Range { t0: 12.0, t1: 13.0, cut: false }, Range { t0: 18.0, t1: 40.0, cut: true }];
+        // пересекающиеся склеены, выходящий за отрезок обрезан по его концу
+        assert_eq!(e.cuts(), vec![(5.0, 9.0), (18.0, 20.0)]);
+        assert_eq!(e.mutes(), vec![(12.0, 13.0)]);
+        assert!((e.cut_total() - 6.0).abs() < 1e-9);
+        assert!((e.cm(4.0) - 4.0).abs() < 1e-9);
+        assert!((e.cm(7.0) - 5.0).abs() < 1e-9, "внутри вырезанного — на стык");
+        assert!((e.cm(10.0) - 6.0).abs() < 1e-9);
+        assert!((e.cm(20.0) - 14.0).abs() < 1e-9);
+        assert_eq!(e.cut_at(6.0), Some(9.0));
+        assert_eq!(e.cut_at(9.0), None);
+        assert!(e.muted_at(12.5) && !e.muted_at(13.5));
+        assert!((e.out_dur() - 14.0).abs() < 1e-9);
     }
 }

@@ -9,6 +9,7 @@ mod extra;
 mod logo;
 mod ff;
 mod kick;
+mod proxy;
 mod paint;
 mod player;
 mod score;
@@ -101,6 +102,8 @@ impl eframe::App for Root {
 }
 
 fn main() -> eframe::Result {
+    // системный прокси Windows: до любых потоков и запросов
+    let proxy = proxy::init();
     let args: Vec<String> = std::env::args().collect();
     // --edittest ролик папка: надписи с анимацией, субтитры, пресет, сдвиг футажа и сохранение клипа без окна
     if args.len() > 3 && args[1] == "--edittest" {
@@ -232,6 +235,12 @@ fn main() -> eframe::Result {
 "));
         return Ok(());
     }
+    // --nettest файл_отчёта: проверка связи со всеми серверами, с которых программа что-то качает.
+    // Людям она доступна кнопкой «Проверить сеть» в журнале работы.
+    if args.len() > 2 && args[1] == "--nettest" {
+        let _ = std::fs::write(&args[2], nettest());
+        return Ok(());
+    }
     // --dltest ссылка файл_отчёта: скорость скачивания
     if args.len() > 3 && args[1] == "--dltest" {
         let t0 = std::time::Instant::now();
@@ -239,7 +248,7 @@ fn main() -> eframe::Result {
         let r = twitch::download(&args[2], &out, None, |_| {});
         let n = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         let _ = std::fs::remove_file(&out);
-        let _ = std::fs::write(&args[3], format!("{:?} {} байт за {:.1} с", r, n, t0.elapsed().as_secs_f64()));
+        let _ = std::fs::write(&args[3], format!("{:?} {} байт за {:.1} с, прокси {:?}", r, n, t0.elapsed().as_secs_f64(), proxy));
         return Ok(());
     }
     // --ffmpegtest файл_отчёта: поставить ffmpeg, если его нет
@@ -364,6 +373,43 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     let out3 = dir.join("edit2.mp4");
     let t3 = std::time::Instant::now();
     lines.push(format!("сохранение 2: {:?} за {:.1} с", e3.export(&out3), t3.elapsed().as_secs_f64()));
+    // монтаж: вырезанный участок, участок без звука и своё аудио поверх прежнего набора (остановка под медиа,
+    // субтитры и надписи после вырезки должны сдвинуться раньше)
+    let mut e4 = e3.clone();
+    e4.subs = vec![crate::subs::Phrase { t0: 0.2, t1: 1.0, text: "до вырезки".into() }, crate::subs::Phrase { t0: 4.2, t1: 5.5, text: "после вырезки".into() }];
+    e4.ranges = vec![crate::edit::Range { t0: 2.0, t1: 3.5, cut: true }, crate::edit::Range { t0: 4.0, t1: 5.0, cut: false }];
+    let music = dir.join("music_test.wav");
+    let _ = ff::run(&["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", &music.to_string_lossy()]);
+    e4.music = Some(crate::edit::Music { path: music.to_string_lossy().into(), vol: 0.5, at: 0.5, from: 0.0, dur: 2.0, repeat: true });
+    lines.push(format!("монтаж: вырезано {:.1} с, cm(1)={:.2} cm(3)={:.2} cm(5)={:.2}, длина готового {:.2}", e4.cut_total(), e4.cm(1.0), e4.cm(3.0), e4.cm(5.0), e4.out_dur()));
+    let out4 = dir.join("edit3_montage.mp4");
+    let t4 = std::time::Instant::now();
+    let r4 = e4.export(&out4);
+    let real = ff::probe(&out4.to_string_lossy());
+    lines.push(format!("сохранение 3 (монтаж): {:?} за {:.1} с, в файле {:.2} с, звук {}", r4, t4.elapsed().as_secs_f64(), real.0, real.2));
+    // без повтора двухсекундное аудио звучит один раз: с 0.5 до 2.5 с готового клипа
+    let mut e6 = e4.clone();
+    if let Some(m) = e6.music.as_mut() {
+        m.repeat = false;
+    }
+    let out6 = dir.join("edit5_audio_once.mp4");
+    let r6 = e6.export(&out6);
+    lines.push(format!("сохранение 5 (аудио без повтора): {:?}, в файле {:.2} с", r6, ff::probe(&out6.to_string_lossy()).0));
+    // три вырезки подряд: картинка и звук должны остаться одной длины, расхождение не копится
+    let mut e7 = e4.clone();
+    e7.music = None;
+    e7.ranges = vec![crate::edit::Range { t0: 0.5, t1: 1.0, cut: true }, crate::edit::Range { t0: 2.0, t1: 2.5, cut: true }, crate::edit::Range { t0: 3.5, t1: 4.0, cut: true }];
+    let out7 = dir.join("edit6_three_cuts.mp4");
+    let r7 = e7.export(&out7);
+    lines.push(format!("сохранение 6 (три вырезки): {:?}, ждём {:.2} с, в файле {:.2} с", r7, e7.out_dur(), ff::probe(&out7.to_string_lossy()).0));
+    // без звука в исходнике своё аудио становится единственной дорожкой
+    let mut e5 = e4.clone();
+    e5.has_audio = false;
+    e5.banners.retain(|b| !b.video);
+    let out5 = dir.join("edit4_music_only.mp4");
+    let r5 = e5.export(&out5);
+    let real5 = ff::probe(&out5.to_string_lossy());
+    lines.push(format!("сохранение 4 (только своё аудио): {:?}, в файле {:.2} с, звук {}", r5, real5.0, real5.2));
     // границы клипа с учётом контекста: тишина на 68-й и 127-й секундах
     let mut lv = vec![-20.0f64; 200];
     lv[68] = -45.0;
@@ -380,4 +426,76 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     }
     let _ = std::fs::write(dir.join("report.txt"), lines.join("
 "));
+}
+
+/// Проверка связи: для каждого сервера — адреса, прямое соединение, запрос программы и запрос через curl.
+pub fn nettest() -> String {
+    let proxy = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+    use std::net::ToSocketAddrs;
+    use std::time::{Duration, Instant};
+    let clip = twitch::top_clips("evelone2004", "LAST_WEEK", 1).ok().and_then(|v| v.into_iter().next()).and_then(|c| twitch::clip_download_url(&c.slug).ok());
+    let mut list: Vec<(&str, String)> = vec![
+        ("Twitch, запросы", "https://gql.twitch.tv/".into()),
+        ("Twitch, эфир", "https://usher.ttvnw.net/".into()),
+        ("Модель распознавания речи", "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin".into()),
+        ("GitHub (ffmpeg, yt-dlp, обновления)", "https://github.com/".into()),
+        ("YouTube (фоновые видео)", "https://www.youtube.com/".into()),
+        ("Kick", "https://kick.com/".into()),
+    ];
+    match clip {
+        Some(u) => list.insert(1, ("Twitch, файлы клипов", u)),
+        None => list.insert(1, ("Twitch, файлы клипов", "https://production.assets.clips.twitchcdn.net/".into())),
+    }
+    let host = |u: &str| u.split("://").nth(1).unwrap_or(u).split(['/', '?', ':']).next().unwrap_or("").to_string();
+    let jobs: Vec<_> = list
+        .into_iter()
+        .map(|(name, url)| {
+            std::thread::spawn(move || {
+                let h = host(&url);
+                let mut out = String::new();
+                let t0 = Instant::now();
+                let addrs: Vec<std::net::SocketAddr> = (h.as_str(), 443).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+                out += &format!("  адреса ({:.1} с): {}\n", t0.elapsed().as_secs_f64(), if addrs.is_empty() { "не нашлись".into() } else { addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", ") });
+                for a in addrs.iter().take(4) {
+                    let t = Instant::now();
+                    let r = std::net::TcpStream::connect_timeout(a, Duration::from_secs(6));
+                    out += &format!("  напрямую {}: {}\n", a.ip(), match r { Ok(_) => format!("соединился за {} мс", t.elapsed().as_millis()), Err(e) => format!("нет ({e})") });
+                }
+                let t = Instant::now();
+                let r = twitch::agent_long().get(&url).header("Range", "bytes=0-65535").call();
+                // любой ответ сервера, даже отказ с кодом 400 или 403, значит, что связь с ним есть
+                let own_ok = r.is_ok();
+                out += &format!("  программа: {} за {:.1} с\n", match r { Ok(mut r) => { let code = r.status().as_u16(); let n = r.body_mut().read_to_vec().map(|v| v.len()).unwrap_or(0); format!("сервер ответил (код {code}, {n} байт)") } Err(e) => format!("нет ({e})") }, t.elapsed().as_secs_f64());
+                let t = Instant::now();
+                let mut c = std::process::Command::new(kick::curl_exe());
+                c.args(["-sS", "-L", "-o", "NUL", "-r", "0-65535", "--connect-timeout", "15", "-m", "30", "-w", "код %{http_code}, %{size_download} байт, адрес %{remote_ip}", &url]);
+                let r = ff::hide(&mut c).output();
+                let curl_ok = r.as_ref().is_ok_and(|o| { let s = String::from_utf8_lossy(&o.stdout); s.contains("код ") && !s.contains("код 000") });
+                out += &format!("  curl: {} за {:.1} с\n", match r { Ok(o) => format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()), Err(e) => format!("не запустился ({e})") }, t.elapsed().as_secs_f64());
+                let verdict = match (own_ok, curl_ok) {
+                    (true, _) => "РАБОТАЕТ",
+                    (false, true) => "РАБОТАЕТ ТОЛЬКО ЗАПАСНЫМ ПУТЁМ (curl)",
+                    (false, false) => "НЕТ СВЯЗИ",
+                };
+                format!("== {name} ({h}): {verdict}\n{out}")
+            })
+        })
+        .collect();
+    let mut text = format!("FastClipper {} — проверка сети, {}\n", update::VERSION, chrono::Local::now().format("%d.%m.%Y %H:%M"));
+    // в адресе прокси могут быть логин и пароль: в отчёт только то, что после «@»
+    text += &format!("Прокси: {}\n", proxy.as_ref().map(|p| p.rsplit('@').next().unwrap_or("").to_string()).unwrap_or_else(|| "нет, программа ходит в сеть напрямую".into()));
+    let parts: Vec<String> = jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| "== проверка сорвалась\n".into())).collect();
+    let bad = parts.iter().filter(|p| p.lines().next().is_some_and(|l| l.ends_with("НЕТ СВЯЗИ"))).count();
+    // итог одной строкой: остальное нужно только тому, кто будет разбираться
+    text += &match bad {
+        0 => "Итог: связь со всеми серверами есть.\n\n".to_string(),
+        n if n == parts.len() && proxy.is_some() => "Итог: через прокси нет связи ни с одним сервером. Похоже, VPN-программа, через которую идёт интернет, не запущена: запусти её или выключи прокси в настройках Windows.\n\n".to_string(),
+        n if n == parts.len() => "Итог: нет связи ни с одним сервером. Проверь интернет.\n\n".to_string(),
+        n => format!("Итог: нет связи с {n} из {} серверов (ниже помечены «НЕТ СВЯЗИ»). Обычно их не пускает провайдер: помогает VPN для всей системы.\n\n", parts.len()),
+    };
+    for p in parts {
+        text += &p;
+        text += "\n";
+    }
+    text
 }

@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Качество: название, файл модели, примерный размер в МБ, имя набора для точной привязки слов ко времени.
-pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-small-q5_1.bin", 190, "small"), ("Точнее", "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo")];
+pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-parakeet-tdt-0.6b-v3-q8_0.bin", 670, "parakeet"), ("Точнее", "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo")];
 /// Модели прошлых версий программы: слышали хуже, после скачивания новой убираются с диска.
-const OLD_MODELS: &[&str] = &["ggml-base.bin", "ggml-small.bin"];
+const OLD_MODELS: &[&str] = &["ggml-base.bin", "ggml-small.bin", "ggml-small-q5_1.bin"];
 pub const LANGS: &[(&str, &str)] = &[("Русский", "ru"), ("English", "en"), ("Сам определи", "auto")];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,15 +35,15 @@ fn whisper_dir() -> PathBuf {
     tools_dir().join("whisper")
 }
 
-fn find_cli(dir: &Path) -> Option<PathBuf> {
+fn find_cli(dir: &Path, name: &str) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     for e in rd.filter_map(|e| e.ok()) {
         let p = e.path();
         if p.is_dir() {
-            if let Some(x) = find_cli(&p) {
+            if let Some(x) = find_cli(&p, name) {
                 return Some(x);
             }
-        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("whisper-cli.exe")) {
+        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
             return Some(p);
         }
     }
@@ -51,8 +51,9 @@ fn find_cli(dir: &Path) -> Option<PathBuf> {
 }
 
 /// whisper-cli.exe: при первом запуске скачивается последняя сборка whisper.cpp для Windows.
-fn ensure_cli(step: &dyn Fn(String)) -> R<PathBuf> {
-    if let Some(p) = find_cli(&whisper_dir()) {
+/// name — какая из программ набора нужна. Если набор старый и нужной в нём нет, он скачивается заново.
+fn ensure_cli(name: &str, step: &dyn Fn(String)) -> R<PathBuf> {
+    if let Some(p) = find_cli(&whisper_dir(), name) {
         return Ok(p);
     }
     step("Скачиваю программу распознавания речи, один раз, около 5 МБ…".into());
@@ -76,7 +77,7 @@ fn ensure_cli(step: &dyn Fn(String)) -> R<PathBuf> {
     z.extract(whisper_dir()).map_err(|e| e.to_string())?;
     drop(z);
     let _ = std::fs::remove_file(&zip_path);
-    find_cli(&whisper_dir()).ok_or("в архиве whisper.cpp нет whisper-cli.exe".into())
+    find_cli(&whisper_dir(), name).ok_or(format!("в архиве whisper.cpp нет {name}"))
 }
 
 pub fn model_path(quality: &str) -> PathBuf {
@@ -94,7 +95,8 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
         return Ok(p);
     }
     let (_, file, mb, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
-    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{file}");
+    let repo = if file.contains("parakeet") { "ggml-org/parakeet-GGUF" } else { "ggerganov/whisper.cpp" };
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
     twitch::download(&url, &p, Some(stop), |f| step(format!("Скачиваю модель распознавания, один раз, примерно {mb} МБ… {:.0}%", f * 100.0)))
         .map_err(|e| format!("модель не скачалась ({e}). Проверь интернет и попробуй ещё раз"))?;
     for old in OLD_MODELS {
@@ -106,7 +108,8 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
 /// Слова отрезка [a, b] ролика, время в секундах от начала ролика.
 pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
     let _g = LOCK.lock().unwrap();
-    let cli = ensure_cli(step)?;
+    let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
+    let cli = ensure_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }, step)?;
     let model = ensure_model(quality, stop, step)?;
     if stop.load(Ordering::Relaxed) {
         return Err("остановлено".into());
@@ -124,8 +127,16 @@ pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &
     let code = LANGS.iter().find(|l| l.0 == lang).map(|l| l.1).unwrap_or("ru");
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
     let out = work.join("out");
+    if preset == "parakeet" {
+        let r = parakeet(&cli, &model, &wav, a, threads, stop, step);
+        let env = envelope(&wav);
+        let _ = std::fs::remove_dir_all(&work);
+        let mut words = r?;
+        snap_onsets(&mut words, &env, a);
+        tidy(&mut words, b);
+        return Ok(words);
+    }
     let help = cli_help(&cli);
-    let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
     // точная привязка слов ко времени есть только в свежих сборках whisper.cpp и не работает вместе с flash attention
     let dtw = help.contains("--dtw") && help.contains("--no-flash-attn") && help.contains("--output-json-full");
     let mut args: Vec<String> = ["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-l", code, "-t", &threads.to_string(), "-ml", "1", "-sow", "-of", &out.to_string_lossy(), "-np", "-mc", "0"]
@@ -144,7 +155,7 @@ pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
     let (t0, mut shown) = (std::time::Instant::now(), 0u64);
-    let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт примерно в полтора раза дольше самого отрезка." } else { "" };
+    let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт дольше самого отрезка." } else { "" };
     loop {
         let sec = t0.elapsed().as_secs();
         if sec != shown {
@@ -208,9 +219,128 @@ pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &
         prev_end = to;
         words.push(Word { t0: ((a + f) * 100.0).round() / 100.0, t1: ((a + to) * 100.0).round() / 100.0, text: t });
     }
-    drop_ghosts(&mut words);
+    drop_ghosts(&mut words, b);
     snap_onsets(&mut words, &env, a);
+    tidy(&mut words, b);
     Ok(words)
+}
+
+/// Модель Parakeet: быстрая, язык определяет сама, время каждого куска слова отдаёт сразу.
+fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
+    let log = wav.with_extension("log");
+    let f = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let f2 = f.try_clone().map_err(|e| e.to_string())?;
+    let mut c = Command::new(cli);
+    ff::hide(&mut c);
+    c.current_dir(cli.parent().unwrap_or(Path::new(".")));
+    c.args(["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-t", &threads.to_string(), "-np", "-ps"]);
+    c.stdin(Stdio::null()).stdout(f).stderr(f2);
+    let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
+    let (t0, mut shown) = (std::time::Instant::now(), 0u64);
+    let st = loop {
+        let sec = t0.elapsed().as_secs();
+        if sec != shown {
+            shown = sec;
+            step(format!("Слушаю речь… {sec} с."));
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("остановлено".into());
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            break st;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    };
+    let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).to_string();
+    if !st.success() {
+        let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+        return Err(format!("распознавание не получилось ({last})"));
+    }
+    Ok(parakeet_words(&text, a))
+}
+
+/// Разбор вывода parakeet-cli -ps: строки вида «t0= 288 t1= 304 word_start=true "▁Е"», время в сотых секунды.
+fn parakeet_words(text: &str, a: f64) -> Vec<Word> {
+    let num = |line: &str, key: &str| -> Option<f64> { line.split(key).nth(1)?.trim_start().split_whitespace().next()?.parse().ok() };
+    let mut words: Vec<Word> = vec![];
+    for line in text.lines() {
+        let (Some(t0), Some(t1)) = (num(line, " t0="), num(line, " t1=")) else { continue };
+        let Some(q) = line.find('"') else { continue };
+        let Some(tok) = line[q + 1..].strip_suffix('"').or_else(|| line[q + 1..].trim_end().strip_suffix('"')) else { continue };
+        if tok.starts_with('<') {
+            continue;
+        }
+        let mut start = line.contains("word_start=true") || tok.starts_with('\u{2581}');
+        let piece = tok.trim_start_matches('\u{2581}');
+        if piece.is_empty() {
+            continue;
+        }
+        // модель не всегда помечает начало слова после знака и перед числом: «кажется.24», «бустер10»
+        if let (false, Some(prev)) = (start, words.last()) {
+            let first = piece.chars().next().unwrap_or(' ');
+            let mut tail = prev.text.chars().rev();
+            let (last, before) = (tail.next().unwrap_or(' '), tail.next().unwrap_or(' '));
+            let decimal = matches!(last, '.' | ',' | ':') && before.is_ascii_digit() && first.is_ascii_digit();
+            // «PS5», «CS2»: цифра после латинской буквы — часть названия; после русской — отдельное число
+            let number = first.is_ascii_digit() && last.is_alphabetic() && !last.is_ascii_alphabetic();
+            if first.is_alphanumeric() && !decimal && (matches!(last, '.' | '!' | '?' | ',' | ':' | ';') || number) {
+                start = true;
+            }
+        }
+        let (t0, t1) = (a + t0 / 100.0, a + t1 / 100.0);
+        match words.last_mut() {
+            Some(w) if !start => {
+                w.text.push_str(piece);
+                // знак препинания слово не удлиняет
+                if piece.chars().any(|c| c.is_alphanumeric()) {
+                    w.t1 = w.t1.max(t1 + 0.08);
+                }
+            }
+            _ => words.push(Word { t0, t1: (t1 + 0.08).max(t0 + 0.06), text: piece.to_string() }),
+        }
+    }
+    // слова не наезжают друг на друга
+    for i in 1..words.len() {
+        if words[i - 1].t1 > words[i].t0 {
+            words[i - 1].t1 = words[i].t0.max(words[i - 1].t0 + 0.04);
+        }
+    }
+    for w in words.iter_mut() {
+        w.t0 = (w.t0 * 100.0).round() / 100.0;
+        w.t1 = (w.t1 * 100.0).round() / 100.0;
+    }
+    words.retain(|w| w.text.chars().any(|c| c.is_alphanumeric()));
+    words
+}
+
+/// Приводит слова в порядок для любой модели: без тире диалога в начале, не длиннее разумного,
+/// не наезжают друг на друга и не выходят за конец отрезка.
+fn tidy(words: &mut Vec<Word>, end: f64) {
+    for w in words.iter_mut() {
+        w.text = w.text.trim_start_matches(['-', '–', '—']).trim().to_string();
+        // слово не тянется секундами: у модели так выходит на паузе перед ним, настоящее место — в конце
+        if w.t1 - w.t0 > 1.5 {
+            w.t0 = w.t1 - 1.2;
+        }
+    }
+    words.retain(|w| w.text.chars().any(|c| c.is_alphanumeric()) && w.t0 < end - 0.05);
+    for i in 0..words.len() {
+        if i > 0 {
+            let p0 = words[i - 1].t0;
+            if words[i].t0 < p0 + 0.06 {
+                words[i].t0 = p0 + 0.06;
+            }
+            if words[i - 1].t1 > words[i].t0 {
+                words[i - 1].t1 = words[i].t0;
+            }
+        }
+        let w = &mut words[i];
+        w.t1 = w.t1.min(end).max(w.t0 + 0.06);
+        w.t0 = (w.t0 * 100.0).round() / 100.0;
+        w.t1 = (w.t1 * 100.0).round() / 100.0;
+    }
 }
 
 /// Громкость звука каждые 20 мс в дБ (wav 16 кГц, моно, 16 бит), слегка сглаженная.
@@ -283,7 +413,7 @@ fn cli_help(cli: &Path) -> String {
 }
 
 /// Убирает текст, который модель выдумывает на тишине и музыке: подписи авторов субтитров и прощания.
-fn drop_ghosts(words: &mut Vec<Word>) {
+fn drop_ghosts(words: &mut Vec<Word>, end: f64) {
     let norm = |w: &Word| w.text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     // эти фразы в живой речи стримера не встречаются: убираем где угодно
     const ANYWHERE: &[&[&str]] = &[
@@ -318,7 +448,8 @@ fn drop_ghosts(words: &mut Vec<Word>) {
         let n = words.len();
         if n >= p.len() && p.iter().enumerate().all(|(k, x)| norm(&words[n - p.len() + k]) == *x) {
             // настоящее прощание идёт следом за речью, выдуманное — после долгой паузы или одно на весь отрезок
-            let alone = n == p.len() || words[n - p.len()].t0 - words[n - p.len() - 1].t1 > 2.0;
+            // …или в последние полторы секунды отрезка: там модель дописывает прощание поверх обрыва звука
+            let alone = n == p.len() || words[n - p.len()].t0 - words[n - p.len() - 1].t1 > 2.0 || (words[n - p.len()].t0 > end - 1.5 && words[n - p.len()].t0 - words[n - p.len() - 1].t1 > 0.5);
             if alone {
                 words.truncate(n - p.len());
             }
@@ -348,7 +479,10 @@ pub fn chunk(words: &[Word], per: usize) -> Vec<Phrase> {
     };
     for w in words {
         if let Some(last) = cur.last() {
-            if cur.len() >= per || w.t0 - last.t1 > gap || ends_sentence(&last.text) || (cur.len() >= 2 && last.text.ends_with(',')) {
+            // последнее слово предложения не остаётся одно на отдельной фразе: «как он не / умер»
+            // при одном слове во фразе правило не действует: там каждое слово и так отдельно
+            let orphan = per >= 2 && cur.len() <= per && ends_sentence(&w.text) && w.t0 - last.t1 <= gap && !ends_sentence(&last.text);
+            if (cur.len() >= per && !orphan) || w.t0 - last.t1 > gap || ends_sentence(&last.text) || (cur.len() >= 2 && last.text.ends_with(',') && !orphan) {
                 close(&mut cur, &mut out);
             }
         }
@@ -408,4 +542,22 @@ pub fn from_text(text: &str) -> (Vec<Phrase>, usize) {
     }
     out.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
     (out, bad)
+}
+
+#[cfg(test)]
+mod parakeet_tests {
+    use super::parakeet_words;
+
+    /// Настоящий кусок вывода parakeet-cli -ps: слова склеиваются из кусков, запятая остаётся при слове,
+    /// <unk> пропускается, время переводится из сотых секунды и сдвигается на начало отрезка.
+    #[test]
+    fn parakeet_real_output() {
+        let lines: [&str; 9] = [r#"Segment 0: [0 -> 756] "x""#, r#"Tokens [6]:"#, r#"  [ 0] id= 1798 frame= 36 dur_idx= 2 dur_val= 2 p=0.8919 plog=-0.1144 t0= 288 t1= 304 word_start=true "▁Е""#, r#"  [ 1] id= 1499 frame= 40 dur_idx= 1 dur_val= 1 p=0.9978 plog=-0.0022 t0= 320 t1= 328 word_start=false "ба""#, r#"  [ 2] id=  519 frame= 41 dur_idx= 1 dur_val= 1 p=0.9958 plog=-0.0043 t0= 328 t1= 336 word_start=false "ть""#, r#"  [ 3] id= 7877 frame= 42 dur_idx= 1 dur_val= 1 p=0.5227 plog=-0.6487 t0= 336 t1= 336 word_start=false ",""#, r#"  [ 4] id= 2444 frame= 44 dur_idx= 1 dur_val= 1 p=0.7905 plog=-0.2351 t0= 352 t1= 360 word_start=true "▁Л""#, r#"  [ 5] id=    0 frame= 45 dur_idx= 1 dur_val= 1 p=0.6554 plog=-0.4225 t0= 360 t1= 368 word_start=false "<unk>""#, r#"  [ 6] id=  392 frame= 47 dur_idx= 1 dur_val= 1 p=0.3487 plog=-1.0536 t0= 376 t1= 384 word_start=false "ва""#];
+        let w = parakeet_words(&lines.join(&char::from(10).to_string()), 10.0);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].text, "Ебать,");
+        assert_eq!(w[1].text, "Лва");
+        assert!((w[0].t0 - 12.88).abs() < 0.001, "{}", w[0].t0);
+        assert!(w[0].t1 <= w[1].t0 + 0.001 && w[1].t0 > 13.5);
+    }
 }

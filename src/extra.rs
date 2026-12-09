@@ -97,43 +97,101 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
     if let Some(f) = ff::ffmpeg() {
         c.arg("--ffmpeg-location").arg(f.parent().unwrap_or(Path::new(".")));
     }
+    // без этих пределов yt-dlp при закрытом или молчащем сервере ждал по пять минут на каждую попытку
+    c.args(["--socket-timeout", "20", "--retries", "2", "--fragment-retries", "3", "--extractor-retries", "1"]);
     c.args(["--no-warnings", "--no-playlist", "--newline", "--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s"]);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
     let err = child.stderr.take();
-    let errt = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut e) = err {
-            let _ = std::io::Read::read_to_string(&mut e, &mut s);
-        }
-        s
-    });
     let mut out = String::new();
-    if let Some(so) = child.stdout.take() {
-        for line in BufReader::new(so).lines().map_while(Result::ok) {
-            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                kill_tree(&mut child);
-                return Err("остановлено".into());
-            }
-            if let Some(rest) = line.strip_prefix("PROG ") {
-                let mut it = rest.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(0.0));
-                if let (Some(a), Some(b)) = (it.next(), it.next()) {
-                    if b > 0.0 {
-                        progress((a / b).min(1.0));
+    // сторож: «Стоп» и молчание дольше IDLE секунд. Чтение вывода само этого не заметит, пока yt-dlp молчит.
+    const IDLE: u64 = 150;
+    let pid = child.id();
+    let t0 = std::time::Instant::now();
+    let last = std::sync::atomic::AtomicU64::new(0);
+    let finished = AtomicBool::new(false);
+    let why = AtomicUsize::new(0);
+    let so = child.stdout.take();
+    let err_bytes = Mutex::new(Vec::<u8>::new());
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let mut killed_at: Option<std::time::Instant> = None;
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let stopped = stop.is_some_and(|s| s.load(Ordering::Relaxed));
+                let idle = t0.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed)) > IDLE;
+                // убиваем и повторяем раз в три секунды, пока чтение вывода не закончится: с первого раза
+                // дерево процессов (yt-dlp и его ffmpeg) снимается не всегда
+                if (stopped || idle || killed_at.is_some()) && killed_at.is_none_or(|t| t.elapsed().as_secs() >= 3) {
+                    if killed_at.is_none() {
+                        why.store(if stopped { 1 } else { 2 }, Ordering::Relaxed);
                     }
+                    killed_at = Some(std::time::Instant::now());
+                    let mut k = Command::new("taskkill");
+                    ff::hide(&mut k);
+                    let _ = k.args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
                 }
-            } else {
-                out.push_str(&line);
-                out.push('\n');
+            }
+        });
+        // stderr читаем кусками и тоже считаем признаком жизни: отрезок ролика yt-dlp качает через ffmpeg,
+        // а тот пишет ход только сюда. Байтами, а не текстом: ошибки Windows приходят не в UTF-8
+        sc.spawn(|| {
+            if let Some(mut e) = err {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = std::io::Read::read(&mut e, &mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                    last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
+                    let mut g = err_bytes.lock().unwrap();
+                    // хвоста достаточно: причина всегда в последних строках
+                    if g.len() > 200_000 {
+                        g.drain(..100_000);
+                    }
+                    g.extend_from_slice(&b[..n]);
+                }
+            }
+        });
+        if let Some(so) = so {
+            for line in BufReader::new(so).split(10).map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
+                if let Some(rest) = line.strip_prefix("PROG ") {
+                    let mut it = rest.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(0.0));
+                    if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                        if b > 0.0 {
+                            progress((a / b).min(1.0));
+                        }
+                    }
+                } else {
+                    out.push_str(&line);
+                    out.push(char::from(10));
+                }
             }
         }
+        finished.store(true, Ordering::Relaxed);
+    });
+    match why.load(Ordering::Relaxed) {
+        1 => {
+            kill_tree(&mut child);
+            return Err("остановлено".into());
+        }
+        2 => {
+            kill_tree(&mut child);
+            return Err(format!("сайт молчит дольше {IDLE} секунд. Похоже на блокировку — включи обход (zapret или VPN) для всей системы и повтори"));
+        }
+        _ => {}
     }
     let st = child.wait().map_err(|e| e.to_string())?;
-    let e = errt.join().unwrap_or_default();
+    let e = String::from_utf8_lossy(&err_bytes.lock().unwrap()).to_string();
     if !st.success() {
         let msg = e.lines().rev().find(|l| l.contains("ERROR")).unwrap_or(e.trim()).to_string();
         // сайт не находится или соединение рвётся: почти всегда блокировка, говорим это по-человечески
         let low = msg.to_lowercase();
+        // включён прокси, а за ним никого: обычно VPN-программу закрыли, а прокси в настройках Windows остался
+        if low.contains("connect to proxy") || low.contains("proxyerror") {
+            return Err("прокси не отвечает. Похоже на блокировку связи: VPN-программа, через которую идёт интернет, не запущена. Запусти её или выключи прокси в настройках Windows и повтори".into());
+        }
         if low.contains("failed to resolve") || low.contains("getaddrinfo") || low.contains("name or service not known") {
             return Err("сайт не открывается с этого компьютера: адрес не находится. Похоже на блокировку — включи обход (zapret или VPN) для всей системы, а не только для браузера, и повтори".into());
         }
@@ -439,6 +497,12 @@ fn stock_fetch(id: &str, start: u64, len: u64, whole: bool, folder: &Path, out: 
         }
         if stop.load(Ordering::Relaxed) {
             return Err("остановлено".into());
+        }
+        // сайт закрыт или молчит: другие ролики с него тоже не скачаются, перебирать их незачем
+        if let Err(e) = &r {
+            if e.contains("Похоже на блокировку") {
+                return Err(e.clone());
+            }
         }
         return Ok(false);
     }

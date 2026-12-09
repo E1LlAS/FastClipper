@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
@@ -12,30 +12,30 @@ pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 
 pub type R<T> = Result<T, String>;
 
-pub fn agent() -> &'static ureq::Agent {
-    static A: OnceLock<ureq::Agent> = OnceLock::new();
-    A.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .user_agent(UA)
-            .build()
-            .into()
-    })
+/// Соединения собираются заново, когда меняется прокси в настройках Windows (VPN включили или выключили
+/// на ходу): агент запоминает прокси в момент создания.
+fn cached(slot: &'static std::sync::Mutex<Option<(u64, ureq::Agent)>>, make: fn() -> ureq::Agent) -> ureq::Agent {
+    let generation = crate::proxy::GENERATION.load(Ordering::SeqCst);
+    let mut g = slot.lock().unwrap();
+    match g.as_ref() {
+        Some((n, a)) if *n == generation => a.clone(),
+        _ => {
+            let a = make();
+            *g = Some((generation, a.clone()));
+            a
+        }
+    }
+}
+
+pub fn agent() -> ureq::Agent {
+    static A: std::sync::Mutex<Option<(u64, ureq::Agent)>> = std::sync::Mutex::new(None);
+    cached(&A, || ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).user_agent(UA).build().into())
 }
 
 /// Агент для долгих скачиваний: без общего ограничения времени, только на соединение и чтение.
-pub fn agent_long() -> &'static ureq::Agent {
-    static A: OnceLock<ureq::Agent> = OnceLock::new();
-    A.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .user_agent(UA)
-            .build()
-            .into()
-    })
+pub fn agent_long() -> ureq::Agent {
+    static A: std::sync::Mutex<Option<(u64, ureq::Agent)>> = std::sync::Mutex::new(None);
+    cached(&A, || ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_per_read(Some(Duration::from_secs(60))).http_status_as_error(false).user_agent(UA).build().into())
 }
 
 pub fn get_json(url: &str) -> R<Value> {
@@ -373,7 +373,15 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     if url.split('?').next().is_some_and(|u| u.ends_with(".m3u8")) {
         return crate::kick::download_hls(url, path, stop, progress);
     }
-    let r = agent_long().get(url).call().map_err(|e| e.to_string())?;
+    // FC_DL_CURL: проверка запасного пути без поломки сети
+    if std::env::var_os("FC_DL_CURL").is_some() {
+        return download_curl(url, path, stop);
+    }
+    let r = match agent_long().get(url).call() {
+        Ok(r) => r,
+        // не соединились вовсе: у части людей программу не пускает антивирус или провайдер, а системный curl проходит
+        Err(e) => return download_curl(url, path, stop).map_err(|c| no_link(url, &e.to_string(), &c)),
+    };
     if !r.status().is_success() {
         return Err(format!("сервер ответил {}", r.status().as_u16()));
     }
@@ -413,6 +421,68 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     progress(1.0);
     Ok(())
+}
+
+/// Адрес сервера из ссылки, для сообщений об ошибке.
+fn host_of(url: &str) -> &str {
+    url.split("://").nth(1).unwrap_or(url).split(['/', '?', ':']).next().unwrap_or("")
+}
+
+/// Понятная причина, когда до сервера с файлом не достучались ни сами, ни через curl.
+fn no_link(url: &str, own: &str, curl: &str) -> String {
+    if curl == "остановлено" {
+        return curl.into();
+    }
+    // включён прокси: чаще всего VPN-программу закрыли, а прокси в настройках Windows остался
+    let via = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+    let hint = match via {
+        Some(p) => format!("Программа идёт через прокси {}: проверь, что VPN-программа запущена, или выключи прокси в настройках Windows", p.rsplit('@').next().unwrap_or("")),
+        None => "Похоже, его не пускает провайдер, антивирус или фаервол — попробуй VPN".to_string(),
+    };
+    format!("нет связи с сервером {}: {own}; через curl тоже нет: {curl}. {hint}", host_of(url))
+}
+
+/// Что посоветовать человеку, когда сервер недоступен: зависит от того, идёт ли программа через прокси.
+pub fn net_hint() -> String {
+    match ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty())) {
+        Some(p) => format!("Программа идёт через прокси {}: проверь, что VPN-программа запущена, или выключи прокси в настройках Windows", p.rsplit('@').next().unwrap_or("")),
+        None => "Похоже, его не пускает провайдер, антивирус или фаервол — попробуй VPN".to_string(),
+    }
+}
+
+/// Запасной путь скачивания: curl из состава Windows. Доли прогресса не даёт.
+fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>) -> R<()> {
+    let tmp = path.with_extension("part");
+    let mut cmd = std::process::Command::new(crate::kick::curl_exe());
+    cmd.args(["-sS", "-f", "-L", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60", "-A", UA, "-o"]).arg(&tmp).arg(url);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let mut child = crate::ff::hide(&mut cmd).spawn().map_err(|e| format!("curl не запустился ({e})"))?;
+    let status = loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return Err("остановлено".into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    };
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let err = err.trim().trim_start_matches("curl: ").to_string();
+        return Err(if err.is_empty() { format!("код {}", status.code().unwrap_or(-1)) } else { err });
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 // ---------- чат записи ----------
@@ -571,18 +641,41 @@ pub struct TwClip {
     pub url: String,
 }
 
+/// На сколько десятых секунды клип на Twitch выходит короче, чем его просили. Twitch стабильно отдаёт
+/// меньше: по замерам тестировщика 27 с вместо 36 и 19 вместо 28. Начинаем с этих 9 с, дальше значение
+/// подстраивается по реальной длине каждого созданного клипа.
+static CLIP_SHORT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(90);
+
+/// Реальная длина клипа на Twitch в секундах. Сразу после создания клипа ещё нет: спрашивать секунд через 15.
+pub fn clip_duration(token: &str, client: &str, id: &str) -> Option<f64> {
+    let mut r = agent().get(&format!("https://api.twitch.tv/helix/clips?id={id}")).header("Authorization", &format!("Bearer {token}")).header("Client-Id", client).call().ok()?;
+    if r.status().as_u16() != 200 {
+        return None;
+    }
+    r.body_mut().read_json::<Value>().ok()?["data"][0]["duration"].as_f64().filter(|d| *d > 0.0)
+}
+
 /// Создаёт клип на Twitch от имени владельца токена.
 pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Option<u32>) -> R<TwClip> {
+    // просим с запасом на то, что Twitch срежет; длиннее 60 с он клипы не делает
+    let short = CLIP_SHORT.load(Ordering::Relaxed) as f64 / 10.0;
+    // Twitch берёт последние секунды перед запросом, а запрос уходит через LATE секунд после конца момента:
+    // без этой добавки у клипа на Twitch срезалось начало момента
+    const LATE: f64 = 6.0;
+    let asked = duration.map(|d| (d as f64 + LATE + short).clamp(5.0, 60.0));
     let call = |with_dur: bool| {
         let mut url = format!("https://api.twitch.tv/helix/clips?broadcaster_id={broadcaster}");
-        if let (true, Some(d)) = (with_dur, duration) {
-            url += &format!("&duration={}", d.clamp(5, 60));
+        if let (true, Some(d)) = (with_dur, asked) {
+            url += &format!("&duration={d:.1}");
         }
         agent().post(&url).header("Authorization", &format!("Bearer {token}")).header("Client-Id", client).send_empty()
     };
     let mut r = call(true).map_err(|e| e.to_string())?;
+    // Twitch не принял длину: клип выйдет своей длины по умолчанию, по нему запас подстраивать нельзя
+    let mut asked = asked;
     if r.status().as_u16() == 400 && duration.is_some() {
         r = call(false).map_err(|e| e.to_string())?;
+        asked = None;
     }
     let code = r.status().as_u16();
     let d: Value = r.body_mut().read_json().unwrap_or(Value::Null);
@@ -597,6 +690,25 @@ pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Optio
     let id = s(x, "id");
     if id.is_empty() {
         return Err("Twitch не вернул клип".into());
+    }
+    // через четверть минуты узнаём, какой длины клип вышел на самом деле, и поправляем запас на будущее
+    if let Some(asked) = asked {
+        let (token, client, id2) = (token.to_string(), client.to_string(), id.clone());
+        std::thread::spawn(move || {
+            for wait in [15, 15, 20] {
+                std::thread::sleep(Duration::from_secs(wait));
+                if let Some(real) = clip_duration(&token, &client, &id2) {
+                    // недобор считаем от того, что просили у Twitch; сглаживаем, чтобы один странный клип не сбил запас
+                    let miss = ((asked - real) * 10.0).max(0.0) as i64;
+                    // недобор больше 15 с — не обычная срезка, а особый случай (эфир только начался): не учим на нём
+                    if miss <= 150 {
+                        let old = CLIP_SHORT.load(Ordering::Relaxed);
+                        CLIP_SHORT.store((old * 3 + miss) / 4, Ordering::Relaxed);
+                    }
+                    break;
+                }
+            }
+        });
     }
     Ok(TwClip { edit_url: s(x, "edit_url"), url: format!("https://clips.twitch.tv/{id}"), id })
 }
