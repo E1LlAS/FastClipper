@@ -228,6 +228,22 @@ const PLAN: &[S] = &[
     S::Wait(0.8),
     S::Shot("16_log"),
     S::Wait(0.3),
+    // несколько клипов в редакторе: открыть два, поправить первый, перейти ко второму и вернуться
+    S::Do(|a, _, log| {
+        let r = a.test_open_two(a.now());
+        log.push(r);
+    }),
+    S::Wait(1.0),
+    S::Do(|a, _, log| log.push(a.editor.queue_test(0))),
+    S::Wait(0.3),
+    S::Shot("17_queue_first"),
+    S::Wait(0.2),
+    S::Do(|a, _, log| log.push(a.editor.queue_test(1))),
+    S::Wait(1.0),
+    S::Shot("18_queue_second"),
+    S::Wait(0.2),
+    S::Do(|a, _, log| log.push(a.editor.queue_test(2))),
+    S::Wait(0.8),
 ];
 
 /// Один шаг сценария. Возвращает true, когда пора закрыться.

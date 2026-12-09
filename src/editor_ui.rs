@@ -73,6 +73,12 @@ enum LineDrag {
 }
 
 pub struct EditorUi {
+    /// клипы, открытые в редакторе разом: между ними переключаются стрелками в заголовке
+    pub queue: Vec<Clip>,
+    /// несохранённые правки клипов очереди, пока открыт другой: клип и его описание по id
+    stash: HashMap<String, (Edit, String)>,
+    /// клипы очереди, сохранённые в этом заходе: в ленте у них зелёная галочка
+    saved_ids: std::collections::HashSet<String>,
     store: Shared,
     eng: Engine,
     ctx: egui::Context,
@@ -233,6 +239,9 @@ impl EditorUi {
         let fonts = paint::available();
         let font = fonts.first().map(|s| s.to_string()).unwrap_or_default();
         Self {
+            queue: vec![],
+            stash: HashMap::new(),
+            saved_ids: Default::default(),
             store,
             eng,
             ctx: egui::Context::default(),
@@ -386,6 +395,91 @@ impl EditorUi {
             return Ok(Some(n));
         }
         Ok(if self.e.mode == "frame" { Some("Этот клип уже вертикальный, исходника у него нет. Его можно обрезать по времени и по рамке.".into()) } else { None })
+    }
+
+    /// Открывает сразу несколько клипов: первый показывается, остальные ждут под стрелками в заголовке.
+    pub fn open_many(&mut self, clips: &[Clip]) -> Result<Option<String>, String> {
+        let Some(first) = clips.first() else { return Err("Сначала выбери клип в списке.".into()) };
+        // тот же набор открывают снова: правки остальных клипов не теряем
+        if self.queue.iter().map(|c| &c.id).ne(clips.iter().map(|c| &c.id)) {
+            self.stash.clear();
+            self.saved_ids.clear();
+        }
+        self.queue = clips.to_vec();
+        let cur = self.clip.as_ref().and_then(|k| clips.iter().find(|c| c.id == k.id)).filter(|_| !self.saved_ok).unwrap_or(first).clone();
+        self.load(&cur)
+    }
+
+    /// Лента над редактором: клип, состояние (0 – ничего, 1 – есть несохранённые правки, 2 – сохранён) и открыт ли он сейчас.
+    pub fn queue_view(&self) -> Vec<(Clip, u8, bool)> {
+        let cur = self.clip.as_ref().map(|c| c.id.clone()).unwrap_or_default();
+        let cur_dirty = !self.saved_ok && (self.dirty || !self.undo.is_empty());
+        self.queue
+            .iter()
+            .map(|c| {
+                let open = c.id == cur;
+                let edited = if open { cur_dirty } else { self.stash.contains_key(&c.id) };
+                let st = if edited { 1 } else if self.saved_ids.contains(&c.id) { 2 } else { 0 };
+                (c.clone(), st, open)
+            })
+            .collect()
+    }
+
+    /// Какой по счёту клип очереди открыт.
+    fn queue_pos(&self) -> Option<usize> {
+        let id = &self.clip.as_ref()?.id;
+        self.queue.iter().position(|c| &c.id == id)
+    }
+
+    /// Переходит к соседнему клипу очереди. Несохранённые правки текущего запоминаются и вернутся вместе с ним.
+    pub fn queue_go(&mut self, to: usize) {
+        let Some(next) = self.queue.get(to).cloned() else { return };
+        if let Some(cur) = self.clip.clone() {
+            if cur.id == next.id {
+                return;
+            }
+            if !self.saved_ok && (stamp(&self.e) != self.hist_stamp || !self.undo.is_empty()) {
+                self.stash.insert(cur.id, (self.e.clone(), self.desc.clone()));
+            }
+        }
+        match self.load(&next) {
+            Ok(_) => {
+                if let Some((e, desc)) = self.stash.remove(&next.id) {
+                    if e.path == self.e.path {
+                        let sub = self.e.sub.clone();
+                        self.e = e;
+                        self.e.sub = sub;
+                        self.desc = desc;
+                        self.player.set_volume(self.e.volume);
+                        self.undo.clear();
+                        self.redo.clear();
+                        self.hist_base = self.e.clone();
+                        self.hist_stamp = stamp(&self.e);
+                    }
+                }
+                self.say(format!("Клип {} из {}: {}", to + 1, self.queue.len(), next.title.chars().take(50).collect::<String>()));
+            }
+            Err(e) => self.eng.emit(Event::Say(e)),
+        }
+    }
+
+    /// Проверка очереди: правка первого клипа, переход ко второму и обратно, правка должна вернуться.
+    pub fn queue_test(&mut self, step: u8) -> String {
+        let t = |s: &Self| s.clip.as_ref().map(|c| c.title.clone()).unwrap_or_default();
+        match step {
+            0 => {
+                self.e.volume = 1.7;
+                format!("очередь {}/{}: «{}», громкость {}", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
+            }
+            1 => {
+                self.queue_go(1);
+                format!("перешёл: {}/{} «{}», громкость {}", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
+            }
+            _ => {
+                self.queue_go(0);
+                format!("вернулся: {}/{} «{}», громкость {} (ждём 1.7)", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
+            }
+        }
     }
 
     pub fn refresh_assets(&mut self) {
@@ -820,6 +914,11 @@ impl EditorUi {
                         self.saved_now = true;
                         // правки, сделанные за время сохранения, в сохранённый клип не попали
                         self.saved_ok = mine && stamp(&self.e) == self.export_stamp;
+                        if self.saved_ok {
+                            if let Some(k) = &self.clip {
+                                self.saved_ids.insert(k.id.clone());
+                            }
+                        }
                         Some(format!("Клип сохранён, он лежит на вкладке «{tab}» под кнопкой «Отредактированные»."))
                     }
                     Err(e) => Some(format!("Клип не сохранился: {e}")),
@@ -960,6 +1059,18 @@ impl EditorUi {
 
     fn left(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         let title = self.clip.as_ref().map(|c| format!("{} · {}", c.login, c.title.chars().take(70).collect::<String>())).unwrap_or_default();
+        let mut go: Option<usize> = None;
+        if self.queue.len() > 1 && !ui.ctx().egui_wants_keyboard_input() {
+            if let Some(pos) = self.queue_pos() {
+                let n = self.queue.len();
+                if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
+                    go = Some((pos + n - 1) % n);
+                }
+                if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
+                    go = Some((pos + 1) % n);
+                }
+            }
+        }
         ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if btn_if(ui, p, "Вернуть", Kind::Soft, !self.redo.is_empty()).on_hover_text("Вернуть отменённое действие: Ctrl+Shift+Z или Ctrl+Y").clicked() {
                 self.redo_step();
@@ -973,6 +1084,10 @@ impl EditorUi {
                 ui.add(egui::Label::new(egui::RichText::new(title).font(w::fb(w::T_HEAD)).color(p.text)).truncate());
             });
         });
+        if let Some(to) = go {
+            self.queue_go(to);
+            return;
+        }
         ui.add_space(2.0);
         // инструменты стоят прямо над роликом и видны всегда
         let mut t = self.tool;

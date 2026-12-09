@@ -706,7 +706,12 @@ impl App {
             child.multiply_opacity(e.max(0.02));
             match TABS[self.tab] {
                 "Клипы" => self.tab_clips(&mut child, &p, now, 0),
-                "Редактор" => self.editor.show(&mut child, &p),
+                "Редактор" => {
+                    if self.editor.queue.len() > 1 && !self.editor.e.path.is_empty() {
+                        self.queue_strip(&mut child, &p);
+                    }
+                    self.editor.show(&mut child, &p)
+                }
                 "Записи" => self.tab_vods(&mut child, &p),
                 "YouTube" => self.tab_youtube(&mut child, &p, now),
                 "Фильмы" => self.tab_movies(&mut child, &p, now),
@@ -803,7 +808,10 @@ impl App {
                     ui.painter().rect_filled(bar, CornerRadius::same(3), p.soft);
                     let shown = ui.ctx().animate_value_with_time(Id::unique("prog"), self.progress, 0.3);
                     ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * shown.clamp(0.0, 1.0), 6.0)), CornerRadius::same(3), p.accent);
-                    if self.busy && w::button(ui, p, "Стоп", Kind::Danger).clicked() {
+                    // нажали «Стоп»: текущий шаг доделывается, кнопка показывает, что нажатие принято
+                    if self.busy && self.eng.stopped() {
+                        ui.add_enabled_ui(false, |ui| w::button(ui, p, "Останавливаю…", Kind::Soft));
+                    } else if self.busy && w::button(ui, p, "Стоп", Kind::Danger).clicked() {
                         self.eng.cancel();
                     }
                 }
@@ -1162,7 +1170,7 @@ impl App {
             }
         }
         let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        let (hint, hcol) = if sel.len() > 1 { (format!("Выбрано клипов: {}. «Удалить» уберёт их все разом.", sel.len()), p.text) } else { ("Двойной клик открывает клип в редакторе. Несколько сразу: Ctrl или Shift и клик.".to_string(), p.muted) };
+        let (hint, hcol) = if sel.len() > 1 { (format!("Выбрано клипов: {}. «Редактор» откроет их все, «Удалить» уберёт все разом.", sel.len()), p.text) } else { ("Двойной клик открывает клип в редакторе. Несколько сразу: Ctrl или Shift и клик.".to_string(), p.muted) };
         ui.painter().text(hr.left_center() + vec2(2.0, 0.0), Align2::LEFT_CENTER, hint, w::f(w::T_HINT), hcol);
         // в узком окне кнопки второго плана сжимаются до иконок, подпись уходит в подсказку
         let compact = ui.available_width() < 940.0;
@@ -1172,6 +1180,14 @@ impl App {
             let one = sel.first().cloned();
             if w::button_dim(ui, p, "Редактор", Kind::Accent, has, false).on_hover_text("Открыть клип в редакторе: рамки, надписи, субтитры").clicked() {
                 match &one {
+                    // выбрано несколько: открываются все, в редакторе между ними листают стрелками
+                    Some(_) if sel.len() > 1 => match self.editor.open_many(&sel) {
+                        Ok(_) => {
+                            self.say(format!("Открыто клипов: {}. Листай их стрелками ‹ › над роликом.", sel.len()));
+                            self.go_tab(1, now);
+                        }
+                        Err(e) => self.say_err(e),
+                    },
                     Some(_) => self.open_editor(one.clone(), now),
                     None => self.say_hint("Сначала выбери клип в списке, потом жми «Редактор»."),
                 }
@@ -1231,6 +1247,85 @@ impl App {
 
     /// Полоса просмотра выбранного клипа: кадр, название, кто, длина, оценка и за что она.
     /// Кадр берётся из файла один раз и хранится на диске; клик по нему открывает клип в плеере.
+    /// Лента открытых в редакторе клипов: кадр, название и состояние. Клик переключает клип, правки каждого держатся.
+    fn queue_strip(&mut self, ui: &mut Ui, p: &Pal) {
+        const H: f32 = 44.0;
+        const TW: f32 = 64.0;
+        let items = self.editor.queue_view();
+        for (c, _, _) in &items {
+            self.want_thumb(c);
+        }
+        let mut go = None;
+        egui::ScrollArea::horizontal().id_salt("queue_strip").max_height(H + 2.0).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for (i, (c, st, open)) in items.iter().enumerate() {
+                    let name: String = {
+                        let t: String = c.title.chars().take(22).collect();
+                        if c.title.chars().count() > 22 { format!("{}…", t.trim_end()) } else { t }
+                    };
+                    let font = if *open { w::fb(w::T_TEXT) } else { w::f(w::T_TEXT) };
+                    let galley = ui.painter().layout_no_wrap(name, font, if *open { p.text } else { p.text.gamma_multiply(0.8) });
+                    let mark = if *st > 0 { 18.0 } else { 6.0 };
+                    let wdt = 6.0 + TW + 10.0 + galley.size().x + mark + 8.0;
+                    let (r, resp) = ui.allocate_exact_size(vec2(wdt, H), Sense::click());
+                    let hov = resp.hovered() && !open;
+                    let pnt = ui.painter();
+                    pnt.rect_filled(r, CornerRadius::same(10), if hov { p.soft_hover } else { p.card });
+                    pnt.rect_stroke(r, CornerRadius::same(10), if *open { Stroke::new(2.0, p.accent) } else { Stroke::new(1.0, p.border) }, StrokeKind::Inside);
+                    let tr = Rect::from_min_size(r.min + vec2(6.0, (H - 36.0) / 2.0), vec2(TW, 36.0));
+                    match self.thumbs.get(&c.id) {
+                        Some(Thumb::Ready(t)) => {
+                            // кадр заполняет окошко 16:9, лишнее срезается поровну
+                            let a = t.size_vec2().x / t.size_vec2().y.max(1.0);
+                            let k = (16.0 / 9.0) / a;
+                            let uv = if k < 1.0 { Rect::from_min_max(pos2((1.0 - k) / 2.0, 0.0), pos2((1.0 + k) / 2.0, 1.0)) } else { Rect::from_min_max(pos2(0.0, (1.0 - 1.0 / k) / 2.0), pos2(1.0, (1.0 + 1.0 / k) / 2.0)) };
+                            egui::Image::new((t.id(), tr.size())).uv(uv).corner_radius(6).paint_at(ui, tr);
+                        }
+                        _ => {
+                            pnt.rect_filled(tr, CornerRadius::same(6), p.soft);
+                        }
+                    }
+                    let ty = r.center().y - galley.size().y / 2.0;
+                    let tx = tr.right() + 10.0;
+                    let gw = galley.size().x;
+                    pnt.galley(pos2(tx, ty), galley, p.text);
+                    let mx = tx + gw + 10.0;
+                    match st {
+                        1 => {
+                            pnt.circle_filled(pos2(mx + 3.0, r.center().y), 4.0, Color32::from_rgb(0xff, 0xcb, 0x47));
+                        }
+                        2 => {
+                            let (a, b, c2) = (pos2(mx - 1.0, r.center().y), pos2(mx + 2.5, r.center().y + 3.5), pos2(mx + 8.0, r.center().y - 4.0));
+                            pnt.line_segment([a, b], Stroke::new(2.0, Color32::from_rgb(0x3d, 0xdc, 0x84)));
+                            pnt.line_segment([b, c2], Stroke::new(2.0, Color32::from_rgb(0x3d, 0xdc, 0x84)));
+                        }
+                        _ => {}
+                    }
+                    let tip = match st {
+                        1 => format!("{}\nЕсть несохранённые правки", c.title),
+                        2 => format!("{}\nСохранён", c.title),
+                        _ => c.title.clone(),
+                    };
+                    let resp = resp.on_hover_text(tip);
+                    if !open {
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            go = Some(i);
+                        }
+                    }
+                }
+                let n = items.len();
+                let word = if n % 10 == 1 && n % 100 != 11 { "клип" } else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) { "клипа" } else { "клипов" };
+                ui.label(egui::RichText::new(format!("{n} {word} · Alt+← →")).font(w::f(w::T_HINT)).color(p.muted));
+            });
+        });
+        ui.add_space(w::GAP_S);
+        if let Some(i) = go {
+            self.editor.queue_go(i);
+        }
+    }
+
     fn preview_strip(&mut self, ui: &mut Ui, p: &Pal, r: Rect, c: &Clip, n_sel: usize, k: f32) {
         self.want_thumb(c);
         let pnt = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
@@ -1537,6 +1632,10 @@ impl App {
             self.say_hint("Сначала выбери клип в списке.");
             return;
         };
+        // один клип: если он из уже открытой пачки, пачка остаётся, иначе очередь из него одного
+        if !self.editor.queue.iter().any(|k| k.id == c.id) {
+            self.editor.queue = vec![c.clone()];
+        }
         match self.editor.load(&c) {
             Ok(msg) => {
                 if let Some(m) = msg {
@@ -2811,6 +2910,18 @@ impl App {
     pub fn test_open_first(&mut self, now: f64) {
         let first = self.visible(0).first().cloned();
         self.open_editor(first, now);
+    }
+
+    /// Открывает два первых клипа списка разом, как «Редактор» при выделенных двух.
+    pub fn test_open_two(&mut self, now: f64) -> String {
+        let two: Vec<Clip> = self.visible(0).into_iter().take(2).collect();
+        match self.editor.open_many(&two) {
+            Ok(_) => {
+                self.go_tab(1, now);
+                format!("очередь: открыто {}", two.len())
+            }
+            Err(e) => e,
+        }
     }
 
     pub fn test_status(&self) -> String {
