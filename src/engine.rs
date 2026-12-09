@@ -361,7 +361,7 @@ impl Engine {
                     let _ = std::fs::remove_dir_all(&work);
                     return;
                 }
-                self.progress(format!("{login}: смотрю клип {} из {total}", i + 1), i as f64 / total as f64);
+                self.progress(format!("{login}: смотрю клип {} из {total}", i + 1), 0.95 * i as f64 / total as f64);
                 let slug: String = c.slug.chars().take(40).collect();
                 let path = work.join(format!("{}.mp4", store::safe_name(&slug)));
                 let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |_| {}));
@@ -427,10 +427,16 @@ impl Engine {
             scored.sort_by(|a, b| b.0.cmp(&a.0));
             let mut kept = 0;
             let n = scored.len();
+            let want = scored.iter().filter(|s| s.0 >= cfg.min_score as i32).count().min(cfg.ready_keep as usize);
             for (sc, why, c, path) in scored {
                 if kept >= cfg.ready_keep as usize || sc < cfg.min_score as i32 {
                     continue;
                 }
+                // «Стоп» во время сохранения: уже сохранённые клипы остаются, остальные не делаем
+                if self.stopped() {
+                    break;
+                }
+                self.progress(format!("{login}: сохраняю клип {} из {want}", kept + 1), 0.95 + 0.05 * kept as f64 / want.max(1) as f64);
                 let tag = format!("{}_{sc}", crate::kick::file_tag(&c.created, &c.slug));
                 match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
                     Ok((files, src)) => {
@@ -457,8 +463,12 @@ impl Engine {
                     Err(err) => self.log(format!("{login}: клип не сохранился ({err})")),
                 }
             }
-            self.log(format!("{login}: из {n} клипов зрителей оставил {kept} лучших"));
             let _ = std::fs::remove_dir_all(&work);
+            if self.stopped() {
+                self.log(format!("{login}: остановлено, клипов зрителей сохранено {kept}"));
+                return;
+            }
+            self.log(format!("{login}: из {n} клипов зрителей оставил {kept} лучших"));
         }
         if down.is_some() {
             self.progress("Клипы зрителей не скачались: сервер клипов недоступен", 0.0);
