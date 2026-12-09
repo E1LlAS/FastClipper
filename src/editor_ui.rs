@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Баннер", "Фоновое видео"];
+const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео"];
 /// Ширина колонки подписей в панелях инструментов: поля встают ровно друг под другом.
 const TOOL_LABEL: f32 = 92.0;
 /// Ниже этой высоты «Что получится» не сжимается: дальше прокручивается то, что стоит под ним.
@@ -49,11 +49,22 @@ enum Grab {
     New([f64; 2]),
 }
 
+/// Что выбрано на шкале времени из действий над временем: вырезанный кусок, кусок без звука или аудио.
+#[derive(Clone, Copy, PartialEq)]
+enum TimeSel {
+    Range(usize),
+    Music,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum LineDrag {
     A,
     B,
     Pos,
+    /// кусок: номер, что тянем (0 — целиком, 1 — начало, 2 — конец), смещение от начала куска
+    Range(usize, u8, f64),
+    /// аудио: смещение от места, где оно включается
+    Music(f64),
     Banner(usize, f64),
     /// фраза субтитров: номер, что тянем (0 — целиком, 1 — начало, 2 — конец), смещение от начала фразы
     Sub(usize, u8, f64),
@@ -105,6 +116,12 @@ pub struct EditorUi {
     stock_files: Vec<String>,
     stock_dl: usize,
     stock_busy: bool,
+    /// «Отменить» у скачивания фоновых видео.
+    stock_stop: Arc<AtomicBool>,
+    /// Индикатор скачивания: когда началось, что качается и сколько готово (в тысячных, 0 — ещё неизвестно).
+    stock_t0: Option<std::time::Instant>,
+    stock_what: String,
+    stock_pct: Arc<std::sync::atomic::AtomicUsize>,
     sub_quality: usize,
     sub_lang: usize,
     sub_per: usize,
@@ -128,7 +145,6 @@ pub struct EditorUi {
     export_stamp: String,
     assets_at: f64,
     /// у распознавания речи открыто «Ещё»; блок «Вид субтитров» развёрнут
-    sub_more: bool,
     sub_style_open: bool,
     /// шаги для «Отменить» и «Вернуть»: клип до правки, клип после отменённой правки,
     /// последний запомненный клип и его отпечаток
@@ -143,6 +159,14 @@ pub struct EditorUi {
     dirty: bool,
     /// до какого момента шаг истории не запоминается: щелчки колеса подряд идут одним шагом
     hist_hold: f64,
+    /// Просмотр стоит на баннере с остановкой: (номер баннера, когда встал).
+    bn_hold: Option<(usize, std::time::Instant)>,
+    /// Место клипа на прошлом кадре: по нему видно, что просмотр дошёл до баннера с остановкой.
+    bn_prev: f64,
+    /// Своё аудио в окне просмотра: играет, пока идёт ролик.
+    music_audio: Option<crate::audio::Audio>,
+    music_vol: Arc<std::sync::atomic::AtomicU32>,
+    time_sel: Option<TimeSel>,
     /// картинки, которые не удалось сделать, и когда пробовали: повтор не каждый кадр
     tex_fail: HashMap<String, std::time::Instant>,
     /// какой файл сейчас сохраняется: ответ о сохранении относится к нему, а не к открытому позже клипу
@@ -175,7 +199,7 @@ fn hint_help(ui: &mut Ui, p: &Pal, line: &str, tip: &str) {
 
 /// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
 fn stamp(e: &Edit) -> String {
-    format!("{:?}", ((e.a, e.b, &e.mode, e.crop, e.fill_x, &e.rects), (&e.texts, &e.banners), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume)))
+    format!("{:?}", ((e.a, e.b, &e.mode, e.crop, e.fill_x, &e.rects), (&e.texts, &e.banners), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume), (&e.ranges, &e.music)))
 }
 
 fn folder(store: &Shared, name: &str) -> PathBuf {
@@ -245,7 +269,11 @@ impl EditorUi {
             stock_files: vec![],
             stock_dl: 0,
             stock_busy: false,
-            sub_quality: 0,
+            stock_stop: Arc::new(AtomicBool::new(false)),
+            stock_t0: None,
+            stock_what: String::new(),
+            stock_pct: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sub_quality: 1,
             sub_lang: 0,
             sub_per: 2,
             sub_sel: None,
@@ -264,7 +292,6 @@ impl EditorUi {
             saved_ok: false,
             export_stamp: String::new(),
             assets_at: -10.0,
-            sub_more: false,
             sub_style_open: true,
             undo: vec![],
             redo: vec![],
@@ -274,6 +301,11 @@ impl EditorUi {
             fonts_seen: None,
             dirty: false,
             hist_hold: 0.0,
+            bn_hold: None,
+            bn_prev: 0.0,
+            music_audio: None,
+            music_vol: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
+            time_sel: None,
             tex_fail: HashMap::new(),
             export_path: String::new(),
         }
@@ -289,6 +321,9 @@ impl EditorUi {
     }
 
     pub fn leave(&mut self) {
+        self.music_audio = None;
+        // остановка под баннер не должна пережить уход с вкладки: иначе по возвращении ролик заиграет сам
+        self.bn_hold = None;
         self.player.stop();
         if !self.e.path.is_empty() {
             self.player.seek(self.player.pos);
@@ -303,6 +338,11 @@ impl EditorUi {
     pub fn load(&mut self, c: &Clip) -> Result<Option<String>, String> {
         let path = if !c.src.is_empty() && Path::new(&c.src).exists() { Some(c.src.clone()) } else { c.file().cloned() };
         let Some(path) = path else { return Err("Файл клипа не найден: его удалили или переместили.".into()) };
+        // вернулись к тому же клипу (ушли на другую вкладку и открыли его снова): ничего не сбрасываем,
+        // иначе пропадали несохранённые правки и обрывалось идущее распознавание речи
+        if self.e.path == path && self.clip.as_ref().is_some_and(|k| k.id == c.id) && !self.saved_ok {
+            return Ok(None);
+        }
         self.player.stop();
         let keep_sub = self.e.sub.clone();
         let stock = (self.e.stock.clone(), self.e.stock_size);
@@ -317,6 +357,8 @@ impl EditorUi {
         // у нового клипа нет ни сохранённого файла, ни начатых перетаскиваний прежнего
         self.last_saved = None;
         self.grab = None;
+        self.bn_hold = None;
+        self.time_sel = None;
         self.line_drag = None;
         self.out_drag = None;
         self.div_drag = None;
@@ -436,8 +478,13 @@ impl EditorUi {
         s.layer = None;
         s.active = s.active.min(s.rects.len().saturating_sub(1));
         self.e = s;
+        // после отмены шага аудио могло смениться или пропасть, а выбранного куска может уже не быть
+        self.music_audio = None;
+        self.time_sel = None;
         self.sub_sel = None;
         self.grab = None;
+        self.bn_hold = None;
+        self.time_sel = None;
         self.line_drag = None;
         self.out_drag = None;
         self.div_drag = None;
@@ -459,6 +506,22 @@ impl EditorUi {
 
     /// Убирает то, что сейчас выбрано: надпись, баннер или фразу субтитров.
     fn delete_selected(&mut self) {
+        match self.time_sel.take() {
+            Some(TimeSel::Range(i)) => {
+                self.line_drag = None;
+                if i < self.e.ranges.len() {
+                    self.e.ranges.remove(i);
+                }
+                return;
+            }
+            Some(TimeSel::Music) => {
+                self.line_drag = None;
+                self.e.music = None;
+                self.music_audio = None;
+                return;
+            }
+            None => {}
+        }
         // начатое перетаскивание помнит номер слоя: после удаления он указал бы на соседний
         self.line_drag = None;
         self.out_drag = None;
@@ -549,6 +612,7 @@ impl EditorUi {
         self.text_hex = t.color.starts_with('#').then(|| t.color.clone());
         self.text_anim = TEXT_ANIMS.iter().position(|a| *a == t.anim).unwrap_or(0);
         self.e.layer = Some(Layer::Text(i));
+        self.time_sel = None;
         self.tool = 1;
     }
 
@@ -601,7 +665,7 @@ impl EditorUi {
             egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(270.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                w::wrap(ui, p, "Шаблон запоминает вид клипа, рамки, фоновое видео, субтитры, надписи и баннеры.", w::T_HINT, true);
+                w::wrap(ui, p, "Шаблон запоминает вид клипа, рамки, фоновое видео, субтитры, надписи и медиа.", w::T_HINT, true);
                 let r = w::input(ui, p, &mut self.preset_name, "название шаблона", 250.0);
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if w::button(ui, p, "Сохранить как шаблон", Kind::Accent).clicked() || enter {
@@ -705,6 +769,7 @@ impl EditorUi {
         match e {
             Event::Stock(r) => {
                 self.stock_busy = false;
+                self.stock_t0 = None;
                 match r {
                     Ok(p) => {
                         self.refresh_assets();
@@ -764,6 +829,13 @@ impl EditorUi {
             return;
         }
         self.e.subs = subs::chunk(&self.e.words, self.sub_per + 1);
+        // фраза не висит дольше самого ролика: последней добавляется полсекунды показа, и она выходила за конец
+        let end = self.e.dur;
+        if end > 0.5 {
+            for ph in self.e.subs.iter_mut() {
+                ph.t1 = ph.t1.min(end).max(ph.t0 + 0.1);
+            }
+        }
         self.sub_sel = None;
         self.sub_note = (format!("Готово: {} фраз. Текст правится прямо в списке, время — перетаскиванием фраз на шкале времени.", self.e.subs.len()), false);
     }
@@ -771,6 +843,8 @@ impl EditorUi {
     // ---------- кадр ----------
 
     fn pull_frame(&mut self) {
+        self.banner_hold();
+        self.media_tick();
         if let Some(f) = self.player.poll() {
             let ci = ColorImage::from_rgb([f.w, f.h], &f.rgb);
             match &mut self.frame_tex {
@@ -926,12 +1000,17 @@ impl EditorUi {
             let inner = tl.width() - 24.0 - 10.0;
             w::panel(p).show(ui, |ui| {
                 ui.set_width(inner);
-                match self.tool {
-                    0 => self.tool_rects(ui, p),
-                    1 => self.tool_texts(ui, p),
-                    2 => self.tool_subs(ui, p),
-                    3 => self.tool_banner(ui, p),
-                    _ => self.tool_sdvg(ui, p),
+                // выбранное на шкале (вырезанный кусок, кусок без звука, аудио) показывает свои настройки само
+                if self.time_sel.is_some() {
+                    self.tool_time(ui, p);
+                } else {
+                    match self.tool {
+                        0 => self.tool_rects(ui, p),
+                        1 => self.tool_texts(ui, p),
+                        2 => self.tool_subs(ui, p),
+                        3 => self.tool_banner(ui, p),
+                        _ => self.tool_sdvg(ui, p),
+                    }
                 }
             });
         });
@@ -944,7 +1023,7 @@ impl EditorUi {
     /// Колонка ролика: исходник с рамками, шкала времени, просмотр и громкость.
     fn video_col(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
         // ролик занимает всё, что осталось от шкалы времени и двух рядов кнопок: колонка помещается без прокрутки
-        let vh = (width * 9.0 / 16.0).min(height - LINE_H - 122.0).max(120.0);
+        let vh = (width * 9.0 / 16.0).min(height - self.line_h() - 162.0).max(120.0);
         let (vr, vresp) = ui.allocate_exact_size(vec2(width, vh), Sense::click_and_drag());
         self.source_view(ui, p, vr, &vresp);
         ui.add_space(4.0);
@@ -952,20 +1031,31 @@ impl EditorUi {
         // в узкой колонке «Начало здесь» и «Конец здесь» сжимаются до иконок: ряд остаётся в одну строку
         let tight = width < 400.0;
         ui.horizontal(|ui| {
-            let playing = self.player.playing;
+            let playing = self.watching();
             if w::button_sized(ui, p, if playing { "Пауза" } else { "Смотреть" }, Kind::Accent, 110.0).on_hover_text("Пробел").clicked() {
                 self.toggle_play();
             }
             if w::button_compact(ui, p, "Начало здесь", Kind::Soft, tight).on_hover_text("Клип начнётся с того места, где сейчас стоит просмотр").clicked() {
-                self.e.a = self.player.now_pos().min(self.e.b - 1.0).max(0.0);
+                let na = self.player.now_pos().min(self.e.b - 1.0).max(0.0);
+                self.move_start(na);
             }
             if w::button_compact(ui, p, "Конец здесь", Kind::Soft, tight).on_hover_text("Клип закончится там, где сейчас стоит просмотр").clicked() {
                 self.e.b = self.player.now_pos().max(self.e.a + 1.0).min(self.e.dur.max(self.e.a));
             }
         });
+        // действия над куском клипа — отдельным рядом: в ряд с «Конец здесь» они не помещаются
+        ui.horizontal(|ui| {
+            if w::button_compact(ui, p, "Вырезать кусок", Kind::Soft, tight).on_hover_text("Убрать кусок из середины клипа: картинку и звук. Кусок на 2 секунды встанет там, где сейчас стоит просмотр, дальше его края тянутся мышью на шкале").clicked() {
+                self.add_range(true);
+            }
+            if w::button_compact(ui, p, "Убрать звук", Kind::Soft, tight).on_hover_text("Картинка идёт как шла, а звука клипа на этом куске нет. Кусок на 2 секунды встанет там, где сейчас стоит просмотр, дальше его края тянутся мышью на шкале").clicked() {
+                self.add_range(false);
+            }
+        });
         ui.horizontal(|ui| {
             w::label(ui, p, if tight { "Громкость" } else { "Громкость клипа" }, w::T_TEXT, true);
-            ui.spacing_mut().slider_width = (ui.available_width() - if (self.e.volume - 1.0).abs() > 0.01 { 190.0 } else { 76.0 }).clamp(50.0, 160.0);
+            let audio_w = w::button_width(ui, if self.e.music.is_none() { "Добавить аудио" } else { "Аудио" }) + ui.spacing().item_spacing.x;
+            ui.spacing_mut().slider_width = (ui.available_width() - audio_w - if (self.e.volume - 1.0).abs() > 0.01 { 190.0 } else { 76.0 }).clamp(50.0, 160.0);
             let mut v = (self.e.volume * 100.0).round();
             if ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").step_by(5.0).max_decimals(0)).changed() {
                 self.e.volume = v / 100.0;
@@ -975,13 +1065,31 @@ impl EditorUi {
                 self.e.volume = 1.0;
                 self.player.set_volume(1.0);
             }
+            if self.e.music.is_none() {
+                if w::button(ui, p, "Добавить аудио", Kind::Soft).on_hover_text("Музыка, голосовое или любой звук с компьютера под клип: mp3, wav, ogg, m4a, flac или видео со звуком").clicked() {
+                    self.pick_music();
+                }
+            } else if w::button(ui, p, "Аудио", Kind::Soft).on_hover_text("Настройки аудио под клипом").clicked() {
+                self.time_sel = Some(TimeSel::Music);
+            }
         });
-        let stop = self.e.stop_total();
-        let extra = if stop > 0.0 { format!(" + {stop:.1} с остановки под баннер = {:.1} с", self.e.span() + stop) } else { String::new() };
+        let (stop, cut) = (self.e.stop_total(), self.e.cut_total());
+        let mut extra = String::new();
+        if cut > 0.0 {
+            extra += &format!(" − {cut:.1} с вырезано");
+        }
+        let _ = cut;
+        if stop > 0.0 {
+            extra += &format!(" + {stop:.1} с остановки под медиа");
+        }
+        if !extra.is_empty() {
+            extra += &format!(" = {:.1} с", self.e.out_dur());
+        }
         w::wrap(ui, p, format!("Сейчас {} · отрезок {} – {}, длина {:.1} с{extra}", t_fmt(self.player.now_pos()), t_fmt(self.e.a), t_fmt(self.e.b), self.e.span()), w::T_HINT, true);
     }
 
     fn set_tool(&mut self, t: usize, now: f64) {
+        self.time_sel = None;
         if t != self.tool {
             self.tool_from = self.tool;
             self.tool = t;
@@ -989,7 +1097,63 @@ impl EditorUi {
         }
     }
 
+    /// Идёт ли просмотр: сам ролик или остановка под баннер посреди просмотра.
+    fn watching(&self) -> bool {
+        self.player.playing || self.bn_hold.is_some()
+    }
+
+    /// Остановки под баннеры в просмотре, как в сохранённом клипе: дошли до баннера — ролик замер,
+    /// баннер отыграл своё время, ролик пошёл дальше.
+    fn banner_hold(&mut self) {
+        let rel = self.player.now_pos() - self.e.a;
+        if let Some((i, since)) = self.bn_hold {
+            let bn = self.e.banners.get(i).filter(|b| b.pause).cloned();
+            // баннер убрали, остановку сняли или человек сам перемотал или запустил ролик: остановки больше нет
+            let Some(bn) = bn.filter(|b| !self.player.playing && (rel - b.t).abs() < 0.05) else {
+                self.bn_hold = None;
+                self.bn_prev = rel;
+                return;
+            };
+            if since.elapsed().as_secs_f64() >= bn.d {
+                // следующий баннер с остановкой в том же месте идёт сразу за этим
+                let next = (i + 1..self.e.banners.len()).find(|&j| self.e.banners[j].pause && (self.e.banners[j].t - bn.t).abs() < 1e-6);
+                self.bn_hold = next.map(|j| (j, std::time::Instant::now()));
+                if next.is_none() {
+                    self.bn_prev = bn.t + 0.05;
+                    self.player.play(self.e.a + bn.t, self.e.b);
+                }
+            }
+            self.ctx.request_repaint();
+            return;
+        }
+        if !self.player.playing {
+            // чуть раньше места: просмотр, начатый прямо с баннера, тоже на нём встанет
+            self.bn_prev = rel - 0.001;
+            return;
+        }
+        let span = self.e.b - self.e.a;
+        let hit = (0..self.e.banners.len()).find(|&i| {
+            let b = &self.e.banners[i];
+            b.pause && b.t < span && self.bn_prev < b.t && b.t <= rel
+        });
+        // только вперёд: после остановки ролик стартует с места баннера, и из-за округления оно бывает на
+        // волосок раньше — без этого остановка срабатывала снова и снова. Перемотка назад идёт через паузу.
+        self.bn_prev = self.bn_prev.max(rel);
+        if let Some(i) = hit {
+            let at = self.e.a + self.e.banners[i].t;
+            self.player.stop();
+            self.player.seek(at);
+            self.bn_hold = Some((i, std::time::Instant::now()));
+            self.bn_prev = self.e.banners[i].t;
+            self.ctx.request_repaint();
+        }
+    }
+
     fn toggle_play(&mut self) {
+        if self.bn_hold.take().is_some() {
+            // пауза во время остановки под баннер: ролик и так стоит на этом кадре
+            return;
+        }
         if self.player.playing {
             let pos = self.player.now_pos();
             self.player.stop();
@@ -1000,6 +1164,9 @@ impl EditorUi {
         if from < self.e.a || from >= self.e.b - 0.2 {
             from = self.e.a;
         }
+        // отсчёт для остановок под баннер — от места, с которого реально пошёл просмотр: он может начаться
+        // раньше места паузы (стояли в конце клипа, нажали «Смотреть» или «Показать»)
+        self.bn_prev = from - self.e.a - 0.001;
         self.player.play(from, self.e.b);
     }
 
@@ -1264,9 +1431,51 @@ impl EditorUi {
 
     // ---------- шкала времени ----------
 
+    /// Сдвиг начала клипа. Вырезанные куски и куски без звука привязаны к содержимому ролика,
+    /// а хранятся в секундах от начала клипа: пересчитываем, чтобы они остались на тех же кадрах.
+    fn move_start(&mut self, na: f64) {
+        let d = na - self.e.a;
+        self.e.a = na;
+        if d.abs() > 1e-9 {
+            for r in self.e.ranges.iter_mut() {
+                r.t0 -= d;
+                r.t1 -= d;
+            }
+        }
+    }
+
+    fn line_h(&self) -> f32 {
+        LINE_H + if self.e.music.is_some() { 28.0 } else { 0.0 }
+    }
+
+    /// Новый кусок на месте просмотра: 2 секунды, сразу выбран.
+    fn add_range(&mut self, cut: bool) {
+        let span = self.e.span();
+        let here = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
+        let t0 = here.min((span - 0.5).max(0.0));
+        self.e.ranges.push(edit::Range { t0, t1: (t0 + 2.0).min(span), cut });
+        self.time_sel = Some(TimeSel::Range(self.e.ranges.len() - 1));
+    }
+
+    /// «Добавить аудио»: файл с компьютера идёт под клипом. Настройки прежнего файла сохраняются.
+    fn pick_music(&mut self) {
+        let exts: Vec<&str> = [edit::AUD_EXT, edit::VID_EXT].concat();
+        let Some(f) = rfd::FileDialog::new().add_filter("Аудио и видео", &exts).pick_file() else { return };
+        let path = f.to_string_lossy().to_string();
+        let (dur, _, has_sound) = crate::ff::probe(&path);
+        if !has_sound {
+            self.say("В этом файле нет звука. Выбери другой.");
+            return;
+        }
+        let old = self.e.music.take();
+        self.e.music = Some(edit::Music { path, vol: old.as_ref().map(|m| m.vol).unwrap_or(0.5), at: old.as_ref().map(|m| m.at).unwrap_or(0.0), from: 0.0, dur, repeat: old.as_ref().is_some_and(|m| m.repeat) });
+        self.music_audio = None;
+        self.time_sel = Some(TimeSel::Music);
+    }
+
     fn timeline(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
         // сверху вниз: метки времени, отрезок клипа, дорожки баннеров, надписей и субтитров
-        let (r, resp) = ui.allocate_exact_size(vec2(width, LINE_H), Sense::click_and_drag());
+        let (r, resp) = ui.allocate_exact_size(vec2(width, self.line_h()), Sense::click_and_drag());
         let pnt = ui.painter_at(r);
         let dur = self.e.dur.max(0.01);
         let (l, rr) = (r.left() + 8.0, r.right() - 8.0);
@@ -1277,6 +1486,7 @@ impl EditorUi {
         let lane_b = Rect::from_min_max(pos2(l, r.top() + 46.0), pos2(rr, r.top() + 70.0));
         let lane_t = Rect::from_min_max(pos2(l, r.top() + 74.0), pos2(rr, r.top() + 98.0));
         let lane_s = Rect::from_min_max(pos2(l, r.top() + 102.0), pos2(rr, r.top() + 134.0));
+        let lane_m = Rect::from_min_max(pos2(l, r.top() + 138.0), pos2(rr, r.top() + 162.0));
         // метки времени
         let step = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0].into_iter().find(|s| (rr - l) as f64 / (dur / s) >= 56.0).unwrap_or(600.0);
         let mut t = 0.0;
@@ -1288,11 +1498,62 @@ impl EditorUi {
         }
         pnt.rect_filled(track, CornerRadius::same(6), p.soft);
         pnt.rect_filled(Rect::from_min_max(pos2(x(self.e.a), track.top()), pos2(x(self.e.b), track.bottom())), CornerRadius::same(6), p.accent.gamma_multiply(0.85));
+        // вырезанное — тёмная «дыра» со штриховкой вместо полосы клипа; без звука — приглушённая нижняя треть
+        for (i, rg) in self.e.ranges.iter().enumerate() {
+            let x0 = x((self.e.a + rg.t0).clamp(self.e.a, self.e.b));
+            let x1 = x((self.e.a + rg.t1).clamp(self.e.a, self.e.b)).max(x0 + 3.0);
+            let gr = Rect::from_min_max(pos2(x0, track.top()), pos2(x1, track.bottom()));
+            let on = self.time_sel == Some(TimeSel::Range(i));
+            if rg.cut {
+                pnt.rect_filled(gr, CornerRadius::same(2), w::lerp(p.field, Color32::BLACK, 0.35));
+                let gp = pnt.with_clip_rect(gr);
+                let mut sx = gr.left() - gr.height();
+                while sx < gr.right() {
+                    gp.line_segment([pos2(sx, gr.bottom()), pos2(sx + gr.height(), gr.top())], Stroke::new(1.0, Color32::from_white_alpha(60)));
+                    sx += 7.0;
+                }
+            } else {
+                let low = Rect::from_min_max(pos2(gr.left(), gr.bottom() - gr.height() * 0.4), gr.max);
+                pnt.rect_filled(low, CornerRadius::same(2), w::lerp(p.accent, Color32::BLACK, 0.6));
+                // перечёркнутая линия звука: видно, что здесь тишина
+                let c = low.center();
+                if low.width() > 14.0 {
+                    pnt.line_segment([pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)], Stroke::new(1.5, Color32::from_white_alpha(170)));
+                    pnt.line_segment([pos2(c.x - 4.0, c.y + 3.0), pos2(c.x + 4.0, c.y - 3.0)], Stroke::new(1.5, Color32::from_white_alpha(170)));
+                }
+            }
+            if on {
+                pnt.rect_stroke(gr, CornerRadius::same(2), Stroke::new(1.5, p.text), StrokeKind::Outside);
+                for ex in [gr.left(), gr.right()] {
+                    pnt.rect_filled(Rect::from_center_size(pos2(ex, gr.center().y), vec2(4.0, gr.height() - 6.0)), CornerRadius::same(2), p.text);
+                }
+                if gr.width() > 34.0 {
+                    pnt.text(gr.center(), Align2::CENTER_CENTER, format!("{:.1} с", rg.t1 - rg.t0), w::fb(10.5), p.text);
+                }
+            }
+        }
+        // дорожка аудио есть, только когда файл выбран: блок от места включения до конца клипа
+        if let Some(m) = &self.e.music {
+            pnt.rect_filled(lane_m, CornerRadius::same(6), p.soft.gamma_multiply(0.55));
+            let x0 = x((self.e.a + m.at).clamp(self.e.a, self.e.b));
+            // без повтора блок кончается там, где кончается само аудио
+            let x1 = x((self.e.a + m.at + m.plays()).min(self.e.b)).max(x0 + 14.0);
+            let mr = Rect::from_min_max(pos2(x0, lane_m.top() + 3.0), pos2(x1, lane_m.bottom() - 3.0));
+            let col = Color32::from_rgb(0x2e, 0xc4, 0xb6);
+            let on = self.time_sel == Some(TimeSel::Music);
+            pnt.rect_filled(mr, CornerRadius::same(4), col.gamma_multiply(if on { 0.75 } else { 0.45 }));
+            pnt.rect_filled(Rect::from_min_max(mr.min, pos2(mr.left() + 4.0, mr.bottom())), CornerRadius::same(2), col);
+            let name = Path::new(&m.path).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            pnt.with_clip_rect(mr).text(mr.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, name, w::fb(11.0), p.text);
+            if on {
+                pnt.rect_stroke(mr, CornerRadius::same(4), Stroke::new(1.5, p.text), StrokeKind::Outside);
+            }
+        }
         for lane in [lane_b, lane_t, lane_s] {
             pnt.rect_filled(lane, CornerRadius::same(6), p.soft.gamma_multiply(0.55));
         }
         if self.e.banners.is_empty() {
-            pnt.text(lane_b.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "баннеры", w::f(11.0), p.muted);
+            pnt.text(lane_b.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "медиа", w::f(11.0), p.muted);
         }
         if self.e.texts.is_empty() {
             pnt.text(lane_t.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "надписи", w::f(11.0), p.muted);
@@ -1355,14 +1616,22 @@ impl EditorUi {
             pnt.rect_filled(Rect::from_center_size(pos2(x(t), track.center().y), vec2(8.0, 28.0)), CornerRadius::same(3), p.text);
         }
         let pos = self.player.now_pos();
-        pnt.line_segment([pos2(x(pos), ruler + 4.0), pos2(x(pos), lane_s.bottom())], Stroke::new(2.0, p.live));
+        let line_end = if self.e.music.is_some() { lane_m.bottom() } else { lane_s.bottom() };
+        pnt.line_segment([pos2(x(pos), ruler + 4.0), pos2(x(pos), line_end)], Stroke::new(2.0, p.live));
         pnt.circle_filled(pos2(x(pos), ruler + 4.0), 4.0, p.live);
         if resp.drag_started() || resp.clicked() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 let t = tt(pp.x);
                 let span = dur * 10.0 / r.width() as f64;
                 self.line_drag = None;
-                if pp.y >= lane_s.top() - 2.0 {
+                let sel_was = self.time_sel.take();
+                if self.e.music.is_some() && pp.y >= lane_m.top() - 2.0 {
+                    let at = self.e.music.as_ref().map(|m| m.at).unwrap_or(0.0);
+                    if pp.x >= x((ca + at).min(cb)) - 4.0 {
+                        self.time_sel = Some(TimeSel::Music);
+                        self.line_drag = Some(LineDrag::Music(t - (ca + at)));
+                    }
+                } else if pp.y >= lane_s.top() - 2.0 {
                     for i in (0..self.e.subs.len()).rev() {
                         let ph = &self.e.subs[i];
                         let (x0, x1) = (x(ph.t0), x(ph.t1).max(x(ph.t0) + 6.0));
@@ -1393,23 +1662,62 @@ impl EditorUi {
                         let t0 = (self.e.a + bn.t).min(self.e.b);
                         if x(t0) - 4.0 <= pp.x && pp.x <= x((t0 + bn.d).min(self.e.b)).max(x(t0) + 10.0) + 4.0 {
                             self.e.layer = Some(Layer::Banner(i));
+                            self.time_sel = None;
                             self.line_drag = Some(LineDrag::Banner(i, t - t0));
                             self.tool = 3;
                             break;
                         }
                     }
                 } else {
-                    self.line_drag = Some(if (t - self.e.a).abs() < span { LineDrag::A } else if (t - self.e.b).abs() < span { LineDrag::B } else { LineDrag::Pos });
+                    // ручки начала и конца клипа важнее куска под ними
+                    // кусок ловится только там, где он нарисован: внутри клипа. После сдвига начала клипа
+                    // кусок может целиком оказаться за его краем — такой мышью не берётся
+                    let hit = (0..self.e.ranges.len()).rev().find(|&i| {
+                        let rg = &self.e.ranges[i];
+                        let (g0, g1) = ((ca + rg.t0).clamp(ca, cb), (ca + rg.t1).clamp(ca, cb));
+                        g1 - g0 > 0.01 && x(g0) - 4.0 <= pp.x && pp.x <= x(g1).max(x(g0) + 3.0) + 4.0 && pp.y >= track.top() - 2.0
+                    });
+                    // у выбранного куска край важнее ручки клипа под ним: иначе кусок у самого начала или конца
+                    // клипа нельзя было взять за край. Невыбранный кусок сначала выбирают кликом по середине
+                    let own_edge = hit.filter(|i| sel_was == Some(TimeSel::Range(*i))).filter(|&i| {
+                        let rg = &self.e.ranges[i];
+                        let (x0, x1) = (x((ca + rg.t0).clamp(ca, cb)), x((ca + rg.t1).clamp(ca, cb)));
+                        (pp.x - x0).abs() < 6.0 || (pp.x - x1).abs() < 6.0
+                    });
+                    self.line_drag = Some(if let Some(i) = own_edge {
+                        let rg = &self.e.ranges[i];
+                        let x0 = x((ca + rg.t0).clamp(ca, cb));
+                        self.time_sel = Some(TimeSel::Range(i));
+                        LineDrag::Range(i, if (pp.x - x0).abs() < 6.0 { 1 } else { 2 }, t - (ca + rg.t0))
+                    } else if (t - self.e.a).abs() < span {
+                        LineDrag::A
+                    } else if (t - self.e.b).abs() < span {
+                        LineDrag::B
+                    } else if let Some(i) = hit {
+                        let rg = &self.e.ranges[i];
+                        let (x0, x1) = (x((ca + rg.t0).clamp(ca, cb)), x((ca + rg.t1).clamp(ca, cb)));
+                        let mode = if (pp.x - x0).abs() < 6.0 { 1 } else if (pp.x - x1).abs() < 6.0 { 2 } else { 0 };
+                        self.time_sel = Some(TimeSel::Range(i));
+                        LineDrag::Range(i, mode, t - (ca + rg.t0))
+                    } else {
+                        LineDrag::Pos
+                    });
+                    // перемотка и ручки начала и конца клипа выбор не снимают: иначе кнопки «Здесь» в панели
+                    // куска бесполезны — чтобы переставить просмотр, нужен клик по шкале
+                    if matches!(self.line_drag, Some(LineDrag::Pos | LineDrag::A | LineDrag::B)) {
+                        self.time_sel = sel_was;
+                    }
                 }
             }
         }
         if let (Some(d), Some(pp)) = (self.line_drag, resp.interact_pointer_pos()) {
-            if resp.dragged() || resp.drag_started() || (resp.clicked() && !matches!(d, LineDrag::Sub(..))) {
+            if resp.dragged() || resp.drag_started() || (resp.clicked() && !matches!(d, LineDrag::Sub(..) | LineDrag::Range(..) | LineDrag::Music(..))) {
                 let t = tt(pp.x);
                 match d {
                     LineDrag::A => {
                         // у клипа короче секунды начало не уходит ниже нуля, конец — за длину ролика
-                        self.e.a = t.min(self.e.b - 1.0).max(0.0);
+                        let na = t.min(self.e.b - 1.0).max(0.0);
+                        self.move_start(na);
                         self.seek_soft(self.e.a);
                     }
                     LineDrag::B => {
@@ -1417,6 +1725,31 @@ impl EditorUi {
                         self.seek_soft(self.e.b - 0.1);
                     }
                     LineDrag::Pos => self.seek_soft(t),
+                    LineDrag::Range(i, mode, off) => {
+                        let span = self.e.span();
+                        let snap = |v: f64| (v * 10.0).round() / 10.0;
+                        if let (true, Some(rg)) = (resp.dragged(), self.e.ranges.get_mut(i)) {
+                            let len = rg.t1 - rg.t0;
+                            match mode {
+                                1 => rg.t0 = snap((t - self.e.a).clamp(0.0, (rg.t1 - 0.2).max(0.0))),
+                                2 => rg.t1 = snap((t - self.e.a).clamp(rg.t0 + 0.2, span.max(rg.t0 + 0.2))),
+                                _ => {
+                                    rg.t0 = snap((t - off - self.e.a).clamp(0.0, (span - len).max(0.0)));
+                                    rg.t1 = rg.t0 + len;
+                                }
+                            }
+                        }
+                    }
+                    LineDrag::Music(off) => {
+                        let span = (self.e.span() - 0.5).max(0.0);
+                        if let (true, Some(m)) = (resp.dragged(), self.e.music.as_mut()) {
+                            let at = ((t - off - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
+                            if (at - m.at).abs() > 1e-9 {
+                                m.at = at;
+                                self.music_audio = None;
+                            }
+                        }
+                    }
                     LineDrag::Banner(i, off) => {
                         if let Some(bn) = self.e.banners.get_mut(i) {
                             bn.t = (t - off - self.e.a).clamp(0.0, (self.e.b - self.e.a - 0.5).max(0.0));
@@ -1721,7 +2054,7 @@ impl EditorUi {
     }
 
     fn tool_subs(&mut self, ui: &mut Ui, p: &Pal) {
-        // 1. распознать речь; качество и длина фраз спрятаны под «Ещё»
+        // 1. распознать речь; модель и длина фраз на виду: от модели зависит и качество, и время ожидания
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, if self.sub_busy { "Остановить" } else { "Распознать речь" }, Kind::Accent).on_hover_text("Приложение послушает выбранный отрезок клипа и расставит фразы по времени").clicked() {
                 self.recognize();
@@ -1731,16 +2064,19 @@ impl EditorUi {
                     ui.selectable_value(&mut self.sub_lang, i, l.0);
                 }
             });
-            if w::button(ui, p, if self.sub_more { "Скрыть" } else { "Ещё" }, Kind::Soft).on_hover_text("Качество распознавания и сколько слов во фразе").clicked() {
-                self.sub_more = !self.sub_more;
-            }
         });
-        if self.sub_more {
+        {
             ui.horizontal_wrapped(|ui| {
-                w::form_label(ui, p, "Качество", TOOL_LABEL, true);
+                w::form_label(ui, p, "Модель", TOOL_LABEL, true);
                 let q: Vec<&str> = subs::MODELS.iter().map(|m| m.0).collect();
                 w::seg(ui, p, "subq", &q, &mut self.sub_quality);
             });
+            {
+                let (name, _, mb, _) = subs::MODELS[self.sub_quality.min(subs::MODELS.len() - 1)];
+                let what = if self.sub_quality == 0 { "Готово за несколько секунд. Хорошо слышит обычную речь, язык определяет сама." } else { "В несколько раз дольше: на клип уходит до минуты. Лучше ловит названия, имена и тихую речь." };
+                let load = if subs::have_model(name) { String::new() } else { format!(" При первом запуске скачается модель, {mb} МБ.") };
+                w::label(ui, p, &format!("{what}{load}"), w::T_HINT, true);
+            }
             ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, "Слов во фразе", TOOL_LABEL, true);
                 let before = self.sub_per;
@@ -1981,17 +2317,17 @@ impl EditorUi {
 
     fn tool_banner(&mut self, ui: &mut Ui, p: &Pal) {
         ui.horizontal_wrapped(|ui| {
-            let names = if self.banner_files.is_empty() { vec!["баннеров пока нет".to_string()] } else { self.banner_files.clone() };
+            let names = if self.banner_files.is_empty() { vec!["файлов пока нет".to_string()] } else { self.banner_files.clone() };
             let cw = (ui.available_width() - w::button_width(ui, "Добавить в клип") - ui.spacing().item_spacing.x - 16.0).clamp(120.0, 240.0);
             egui::ComboBox::from_id_salt("bfile").selected_text(names.get(self.banner_pick).cloned().unwrap_or_default()).width(cw).show_ui(ui, |ui| {
                 for (i, n) in names.iter().enumerate() {
                     ui.selectable_value(&mut self.banner_pick, i, n);
                 }
             });
-            if btn_if(ui, p, "Добавить в клип", Kind::Accent, !self.banner_files.is_empty()).on_hover_text("Поставить выбранный баннер в клип").clicked() {
+            if btn_if(ui, p, "Добавить в клип", Kind::Accent, !self.banner_files.is_empty()).on_hover_text("Поставить выбранный файл в клип").clicked() {
                 self.add_banner();
             }
-            if w::button(ui, p, "Добавить картинку…", Kind::Soft).on_hover_text("Выбрать картинку или видео на компьютере и сразу добавить в клип").clicked() {
+            if w::button(ui, p, "Добавить файл…", Kind::Soft).on_hover_text("Выбрать картинку или видео на компьютере и сразу добавить в клип").clicked() {
                 self.pick_picture();
             }
             if w::button_compact(ui, p, "Открыть папку", Kind::Soft, true).clicked() {
@@ -2007,9 +2343,9 @@ impl EditorUi {
         }
         let idx = self.sel_banner();
         let whose = match idx {
-            Some(i) if self.e.banners.len() > 1 => format!("Настройки баннера «{}». Другой баннер выбирается кликом по нему на клипе или на шкале.", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
-            Some(i) => format!("Настройки баннера «{}».", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
-            None => "Настройки для баннера, который добавишь.".to_string(),
+            Some(i) if self.e.banners.len() > 1 => format!("Настройки медиа «{}». Другое выбирается кликом по нему на клипе или на шкале.", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
+            Some(i) => format!("Настройки медиа «{}».", Path::new(&self.e.banners[i].path).file_name().unwrap_or_default().to_string_lossy()),
+            None => "Настройки для медиа, которое добавишь.".to_string(),
         };
         w::wrap(ui, p, whose, w::T_HINT, true);
         let mut bn = idx.map(|i| self.e.banners[i].clone()).unwrap_or(self.bn_next.clone());
@@ -2033,7 +2369,7 @@ impl EditorUi {
             if w::stepper(ui, p, &mut bn.t, 0.5, 0.0, span.max(0.5), 1, " с") {
                 changed = true;
             }
-            if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Баннер появится там, где сейчас стоит просмотр").clicked() {
+            if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Медиа появится там, где сейчас стоит просмотр").clicked() {
                 bn.t = ((self.player.now_pos() - self.e.a).clamp(0.0, span.max(0.0)) * 10.0).round() / 10.0;
                 changed = true;
             }
@@ -2056,7 +2392,7 @@ impl EditorUi {
                 }
             });
             if let Some(i) = idx {
-                if w::button(ui, p, "Показать", Kind::Soft).on_hover_text("Проиграть клип с момента появления баннера").clicked() {
+                if w::button(ui, p, "Показать", Kind::Soft).on_hover_text("Проиграть клип с момента появления медиа").clicked() {
                     let t = self.e.a + (self.e.banners[i].t - 0.3).max(0.0);
                     self.player.seek(t);
                     if !self.player.playing {
@@ -2076,11 +2412,11 @@ impl EditorUi {
                 }
             })
             .response
-            .on_hover_text("Как баннер уходит в конце");
+            .on_hover_text("Как медиа уходит в конце");
         });
         if idx.is_none() || bn.video {
             ui.horizontal(|ui| {
-                w::form_label(ui, p, "Звук баннера", TOOL_LABEL, true);
+                w::form_label(ui, p, "Звук медиа", TOOL_LABEL, true);
                 if idx.is_some() && !bn.sound {
                     w::label(ui, p, "в этом ролике нет звука", w::T_HINT, true);
                 } else {
@@ -2099,26 +2435,26 @@ impl EditorUi {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт баннер").on_hover_text("Клип замирает на этом кадре, пока идёт баннер, и становится длиннее на время баннера").changed() {
+            if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт медиа").on_hover_text("Клип замирает на этом кадре, пока идёт медиа, и становится длиннее на его время").changed() {
                 changed = true;
             }
-            if bn.pause && w::check(ui, p, &mut bn.blur, "и размывать фон").on_hover_text("Пока клип стоит ради баннера, кадр под баннером размыт").changed() {
+            if bn.pause && w::check(ui, p, &mut bn.blur, "и размывать фон").on_hover_text("Пока клип стоит ради медиа, кадр под ним размыт").changed() {
                 changed = true;
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if w::button(ui, p, "По центру", Kind::Soft).on_hover_text("Поставить баннер посередине по ширине").clicked() {
+            if w::button(ui, p, "По центру", Kind::Soft).on_hover_text("Поставить медиа посередине по ширине").clicked() {
                 bn.x = 0.5;
                 changed = true;
             }
-            if btn_if(ui, p, "Удалить", Kind::Ghost, idx.is_some()).on_hover_text("Убрать выбранный баннер из клипа: клавиша Delete").clicked() {
+            if btn_if(ui, p, "Удалить", Kind::Ghost, idx.is_some()).on_hover_text("Убрать выбранное медиа из клипа: клавиша Delete").clicked() {
                 match idx {
                     Some(i) => {
                         self.e.banners.remove(i);
                         self.e.layer = None;
                         changed = false;
                     }
-                    None => self.say("Сначала кликни по баннеру на клипе."),
+                    None => self.say("Сначала кликни по медиа на клипе."),
                 }
             }
         });
@@ -2140,8 +2476,8 @@ impl EditorUi {
         hint_help(
             ui,
             p,
-            "Баннер двигается мышью на окне «Что получится», за уголок меняется размер.",
-            "«Добавить картинку…» берёт картинку (png, jpg, webp) или видео с компьютера и сразу ставит в клип. Ещё можно положить файлы в папку «баннеры», выбрать в списке и нажать «Добавить в клип». Полоску на дорожке «баннеры» можно тянуть: это момент, когда баннер появится. У видео-баннера со звуком своя громкость: она слышна в сохранённом клипе, в окне просмотра баннер идёт без звука.",
+            "Медиа двигается мышью на окне «Что получится», за уголок меняется размер.",
+            "«Добавить файл…» берёт картинку (png, jpg, webp) или видео с компьютера и сразу ставит в клип. Ещё можно положить файлы в папку «баннеры», выбрать в списке и нажать «Добавить в клип». Полоску на дорожке «медиа» можно тянуть: это момент, когда медиа появится. У видео со звуком своя громкость: она слышна в сохранённом клипе, в окне просмотра оно идёт без звука.",
         );
     }
 
@@ -2168,7 +2504,7 @@ impl EditorUi {
 
     fn add_banner(&mut self) {
         let Some(name) = self.banner_files.get(self.banner_pick).cloned() else {
-            self.say("Баннеров пока нет. Нажми «Добавить картинку…» или положи файлы в папку «баннеры» (кнопка с папкой).");
+            self.say("Файлов пока нет. Нажми «Добавить файл…» или положи картинки и видео в папку «баннеры» (кнопка с папкой).");
             return;
         };
         let path = folder(&self.store, "баннеры").join(&name).to_string_lossy().to_string();
@@ -2179,7 +2515,7 @@ impl EditorUi {
             return;
         }
         let Some(img) = Self::banner_image(&path) else {
-            self.say("Не получилось открыть этот баннер.");
+            self.say("Не получилось открыть этот файл.");
             return;
         };
         let mx = d.min(60.0);
@@ -2204,6 +2540,148 @@ impl EditorUi {
             blur: n.blur,
         });
         self.e.layer = Some(Layer::Banner(self.e.banners.len() - 1));
+    }
+
+    /// Вырезанные участки, участки без звука и своё аудио в окне просмотра — так же, как в сохранённом клипе.
+    fn media_tick(&mut self) {
+        let playing = self.player.playing;
+        let rel = self.player.now_pos() - self.e.a;
+        if playing {
+            if let Some(end) = self.e.cut_at(rel) {
+                // дошли до вырезанного: перескакиваем на его конец
+                let to = self.e.a + end;
+                if to >= self.e.b - 0.05 {
+                    self.player.stop();
+                    self.player.seek(self.e.a);
+                } else {
+                    self.bn_prev = end - 0.001;
+                    self.player.play(to, self.e.b);
+                }
+                return;
+            }
+        }
+        // громкость ставится каждый кадр: её же меняет ползунок, и запоминать прошлое значение ненадёжно
+        self.player.set_volume(if self.e.muted_at(rel) { 0.0 } else { self.e.volume });
+        let want = self.e.music.clone().filter(|m| playing && rel >= m.at - 0.02 && self.e.cm(rel) - self.e.cm(m.at) < m.plays() - 0.05 && Path::new(&m.path).is_file());
+        match want {
+            Some(m) => {
+                self.music_vol.store(m.vol.clamp(0.0, 3.0).to_bits(), Ordering::Relaxed);
+                if self.music_audio.is_none() {
+                    // место в треке считается по времени готового клипа: вырезанное в него не входит
+                    let off = m.from + (self.e.cm(rel) - self.e.cm(m.at)).max(0.0);
+                    self.music_audio = Some(crate::audio::Audio::start_under(&m.path, off, (self.e.span() - rel).max(0.1) + 1.0, self.music_vol.clone(), m.repeat));
+                }
+            }
+            None => self.music_audio = None,
+        }
+    }
+
+    /// Настройки того, что выбрано на шкале: вырезанный кусок, кусок без звука или аудио под клипом.
+    fn tool_time(&mut self, ui: &mut Ui, p: &Pal) {
+        let span = self.e.span();
+        let here = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
+        if w::button(ui, p, "Назад к инструментам", Kind::Soft).on_hover_text("Закрыть эти настройки и вернуться к выбранной вкладке").clicked() {
+            self.time_sel = None;
+            return;
+        }
+        ui.add_space(4.0);
+        match self.time_sel {
+            Some(TimeSel::Range(i)) if i < self.e.ranges.len() => {
+                let mut r = self.e.ranges[i].clone();
+                w::label(ui, p, if r.cut { "Вырезано" } else { "Без звука" }, w::T_TEXT, false);
+                w::label(ui, p, if r.cut { "Этого куска в клипе не будет: ни картинки, ни звука. Всё, что после него, сдвинется раньше." } else { "Картинка идёт как шла, звука клипа на этом куске нет. Аудио под клипом и звук медиа продолжают играть." }, w::T_HINT, true);
+                ui.horizontal_wrapped(|ui| {
+                    w::form_label(ui, p, "С", TOOL_LABEL, true);
+                    let lo = r.t0.min(0.0);
+                    let hi = (r.t1 - 0.2).max(lo);
+                    w::stepper(ui, p, &mut r.t0, 0.1, lo, hi, 1, " с");
+                    if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Кусок начнётся там, где сейчас стоит просмотр").clicked() && here < r.t1 - 0.2 {
+                        r.t0 = here;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    w::form_label(ui, p, "По", TOOL_LABEL, true);
+                    let hi = (self.e.dur - self.e.a).max(span).max(r.t1);
+                    w::stepper(ui, p, &mut r.t1, 0.1, r.t0 + 0.2, hi, 1, " с");
+                    if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Кусок закончится там, где сейчас стоит просмотр").clicked() && here > r.t0 + 0.2 {
+                        r.t1 = here;
+                    }
+                });
+                let mut gone = false;
+                ui.horizontal_wrapped(|ui| {
+                    if w::button(ui, p, "Показать", Kind::Soft).on_hover_text("Проиграть клип чуть раньше этого куска").clicked() {
+                        self.player.seek(self.e.a + (r.t0 - 1.5).max(0.0));
+                        if !self.player.playing {
+                            self.toggle_play();
+                        }
+                    }
+                    if w::button(ui, p, "Удалить", Kind::Danger).on_hover_text("Вернуть этот кусок как в исходнике: клавиша Delete").clicked() {
+                        gone = true;
+                    }
+                });
+                if gone {
+                    self.delete_selected();
+                } else if r != self.e.ranges[i] {
+                    self.e.ranges[i] = r;
+                }
+                hint_help(ui, p, "Кусок двигается мышью на шкале, за края меняется длина.", "Тяни сам кусок, чтобы сдвинуть, и его края, чтобы сделать длиннее или короче. Вырезанное на шкале выглядит тёмной заштрихованной «дырой», кусок без звука — тёмной полосой внизу. В просмотре всё идёт так же, как в сохранённом клипе.");
+            }
+            Some(TimeSel::Music) if self.e.music.is_some() => {
+                let old = self.e.music.clone().unwrap();
+                let mut m = old.clone();
+                w::label(ui, p, "Аудио под клип", w::T_TEXT, false);
+                let name = Path::new(&m.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let missing = !Path::new(&m.path).is_file();
+                w::label(ui, p, if missing { format!("Файл «{name}» не найден: его удалили или переместили. В клип он не попадёт.") } else { name }, w::T_HINT, !missing);
+                ui.horizontal_wrapped(|ui| {
+                    w::form_label(ui, p, "Громкость", TOOL_LABEL, true);
+                    let mut v = (m.vol * 100.0).round();
+                    ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").step_by(5.0).max_decimals(0)).changed() {
+                        m.vol = v / 100.0;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    w::form_label(ui, p, "Включить с", TOOL_LABEL, true);
+                    let hi = (span - 0.5).max(m.at).max(0.0);
+                    w::stepper(ui, p, &mut m.at, 0.5, 0.0, hi, 1, " с");
+                    if w::button(ui, p, "Здесь", Kind::Soft).on_hover_text("Аудио включится там, где сейчас стоит просмотр").clicked() {
+                        m.at = here.min((span - 0.5).max(0.0));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    w::form_label(ui, p, "Начать трек с", TOOL_LABEL, true);
+                    let hi = if m.dur > 1.0 { (m.dur - 1.0).max(m.from) } else { 3600.0 };
+                    w::stepper(ui, p, &mut m.from, 1.0, 0.0, hi, 0, " с");
+                });
+                w::check(ui, p, &mut m.repeat, "Повторять, если короче клипа").on_hover_text("Музыка пойдёт по кругу до конца клипа. Без галочки аудио сыграет один раз: так нужно голосовому или отдельному звуку");
+                let (mut gone, mut other) = (false, false);
+                ui.horizontal_wrapped(|ui| {
+                    if w::button(ui, p, "Показать", Kind::Soft).on_hover_text("Проиграть клип с места, где включается аудио").clicked() {
+                        self.player.seek(self.e.a + (m.at - 0.5).max(0.0));
+                        if !self.player.playing {
+                            self.toggle_play();
+                        }
+                    }
+                    other = w::button(ui, p, "Другой файл…", Kind::Soft).on_hover_text("Заменить аудио другим файлом, настройки останутся").clicked();
+                    gone = w::button(ui, p, "Удалить", Kind::Danger).on_hover_text("Убрать аудио из клипа: клавиша Delete").clicked();
+                });
+                if gone {
+                    self.delete_selected();
+                } else if other {
+                    self.pick_music();
+                } else if m != old {
+                    // место включения или начало трека поменялись: в просмотре он запустится заново с нового места
+                    if m.at != old.at || m.from != old.from || m.repeat != old.repeat {
+                        self.music_audio = None;
+                    }
+                    self.e.music = Some(m);
+                }
+                hint_help(ui, p, "Блок аудио двигается мышью на своей дорожке шкалы.", "Аудио идёт под клипом и по умолчанию играет один раз; галочка «Повторять» пускает его по кругу до конца клипа. Громкость клипа меняется ползунком под роликом, громкость аудио — здесь. Во время остановки под медиа аудио в просмотре молчит, а в сохранённом клипе играет.");
+            }
+            // выбранного больше нет (его убрала отмена шага)
+            _ => self.time_sel = None,
+        }
     }
 
     fn tool_sdvg(&mut self, ui: &mut Ui, p: &Pal) {
@@ -2238,6 +2716,18 @@ impl EditorUi {
                 self.pick_stock(&f);
             }
         });
+        // скачивание идёт минуту-две, а иногда дольше: полоса и время, чтобы было видно, что программа не зависла
+        if let (true, Some(t0)) = (self.stock_busy, self.stock_t0) {
+            let sec = t0.elapsed().as_secs();
+            let f = self.stock_pct.load(Ordering::Relaxed) as f32 / 1000.0;
+            let state = if f > 0.0 { format!("{:.0}%", f * 100.0) } else { "ищу ролик и подключаюсь".to_string() };
+            let slow = if sec > 150 { " Идёт дольше обычного: так бывает на медленном интернете или когда YouTube плохо открывается без VPN." } else { "" };
+            w::label(ui, p, format!("Скачиваю {}: {state} · прошло {}:{:02}. Обычно это минута-две.{slow}", self.stock_what, sec / 60, sec % 60), w::T_HINT, true);
+            let bar = egui::ProgressBar::new(f).desired_width(ui.available_width().min(360.0)).desired_height(6.0).fill(p.accent);
+            ui.add(if f > 0.0 { bar } else { bar.animate(true) });
+            ui.add_space(4.0);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("stockdl").selected_text(extra::STOCK_QUERIES[self.stock_dl].0).width(170.0).show_ui(ui, |ui| {
                 for (i, s) in extra::STOCK_QUERIES.iter().enumerate() {
@@ -2249,17 +2739,32 @@ impl EditorUi {
                 let name = extra::STOCK_QUERIES[self.stock_dl].0.to_string();
                 self.say(format!("Скачиваю видео «{name}»… Это займёт минуту-две."));
                 let (dir, eng) = (folder(&self.store, "стоки"), self.eng.clone());
+                self.stock_stop.store(false, Ordering::Relaxed);
+                let stop = self.stock_stop.clone();
+                self.stock_t0 = Some(std::time::Instant::now());
+                self.stock_what = format!("видео «{name}»");
+                self.stock_pct.store(0, Ordering::Relaxed);
+                let pct = self.stock_pct.clone();
                 std::thread::spawn(move || {
-                    let stop = AtomicBool::new(false);
                     let e2 = eng.clone();
-                    let r = extra::ensure_ytdlp(&|t| e2.emit(Event::Say(t))).and_then(|_| extra::stock_download(&name, &dir, &stop, |f| eng.emit(Event::Say(format!("Скачиваю видео «{name}»… {:.0}%", f * 100.0)))));
+                    let r = extra::ensure_ytdlp(&|t| e2.emit(Event::Say(t))).and_then(|_| extra::stock_download(&name, &dir, &stop, |f| pct.store((f * 1000.0) as usize, Ordering::Relaxed)));
                     eng.emit(Event::Stock(r));
                 });
+            }
+            if self.stock_busy && w::button(ui, p, "Отменить", Kind::Soft).on_hover_text("Остановить скачивание").clicked() {
+                self.stock_stop.store(true, Ordering::Relaxed);
+                self.say("Останавливаю скачивание…");
             }
             if w::button(ui, p, if self.stock_busy { "Качаю набор…" } else { "Скачать набор" }, Kind::Soft).on_hover_text("По одному ролику каждой темы, по три сразу").clicked() && !self.stock_busy {
                 self.stock_busy = true;
                 self.say("Качаю набор видео: по ролику каждой темы, по три сразу…");
                 let (dir, eng) = (folder(&self.store, "стоки"), self.eng.clone());
+                self.stock_stop.store(false, Ordering::Relaxed);
+                let stop = self.stock_stop.clone();
+                self.stock_t0 = Some(std::time::Instant::now());
+                self.stock_what = "набор видео".into();
+                self.stock_pct.store(0, Ordering::Relaxed);
+                let pct = self.stock_pct.clone();
                 std::thread::spawn(move || {
                     let e2 = eng.clone();
                     if let Err(e) = extra::ensure_ytdlp(&|t| e2.emit(Event::Say(t))) {
@@ -2270,9 +2775,9 @@ impl EditorUi {
                     let done = std::sync::atomic::AtomicUsize::new(0);
                     let total = names.len();
                     let res = extra::par_map(&names, 3, |name| {
-                        let stop = AtomicBool::new(false);
                         let r = extra::stock_download(name, &dir, &stop, |_| {});
                         let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        pct.store(k * 1000 / total.max(1), Ordering::Relaxed);
                         eng.emit(Event::Say(format!("Набор видео: готово {k} из {total}")));
                         r
                     });
@@ -2475,10 +2980,31 @@ impl EditorUi {
         }
         let pos = self.player.now_pos();
         let rel = pos - self.e.a;
-        let playing = self.player.playing;
+        let playing = self.watching();
+        let hold = self.bn_hold.map(|(i, since)| (i, since.elapsed().as_secs_f64()));
         let (ow, _) = self.e.out_size();
+        // когда и сколько уже идёт баннер i; None — сейчас его в клипе нет. Баннер с остановкой идёт,
+        // только пока клип ради него стоит: клип после остановки едет дальше уже без него
+        // вырезанные куски — копией: замыкание ниже не должно держать сам редактор
+        let cuts_v = self.e.cuts();
+        let cmv = |t: f64| t - cuts_v.iter().map(|(a, b)| (t.min(*b) - a).max(0.0)).sum::<f64>();
+        let bn_time = |i: usize, b: &edit::Banner| -> Option<f64> {
+            if cuts_v.iter().any(|(a, c)| b.t > *a + 0.02 && b.t < *c - 0.02) {
+                return None;
+            }
+            if b.pause {
+                match hold {
+                    Some((j, k)) if j == i => Some(k),
+                    _ => (!playing && (rel - b.t).abs() < 0.05).then_some(0.0),
+                }
+            } else {
+                // длительность медиа идёт по времени готового клипа: вырезанное внутри неё не считается
+                let (r0, r1) = (cmv(b.t), cmv(rel));
+                (b.t <= rel && r1 <= r0 + b.d).then(|| r1 - r0)
+            }
+        };
         // пока клип стоит ради баннера с размытием, кадр под баннером размыт
-        if self.e.banners.iter().any(|b| b.pause && b.blur && b.t <= rel && rel <= b.t + b.d) {
+        if self.e.banners.iter().enumerate().any(|(i, b)| b.pause && b.blur && bn_time(i, b).is_some()) {
             if let Some(t) = &self.blur_tex {
                 pnt.image(t.id(), r, full, Color32::WHITE);
             }
@@ -2487,7 +3013,9 @@ impl EditorUi {
         let mut boxes: Vec<(Layer, Rect)> = vec![];
         for i in 0..self.e.banners.len() {
             let bn = self.e.banners[i].clone();
-            let show = (bn.t <= rel && rel <= bn.t + bn.d) || self.e.layer == Some(Layer::Banner(i)) || !playing;
+            // во время просмотра баннер виден только в своё время, как в клипе; на паузе ещё и выбранный, чтобы его двигать
+            let at = bn_time(i, &bn);
+            let show = at.is_some() || (!playing && self.e.layer == Some(Layer::Banner(i)));
             let bw = bn.w as f32 * w;
             let bh = bw / bn.aspect.max(0.01) as f32;
             let c = pos2(r.left() + bn.x as f32 * w, r.top() + bn.y as f32 * h);
@@ -2502,8 +3030,8 @@ impl EditorUi {
                 // появление во время игры выбранной анимацией, как в сохранённом клипе
                 let mut br2 = br;
                 let mut alpha = 1.0f32;
-                if playing && rel >= bn.t && rel <= bn.t + bn.d {
-                    let (dx, dy, a, s) = edit::banner_at(&bn.anim, &bn.out, rel - bn.t, bn.t + bn.d - rel);
+                if let Some(k) = at.filter(|_| playing) {
+                    let (dx, dy, a, s) = edit::banner_at(&bn.anim, &bn.out, k, bn.d - k);
                     let ex = if dx > 0.0 { (r.right() - br.left()) * dx as f32 } else { 0.0 };
                     let ey = if dy > 0.0 { (r.bottom() - br.top()) * dy as f32 } else { (br.bottom() - r.top()) * dy as f32 };
                     br2 = Rect::from_center_size(br.center() + vec2(ex, ey), br.size() * s as f32);
@@ -2669,6 +3197,9 @@ impl EditorUi {
                             }
                         }
                         self.e.layer = hit;
+                        if hit.is_some() {
+                            self.time_sel = None;
+                        }
                         self.foot_drag = None;
                         if hit.is_none() {
                             // мимо надписей и баннеров: тянем саму картинку в рамке
@@ -2910,6 +3441,18 @@ impl EditorUi {
 
     /// Открывает инструмент. У субтитров панель прокручена к списку фраз.
     /// Масштаба рабочей области больше нет: колонки сами делят окно, число оставлено ради прежнего вызова.
+    /// Для проверки: вырезанный кусок, кусок без звука и аудио под клипом; what — что выбрать (0 — кусок, 1 — аудио).
+    pub fn montage_test(&mut self, what: u8) {
+        if self.e.ranges.is_empty() {
+            self.e.ranges.push(edit::Range { t0: 3.0, t1: 4.5, cut: true });
+            self.e.ranges.push(edit::Range { t0: 7.0, t1: 9.0, cut: false });
+            let wav = std::env::temp_dir().join("fc_montage_test.wav");
+            let _ = crate::ff::run(&["-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=3", &wav.to_string_lossy()]);
+            self.e.music = Some(edit::Music { path: wav.to_string_lossy().into(), vol: 0.5, at: 1.0, from: 0.0, dur: 3.0, repeat: false });
+        }
+        self.time_sel = Some(if what == 0 { TimeSel::Range(0) } else { TimeSel::Music });
+    }
+
     pub fn tool_test(&mut self, tool: usize, _scale: f32) {
         self.tool = tool;
         self.tool_t0 = -10.0;

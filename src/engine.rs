@@ -68,13 +68,81 @@ fn sleep_or_stop(flag: &AtomicBool, secs: f64) {
     }
 }
 
+/// Одну и ту же причину подряд пишем в журнал не чаще раза в пять минут: иначе при закрытом сервере
+/// журнал засыпает одинаковыми строками.
+#[derive(Default)]
+struct Rare {
+    key: String,
+    at: Option<Instant>,
+}
+
+impl Rare {
+    /// Some(true) — причина новая, Some(false) — та же, но пора напомнить, None — промолчать.
+    fn due(&mut self, why: &str) -> Option<bool> {
+        let key = same_key(why);
+        if self.at.is_none() || self.key != key {
+            self.key = key;
+            self.at = Some(Instant::now());
+            return Some(true);
+        }
+        if self.at.is_some_and(|a| a.elapsed() >= Duration::from_secs(300)) {
+            self.at = Some(Instant::now());
+            return Some(false);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.at = None;
+    }
+}
+
+/// Причина без цифр: адреса и счётчики в тексте ошибки меняются от попытки к попытке, а причина та же.
+fn same_key(why: &str) -> String {
+    why.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// Если ошибка скачивания сетевая (до сервера не достучались), возвращает её коротко, иначе None.
+fn net_fail(err: &str) -> Option<String> {
+    let low = err.to_lowercase();
+    let net = ["нет связи", "не отвечает", "не соедин", "timeout", "timed out", "time out", "connect", "resolve", "dns", "network", "io:"];
+    if !net.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    // у «нет связи с сервером X: …» дальше идут подробности и совет, для итоговой строки хватит начала
+    let short = if err.starts_with("нет связи") { err.split(": ").next().unwrap_or(err) } else { err };
+    Some(short.chars().take(90).collect())
+}
+
+/// Сетевые сбои одного рода: адрес сервера у клипов бывает разный, а причина одна.
+fn net_key(short: &str) -> String {
+    if short.starts_with("нет связи") { "нет связи".into() } else { same_key(short) }
+}
+
+/// Последняя содержательная строка из ошибок ffmpeg: без служебной метки в начале и без ссылок с ключами доступа.
+fn ff_reason(lines: &[String]) -> Option<String> {
+    let good: Vec<&str> = lines
+        .iter()
+        .filter(|l| !l.contains("token=") && !l.contains("sig="))
+        .map(|l| l.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|x| x.1).unwrap_or(l.as_str()))
+        .collect();
+    // «Error opening input…» лишь повторяет строку выше, настоящая причина перед ней
+    let pick = good.iter().rev().find(|l| !l.starts_with("Error opening input")).or(good.last())?;
+    // самый частый случай говорим по-человечески: до сервера видео не достучались
+    if let Some(host) = pick.strip_prefix("Connection to ").filter(|l| l.contains("failed")).and_then(|l| l.split("://").nth(1)) {
+        let host = host.split([':', '/', ' ', '?']).next().unwrap_or("");
+        return Some(format!("нет соединения с сервером {host}"));
+    }
+    Some(pick.chars().take(160).collect())
+}
+
 pub fn stamp(start: u64) -> String {
     format!("{}ч{:02}м{:02}с", start / 3600, start % 3600 / 60, start % 60)
 }
 
 impl Engine {
     pub fn new(store: Shared, tx: Sender<Event>) -> Self {
-        Self {
+        let me = Self {
             store,
             tx,
             stop: Arc::new(AtomicBool::new(false)),
@@ -83,7 +151,13 @@ impl Engine {
             status: Default::default(),
             poke: Arc::new(AtomicBool::new(false)),
             recs: Default::default(),
+        };
+        // чтобы по журналу было видно, каким путём программа ходит в сеть
+        if let Some(p) = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty())) {
+            // в адресе прокси могут быть логин и пароль: в журнал только то, что после «@»
+            me.log(format!("Сеть: через прокси из настроек Windows ({})", p.rsplit('@').next().unwrap_or("")));
         }
+        me
     }
 
     pub fn emit(&self, e: Event) {
@@ -251,7 +325,10 @@ impl Engine {
 
     fn ready_job(&self, logins: Vec<String>) {
         let cfg = self.cfg();
-        for login in logins {
+        // сервер клипов уже не ответил у прошлого стримера: следующего проверяем одним клипом, а не всем списком
+        let mut down: Option<String> = None;
+        let all = logins.len();
+        for (li, login) in logins.into_iter().enumerate() {
             if self.stopped() {
                 return;
             }
@@ -274,6 +351,10 @@ impl Engine {
             let _ = std::fs::create_dir_all(&work);
             let mut scored = vec![];
             let total = clips.len();
+            // сетевые сбои подряд: род причины и (название клипа, причина); строки о них пишем, только если дело не в сервере
+            let mut streak_key = String::new();
+            let mut held: Vec<(String, String)> = vec![];
+            let mut gave_up = false;
             for (i, c) in clips.into_iter().enumerate() {
                 if self.stopped() {
                     // остановили посреди сбора: скачанное во временной папке больше не нужно
@@ -285,8 +366,43 @@ impl Engine {
                 let path = work.join(format!("{}.mp4", store::safe_name(&slug)));
                 let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |_| {}));
                 if let Err(err) = dl {
-                    self.log(format!("{login}: клип «{}» не скачался ({err})", c.title.chars().take(30).collect::<String>()));
+                    if self.stopped() {
+                        continue;
+                    }
+                    let title: String = c.title.chars().take(30).collect();
+                    let Some(short) = net_fail(&err) else {
+                        self.log(format!("{login}: клип «{title}» не скачался ({err})"));
+                        continue;
+                    };
+                    let key = net_key(&short);
+                    if streak_key != key {
+                        for (t, why) in held.drain(..) {
+                            self.log(format!("{login}: клип «{t}» не скачался ({why})"));
+                        }
+                        streak_key = key;
+                    }
+                    held.push((title, short.clone()));
+                    if down.is_some() {
+                        // второй стример подряд с той же бедой: дальше ждать нечего
+                        let left = all - li - 1;
+                        let tail = if left > 0 { format!(" Остальных стримеров ({left}) пропускаю.") } else { String::new() };
+                        self.log(format!("{login}: клипы зрителей по-прежнему не скачиваются ({short}). Остановил.{tail}"));
+                        let _ = std::fs::remove_dir_all(&work);
+                        self.progress("Клипы зрителей не скачались: сервер клипов недоступен", 0.0);
+                        return;
+                    }
+                    if held.len() >= 3 {
+                        self.log(format!("{login}: клипы зрителей не скачиваются, сервер клипов недоступен ({short}). Остановил, чтобы не ждать впустую. {}.", crate::twitch::net_hint()));
+                        down = Some(short);
+                        gave_up = true;
+                        break;
+                    }
                     continue;
+                }
+                // скачалось: сервер жив, прежние сбои были случайными
+                down = None;
+                for (t, why) in held.drain(..) {
+                    self.log(format!("{login}: клип «{t}» не скачался ({why})"));
                 }
                 let lv = ff::levels(&path.to_string_lossy(), None, None, Some(&self.stop), |_| {});
                 let age = chrono::DateTime::parse_from_rfc3339(&c.created)
@@ -294,6 +410,19 @@ impl Engine {
                     .unwrap_or(24.0);
                 let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, score::dynamics(&lv));
                 scored.push((sc, why, c, path));
+            }
+            if !gave_up {
+                for (t, why) in held.drain(..) {
+                    self.log(format!("{login}: клип «{t}» не скачался ({why})"));
+                }
+            }
+            if self.stopped() {
+                let _ = std::fs::remove_dir_all(&work);
+                return;
+            }
+            if gave_up && scored.is_empty() {
+                let _ = std::fs::remove_dir_all(&work);
+                continue;
             }
             scored.sort_by(|a, b| b.0.cmp(&a.0));
             let mut kept = 0;
@@ -331,7 +460,11 @@ impl Engine {
             self.log(format!("{login}: из {n} клипов зрителей оставил {kept} лучших"));
             let _ = std::fs::remove_dir_all(&work);
         }
-        self.progress("Готово", 1.0);
+        if down.is_some() {
+            self.progress("Клипы зрителей не скачались: сервер клипов недоступен", 0.0);
+        } else {
+            self.progress("Готово", 1.0);
+        }
     }
 
     /// Готовый клип Twitch по ссылке: скачивается и попадает в список, дальше его можно открыть в редакторе.
@@ -708,6 +841,7 @@ impl Engine {
 
     fn vod_job(&self, id: String) {
         let cfg = self.cfg();
+        let work = store::tmp_dir().join("vod").join(format!("{:08x}", rand::random::<u32>()));
         let r = (|| -> Result<(), String> {
             let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
             let login = info.login.clone();
@@ -815,11 +949,16 @@ impl Engine {
                 cfg.min_score as i32,
                 cfg.vod_top as usize,
             );
-            if moments.is_empty() {
-                self.log(format!("{login}: моментов с оценкой от {} не нашлось", cfg.min_score));
-            }
             let (pre, post) = (cfg.pre as u64, cfg.post as u64);
             let total = moments.len();
+            if moments.is_empty() {
+                self.log(format!("{login}: запись разобрана, моментов с оценкой от {} не нашлось", cfg.min_score));
+            } else {
+                self.log(format!("{login}: запись разобрана, найдено моментов: {total}. Вырезаю клипы"));
+            }
+            let _ = std::fs::create_dir_all(&work);
+            let mut saved = 0usize;
+            let mut fails: Vec<String> = vec![];
             for (i, (sc, ev, why)) in moments.into_iter().enumerate() {
                 if self.stopped() {
                     return Err("остановлено".into());
@@ -828,8 +967,28 @@ impl Engine {
                 let (start, len) = score::context_bounds(audio.as_deref(), ev, pre, post, 8, length, cfg.context);
                 let st = stamp(start);
                 let tag = format!("vod{id}_{start:06}_{sc}");
-                match self.save_clip(&video_url, &self.out_base("Клипы", &login, &tag), Some(start as f64), Some(len as f64)) {
+                // из сети режем сами во временный файл: так вырезку можно остановить и она не висит на оборванной связи
+                let part = work.join(format!("cut{i}.mp4"));
+                let ps = part.to_string_lossy().to_string();
+                let (ss, tt) = (format!("{start}"), format!("{len}"));
+                let cut = ff::run_stoppable(
+                    &["-ss", ss.as_str(), "-t", tt.as_str(), "-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", video_url.as_str(),
+                      "-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero", ps.as_str()],
+                    &self.stop,
+                    Duration::from_secs(600),
+                );
+                if self.stopped() {
+                    return Err("остановлено".into());
+                }
+                let made = if ff::ok(&cut) {
+                    self.save_clip(&ps, &self.out_base("Клипы", &login, &tag), None, None)
+                } else {
+                    Err(format!("ffmpeg не смог вырезать клип: {}", ff::err_text(&cut)))
+                };
+                let _ = std::fs::remove_file(&part);
+                match made {
                     Ok((files, src)) => {
+                        saved += 1;
                         let desc = extra::describe(&login, &info.name, "", "", &tag);
                         Self::write_desc(&files, &desc);
                         self.add_clip(Clip {
@@ -845,11 +1004,28 @@ impl Engine {
                             ..Default::default()
                         });
                     }
-                    Err(err) => self.log(format!("{login}: клип на {st} не вырезался ({err})")),
+                    Err(err) => {
+                        self.log(format!("{login}: клип на {st} не вырезался ({err})"));
+                        fails.push(err);
+                    }
                 }
             }
-            self.log(format!("{login}: запись разобрана, клипов {total}"));
-            self.progress("Готово", 1.0);
+            if total > 0 {
+                if saved > 0 {
+                    self.log(format!("{login}: сохранено клипов: {saved} из {total}"));
+                } else if fails.iter().all(|f| same_key(f) == same_key(&fails[0])) {
+                    // причина одна на всех: повторяем её в итоге, чтобы не искать по строкам выше
+                    let why: String = fails.first().map(|f| f.chars().take(200).collect()).unwrap_or_default();
+                    self.log(format!("{login}: ни один клип из {total} не сохранился ({why})"));
+                } else {
+                    self.log(format!("{login}: ни один клип из {total} не сохранился, причины разные — они в строках выше"));
+                }
+            }
+            if total > 0 && saved == 0 {
+                self.progress("Клипы из записи не сохранились, причина в журнале", 0.0);
+            } else {
+                self.progress("Готово", 1.0);
+            }
             Ok(())
         })();
         if let Err(err) = r {
@@ -858,6 +1034,7 @@ impl Engine {
                 self.progress(format!("Не получилось: {err}"), 0.0);
             }
         }
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
 
@@ -865,24 +1042,84 @@ impl Engine {
 
 const SEG: f64 = 4.0;
 const KEEP: f64 = 240.0;
+/// Столько секунд ждём новый кусок видео, прежде чем считать, что эфир не идёт.
+const STALL: f64 = 40.0;
+/// Сессия короче этого не считается удачной: паузы между попытками после неё не сбрасываются.
+const SETTLED: f64 = 60.0;
+
+/// Чем закончилась сессия слежения.
+enum End {
+    /// слежение выключили или программа закрывается
+    Stopped,
+    /// стример закончил эфир
+    Offline,
+    /// видео не пришло или оборвалось: причина и сколько секунд оно шло
+    Dead(String, f64),
+}
 
 fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
     let login = s.login.clone();
+    // неудачные подключения к видео подряд: от них растёт пауза и реже пишется журнал
+    let mut fails = 0u32;
+    let mut rare = Rare::default();
+    let mut ask = Rare::default();
     while !flag.load(Ordering::Relaxed) {
         match twitch::user_info(&login) {
             Ok(Some(info)) if info.live => {
+                ask.clear();
                 e.set_status(&login, |st| {
                     st.live = true;
                     st.viewers = info.viewers;
                     st.title = info.title.clone();
                     st.rec = false;
                 });
-                if let Err(err) = session(&e, &info, &flag) {
-                    e.log(format!("{login}: запись эфира прервалась ({err})"));
+                if fails == 0 {
+                    e.log(format!("{login}: в эфире, подключаюсь к видео"));
                 }
-                sleep_or_stop(&flag, 10.0);
+                let end = session(&e, &info, &flag, fails > 0);
+                // (причина, полный текст для первого раза)
+                let bad: Option<(String, String)> = match end {
+                    Ok(End::Stopped) | Ok(End::Offline) => None,
+                    Ok(End::Dead(why, lived)) if lived >= SETTLED => {
+                        e.log(format!("{login}: видео эфира оборвалось ({why}). Подключаюсь снова…"));
+                        None
+                    }
+                    Ok(End::Dead(why, lived)) if lived > 0.0 => {
+                        let text = format!("{login}: видео эфира обрывается через {lived:.0} с ({why}). Пробую снова…");
+                        Some((why, text))
+                    }
+                    Ok(End::Dead(why, _)) => {
+                        let text = format!("{login}: видео эфира не идёт ({why}). Похоже, сервер эфира не пускает провайдер или антивирус — попробуй VPN. Пробую снова…");
+                        Some((why, text))
+                    }
+                    Err(err) => {
+                        let text = format!("{login}: не получилось подключиться к эфиру ({err}). Пробую снова…");
+                        Some((err, text))
+                    }
+                };
+                let pause = match bad {
+                    None => {
+                        fails = 0;
+                        rare.clear();
+                        10.0
+                    }
+                    Some((why, text)) => {
+                        fails += 1;
+                        match rare.due(&why) {
+                            Some(true) => e.log(text),
+                            Some(false) => e.log(format!("{login}: видео эфира всё ещё не идёт ({why}), попыток: {fails}. Пробую дальше…")),
+                            None => {}
+                        }
+                        // 10 с → 20 → 40 → 80 → 2 минуты: незачем стучаться в закрытый сервер каждые десять секунд
+                        (10.0 * 2f64.powi(fails.min(5) as i32 - 1)).min(120.0)
+                    }
+                };
+                sleep_or_stop(&flag, pause);
             }
             Ok(_) => {
+                ask.clear();
+                fails = 0;
+                rare.clear();
                 e.set_status(&login, |st| {
                     st.live = false;
                     st.viewers = 0;
@@ -890,7 +1127,14 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
                 });
                 sleep_or_stop(&flag, 45.0);
             }
-            Err(_) => sleep_or_stop(&flag, 45.0),
+            Err(err) => {
+                match ask.due(&err) {
+                    Some(true) => e.log(format!("{login}: не получилось узнать, идёт ли эфир ({err}). Проверяю снова каждые 45 секунд")),
+                    Some(false) => e.log(format!("{login}: всё ещё не получается узнать, идёт ли эфир ({err})")),
+                    None => {}
+                }
+                sleep_or_stop(&flag, 45.0);
+            }
         }
     }
     e.set_status(&login, |st| st.rec = false);
@@ -902,22 +1146,50 @@ struct Pending {
     by: &'static str,
 }
 
-fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>) -> Result<(), String> {
+/// quiet: до этого подряд были неудачные подключения, и «слежу» пишем, только когда видео идёт уверенно.
+fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> Result<End, String> {
     let cfg = e.cfg();
     let login = info.login.clone();
-    let buf = store::tmp_dir().join("live").join(&login);
-    let _ = std::fs::remove_dir_all(&buf);
+    // у каждой сессии своя папка: кусок прошлой сессии, который не удалился (был занят сборкой клипа),
+    // новая сессия принимала за своё видео и потом писала ложное «видео не идёт»
+    let live = store::tmp_dir().join("live");
+    if let Ok(rd) = std::fs::read_dir(&live) {
+        for d in rd.flatten() {
+            let n = d.file_name().to_string_lossy().to_string();
+            // у логинов Twitch бывают подчёркивания: «buster» не должен стереть папку «buster__x»
+            if n == login || n.strip_prefix(&format!("{login}__")).is_some_and(|x| x.len() == 8 && x.chars().all(|c| c.is_ascii_hexdigit())) {
+                let _ = std::fs::remove_dir_all(d.path());
+            }
+        }
+    }
+    let buf = live.join(format!("{login}__{:08x}", rand::random::<u32>()));
     std::fs::create_dir_all(&buf).map_err(|x| x.to_string())?;
     let (video, _) = twitch::live_urls(&login, cfg.quality)?;
     let video = video.ok_or("нет видеопотока")?;
     let pattern = buf.join("seg_%06d.ts");
-    let mut rec = ff::spawn(
-        &["-user_agent", ff::UA, "-i", &video, "-c", "copy", "-f", "segment", "-segment_time", &format!("{SEG}"), "-segment_format", "mpegts", &pattern.to_string_lossy()],
-        false,
+    let mut rec = ff::spawn_logged(
+        &["-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", &video, "-c", "copy", "-f", "segment", "-segment_time", &format!("{SEG}"), "-segment_format", "mpegts", &pattern.to_string_lossy()],
     )
-    .map_err(|x| x.to_string())?;
+    .map_err(|x| format!("ffmpeg не запустился: {x}"))?;
     e.recs.lock().unwrap().insert(login.clone(), rec.id());
-    e.log(format!("{login}: в эфире, слежу"));
+    // последние строки ошибок ffmpeg: по ним объясняем, почему видео не идёт
+    let errs: Arc<Mutex<VecDeque<String>>> = Default::default();
+    if let Some(se) = rec.stderr.take() {
+        let errs = errs.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(se).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim().to_string();
+                if !line.is_empty() {
+                    let mut g = errs.lock().unwrap();
+                    g.push_back(line);
+                    if g.len() > 8 {
+                        g.pop_front();
+                    }
+                }
+            }
+        });
+    }
     let emotes = if cfg.use_chat { twitch::seventv_emotes(&info.id) } else { HashSet::new() };
     let chat: Arc<Mutex<VecDeque<(f64, bool)>>> = Default::default();
     let chat_stop = Arc::new(AtomicBool::new(false));
@@ -934,24 +1206,55 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>) -> Result<(), St
     let mut last_moment = 0.0;
     let started = now();
     let mut last_check = now();
-    e.set_status(&login, |st| st.rec = true);
+    // когда пришёл первый кусок видео и когда последний новый: по ним видно, идёт ли эфир на самом деле
+    let mut first_seg: Option<f64> = None;
+    let mut last_seg = now();
+    // старший номер куска: новым считается только кусок с номером больше, а не старый файл, который не удалился
+    let mut top: Option<usize> = None;
+    let mut said = false;
     let thr_r = score::ratio_threshold(cfg.sensitivity);
     let result = loop {
         if flag.load(Ordering::Relaxed) {
-            break Ok(());
+            break End::Stopped;
         }
         std::thread::sleep(Duration::from_millis(500));
         let t = now();
-        if let Ok(Some(_)) = rec.try_wait() {
-            break Ok(());
-        }
+        let exited = matches!(rec.try_wait(), Ok(Some(_)));
         if let Ok(rd) = std::fs::read_dir(&buf) {
             for f in rd.filter_map(|x| x.ok()) {
                 let name = f.file_name().to_string_lossy().to_string();
                 if let Some(idx) = name.strip_prefix("seg_").and_then(|r| r.strip_suffix(".ts")).and_then(|r| r.parse::<usize>().ok()) {
                     segs.entry(idx).or_insert(t);
+                    if top.is_none_or(|m| idx > m) {
+                        top = Some(idx);
+                        last_seg = t;
+                        if first_seg.is_none() {
+                            first_seg = Some(t);
+                            // статус «слежу за эфиром» — только когда видео действительно пришло
+                            e.set_status(&login, |st| st.rec = true);
+                        }
+                    }
                 }
             }
+        }
+        if !said && first_seg.is_some_and(|f| !quiet || t - f >= SETTLED) {
+            said = true;
+            e.log(if quiet { format!("{login}: видео эфира пошло, слежу") } else { format!("{login}: в эфире, слежу") });
+        }
+        // ffmpeg завершился сам или завис без новых кусков: выходим с причиной, а не молча
+        if exited || t - last_seg > STALL {
+            let lived = first_seg.map(|f| last_seg - f).unwrap_or(0.0);
+            // эфир мог просто закончиться: тогда это не сбой
+            if twitch::user_info(&login).is_ok_and(|u| u.is_none_or(|u| !u.live)) {
+                break End::Offline;
+            }
+            let lines: Vec<String> = errs.lock().unwrap().iter().cloned().collect();
+            let why = match (ff_reason(&lines), exited) {
+                (Some(r), _) => r,
+                (None, true) => "ffmpeg завершился и не объяснил почему".to_string(),
+                (None, false) => format!("видео не приходит уже {STALL:.0} с"),
+            };
+            break End::Dead(why, lived);
         }
         // звук завершённых кусков
         if cfg.use_audio && !segs.is_empty() {
@@ -1007,7 +1310,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>) -> Result<(), St
             last_check = t;
             if let Ok(Some(st)) = twitch::user_info(&login) {
                 if !st.live {
-                    break Ok(());
+                    break End::Offline;
                 }
                 e.set_status(&login, |x| {
                     x.viewers = st.viewers;
@@ -1023,7 +1326,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>) -> Result<(), St
     e.set_status(&login, |st| st.rec = false);
     std::thread::sleep(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(&buf);
-    result
+    Ok(result)
 }
 
 /// Во сколько раз чат быстрее обычного в окне перед моментом at, и доля реакций.

@@ -1,8 +1,9 @@
 //! Работа с ffmpeg: запуск, громкость по секундам, вырезка клипов, движение чата на картинке.
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 
 #[cfg(windows)]
@@ -10,6 +11,8 @@ use std::os::windows::process::CommandExt;
 
 pub const NO_WINDOW: u32 = 0x0800_0000;
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+/// Сколько ffmpeg ждёт данных из сети, в микросекундах (30 с). Без предела он висит на оборванном соединении вечно.
+pub const RW_TIMEOUT: &str = "30000000";
 
 pub fn hide(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -116,6 +119,59 @@ pub fn run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Output {
     })
 }
 
+/// Статус «не получилось» для случаев, когда процесс не запустился или его не дождались.
+fn failed_status() -> std::process::ExitStatus {
+    #[cfg(windows)]
+    return std::os::windows::process::ExitStatusExt::from_raw(1);
+    #[cfg(not(windows))]
+    return std::os::unix::process::ExitStatusExt::from_raw(256);
+}
+
+/// Как run, но ffmpeg завершается по флагу остановки или когда вышло время max:
+/// для вырезки из сети, где он может ждать данных сколько угодно.
+pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, max: Duration) -> Output {
+    let mut c = base_cmd();
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
+    };
+    // ошибки читаются в отдельном потоке: иначе при длинном выводе ffmpeg встанет, упёршись в полный канал
+    let reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut b = vec![];
+            let _ = s.read_to_end(&mut b);
+            b
+        })
+    });
+    let began = Instant::now();
+    let mut note = "";
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(_) => note = "ffmpeg перестал отвечать",
+        }
+        if stop.load(Ordering::Relaxed) {
+            note = "остановлено";
+        } else if began.elapsed() > max {
+            note = "ffmpeg не уложился в отведённое время и был остановлен";
+        }
+        if !note.is_empty() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break failed_status();
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    let mut stderr = reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !note.is_empty() {
+        stderr.extend_from_slice(format!("
+{note}").as_bytes());
+    }
+    Output { status, stdout: vec![], stderr }
+}
+
 pub fn ok(o: &Output) -> bool {
     o.status.success() && o.status.code() == Some(0)
 }
@@ -133,9 +189,17 @@ pub fn spawn<S: AsRef<std::ffi::OsStr>>(args: &[S], stdout: bool) -> std::io::Re
     c.spawn()
 }
 
+/// Как spawn без stdout, но ошибки ffmpeg можно прочитать: по ним видно, почему он завершился.
+/// Читать stderr нужно обязательно, иначе ffmpeg встанет на полном канале.
+pub fn spawn_logged<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::io::Result<Child> {
+    let mut c = base_cmd();
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    c.spawn()
+}
+
 fn in_args(src: &str) -> Vec<String> {
     if src.starts_with("http") {
-        vec!["-user_agent".into(), UA.into(), "-i".into(), src.into()]
+        vec!["-rw_timeout".into(), RW_TIMEOUT.into(), "-user_agent".into(), UA.into(), "-i".into(), src.into()]
     } else {
         vec!["-i".into(), src.into()]
     }

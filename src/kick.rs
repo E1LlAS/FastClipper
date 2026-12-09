@@ -118,7 +118,7 @@ fn get_text(url: &str) -> R<(u16, String)> {
 }
 
 /// curl из состава Windows: по полному пути, чтобы не запустить чужой файл с тем же именем из текущей папки.
-fn curl_exe() -> std::path::PathBuf {
+pub(crate) fn curl_exe() -> std::path::PathBuf {
     let sys = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32").join("curl.exe");
     if sys.exists() { sys } else { "curl.exe".into() }
 }

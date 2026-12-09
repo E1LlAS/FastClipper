@@ -1881,7 +1881,7 @@ impl App {
                 let clips_hint = if own {
                     format!("Папка целиком: её завела программа. Клипов в списке: {n_clips}.")
                 } else {
-                    format!("Файлы клипов из списка ({n_clips} шт.). Сама папка, баннеры, фоновые видео и чужие файлы в ней останутся.")
+                    format!("Файлы клипов из списка ({n_clips} шт.). Сама папка, медиа, фоновые видео и чужие файлы в ней останутся.")
                 };
                 // (название, пояснение, путь)
                 let rows = [
@@ -2263,6 +2263,20 @@ impl App {
                     self.page_t0 = now;
                 }
                 w::title(ui, p, "Журнал работы", w::T_HEAD);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if w::button(ui, p, "Скопировать журнал", Kind::Soft).on_hover_text("Весь журнал в буфер обмена, чтобы отправить его, когда что-то не работает").clicked() {
+                        ui.ctx().copy_text(self.logs.join("\n"));
+                        self.say_ok("Журнал скопирован".to_string());
+                    }
+                    if w::button(ui, p, "Проверить сеть", Kind::Soft).on_hover_text("Проверяет связь с серверами, с которых программа качает клипы, эфир, модель речи и фоновые видео. Результат появится в журнале примерно через полминуты").clicked() {
+                        self.eng.log("Проверяю сеть, это займёт до минуты…");
+                        self.eng.start(|e| {
+                            for line in crate::nettest().lines() {
+                                e.emit(Event::Log(line.to_string()));
+                            }
+                        });
+                    }
+                });
             }
         });
         ui.add_space(w::GAP_XS);
