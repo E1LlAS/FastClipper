@@ -352,7 +352,7 @@ pub fn live_now(logins: &[String], progress: impl Fn(f64) + Sync) -> Vec<LiveRow
 // ---------- стоковые СДВГ-видео ----------
 
 pub const STOCK_QUERIES: &[(&str, &str)] = &[
-    ("Паркур в Minecraft", "minecraft parkour gameplay no copyright vertical"),
+    ("Паркур в Minecraft", "minecraft parkour gameplay no copyright 4k"),
     ("Subway Surfers", "subway surfers gameplay no copyright"),
     ("GTA мега-рампы", "gta 5 mega ramp gameplay no copyright"),
     ("Trackmania", "trackmania gameplay no copyright"),
@@ -368,68 +368,140 @@ pub const STOCK_QUERIES: &[(&str, &str)] = &[
     ("Готовка", "satisfying cooking asmr no copyright"),
 ];
 
-/// Скачивает 4 минуты подходящего ролика в папку стоков. Каждый следующий раз берётся другой ролик:
-/// «Название.mp4», «Название 2.mp4» и так далее. Качество до 720p (для нижней половины кадра хватает),
-/// куски качаются в 4 потока, а если ролик уже в H.264 — без пережатия, только убирается звук.
+/// Проверенные вручную ролики для тем: чистый геймплей без вебкамеры, логотипов, надписей и чёрных полос,
+/// 1080p, с каналов, которые прямо разрешают брать видео («no copyright / free to use»).
+/// Для каждого ролика: id на YouTube и чистое окно в секундах (без начала и концовки).
+/// Короткие ролики стоят первыми: они скачиваются быстрее. Проверено 09.12.2026.
+pub const STOCK_CURATED: &[(&str, &[(&str, u32, u32)])] = &[
+    ("Паркур в Minecraft", &[
+        ("XBIaqOm0RKQ", 3, 420),    // GameplaysForFree, день, 1080p60 (CC BY: просит указать канал)
+        ("952ILTHDgC4", 20, 1178),  // Orbital - No Copyright Gameplay, ночь с шейдерами, 1080p60
+        ("4JSnckX3ZLg", 20, 1158),  // Rephyr - No Copyright Gameplay, яркие цветные карты, 1080p60
+        ("u7kdVe8q5zs", 20, 1830),  // Orbital - No Copyright Gameplay, 1080p60
+    ]),
+    ("Subway Surfers", &[
+        ("i0M4ARe9v0Y", 3, 305),    // официальный канал Subway Surfers, без интерфейса игры, 1080p30
+        ("dsIOso4gsQI", 3, 370),    // официальный канал, Subway Surfers City, без интерфейса, 1080p60
+        ("Xo16J6fT1bE", 20, 536),   // Kaiju - No Copyright Gameplay, со счётом игры, 1080p60
+        ("qKLi8rkRauU", 20, 576),   // Dope Gameplays, со счётом игры, 1080p60
+    ]),
+    ("GTA мега-рампы", &[
+        ("OoP7csWPmWo", 20, 520),   // Dope Gameplays, 1080p60
+        ("z121mUPexGc", 20, 526),   // Dope Gameplays, 1080p60
+        ("9tp1FAeaVhE", 20, 596),   // OrbitalNCG +, 1080p60
+        ("QqRRG1ZfsAs", 20, 885),   // Dope Gameplays, 1080p60
+    ]),
+    ("Trackmania", &[
+        ("xFuqSVMA2ec", 3, 315),    // Obscure - No Copyright Gameplay, 1080p60
+        ("BIvHJ8jfnOM", 20, 608),   // SlaskNC, 1080p60 (в левом верхнем углу крошечный счётчик кадров)
+    ]),
+    ("Geometry Dash", &[
+        ("Bc337KosgrI", 20, 440),   // IDK Daniel, первые уровни, 1440x1080 60 fps
+    ]),
+];
+
+/// Сколько секунд фонового видео берём.
+const STOCK_LEN: u64 = 240;
+/// Ролики не длиннее этого качаем целиком в 4 потока и режем у себя: так в разы быстрее и надёжнее,
+/// чем просить отрезок у сервера (тот идёт в один поток и иногда обрывается).
+const STOCK_WHOLE_MAX: u64 = 1300;
+
+/// Скачивает отрезок [start, start+len] ролика id в файл out без звука. whole: качать ролик целиком и резать у себя.
+/// Ok(false) — этот ролик не получился, можно пробовать следующий.
+fn stock_fetch(id: &str, start: u64, len: u64, whole: bool, folder: &Path, out: &Path, stop: &AtomicBool, progress: &impl Fn(f64)) -> R<bool> {
+    let tag = format!("_stock_tmp_{:08x}", rand::random::<u32>());
+    let tmp = folder.join(&tag);
+    let r = ytdlp(
+        &[
+            // сначала H.264 1080p (60 кадров, если есть), потом 720p: такой файл не надо пережимать
+            "-f".to_string(), "bv*[vcodec^=avc1][height<=1080][height>=720]/bv*[height<=1080][height>=720]/bv*[height<=1080]/bv*".into(),
+            "-N".into(), "4".into(),
+        ]
+        .into_iter()
+        .chain(if whole { vec![] } else { vec!["--download-sections".to_string(), format!("*{start}-{}", start + len)] })
+        .chain(["-o".to_string(), format!("{}.%(ext)s", tmp.to_string_lossy()), "--".into(), format!("https://www.youtube.com/watch?v={id}")])
+        .collect::<Vec<String>>(),
+        Some(stop),
+        progress,
+    );
+    let got = find_out(folder, &tag);
+    if r.is_err() || got.is_none() {
+        // недокачанные куски не оставляем в папке
+        if let Ok(rd) = std::fs::read_dir(folder) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&tag) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err("остановлено".into());
+        }
+        return Ok(false);
+    }
+    let got = got.unwrap();
+    let gs = got.to_string_lossy().to_string();
+    let os = out.to_string_lossy().to_string();
+    let (ss, t) = ((if whole { start } else { 0 }).to_string(), len.to_string());
+    // H.264 просто перекладываем в mp4 без звука; другой кодек пережимаем быстро
+    let copy = ff::run(&["-ss", &ss, "-i", &gs, "-t", &t, "-map", "0:v:0", "-an", "-c:v", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", &os]);
+    let mut ok = ff::ok(&copy) && out.exists() && probe_is_h264(&os);
+    if !ok {
+        let _ = std::fs::remove_file(out);
+        let fixed = ff::run(&["-ss", &ss, "-i", &gs, "-t", &t, "-map", "0:v:0", "-an", "-vf", "scale=-2:'min(1080,ih)'", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-movflags", "+faststart", &os]);
+        ok = ff::ok(&fixed) && out.exists();
+        if !ok {
+            let _ = std::fs::remove_file(out);
+        }
+    }
+    let _ = std::fs::remove_file(&got);
+    Ok(ok)
+}
+
+/// Скачивает 4 минуты фонового видео в папку стоков: «Название.mp4», «Название 2.mp4» и так далее.
+/// Сначала берётся следующий ещё не использованный ролик из проверенного списка STOCK_CURATED, отрезок —
+/// со случайного места внутри чистого окна, поэтому два скачивания не совпадают. Когда проверенные ролики темы
+/// кончились или не скачались (удалён, закрыт в регионе), ищем на YouTube: ролики 8–90 минут, сначала те,
+/// где в названии прямо сказано «no copyright / free to use», отрезок с 20% длины, чтобы не попасть на заставку.
+/// Качество 1080p (если нет — 720p), звук убирается, H.264 не пережимается.
 pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: impl Fn(f64)) -> R<PathBuf> {
     let q = STOCK_QUERIES.iter().find(|x| x.0 == name).map(|x| x.1).ok_or("нет такого стока")?;
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let clean: String = name.chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '_').collect();
     let clean = clean.trim().to_string();
-    // уже скачанные варианты этой темы: следующий берём со следующего ролика в поиске
     let have = (1..100).take_while(|k| folder.join(if *k == 1 { format!("{clean}.mp4") } else { format!("{clean} {k}.mp4") }).exists()).count();
     let out = folder.join(if have == 0 { format!("{clean}.mp4") } else { format!("{clean} {}.mp4", have + 1) });
-    let tag = format!("_stock_tmp_{:08x}", rand::random::<u32>());
-    let list = yt_search(q, 10)?;
-    // ролики до 25 минут качаем целиком в 4 потока: это в 10–15 раз быстрее, чем вырезать кусок на сервере
-    let mut fits: Vec<&YtVideo> = list.iter().filter(|v| v.length >= 60 && v.length <= 1500).collect();
-    if fits.is_empty() {
-        fits = list.iter().filter(|v| v.length == 0 || v.length >= 60).collect();
-    }
     // какие ролики уже брали в стоки: не качаем один и тот же дважды
     let used_path = folder.join(".used_stock_ids.txt");
     let used: Vec<String> = std::fs::read_to_string(&used_path).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect();
-    let _ = have;
-    for v in fits.iter().filter(|v| !used.contains(&v.id)) {
-        let tmp = folder.join(&tag);
-        let r = ytdlp(
-            &[
-                "-f".into(), "bv*[vcodec^=avc1][height<=720][height>=360]/bv*[height<=720][height>=360]/bv*[height<=720]/bv*".into(),
-                "-N".into(), "4".into(),
-            ]
-            .into_iter()
-            .chain(if v.length > 1500 || v.length == 0 { vec!["--download-sections".to_string(), "*0-240".to_string()] } else { vec![] })
-            .chain(["-o".to_string(), format!("{}.%(ext)s", tmp.to_string_lossy()), v.url.clone()])
-            .collect::<Vec<String>>(),
-            Some(stop),
-            &progress,
-        );
-        if r.is_err() {
-            if stop.load(Ordering::Relaxed) {
-                return Err("остановлено".into());
-            }
-            continue;
+    let done = |id: &str| {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&used_path) {
+            let _ = std::io::Write::write_all(&mut f, format!("{id}\n").as_bytes());
         }
-        let Some(got) = find_out(folder, &tag) else { continue };
-        let gs = got.to_string_lossy().to_string();
-        let os = out.to_string_lossy().to_string();
-        // H.264 просто перекладываем в mp4 без звука; другой кодек пережимаем быстро
-        let copy = ff::run(&["-i", &gs, "-t", "240", "-map", "0:v:0", "-an", "-c:v", "copy", "-movflags", "+faststart", &os]);
-        let ok = ff::ok(&copy) && out.exists() && probe_is_h264(&os);
-        if !ok {
-            let _ = std::fs::remove_file(&out);
-            let fixed = ff::run(&["-i", &gs, "-t", "240", "-an", "-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-movflags", "+faststart", &os]);
-            if !ff::ok(&fixed) {
-                let _ = std::fs::remove_file(&got);
-                continue;
-            }
+    };
+    // 1. проверенные ролики темы
+    let curated = STOCK_CURATED.iter().find(|x| x.0 == name).map(|x| x.1).unwrap_or(&[]);
+    for &(id, from, to) in curated.iter().filter(|v| !used.iter().any(|u| u == v.0)) {
+        let (from, to) = (from as u64, (to as u64).max(from as u64 + 30));
+        let len = STOCK_LEN.min(to - from);
+        let start = from + rand::random::<u32>() as u64 % (to - from - len + 1);
+        if stock_fetch(id, start, len, to <= STOCK_WHOLE_MAX, folder, &out, stop, &progress)? {
+            done(id);
+            return Ok(out);
         }
-        let _ = std::fs::remove_file(&got);
-        if out.exists() {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&used_path) {
-                let _ = std::io::Write::write_all(&mut f, format!("{}
-", v.id).as_bytes());
-            }
+    }
+    // 2. поиск: только длинные ролики, сначала с прямым разрешением в названии
+    let mut list: Vec<YtVideo> = yt_search(q, 15)?.into_iter().filter(|v| v.length >= 480 && v.length <= 5400 && !used.contains(&v.id)).collect();
+    let free = |v: &YtVideo| {
+        let t = v.title.to_lowercase();
+        t.contains("no copyright") || t.contains("no-copyright") || t.contains("copyright free") || t.contains("copyright-free") || t.contains("free to use") || t.contains("free-to-use")
+    };
+    list.sort_by_key(|v| !free(v));
+    for v in &list {
+        let start = v.length / 5;
+        let len = STOCK_LEN.min(v.length - start - 20);
+        if stock_fetch(&v.id, start, len, v.length <= STOCK_WHOLE_MAX, folder, &out, stop, &progress)? {
+            done(&v.id);
             return Ok(out);
         }
     }
@@ -437,6 +509,8 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
 }
 
 fn probe_is_h264(path: &str) -> bool {
-    let o = ff::run(&["-hide_banner", "-i", path]);
+    // ff::run ставит «-loglevel error», а при нём описание потоков не печатается: проверка всегда
+    // отвечала «не H.264», и каждый ролик зря пережимался. Возвращаем обычный уровень для этого вызова.
+    let o = ff::run(&["-loglevel", "info", "-hide_banner", "-i", path]);
     String::from_utf8_lossy(&o.stderr).contains("Video: h264")
 }

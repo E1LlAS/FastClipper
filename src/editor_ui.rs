@@ -2244,7 +2244,7 @@ impl EditorUi {
                     ui.selectable_value(&mut self.stock_dl, i, s.0);
                 }
             });
-            if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать видео" }, Kind::Accent).on_hover_text("Ролик без авторских прав с YouTube на выбранную тему: первые 4 минуты, каждый раз новый").clicked() && !self.stock_busy {
+            if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать видео" }, Kind::Accent).on_hover_text("Скачивает 4 минуты проверенного ролика без авторских прав, 1080p. Каждый раз берётся другой ролик или другое место в нём").clicked() && !self.stock_busy {
                 self.stock_busy = true;
                 let name = extra::STOCK_QUERIES[self.stock_dl].0.to_string();
                 self.say(format!("Скачиваю видео «{name}»… Это займёт минуту-две."));
