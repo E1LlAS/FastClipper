@@ -1,0 +1,46 @@
+## Сборка из исходников
+
+Обычному пользователю это не нужно, готовый файл лежит в релизах. Сборка пригодится, если хочешь проверить код или собрать программу сам.
+
+Нужны [Rust](https://rustup.rs) (stable, редакция 2024) и Visual Studio Build Tools с компонентом «Разработка классических приложений на C++».
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\fc-target"
+cargo build --release
+```
+
+Готовый файл: `C:\fc-target\release\fastclipper.exe`. Папка сборки вынесена в короткий путь, потому что в длинном пути не создаются файлы (ошибка LNK1104).
+
+<details>
+<summary>Проверки без окна и устройство кода</summary>
+
+```powershell
+fastclipper.exe --selftest отчёт.txt                    # ffmpeg, шрифты, Twitch, YouTube
+fastclipper.exe --kicktest ник папка                     # Kick: канал, клипы, эфир, чат
+fastclipper.exe --movietest "ссылка или файл" отчёт.txt  # поиск моментов в фильме
+fastclipper.exe --ytrun "ссылка YouTube" отчёт.txt       # разбор ролика YouTube с нарезкой
+fastclipper.exe --edittest ролик.mp4 папка               # редактор: надписи, субтитры, пресет, медиа, вырезка, сохранение
+fastclipper.exe --nettest отчёт.txt                      # связь со всеми серверами, с которых программа качает
+```
+
+Проверка интерфейса со снимками экрана: задай переменную `FC_TEST=папка` и запусти программу. Она работает с настоящими настройками и списком клипов, поэтому запускай её на тестовом профиле.
+
+Код в `src/`:
+
+- `main.rs`: запуск, окно и ключи командной строки
+- `app.rs`: главное окно и вкладки
+- `editor_ui.rs`, `edit.rs`: редактор и сборка клипа через ffmpeg
+- `engine.rs`: фоновые задачи (эфир, записи, YouTube, фильмы)
+- `score.rs`: оценка моментов и границы клипа
+- `twitch.rs`, `kick.rs`: доступ к Twitch и Kick
+- `subs.rs`: распознавание речи (whisper.cpp, Parakeet) и название клипа по речи
+- `upscale.rs`: чёткость нейросетью (Real-ESRGAN)
+- `camfind.rs`: где на стриме вебка (устойчивые края кадра и лица, SeetaFace через rustface)
+- `proxy.rs`: системный прокси Windows
+- `update.rs`: проверка новой версии в Releases этого репозитория
+- `ff.rs`, `extra.rs`, `player.rs`, `audio.rs`, `paint.rs`, `w.rs`, `store.rs`: ffmpeg, yt-dlp, просмотр, звук, текст, элементы окна, настройки
+- `selftest.rs`: сценарий проверки интерфейса
+
+`tools/notices.py` собирает `THIRD-PARTY-NOTICES.txt` из лицензий зависимостей.
+
+</details>
