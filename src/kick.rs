@@ -3,7 +3,7 @@
 //! Стример с Kick хранится в программе под логином «ник@kick», клип – под слагом «kick:clip_…».
 //! Так он не путается с тёзкой на Twitch, а остальной код различает площадки по одному признаку.
 //! Функции модуля `twitch` сами передают сюда такие логины и слаги.
-use crate::twitch::{TopClip, UserInfo, R};
+use crate::twitch::{TopClip, UserInfo, Vod, R};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -21,11 +21,13 @@ pub fn is(login: &str) -> bool {
 
 /// «ник@kick» → «ник».
 pub fn slug(login: &str) -> &str {
+    if crate::youtube_live::is(login) { return crate::youtube_live::slug(login); }
     login.strip_suffix(SUFFIX).unwrap_or(login)
 }
 
 /// Название площадки по логину стримера.
 pub fn site(login: &str) -> &'static str {
+    if crate::youtube_live::is(login) { return "YouTube"; }
     if is(login) { "Kick" } else { "Twitch" }
 }
 
@@ -36,6 +38,7 @@ pub fn clip_site(slug: &str) -> &'static str {
 
 /// Логин для показа человеку: «ник» у Twitch, «ник · Kick» у Kick.
 pub fn show(login: &str) -> String {
+    if crate::youtube_live::is(login) { return crate::youtube_live::show(login); }
     if is(login) { format!("{} · Kick", slug(login)) } else { login.to_string() }
 }
 
@@ -170,6 +173,7 @@ pub fn user_info(login: &str) -> R<Option<UserInfo>> {
     let nick = s(&c, "slug");
     let name = s(&c["user"], "username");
     Ok(Some(UserInfo {
+        started_at: crate::twitch::timestamp(&s(st,"start_time")).or_else(||crate::twitch::timestamp(&s(st,"created_at"))),
         // номер пользователя нужен для смайликов 7TV
         id: format!("{CLIP_PREFIX}{}", n(&c, "user_id")),
         login: format!("{}{SUFFIX}", if nick.is_empty() { slug(login).to_string() } else { nick }),
@@ -209,6 +213,7 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
 fn clip(x: &Value, nick: &str) -> TopClip {
     let id = s(x, "id");
     TopClip {
+        offset: x["video_offset_seconds"].as_u64().or_else(||x["vod_offset"].as_u64()),
         url: format!("https://kick.com/{nick}/clips/{id}"),
         slug: format!("{CLIP_PREFIX}{id}"),
         title: s(x, "title"),
@@ -567,5 +572,199 @@ mod tests {
         assert_eq!(b64(b"f"), "Zg==");
         assert_eq!(b64(b"fo"), "Zm8=");
         assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+    }
+}
+
+fn valid_vod_slug(slug: &str) -> bool {
+    (2..=40).contains(&slug.len())
+        && slug.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn valid_vod_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+    })
+}
+
+fn vod_parts(id: &str) -> Option<(&str, &str)> {
+    let (slug, uuid) = id.strip_prefix(CLIP_PREFIX)?.split_once(':')?;
+    (valid_vod_slug(slug) && valid_vod_uuid(uuid)).then_some((slug, uuid))
+}
+
+pub fn is_vod(id: &str) -> bool {
+    vod_parts(id).is_some()
+}
+
+pub fn parse_vod_id(text: &str) -> Option<String> {
+    let t = text.trim();
+    if let Some((slug, uuid)) = vod_parts(t) {
+        return Some(format!("{CLIP_PREFIX}{slug}:{uuid}").to_ascii_lowercase());
+    }
+    let path = t
+        .strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t)
+        .split(['?', '#']).next()?.trim_end_matches('/');
+    let (host, path) = path.split_once('/')?;
+    if !(host.eq_ignore_ascii_case("kick.com") || host.eq_ignore_ascii_case("www.kick.com")) {
+        return None;
+    }
+    let (slug, uuid) = path.split_once("/videos/").or_else(|| path.split_once("/video/"))?;
+    let id = format!("{CLIP_PREFIX}{slug}:{uuid}").to_ascii_lowercase();
+    is_vod(&id).then_some(id)
+}
+
+pub fn vod_web_url(id: &str) -> Option<String> {
+    let (slug, uuid) = vod_parts(id)?;
+    Some(format!("https://kick.com/{slug}/videos/{uuid}"))
+}
+
+fn public_vod_get(url: &str, body: Option<&Value>, accept: &str) -> R<Option<String>> {
+    // Use Windows' HTTP transport without any user curl configuration.
+    let mut command = std::process::Command::new(curl_exe());
+    crate::ff::hide(&mut command);
+    command.args([
+        "--disable", "--silent", "--max-time", "15", "--max-filesize", "8388608",
+        "--proto", "=https", "--header", accept, "--write-out", "\n%{http_code}",
+    ]);
+    if let Some(body) = body {
+        command.args(["--header", "Content-Type: application/json", "--data-binary", &body.to_string()]);
+    }
+    let output = command.arg(url).stdin(std::process::Stdio::null()).output()
+        .map_err(|_| "Не удалось запустить сетевой запрос к Kick".to_string())?;
+    if !output.status.success() {
+        return Err("Не удалось подключиться к записям Kick".into());
+    }
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "Kick вернул неожиданный ответ о записи".to_string())?;
+    let (body, code) = text.rsplit_once('\n')
+        .ok_or("Kick не вернул статус запроса о записи")?;
+    match code {
+        "200" => Ok(Some(body.to_owned())),
+        "404" | "410" => Ok(None),
+        "401" | "403" => Err("Доступ к записи Kick отклонён".into()),
+        code => Err(format!("Запрос к записям Kick завершился ошибкой ({code})")),
+    }
+}
+fn public_vod_json(url: &str, body: Option<&Value>) -> R<Option<Value>> {
+    public_vod_get(url,body,"Accept: application/json")?
+        .map(|s|serde_json::from_str(&s).map_err(|_|"Kick вернул неожиданный ответ о записи".to_string())).transpose()
+}
+
+pub fn playlist(url: &str) -> R<String> {
+    let data=public_vod_get(url,None,"Accept: application/vnd.apple.mpegurl, application/x-mpegURL, */*")?
+        .ok_or("Плейлист Kick недоступен")?;
+    if !data.trim_start().starts_with("#EXTM3U") { return Err("Не удалось прочитать плейлист Kick".into()); }
+    Ok(data)
+}
+
+fn public_vod(row: &Value, login: &str) -> Option<Vod> {
+    let video = &row["video"];
+    let uuid = video["uuid"].as_str()?;
+    if !valid_vod_uuid(uuid)
+        || row["is_live"].as_bool() == Some(true)
+        || video["is_private"].as_bool() == Some(true)
+        || video["is_pruned"].as_bool() == Some(true)
+        || !video["deleted_at"].is_null()
+        || video["status"].as_str().is_some_and(|s| !s.eq_ignore_ascii_case("public"))
+    {
+        return None;
+    }
+    let title = s(row, "session_title");
+    let date = row["start_time"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| row["created_at"].as_str()).unwrap_or_default();
+    Some(Vod {
+        id: format!("{CLIP_PREFIX}{login}:{}", uuid.to_ascii_lowercase()),
+        title,
+        length: n(row, "duration") / 1_000,
+        date: date.to_string(),
+        views: video["views"].as_u64().unwrap_or_else(|| n(row, "views")),
+        game: row["categories"].get(0).map(|category| s(category, "name")).unwrap_or_default(),
+        login: format!("{login}{SUFFIX}"),
+        name: login.to_string(),
+    })
+}
+
+fn vod_rows(login: &str) -> R<Vec<Value>> {
+    let Some(rows) = public_vod_json(&format!("{API}/channels/{login}/videos"), None)?
+    else { return Ok(Vec::new()); };
+    match rows {
+        Value::Array(rows) => Ok(rows),
+        _ => Err("Kick вернул неожиданный список записей".into()),
+    }
+}
+
+pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
+    let login = login.strip_suffix(SUFFIX).unwrap_or(login);
+    if !valid_vod_slug(login) || count == 0 { return Ok(Vec::new()); }
+    let login = login.to_ascii_lowercase();
+    Ok(vod_rows(&login)?.iter().filter_map(|row| public_vod(row, &login)).take(count as usize).collect())
+}
+
+pub fn vod_info(id: &str) -> R<Option<Vod>> {
+    let Some((login, uuid)) = vod_parts(id) else { return Ok(None); };
+    let login = login.to_ascii_lowercase();
+    Ok(vod_rows(&login)?.iter()
+        .find(|row| row["video"]["uuid"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(uuid)))
+        .and_then(|row| public_vod(row, &login)))
+}
+
+pub fn vod_master(id: &str) -> R<String> {
+    let (_, uuid) = vod_parts(id).ok_or("Некорректная ссылка на запись Kick")?;
+    let url = format!("https://web.kick.com/api/v1/stream/{uuid}/playback");
+    let body = serde_json::json!({
+        "video_player": {"player": {}},
+        "video_session": {},
+        "user_session": {"non_personalised_ads": true}
+    });
+    let payload = public_vod_json(&url, Some(&body))?.ok_or("Запись Kick недоступна")?;
+    let link = payload.pointer("/playback_url/vod").and_then(Value::as_str)
+        .ok_or("Kick не вернул публичный плейлист записи")?;
+    let uri = link.parse::<ureq::http::Uri>().ok()
+        .filter(|uri| uri.scheme_str() == Some("https") && uri.host().is_some() && uri.path().ends_with(".m3u8"))
+        .ok_or("Kick вернул неверный адрес плейлиста записи")?;
+    Ok(uri.to_string())
+}
+
+#[cfg(test)]
+mod vod_tests {
+    use super::*;
+    use serde_json::json;
+
+    const UUID: &str = "01a2600e-d310-7dbf-9d68-746188d71edb";
+
+    #[test]
+    #[ignore = "требуются рабочий интернет, доступная публичная шахматная запись Kick и ffmpeg"]
+    fn public_kick_vod_sample() {
+        let id = format!("kick:gmhikaru:{UUID}");
+        let records = list_vods("gmhikaru@kick", 30).expect("получить публичные записи Kick");
+        assert!(records.iter().any(|vod| vod.id == id), "проверочная запись Kick недоступна");
+        let master = vod_master(&id).expect("получить публичный плейлист Kick");
+        crate::youtube_live::assert_public_sample(&master, None);
+    }
+    #[test]
+    fn parses_only_kick_vod_urls() {
+        let link = format!("https://kick.com/Test-Nick/videos/{UUID}?ref=test");
+        let id = parse_vod_id(&link).expect("Kick VOD");
+        assert_eq!(id, format!("kick:test-nick:{UUID}"));
+        assert_eq!(vod_web_url(&id).unwrap(), format!("https://kick.com/test-nick/videos/{UUID}"));
+        assert!(!is_vod("kick:clip_1234"));
+        assert!(parse_vod_id(&link.replace("kick.com", "kick.com.example.org")).is_none());
+    }
+
+    #[test]
+    fn maps_public_recordings_and_ignores_unavailable_ones() {
+        let mut row = json!({
+            "video": {"uuid": UUID, "status": "public", "views": 17},
+            "session_title": "Title",
+            "duration": 83_321,
+            "created_at": "2026-12-01T10:59:49Z",
+            "categories": [{"name": "Chess"}]
+        });
+        let result = public_vod(&row, "test-nick").unwrap();
+        assert_eq!((result.length, result.views, result.game.as_str()), (83, 17, "Chess"));
+        row["video"]["is_private"] = json!(true);
+        assert!(public_vod(&row, "test-nick").is_none());
+        row["video"]["is_private"] = json!(false);
+        row["is_live"] = json!(true);
+        assert!(public_vod(&row, "test-nick").is_none());
     }
 }

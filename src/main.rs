@@ -2,25 +2,39 @@
 //! FastClipper: находит лучшие моменты стримов Twitch и YouTube, режет клипы и даёт их отредактировать.
 mod app;
 mod audio;
+mod blur_preview;
 mod camfind;
+mod censor;
+mod compilation;
+mod library;
+mod live;
+mod transcript;
+mod youtube_live;
 mod edit;
 mod editor_ui;
+mod export_progress;
 mod engine;
 mod extra;
 mod logo;
 mod ff;
+mod frame_ui;
+mod full_recording;
+mod history;
 mod kick;
 mod proxy;
 mod paint;
 mod player;
 mod score;
+mod scroll;
 mod selftest;
 mod store;
 mod subs;
+mod tgs;
 mod twitch;
 mod upscale;
 mod update;
 mod w;
+mod yt_preview;
 
 /// Иконка окна: те же два глаза, что в лого.
 fn icon() -> egui::IconData {
@@ -53,7 +67,7 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba: px, width: s, height: s }
 }
 
-struct Root(app::App, Option<selftest::Test>, Option<egui::Pos2>);
+struct Root(app::App, Option<selftest::Test>, Option<scroll::AutoScroll>);
 
 impl eframe::App for Root {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
@@ -63,7 +77,9 @@ impl eframe::App for Root {
             }
             return;
         }
+        if let Some(scroll) = &self.2 { scroll.apply(ui.ctx()); }
         self.0.frame(ui);
+        if let Some(scroll) = &self.2 { scroll.draw(ui.ctx()); }
         if let Some(t) = self.1.as_mut() {
             ui.ctx().request_repaint();
             if selftest::step(&mut self.0, ui.ctx(), t) {
@@ -72,36 +88,15 @@ impl eframe::App for Root {
         }
     }
 
-    /// Зажатое колёсико прокручивает то, что под курсором, а не работает как левая кнопка.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let mut out = Vec::with_capacity(raw.events.len());
-        let mods = egui::Modifiers::default();
-        for ev in raw.events.drain(..) {
-            match ev {
-                egui::Event::PointerButton { button: egui::PointerButton::Middle, pressed, pos, .. } => {
-                    self.2 = pressed.then_some(pos);
-                }
-                egui::Event::PointerMoved(pos) => {
-                    if let Some(last) = self.2 {
-                        let delta = pos - last;
-                        self.2 = Some(pos);
-                        out.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: mods });
-                    }
-                    out.push(egui::Event::PointerMoved(pos));
-                }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
-                    self.2 = None;
-                    out.push(ev);
-                }
-                ev => out.push(ev),
-            }
-        }
-        raw.events = out;
+        if let Some(t) = self.1.as_mut() { raw.events.append(&mut t.input); }
+        scroll::capture(&mut self.2, raw);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.0.eng.stop_all();
         self.0.editor.leave();
+        self.0.flush_history();
         self.0.store.lock().unwrap().save();
         // запись эфира завершает свой ffmpeg сама, когда видит флаг остановки: даём ей на это время,
         // иначе ffmpeg останется работать без программы и будет писать во временную папку
@@ -138,10 +133,12 @@ fn main() -> eframe::Result {
             e.a = (e.dur * 0.5).max(0.0);
             e.b = (e.a + 1.0).min(e.dur);
             let name = std::path::Path::new(f).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            let out = dir.join(format!("{name}.mp4"));
-            let r = e.export(&out);
-            let _ = ff::run(&["-y", "-v", "error", "-i", &out.to_string_lossy(), "-frames:v", "1", "-vf", "scale=360:640", &dir.join(format!("{name}.jpg")).to_string_lossy()]);
-            let _ = std::fs::remove_file(&out);
+            let out = dir.join(format!(".fc_cam_{:016x}.mp4", rand::random::<u64>()));
+            let r = e.export_new(&out,&|_|{});
+            if r.is_ok() {
+                let _ = ff::run(&["-y", "-v", "error", "-i", &out.to_string_lossy(), "-frames:v", "1", "-vf", "scale=360:640", &dir.join(format!("{name}.jpg")).to_string_lossy()]);
+                let _ = std::fs::remove_file(&out);
+            }
             println!("{name}: {:?} {} {:?}", l, e.mode, r.map(|_| ()));
         }
         return Ok(());
@@ -268,7 +265,7 @@ fn main() -> eframe::Result {
         let cuts = ff::scene_cuts(&src, dur as usize, Some(&stop), |_| {});
         lines.push(format!("склейки за {:.0} с, всего {}", t2.elapsed().as_secs_f64(), cuts.iter().sum::<u32>()));
         for sens in [3u32, 5] {
-            let m = score::find_movie_moments(dur as usize, &cuts, &lv, sens, 35, 15);
+            let m = score::find_movie_moments(dur as usize, &cuts, &lv, sens, 35, 15, (10,10,true));
             lines.push(format!("чувствительность {sens}: моментов {}", m.len()));
             for (sc, t, why) in m {
                 lines.push(format!("  {:02}:{:02}:{:02} оценка {sc} | {why}", t / 3600, t % 3600 / 60, t % 60));
@@ -277,21 +274,34 @@ fn main() -> eframe::Result {
         let _ = std::fs::write(&args[3], lines.join("\n"));
         return Ok(());
     }
-    // --movierun ссылка_или_файл файл_отчёта: весь разбор фильма с нарезкой, как из вкладки «Фильмы»
-    if args.len() > 3 && (args[1] == "--movierun" || args[1] == "--ytrun") {
+    // --movierun / --ytrun источник отчёт; --slicerun источник отчёт секунд_в_части.
+    if args.len() > 3 && matches!(args[1].as_str(), "--movierun" | "--ytrun" | "--slicerun") {
+        let seconds = if args[1] == "--slicerun" {
+            let Some(seconds) = args.get(4).and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0) else {
+                let _ = std::fs::write(&args[3], "Нужна длительность части в секундах.");
+                return Ok(());
+            };
+            Some(seconds)
+        } else {
+            None
+        };
         let store = std::sync::Arc::new(std::sync::Mutex::new(store::Store::load()));
         let (tx, rx) = crossbeam_channel::unbounded();
         let eng = engine::Engine::new(store.clone(), tx);
-        if args[1] == "--ytrun" {
-            eng.analyze_youtube(args[2].clone(), String::new());
+        let source = if args[1] == "--ytrun" {
+            engine::RecordingSource::YouTube(args[2].clone())
         } else {
-            eng.analyze_movie(args[2].clone());
-        }
+            engine::RecordingSource::FileOrUrl(args[2].clone())
+        };
+        let cfg = eng.cfg();
+        ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
+        eng.cut_recording(source, cfg, seconds);
         let mut lines = vec![];
         let mut seen_busy = false;
         while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(900)) {
             match ev {
                 engine::Event::Log(t) => lines.push(t),
+                engine::Event::Progress(t, p) if seconds.is_some() => lines.push(format!("{p:.4} {t}")),
                 engine::Event::Busy(b) => {
                     if b {
                         seen_busy = true;
@@ -302,7 +312,7 @@ fn main() -> eframe::Result {
                 _ => {}
             }
         }
-        for c in store.lock().unwrap().clips.iter().filter(|c| c.source == "Фильм" || c.source == "YouTube") {
+        for c in store.lock().unwrap().clips.iter().filter(|c| matches!(c.source.as_str(), "Фильм" | "YouTube" | "Нарезка")) {
             lines.push(format!("клип: {} | {} | {:?}", c.title, c.score, c.files));
         }
         let _ = std::fs::write(&args[3], lines.join("\n"));
@@ -431,7 +441,7 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     lines.push(format!("рамки до: {:?}", before.iter().map(|r| r.rect).collect::<Vec<_>>()));
     let anims = ["Выскакивает", "Печатается", "Выезжает сбоку", "Пульсирует"];
     for (k, a) in anims.iter().enumerate() {
-        e.texts.push(Text { text: format!("{a} ТЕСТ"), font: pick(["Times New Roman", "Georgia", "Impact", "Comic"][k]), size: 80.0, color: "Жёлтый".into(), x: 0.5, y: 0.12 + 0.12 * k as f64, anim: a.to_string(), at: k as f64 * 0.5 });
+        e.texts.push(Text { text: format!("{a} ТЕСТ"), font: pick(["Times New Roman", "Georgia", "Impact", "Comic"][k]), size: 80.0, color: "Жёлтый".into(), x: 0.5, y: 0.12 + 0.12 * k as f64, anim: a.to_string(), at: k as f64 * 0.5, length: None });
     }
     e.sub.anim = "Печатается".into();
     e.sub.font = pick("Georgia");
@@ -490,10 +500,10 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     // субтитры и надписи после вырезки должны сдвинуться раньше)
     let mut e4 = e3.clone();
     e4.subs = vec![crate::subs::Phrase { t0: 0.2, t1: 1.0, text: "до вырезки".into() }, crate::subs::Phrase { t0: 4.2, t1: 5.5, text: "после вырезки".into() }];
-    e4.ranges = vec![crate::edit::Range { t0: 2.0, t1: 3.5, cut: true }, crate::edit::Range { t0: 4.0, t1: 5.0, cut: false }];
+    e4.ranges = vec![crate::edit::Range { t0: 2.0, t1: 3.5, cut: true, beep: 0.0 }, crate::edit::Range { t0: 4.0, t1: 5.0, cut: false, beep: 0.0 }];
     let music = dir.join("music_test.wav");
     let _ = ff::run(&["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", &music.to_string_lossy()]);
-    e4.music = Some(crate::edit::Music { path: music.to_string_lossy().into(), vol: 0.5, at: 0.5, from: 0.0, dur: 2.0, repeat: true });
+    e4.music = Some(crate::edit::Music { path: music.to_string_lossy().into(), vol: 0.5, at: 0.5, from: 0.0, dur: 2.0, repeat: true, length: None });
     lines.push(format!("монтаж: вырезано {:.1} с, cm(1)={:.2} cm(3)={:.2} cm(5)={:.2}, длина готового {:.2}", e4.cut_total(), e4.cm(1.0), e4.cm(3.0), e4.cm(5.0), e4.out_dur()));
     let out4 = dir.join("edit3_montage.mp4");
     let t4 = std::time::Instant::now();
@@ -511,7 +521,7 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     // три вырезки подряд: картинка и звук должны остаться одной длины, расхождение не копится
     let mut e7 = e4.clone();
     e7.music = None;
-    e7.ranges = vec![crate::edit::Range { t0: 0.5, t1: 1.0, cut: true }, crate::edit::Range { t0: 2.0, t1: 2.5, cut: true }, crate::edit::Range { t0: 3.5, t1: 4.0, cut: true }];
+    e7.ranges = vec![crate::edit::Range { t0: 0.5, t1: 1.0, cut: true, beep: 0.0 }, crate::edit::Range { t0: 2.0, t1: 2.5, cut: true, beep: 0.0 }, crate::edit::Range { t0: 3.5, t1: 4.0, cut: true, beep: 0.0 }];
     let out7 = dir.join("edit6_three_cuts.mp4");
     let r7 = e7.export(&out7);
     lines.push(format!("сохранение 6 (три вырезки): {:?}, ждём {:.2} с, в файле {:.2} с", r7, e7.out_dur(), ff::probe(&out7.to_string_lossy()).0));
@@ -535,6 +545,12 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     let out9 = dir.join("edit8_look_fill.mp4");
     let r9 = e9.export(&out9);
     lines.push(format!("сохранение 8 (цвет и кожа, вид fill): {:?}", r9));
+    let mut fast = e3.clone();
+    fast.speed = 2.0;
+    fast.texts = e2.texts.clone();
+    let fast_out = dir.join("edit_speed_with_pause.mp4");
+    let rapid = fast.export(&fast_out);
+    lines.push(format!("скорость 2× с остановкой и надписями: {:?}, ждём {:.2} с, в файле {:.2} с", rapid, fast.out_dur(), ff::video_duration(&fast_out.to_string_lossy())));
     // FC_SHARP=1: ещё и чёткость нейросетью (нужен скачанный инструмент и видеокарта)
     if std::env::var_os("FC_SHARP").is_some() {
         let mut e10 = e8.clone();

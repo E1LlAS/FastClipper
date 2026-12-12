@@ -743,11 +743,15 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Баннер" | "Медиа" => '\u{e622}',
         "СДВГ-видео" | "Фоновое видео" => '\u{e5a2}',
         "Картинка" => '\u{e472}',
+        "Размытие" => '\u{e210}',
+        "Новая" | "Добавить область" => '\u{e3d4}',
         "Отменить" => '\u{e08a}',
         "Вернуть" => '\u{e08c}',
         "К списку клипов" => '\u{eae0}',
         "Обычные" => '\u{e792}',
-        "Отредактированные" => '\u{e3b4}',
+        "В работе" => '\u{e19a}',
+        "История" => '\u{e19a}',
+        "Отредактированные" | "Продолжить" => '\u{e3b4}',
         "Все вместе" => '\u{e464}',
         "Найти ролик" => '\u{e30c}',
         "Клипы зрителей" => '\u{e4d6}',
@@ -1080,11 +1084,15 @@ pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
 
 /// Сегменты с плашкой, которая плавно переезжает к выбранному. Возвращает true, если выбор сменился.
 pub fn seg(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, items: &[&str], cur: &mut usize) -> bool {
+    seg_padded(ui, p, id, items, cur, 12.0)
+}
+
+pub fn seg_padded(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, items: &[&str], cur: &mut usize, padding: f32) -> bool {
     if items.is_empty() {
         return false;
     }
     let font = fb(T_TEXT);
-    let widths: Vec<f32> = items.iter().map(|t| (content_width(ui, t, font.clone()) + 24.0).ceil()).collect();
+    let widths: Vec<f32> = items.iter().map(|t| (content_width(ui, t, font.clone()) + 2.0 * padding).ceil()).collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, CTL_H), Sense::hover());
     let id = Id::unique(("seg", id));
@@ -1390,6 +1398,82 @@ pub fn slider_u32(ui: &mut Ui, v: &mut u32, lo: u32, hi: u32, suffix: &str) -> b
     ui.add(egui::Slider::new(v, lo..=hi).suffix(suffix)).changed()
 }
 
+/// Короткие интервалы оставляем в секундах. Сначала округляем всё значение,
+/// чтобы при переходе через минуту не появлялось «0:60.00».
+pub fn time_label(seconds: f64, decimals: usize) -> String {
+    let decimals = decimals.min(3);
+    let scale = 10_u64.pow(decimals as u32);
+    let ticks = (seconds.abs() * scale as f64).round() as u64;
+    let whole = ticks / scale;
+    let sign = if seconds < 0.0 && ticks > 0 { "-" } else { "" };
+    let fraction = if decimals == 0 { String::new() } else { format!(".{:0decimals$}", ticks % scale) };
+    if whole < 60 {
+        format!("{sign}{whole}{fraction} с")
+    } else if whole < 3600 {
+        format!("{sign}{}:{:02}{fraction}", whole / 60, whole % 60)
+    } else {
+        format!("{sign}{}:{:02}:{:02}{fraction}", whole / 3600, whole / 60 % 60, whole % 60)
+    }
+}
+
+/// Принимает секунды, М:СС и Ч:ММ:СС. Знак относится ко всему интервалу.
+pub fn parse_time(text: &str) -> Option<f64> {
+    let text = text.trim().trim_end_matches(['с', 's']).trim().replace(',', ".");
+    let (sign, text) = if let Some(t) = text.strip_prefix(['-', '−']) {
+        (-1.0, t)
+    } else {
+        (1.0, text.strip_prefix('+').unwrap_or(&text))
+    };
+    let mut parts = text.rsplit(':');
+    let seconds = parts.next()?;
+    if !seconds.bytes().all(|c| c.is_ascii_digit() || c == b'.') { return None; }
+    let seconds = seconds.parse::<f64>().ok()?;
+    if !seconds.is_finite() { return None; }
+    let Some(minutes) = parts.next() else { return Some(sign * seconds); };
+    let integer = |s: &str| s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
+    let minutes = integer(minutes)?;
+    let hours = match parts.next() {
+        Some(h) if minutes < 60 => integer(h)?,
+        Some(_) => return None,
+        None => 0,
+    };
+    if seconds >= 60.0 || parts.next().is_some() { return None; }
+    Some(sign * (hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds))
+}
+
+pub fn time_field(value: &mut f64, decimals: usize) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).fixed_decimals(decimals)
+        .custom_formatter(move |v, _| time_label(v, decimals))
+        .custom_parser(parse_time).update_while_editing(false)
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::{parse_time, time_label};
+
+    #[test]
+    fn displays_clocks_without_invalid_seconds_at_rounding_boundaries() {
+        assert_eq!(time_label(0.5, 2), "0.50 с");
+        assert_eq!(time_label(59.999, 2), "1:00.00");
+        assert_eq!(time_label(574.5, 2), "9:34.50");
+        assert_eq!(time_label(600.0, 1), "10:00.0");
+        assert_eq!(time_label(3599.96, 1), "1:00:00.0");
+        assert_eq!(time_label(-3610.25, 2), "-1:00:10.25");
+        assert_eq!(time_label(10800.0, 0), "3:00:00");
+    }
+
+    #[test]
+    fn accepts_seconds_or_clock_in_time_fields() {
+        for value in ["574.5", "574,50 с", "9:34,5", "0:09:34.50"] {
+            assert_eq!(parse_time(value), Some(574.5));
+        }
+        assert_eq!(parse_time("−1:00:10,25"), Some(-3610.25));
+        for invalid in ["", ":", "1:", "1:60", "1:60:00", "1:0:0:0", "NaN", "inf", "1:-03", "1.5:00"] {
+            assert_eq!(parse_time(invalid), None);
+        }
+    }
+}
+
 /// Число с кнопками − и +: можно вписать руками.
 pub fn stepper(ui: &mut Ui, p: &Pal, v: &mut f64, step: f64, lo: f64, hi: f64, dec: usize, unit: &str) -> bool {
     let mut changed = false;
@@ -1397,7 +1481,12 @@ pub fn stepper(ui: &mut Ui, p: &Pal, v: &mut f64, step: f64, lo: f64, hi: f64, d
         *v = (*v - step).clamp(lo, hi);
         changed = true;
     }
-    let r = ui.add(egui::DragValue::new(v).range(lo..=hi).speed(step / 4.0).fixed_decimals(dec).suffix(unit));
+    let field = if unit == " с" {
+        time_field(v, dec)
+    } else {
+        egui::DragValue::new(v).fixed_decimals(dec).suffix(unit)
+    };
+    let r = ui.add(field.range(lo..=hi).speed(step / 4.0));
     changed |= r.changed();
     if button_sized(ui, p, "+", Kind::Soft, CTL_H).clicked() {
         *v = (*v + step).clamp(lo, hi);

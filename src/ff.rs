@@ -14,6 +14,16 @@ pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 /// Сколько ffmpeg ждёт данных из сети, в микросекундах (30 с). Без предела он висит на оборванном соединении вечно.
 pub const RW_TIMEOUT: &str = "30000000";
 
+/// В каждом звене меняем темп не более чем вдвое, чтобы не пропускать куски звука.
+pub fn tempo_filter(mut speed: f64) -> String {
+    let mut chain = String::new();
+    while speed.is_finite() && speed > 2.0 {
+        chain.push_str("atempo=2,");
+        speed *= 0.5;
+    }
+    format!("{chain}atempo={speed:.6}")
+}
+
 pub fn hide(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     cmd.creation_flags(NO_WINDOW);
@@ -72,7 +82,7 @@ pub fn ensure_ffmpeg(step: &dyn Fn(String)) -> Result<PathBuf, String> {
                 let mut e = z.by_index(i).map_err(|e| e.to_string())?;
                 let name = e.name().map_err(|x| x.to_string())?.replace('\\', "/");
                 let base = name.rsplit('/').next().unwrap_or("").to_lowercase();
-                if (base == "ffmpeg.exe" || base == "ffplay.exe") && name.contains("/bin/") {
+                if matches!(base.as_str(), "ffmpeg.exe" | "ffplay.exe" | "ffprobe.exe") && name.contains("/bin/") {
                     let out = dir.join(&base);
                     let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
                     std::io::copy(&mut e, &mut w).map_err(|e| e.to_string())?;
@@ -113,7 +123,7 @@ pub fn run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Output {
     let mut c = base_cmd();
     c.args(args).stdin(Stdio::null());
     c.output().unwrap_or_else(|e| Output {
-        status: std::process::ExitStatus::default(),
+        status: failed_status(),
         stdout: vec![],
         stderr: format!("ffmpeg не запустился: {e}").into_bytes(),
     })
@@ -130,8 +140,18 @@ fn failed_status() -> std::process::ExitStatus {
 /// Как run, но ffmpeg завершается по флагу остановки или когда вышло время max:
 /// для вырезки из сети, где он может ждать данных сколько угодно.
 pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, max: Duration) -> Output {
+    run_monitored(args, stop, max, None)
+}
+
+pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
+    args: &[S], stop: &AtomicBool, max: Duration, mut progress: Option<(f64, &mut dyn FnMut(f64))>,
+) -> Output {
     let mut c = base_cmd();
-    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    if progress.is_some() {
+        c.args(["-progress", "pipe:1", "-stats_period", "0.5", "-nostats"]);
+    }
+    c.args(args).stdin(Stdio::null()).stderr(Stdio::piped())
+        .stdout(if progress.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
@@ -144,9 +164,22 @@ pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, m
             b
         })
     });
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let progress_reader = child.stdout.take().map(|stdout| std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|s| s.parse::<f64>().ok()) {
+                let _ = progress_tx.send(us / 1e6);
+            }
+        }
+    }));
     let began = Instant::now();
     let mut note = "";
     let status = loop {
+        if let Some((duration, callback)) = progress.as_mut() {
+            if let Some(time) = progress_rx.try_iter().last() {
+                callback((time / *duration).clamp(0.0, 0.99));
+            }
+        }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {}
@@ -164,6 +197,9 @@ pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, m
         }
         std::thread::sleep(Duration::from_millis(150));
     };
+    if let Some(reader) = progress_reader {
+        let _ = reader.join();
+    }
     let mut stderr = reader.and_then(|t| t.join().ok()).unwrap_or_default();
     if !note.is_empty() {
         stderr.extend_from_slice(format!("
@@ -205,12 +241,284 @@ fn in_args(src: &str) -> Vec<String> {
     }
 }
 
+/// Перекодирует границы с точностью до кадра, включая клипы между ключевыми кадрами.
+pub fn cut_exact(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool) -> Output {
+    let args = exact_args(src, start, duration, out, video_args(19, true, false).0);
+    run_stoppable(&args, stop, Duration::from_secs(1800))
+}
+
+fn exact_args(src: &str, start: f64, duration: f64, out: &Path, video: Vec<String>) -> Vec<String> {
+    let mut args = vec!["-ss".into(), format!("{start:.3}")];
+    args.extend(in_args(src));
+    args.extend(["-t".into(), format!("{duration:.3}")]);
+    args.extend(["-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"].map(String::from));
+    args.extend(video);
+    args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    args.push(out.to_string_lossy().into_owned());
+    args
+}
+
+/// Копируем только горизонтальный AVC с независимым первым кадром каждой части.
+/// По одному пакету на разрез, без сканирования записи целиком.
+#[derive(serde::Deserialize)]
+struct SlicePacket {
+    pts: u64, dts: u64, duration: u64, size: String, pos: String, flags: String,
+}
+
+impl SlicePacket {
+    fn read_from(&self, file: &mut std::fs::File) -> Option<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
+        let size = self.size.parse::<usize>().ok()?;
+        if size > 8 * 1024 * 1024 { return None; }
+        let mut data = vec![0; size];
+        file.seek(SeekFrom::Start(self.pos.parse().ok()?)).ok()?;
+        file.read_exact(&mut data).ok()?;
+        Some(data)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SliceProbe {
+    packets: Vec<SlicePacket>,
+    streams: Vec<serde_json::Value>,
+    format: serde_json::Value,
+}
+
+fn slice_probe(file: &Path, intervals: &str, stop: &AtomicBool) -> Option<SliceProbe> {
+    if stop.load(Ordering::Relaxed) { return None; }
+    let exe = ffmpeg()?.with_file_name("ffprobe.exe");
+    let exe = if exe.is_file() { exe } else { which("ffprobe.exe")? };
+    let mut child = hide(&mut Command::new(exe)).args([
+        "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+        "-read_intervals", intervals, "-show_entries",
+        "packet=pts,dts,duration,size,pos,flags:stream=codec_name,codec_tag_string,start_pts,time_base,duration_ts,nb_frames,field_order,has_b_frames,nal_length_size,is_avc,pix_fmt:format=format_name,start_time",
+        "-of", "json", "-i",
+    ]).arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let reader = std::thread::spawn(move || {
+        serde_json::from_reader::<_, SliceProbe>(BufReader::new(stdout.take(16 * 1024 * 1024))).ok()
+    });
+    let errors = std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()).ok());
+    let began = Instant::now();
+    while !matches!(child.try_wait(), Ok(Some(_))) {
+        if stop.load(Ordering::Relaxed) || began.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !child.wait().ok()?.success() || errors.join().ok()?? != 0 || stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    reader.join().ok()?
+}
+
+/// Флаг K бывает и у точки восстановления. Для начала отдельного файла нужен IDR.
+fn slice_idr(mut packet: &[u8]) -> bool {
+    while packet.len() >= 5 {
+        let n = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
+        if n == 0 || n > packet.len() - 4 || packet[4] & 0x80 != 0 { return false; }
+        match packet[4] & 31 {
+            5 => return n > 1 && packet[4] & 0x60 != 0,
+            6..=9 | 12 => packet = &packet[4 + n..],
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(crate) struct SliceCopy {
+    source: PathBuf,
+    keys: Vec<SlicePacket>,
+    timescale: u64,
+    step: u64,
+}
+
+impl SliceCopy {
+    pub(crate) fn plan(src: &Path, seconds: u32, total: usize, duration: f64, stop: &AtomicBool) -> Option<Self> {
+        if !src.extension()?.eq_ignore_ascii_case("mp4") || !src.is_file()
+            || !(2..=256).contains(&total) || seconds == 0 || !duration.is_finite() { return None; }
+        let intervals = (0..total).map(|i| format!("{}%+#1", i as u64 * u64::from(seconds)))
+            .collect::<Vec<_>>().join(",");
+        let probe = slice_probe(src, &intervals, stop)?;
+        let track = probe.streams.first()?;
+        if probe.packets.len() != total || probe.format["start_time"] != "0.000000"
+            || !probe.format["format_name"].as_str()?.split(',').any(|s| s == "mp4")
+            || track["codec_name"] != "h264" || track["codec_tag_string"] != "avc1"
+            || track["has_b_frames"] != 0 || track["start_pts"] != 0
+            || track["field_order"] != "progressive" || track["pix_fmt"] != "yuv420p"
+            || track["is_avc"] != "true" || track["nal_length_size"] != "4" { return None; }
+        let timescale = track["time_base"].as_str()?.strip_prefix("1/")?.parse::<u64>().ok()?;
+        let step = probe.packets.first()?.duration;
+        let frames = track["nb_frames"].as_str()?.parse::<u64>().ok()?;
+        let ticks = track["duration_ts"].as_u64()?;
+        let stride = timescale.checked_mul(u64::from(seconds))?;
+        if timescale == 0 || step == 0 || stride % step != 0 || stride / step > 24_000
+            || step.checked_mul(frames)? != ticks || (ticks as f64 / timescale as f64 - duration).abs() > 0.000001 {
+            return None;
+        }
+        let mut file = std::fs::File::open(src).ok()?;
+        for (i, p) in probe.packets.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) || !matches!(p.flags.as_str(), "K__" | "K_")
+                || p.pts != stride.checked_mul(i as u64)? || p.pts != p.dts || p.duration != step
+                || p.pts >= ticks || !slice_idr(&p.read_from(&mut file)?) { return None; }
+        }
+        Some(Self { source: src.to_owned(), keys: probe.packets, timescale, step })
+    }
+
+    fn verify(&self, out: &Path, first: &SlicePacket, ticks: u64, stop: &AtomicBool) -> Option<()> {
+        // Проверяем только готовую часть. Один лишний пакет, преролл или пропуск → перекодирование.
+        let count = ticks / self.step;
+        if count == 0 || count > 24_000 || ticks % self.step != 0 { return None; }
+        let result = slice_probe(out, &format!("%+#{}", count + 1), stop)?;
+        let track = result.streams.first()?;
+        if track["time_base"] != format!("1/{}", self.timescale) || track["start_pts"] != 0
+            || track["duration_ts"] != ticks || track["nb_frames"].as_str()?.parse::<u64>().ok()? != count
+            || result.packets.len() as u64 != count
+            || result.packets.first()?.flags != first.flags { return None; }
+        // Сравниваем сам IDR побайтно. Остальные пакеты проверяем по времени без хеширования записи.
+        let original = first.read_from(&mut std::fs::File::open(&self.source).ok()?)?;
+        let copied = result.packets.first()?.read_from(&mut std::fs::File::open(out).ok()?)?;
+        if original != copied || !slice_idr(&copied) { return None; }
+        for (i, p) in result.packets.iter().enumerate() {
+            if p.pts != i as u64 * self.step || p.pts != p.dts || p.duration != self.step
+                || !matches!(p.flags.as_str(), "K__" | "K_" | "___" | "__") { return None; }
+        }
+        Some(())
+    }
+
+    pub(crate) fn try_part(&self, index: usize, range: (f64, f64), out: &Path,
+        stop: &AtomicBool, progress: &mut dyn FnMut(f64)) -> bool {
+        let (start, duration) = range;
+        let Some(first) = self.keys.get(index) else { return false; };
+        let ticks = (duration * self.timescale as f64).round() as u64;
+        if stop.load(Ordering::Relaxed) || start != first.pts as f64 / self.timescale as f64
+            || (duration - ticks as f64 / self.timescale as f64).abs() > 0.000001 { return false; }
+        // Аудиопакеты не обязаны совпадать с границами видео. Обрезаем звук по сэмплам.
+        let result = run_monitored(&[
+            "-xerror", "-ss", &format!("{start:.6}"), "-i", &self.source.to_string_lossy(), "-t", &format!("{duration:.6}"),
+            "-map", "0:v:0", "-map", "0:a:0?", "-map_chapters", "-1", "-map_metadata", "-1",
+            "-c:v", "copy", "-af", &format!("atrim=0:{duration:.6}"), "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", &out.to_string_lossy(),
+        ], stop, Duration::from_secs(1800), Some((duration, progress)));
+        if ok(&result) && result.stderr.is_empty() && self.verify(out, first, ticks, stop).is_some() {
+            return true;
+        }
+        let _ = std::fs::remove_file(out);
+        false
+    }
+}
+
+#[cfg(test)]
+mod slice_copy_tests {
+    use super::*;
+
+    #[test]
+    fn only_avc_idr_can_start_a_part() {
+        assert!(slice_idr(&[0, 0, 0, 2, 0x65, 1]));
+        assert!(slice_idr(&[0, 0, 0, 2, 0x06, 1, 0, 0, 0, 2, 0x65, 1]));
+        assert!(!slice_idr(&[0, 0, 0, 2, 0x41, 1]));
+        assert!(!slice_idr(&[0, 0, 0, 9, 0x65, 1]));
+        assert!(!slice_idr(&[0, 0, 0, 0]));
+    }
+
+    fn decoded_frames(path: &Path) -> Vec<String> {
+        let result = run(&["-i", &path.to_string_lossy(), "-map", "0:v:0", "-f", "framemd5", "-"]);
+        assert!(ok(&result), "{}", err_text(&result));
+        String::from_utf8_lossy(&result.stdout).lines().filter(|s| !s.starts_with('#'))
+            .map(|s| s.rsplit(',').next().unwrap().trim().to_owned()).collect()
+    }
+
+    #[test]
+    #[ignore = "Локальный прогон с ffmpeg, ffprobe и libx264"]
+    fn aligned_and_misaligned_cuts() {
+        let work = std::env::temp_dir().join(format!("fc-copy-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&work).unwrap();
+        let stop = AtomicBool::new(false);
+        let source = work.join("source.mp4");
+        let src = source.to_string_lossy();
+        let generate = |b_frames: &str| {
+            let video = run(&["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+                "-f", "lavfi", "-i", "sine=sample_rate=48000:frequency=420", "-c:v", "libx264",
+                "-preset", "ultrafast", "-threads", "1", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                "-bf", b_frames, "-c:a", "aac", "-t", "5.3", &src]);
+            assert!(ok(&video), "{}", err_text(&video));
+        };
+        generate("0");
+        let plan = SliceCopy::plan(&source, 2, 3, 5.3, &stop).expect("разрезы точно по IDR");
+        let output = work.join("part.mp4");
+        let mut frames = vec![];
+        for (i, range) in [(0., 2.), (2., 2.), (4., 1.3)].into_iter().enumerate() {
+            assert!(plan.try_part(i, range, &output, &stop, &mut |_| {}));
+            assert!(probe(&output.to_string_lossy()).2);
+            frames.extend(decoded_frames(&output));
+        }
+        assert_eq!(frames.len(), 159);
+        assert_eq!(frames, decoded_frames(&source));
+        assert!(plan.verify(&output, &plan.keys[0], 39 * plan.step, &stop).is_none());
+        assert!(plan.verify(&output, &plan.keys[2], 38 * plan.step, &stop).is_none());
+        assert!(SliceCopy::plan(&source, 1, 6, 5.3, &stop).is_none());
+        let mut gpu = false;
+        slice_exact(&src, (1., 1.), &output, None, &mut gpu, &stop, |_| {}).unwrap();
+        assert_eq!(decoded_frames(&output).len(), 30);
+        generate("2");
+        assert!(SliceCopy::plan(&source, 2, 3, 5.3, &stop).is_none());
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+}
+
+/// Один декодер на оба файла. Вертикальный кадр берём из оригинала, до сжатия исходника для редактора.
+pub fn slice_exact(src: &str, range: (f64, f64), out: &Path, vertical: Option<(&Path, &str)>, gpu: &mut bool, stop: &AtomicBool, mut progress: impl FnMut(f64)) -> Result<(), String> {
+    let (start, duration) = range;
+    let mut render = |gpu| {
+        let (video, hardware) = video_args(19, true, gpu);
+        let mut args = exact_args(src, start, duration, out, video.clone());
+        if let Some((path, mode)) = vertical {
+            // Ограничиваем и вход, иначе после окончания первой дорожки вторая прочитает весь ролик.
+            args.splice(2..2, ["-t".into(), format!("{duration:.3}")]);
+            let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
+            args.extend(["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"].map(String::from));
+            args.extend(video);
+            args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+            args.push(path.to_string_lossy().into_owned());
+        }
+        let result = run_monitored(&args, stop, Duration::from_secs(2 * 60 * 60), Some((duration, &mut progress)));
+        (result, hardware)
+    };
+    let (mut result, hardware) = render(*gpu);
+    if hardware && !ok(&result) && !stop.load(Ordering::Relaxed) {
+        *gpu = false; // Не пробуем снова на каждой части этой же записи.
+        result = render(false).0;
+    }
+    if ok(&result) {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(out);
+        if let Some((path, _)) = vertical {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(err_text(&result))
+    }
+}
+
 /// Длительность, размер кадра и есть ли звук.
 pub fn probe(path: &str) -> (f64, (u32, u32), bool) {
     let mut c = Command::new(ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
     hide(&mut c);
     let out = c.args(["-hide_banner", "-i", path]).stdin(Stdio::null()).output();
     let err = out.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();
+    probe_info(&err,(1280,720))
+}
+
+pub fn export_probe(path:&str, stop:&AtomicBool) -> (f64,(u32,u32),bool) {
+    if stop.load(Ordering::Acquire) { return (0.,(0,0),false); }
+    let out = run_stoppable(&["-loglevel","info","-i",path],stop,Duration::from_secs(30));
+    // Для экспорта размеры обязательны. Не подставляем размер превью при сбое.
+    probe_info(&String::from_utf8_lossy(&out.stderr),(0,0))
+}
+
+fn probe_info(err:&str, fallback:(u32,u32)) -> (f64,(u32,u32),bool) {
     let dur = regex::Regex::new(r"Duration: (\d+):(\d+):([\d.]+)")
         .unwrap()
         .captures(&err)
@@ -219,14 +527,149 @@ pub fn probe(path: &str) -> (f64, (u32, u32), bool) {
     let size = regex::Regex::new(r"Video:.*?, (\d{2,5})x(\d{2,5})")
         .unwrap()
         .captures(&err)
-        .map(|m| (m[1].parse().unwrap_or(1280), m[2].parse().unwrap_or(720)))
-        .unwrap_or((1280, 720));
+        .and_then(|m| Some((m[1].parse().ok()?, m[2].parse().ok()?)))
+        .unwrap_or(fallback);
     let audio = regex::Regex::new(r"Stream #.*Audio:").unwrap().is_match(&err);
     (dur, size, audio)
 }
 
+#[test]
+fn export_does_not_invent_video_dimensions_on_probe_failure() {
+    assert_eq!(probe_info("timeout",(0,0)).1,(0,0));
+    assert_eq!(probe_info("Stream #0: Video: h264, yuv420p, 3840x2160",(0,0)).1,(3840,2160));
+}
+
 pub fn media_duration(path: &str) -> f64 {
     probe(path).0
+}
+
+/// У libvpx сохраняется альфа WebM. Для WebM с другим кодеком оставляем обычный декодер.
+pub fn webm_decoder(path: &str) -> Option<&'static str> {
+    if !path.to_ascii_lowercase().ends_with(".webm") {
+        return None;
+    }
+    let result = run(&["-loglevel", "info", "-i", path]);
+    let info = String::from_utf8_lossy(&result.stderr);
+    if info.contains("Video: vp9") {
+        Some("libvpx-vp9")
+    } else if info.contains("Video: vp8") {
+        Some("libvpx")
+    } else {
+        None
+    }
+}
+
+/// Длина видеодорожки из заголовка файла, если она там указана.
+pub fn video_duration_hint(path: &str) -> Option<f64> {
+    duration_hint(path,None)
+}
+
+/// На внешнем диске чтение заголовка тоже может задержаться.
+pub fn export_duration(path:&str, stop:&AtomicBool) -> f64 {
+    duration_hint(path,Some(stop)).unwrap_or_else(||export_probe(path,stop).0)
+}
+
+fn duration_hint(path:&str, stop:Option<&AtomicBool>) -> Option<f64> {
+    let exe = ffmpeg().map(|f| f.with_file_name("ffprobe.exe")).filter(|f| f.is_file())
+        .or_else(|| which("ffprobe.exe"));
+    if let Some(exe) = exe {
+        let mut cmd=Command::new(exe);
+        hide(&mut cmd).args([
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:stream_tags=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+        ]).stdin(Stdio::null());
+        let bytes = if let Some(flag)=stop {
+            if flag.load(Ordering::Acquire) { return None; }
+            let mut child=cmd.stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+            let mut pipe=child.stdout.take()?;
+            let reader=std::thread::spawn(move || {
+                let mut out=Vec::new();
+                let _ = pipe.read_to_end(&mut out);
+                out
+            });
+            let started=Instant::now();
+            let ok=loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) if !flag.load(Ordering::Acquire) && started.elapsed()<Duration::from_secs(30) =>
+                        std::thread::sleep(Duration::from_millis(40)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                }
+            };
+            let output=reader.join().ok()?;
+            if !ok { return None; }
+            output
+        } else { cmd.output().ok()?.stdout };
+        return String::from_utf8_lossy(&bytes).lines().find_map(parse_video_duration);
+    }
+
+    None
+}
+
+fn parse_video_duration(line: &str) -> Option<f64> {
+    // В MKV у самой дорожки часто стоит N/A, но в её теге DURATION уже есть точное время.
+    let line = line.trim();
+    let seconds = if let Ok(sec) = line.parse::<f64>() {
+        sec
+    } else {
+        let mut parts = line.split(':');
+        let hours = parts.next()?.parse::<u64>().ok()?;
+        let minutes = parts.next()?.parse::<u64>().ok()?;
+        let seconds = parts.next()?.parse::<f64>().ok()?;
+        if parts.next().is_some() || minutes >= 60 || !(0.0..60.0).contains(&seconds) { return None; }
+        hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds
+    };
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
+/// Длина видеодорожки. Контейнер может продолжаться после последнего кадра из-за звука.
+pub fn video_duration(path: &str) -> f64 {
+    video_duration_stoppable(path, &AtomicBool::new(false))
+}
+
+pub fn video_duration_stoppable(path: &str, stop: &AtomicBool) -> f64 {
+    if stop.load(Ordering::Relaxed) { return 0.0; }
+    if let Some(duration) = video_duration_hint(path) {
+        return duration;
+    }
+    // В старой поставке может быть только FFmpeg. Сканируем пакеты без декодирования кадров.
+    let Ok(mut child) = spawn(&["-i", path, "-map", "0:v:0", "-c:v", "copy", "-f", "framecrc", "-"], true) else {
+        return 0.0;
+    };
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut time_base = 0.0;
+        let mut last_end = 0.0f64;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some((num, den)) = line.strip_prefix("#tb 0: ").and_then(|s| s.split_once('/')) {
+                if let (Ok(num), Ok(den)) = (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
+                    time_base = num / den;
+                }
+            } else if !line.starts_with('#') {
+                let mut fields = line.split(',').skip(2).map(str::trim);
+                if let (Some(pts), Some(len)) = (fields.next(), fields.next()) {
+                    if let (Ok(pts), Ok(len)) = (pts.parse::<f64>(), len.parse::<f64>()) {
+                        last_end = last_end.max(pts + len);
+                    }
+                }
+            }
+        }
+        last_end * time_base
+    });
+    let started = Instant::now();
+    while !reader.is_finished() {
+        if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(600) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let duration = reader.join().unwrap_or_default();
+    if child.wait().is_ok_and(|status| status.success()) { duration } else { 0.0 }
 }
 
 /// Читает строки ffmpeg с метаданными и собирает числа после `key=`.
@@ -289,11 +732,42 @@ pub fn scene_cuts(src: &str, length: usize, stop: Option<&AtomicBool>, mut on_se
     out
 }
 
-const VERTICAL: &str = "[0:v]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,scale=1080:1920:flags=bilinear,eq=brightness=-0.08[bg];[0:v]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[v]";
-const VERTICAL_FILL: &str = "[0:v]crop=trunc(ih*9/16/2)*2:ih,scale=1080:1920:flags=lanczos,fps=30,format=yuv420p[v]";
+const VERTICAL: &str = "[0:v]fps=30,split[back][front];[back]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,scale=1080:1920:flags=bilinear,eq=brightness=-0.08[bg];[front]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]";
+const VERTICAL_FILL: &str = "[0:v]fps=30,crop='max(2,trunc(min(iw,ih*9/16)/2)*2)':'max(2,trunc(min(ih,iw*16/9)/2)*2)',scale=1080:1920:flags=bicubic,setsar=1,format=yuv420p[v]";
+
+fn render_vertical(src: &str, out: &str, mode: &str, gpu: bool, stop: Option<&AtomicBool>) -> Result<(), String> {
+    let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
+    let render = |gpu| {
+        let (video, hardware) = video_args(19, true, gpu);
+        let mut args: Vec<String> = ["-i", src, "-filter_complex", graph, "-map", "[v]", "-map", "0:a?"].map(String::from).to_vec();
+        args.extend(video);
+        args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
+        args.extend(["-movflags", "+faststart", out].map(String::from));
+        let result = if let Some(flag) = stop {
+            run_stoppable(&args, flag, Duration::from_secs(2 * 60 * 60))
+        } else {
+            run(&args)
+        };
+        (result, hardware)
+    };
+    let (mut result, hardware) = render(gpu);
+    if hardware && (!ok(&result) || !Path::new(out).is_file()) && !stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        result = render(false).0;
+    }
+    if !ok(&result) || !Path::new(out).is_file() {
+        let _ = std::fs::remove_file(out);
+        return Err(format!("ffmpeg не смог сделать вертикальный клип: {}", err_text(&result)));
+    }
+    Ok(())
+}
 
 /// Сохраняет клип. fmt: vertical, horizontal, both. Возвращает список файлов.
-pub fn make_clip(src: &str, out_base: &Path, fmt: &str, start: Option<f64>, duration: Option<f64>, mode: &str) -> Result<Vec<String>, String> {
+pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Option<f64>), mode: &str, stop: Option<&AtomicBool>) -> Result<Vec<String>, String> {
+    let (start, duration) = trim;
+    let encode = |a: &[String]| match stop {
+        Some(flag) => run_stoppable(a, flag, Duration::from_secs(2 * 60 * 60)),
+        None => run(a),
+    };
     let mut pre: Vec<String> = vec![];
     if let Some(s) = start {
         pre.extend(["-ss".into(), format!("{:.2}", s.max(0.0))]);
@@ -306,29 +780,18 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, start: Option<f64>, dura
     a.extend(in_args(src));
     a.extend(["-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"].map(String::from));
     a.push(horiz.clone());
-    let r = run(&a);
+    let r = encode(&a);
     let size = std::fs::metadata(&horiz).map(|m| m.len()).unwrap_or(0);
-    if !ok(&r) || size < 20_000 {
+    if !ok(&r) || (size < 20_000 && video_duration(&horiz) <= 0.0) {
+        let _ = std::fs::remove_file(&horiz);
         return Err(format!("ffmpeg не смог вырезать клип: {}", err_text(&r)));
     }
     let mut files = vec![];
     if fmt == "vertical" || fmt == "both" {
         let vert = format!("{}_9x16.mp4", out_base.to_string_lossy());
-        let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
-        let enc_run = |gpu: bool| {
-            let (v, used) = video_args(19, true, gpu);
-            let mut a: Vec<String> = ["-i", horiz.as_str(), "-filter_complex", graph, "-map", "[v]", "-map", "0:a?"].map(String::from).to_vec();
-            a.extend(v);
-            a.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", vert.as_str()].map(String::from));
-            (run(&a), used)
-        };
-        let (mut r, used) = enc_run(true);
-        // видеокарта отказалась (драйвер, занята, нет поддержки размера) – тот же клип на процессоре
-        if used && (!ok(&r) || !Path::new(&vert).exists()) {
-            r = enc_run(false).0;
-        }
-        if !ok(&r) || !Path::new(&vert).exists() {
-            return Err(format!("ffmpeg не смог сделать вертикальный клип: {}", err_text(&r)));
+        if let Err(err) = render_vertical(&horiz, &vert, mode, true, stop) {
+            let _ = std::fs::remove_file(&horiz);
+            return Err(err);
         }
         files.push(vert);
         if fmt == "vertical" {
@@ -401,16 +864,23 @@ pub fn gpu_encoder() -> Option<&'static str> {
     // ffmpeg ещё не скачан: проверять нечем, ответ не запоминаем
     ffmpeg()?;
     let mut found = None;
-    for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
-        let r = run(&["-hide_banner", "-f", "lavfi", "-i", "color=black:s=320x240:d=0.3", "-pix_fmt", "yuv420p", "-c:v", enc, "-f", "null", "-"]);
+    for enc in ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"] {
+        let mut args = vec!["-f", "lavfi", "-i", "color=black:s=320x240:d=0.3", "-c:v", enc];
+        if enc == "h264_mf" {
+            args.extend(["-pix_fmt", "nv12", "-hw_encoding", "1", "-rate_control", "quality", "-quality", "75"]);
+        } else {
+            args.extend(["-pix_fmt", "yuv420p"]);
+        }
+        args.extend(["-f", "null", "-"]);
+        let r = run(&args);
         if ok(&r) {
             found = Some(enc);
             break;
         }
         // карта есть, но драйвер старше, чем нужно этой сборке ffmpeg: это стоит сказать человеку
         let e = String::from_utf8_lossy(&r.stderr);
-        if let Some(i) = e.find("minimum required Nvidia driver for nvenc is ") {
-            let v: String = e[i + 44..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Some((_, version)) = e.split_once("minimum required Nvidia driver for nvenc is ") {
+            let v: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
             *GPU_WHY.lock().unwrap() = format!("NVIDIA: нужен драйвер {} или новее", v.trim_end_matches(".00").trim_end_matches('.'));
         }
     }
@@ -429,6 +899,7 @@ pub fn gpu_name(enc: &str) -> &'static str {
         "h264_nvenc" => "NVIDIA",
         "h264_amf" => "AMD",
         "h264_qsv" => "Intel",
+        "h264_mf" => "Windows Media Foundation",
         _ => "",
     }
 }
@@ -438,10 +909,13 @@ pub fn gpu_name(enc: &str) -> &'static str {
 pub fn video_args(crf: u32, fast: bool, gpu: bool) -> (Vec<String>, bool) {
     let enc = if gpu && GPU_ON.load(std::sync::atomic::Ordering::Relaxed) { gpu_encoder() } else { None };
     let q = crf.to_string();
+    // У Media Foundation своя шкала 0–100. 55 близко к x264 CRF 19 по SSIM на тесте 1080p60.
+    let mf_quality = (112i64 - 3 * crf as i64).clamp(1, 100).to_string();
     let v: Vec<&str> = match enc {
         Some("h264_nvenc") => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &q, "-b:v", "0", "-pix_fmt", "yuv420p"],
         Some("h264_amf") => vec!["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-pix_fmt", "yuv420p"],
         Some("h264_qsv") => vec!["-c:v", "h264_qsv", "-global_quality", &q, "-pix_fmt", "nv12"],
+        Some("h264_mf") => vec!["-c:v", "h264_mf", "-hw_encoding", "1", "-rate_control", "quality", "-quality", &mf_quality, "-pix_fmt", "nv12"],
         _ => vec!["-c:v", "libx264", "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
     };
     (v.into_iter().map(String::from).collect(), enc.is_some())

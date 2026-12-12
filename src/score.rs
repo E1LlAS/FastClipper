@@ -57,11 +57,13 @@ pub fn median(v: &[f64]) -> f64 {
 /// Границы клипа с учётом контекста. audio — громкость по секундам (дБ), ev — секунда момента.
 /// Начало сдвигается назад до ближайшей паузы в речи (чтобы клип начинался с начала фразы, а не с её середины),
 /// конец тянется вперёд, пока реакция не стихла. Каждая граница двигается не больше чем на extra секунд.
-/// Возвращает (начало, длина) в секундах. Без звука или с context = false это просто (ev - pre, pre + post).
+/// Возвращает (начало, длина) в секундах. Границы ограничены длительностью записи.
 pub fn context_bounds(audio: Option<&[f64]>, ev: usize, pre: u64, post: u64, extra: u64, length: usize, context: bool) -> (u64, u64) {
-    let s0 = (ev as u64).saturating_sub(pre);
-    let e0 = ((ev as u64) + post).min(length.max(1) as u64);
-    let plain = (s0, (pre + post).max(1));
+    let length = length.max(1) as u64;
+    let ev = (ev as u64).min(length - 1);
+    let s0 = ev.saturating_sub(pre);
+    let e0 = ev.saturating_add(post.max(1)).min(length);
+    let plain = (s0, e0.saturating_sub(s0).max(1));
     let Some(a) = audio.filter(|a| context && a.len() > 20) else { return plain };
     let at = |t: u64| a.get(t as usize).copied().unwrap_or(-90.0);
     // «тихо» = заметно ниже обычной громкости вокруг момента
@@ -99,7 +101,8 @@ pub fn context_bounds(audio: Option<&[f64]>, ev: usize, pre: u64, post: u64, ext
             end = (e0 + d).min(a.len() as u64);
         }
     }
-    let end = end.max(start + 5);
+    start = start.min(ev);
+    let end = end.max(ev + 1).min(length);
     (start, end - start)
 }
 
@@ -209,87 +212,174 @@ pub fn audio_threshold(sens: u32) -> f64 {
     [16.0, 14.0, 12.0, 10.0, 8.0][(sens.clamp(1, 5) - 1) as usize]
 }
 
-/// Громкость относительно обычной для этого места записи (дБ сверх медианы последних 3 минут).
-fn loud_over(au0: &[f64], n: usize) -> Vec<f64> {
-    let au: Vec<f64> = (0..n).map(|i| *au0.get(i).unwrap_or(&-90.0)).collect();
-    let mut base = vec![-50.0f64; n];
-    let mut blk = 0;
-    while blk < n {
-        let mut hist: Vec<f64> = au[blk.saturating_sub(180)..blk].iter().copied().filter(|x| *x > -80.0).collect();
-        if hist.is_empty() {
-            hist = au[blk..(blk + 180).min(n)].iter().copied().filter(|x| *x > -80.0).collect();
-        }
-        let b = if hist.is_empty() { -50.0 } else { median(&hist) };
-        for v in base.iter_mut().skip(blk).take(30) {
-            *v = b;
-        }
-        blk += 30;
-    }
-    let mut over = vec![0.0f64; n];
-    for t in 0..n.saturating_sub(1) {
-        if au[t] > -40.0 {
-            over[t] = (au[t] + au[t + 1]) / 2.0 - base[t];
+/// Громкость отдельной секунды относительно соседнего звучащего фона.
+fn loud_over(audio: &[f64], length: usize) -> Vec<f64> {
+    let len = audio.len().min(length);
+    let mut over = vec![0.0; length];
+    let audible = |level: f64| level.is_finite() && level > -80.0;
+    for start in (0..len).step_by(12) {
+        let end = (start + 12).min(len);
+        let nearby: Vec<f64> = audio[start.saturating_sub(30)..(end + 30).min(len)]
+            .iter().copied().filter(|&level| audible(level)).collect();
+        let base = if nearby.len() >= 4 { median(&nearby).max(-55.0) } else { -55.0 };
+
+        for t in start..end {
+            let peak = audio[t];
+            if !audible(peak) || peak - base <= 0.0 {
+                continue;
+            }
+            // Длительный шум одной громкости не даёт ряд одинаковых «пиков».
+            let near_peak = |&&level: &&f64| level.is_finite() && level >= peak - 4.0;
+            let before = audio[..t].iter().rev().take(7).take_while(near_peak).count();
+            let after = audio[t + 1..len].iter().take(7).take_while(near_peak).count();
+            if before + after < 7 {
+                over[t] = peak - base;
+            }
         }
     }
     over
 }
 
-/// Моменты в фильме, серии или мультике: всплеск звука (крик, смех, взрыв, музыка) и частые склейки (экшн).
-/// Начало и конец фильма (титры) не берём. Возвращает [(оценка, секунда, разбор)].
-pub fn find_movie_moments(length: usize, cuts: &[u32], audio: &[f64], sens: u32, min_score: i32, top_n: usize) -> Vec<(i32, usize, String)> {
-    let n = length;
-    if n < 60 {
-        return vec![];
-    }
-    let over = loud_over(audio, n);
-    let w = 10usize;
-    let at = |i: usize| *cuts.get(i).unwrap_or(&0) as f64;
-    let mut pc = vec![0.0f64; n + 1];
-    for i in 0..n {
-        pc[i + 1] = pc[i] + at(i);
-    }
-    let win: Vec<f64> = (0..n).map(|t| if t + 1 >= w { pc[t + 1] - pc[t + 1 - w] } else { pc[t + 1] }).collect();
-    let typical = median(&win.iter().copied().filter(|v| *v > 0.0).collect::<Vec<_>>()).max(1.0);
-    let athr = [9.0, 7.5, 6.0, 5.0, 4.0][(sens.clamp(1, 5) - 1) as usize];
-    let cthr = [2.5, 2.1, 1.8, 1.6, 1.4][(sens.clamp(1, 5) - 1) as usize];
-    // титры: первые 2% и последние 6% записи, но не больше 2 и 8 минут
-    let skip_a = (n / 30).max(20).min(150);
-    let skip_b = n - (n * 6 / 100).min(480);
-    let mut cands = vec![];
-    for t in skip_a..skip_b {
-        let lo = t.saturating_sub(6);
-        let hi = (t + 6).min(n);
-        let db = over[lo..hi].iter().copied().fold(0.0, f64::max);
-        let pace = win[lo..hi].iter().copied().fold(0.0, f64::max) / typical;
-        if db < athr && pace < cthr {
+/// При равных соседних отсчётах берём начало пика, если до него был подъём.
+fn is_peak(signal: &[f64], t: usize) -> bool {
+    let current = signal[t];
+    current > 0.0 && (t == 0 || current > signal[t - 1])
+        && (t + 1 == signal.len() || current >= signal[t + 1])
+}
+
+struct Candidate {
+    score: i32,
+    second: usize,
+    strength: f64,
+    why: String,
+}
+
+fn select_moments(
+    mut candidates: Vec<Candidate>,
+    audio: Option<&[f64]>,
+    length: usize,
+    top_n: usize,
+    (pre, post, context): (u64, u64, bool),
+) -> Vec<(i32, usize, String)> {
+    candidates.sort_by(|a, b| {
+        b.score.cmp(&a.score)
+            .then_with(|| b.strength.total_cmp(&a.strength))
+            .then_with(|| a.second.cmp(&b.second))
+    });
+    let mut picked = Vec::new();
+    let mut windows = Vec::new();
+    for candidate in candidates {
+        let (start, len) = context_bounds(audio, candidate.second, pre, post, 8, length, context);
+        let end = start + len;
+        if windows.iter().any(|&(other_start, other_end)| start < other_end && other_start < end) {
             continue;
         }
-        let a = 60.0 * ((db - 2.0) / 8.0).clamp(0.0, 1.0);
-        let c = 40.0 * ((pace - 1.0) / 1.5).clamp(0.0, 1.0);
-        let bonus = if a >= 15.0 && c >= 10.0 { 20.0 } else { 0.0 };
-        let sc = ((a + c + bonus).round() as i32).clamp(0, 100);
-        if sc < min_score.min(30) {
-            continue;
-        }
-        let why = format!(
-            "звук громче обычного на {:.0} дБ: {a:.0} из 60; склейки чаще обычного в {pace:.1} раза: {c:.0} из 40; звук и монтаж совпали: {bonus:.0} из 20",
-            db.max(0.0)
-        );
-        cands.push((sc, t, why));
-    }
-    cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let gap = 60usize;
-    let mut picked: Vec<(i32, usize, String)> = vec![];
-    for c in cands {
-        if picked.iter().all(|p| (c.1 as i64 - p.1 as i64).unsigned_abs() as usize >= gap) {
-            picked.push(c);
-            if picked.len() >= top_n.min((n / 90).max(3)) {
-                break;
-            }
+        windows.push((start, end));
+        picked.push((candidate.score, candidate.second, candidate.why));
+        if picked.len() == top_n {
+            break;
         }
     }
-    picked.sort_by_key(|p| p.1);
     picked
+}
+
+fn counts_prefix(counts: &[u32], length: usize) -> Vec<f64> {
+    let mut prefix = Vec::with_capacity(length + 1);
+    prefix.push(0.0);
+    for t in 0..length {
+        prefix.push(prefix[t] + counts.get(t).copied().unwrap_or_default() as f64);
+    }
+    prefix
+}
+
+fn count_signals(counts: &[u32], length: usize) -> Vec<f64> {
+    (0..length).map(|t| counts.get(t).copied().unwrap_or_default() as f64).collect()
+}
+
+/// Ищет моменты по громкости и темпу монтажа. Возвращает [(оценка, секунда, разбор)].
+pub fn find_movie_moments(
+    length: usize,
+    cuts: &[u32],
+    audio: &[f64],
+    sens: u32,
+    min_score: i32,
+    top_n: usize,
+    margins: (u64, u64, bool),
+) -> Vec<(i32, usize, String)> {
+    if length < 4 || top_n == 0 {
+        return Vec::new();
+    }
+    let audio_signal = loud_over(audio, length);
+    let cut_signal = count_signals(cuts, length);
+    let has_audio = audio.iter().take(length).any(|&db| db.is_finite() && db > -55.0);
+    let has_cuts = cut_signal.iter().any(|&count| count > 0.0);
+    let cut_counts = counts_prefix(cuts, length);
+    let usual_rate = median(&cut_signal).max(0.3);
+    let sensitivity = (sens.clamp(1, 5) - 1) as usize;
+    let audio_threshold = [9.0, 7.5, 6.0, 5.0, 4.0][sensitivity];
+    let cut_threshold = [2.5, 2.1, 1.8, 1.6, 1.4][sensitivity];
+    let mut candidates = Vec::new();
+
+    for t in 0..length {
+        let lo = t.saturating_sub(4);
+        let hi = (t + 5).min(length);
+        let db = audio_signal[t];
+        let pace = (cut_counts[hi] - cut_counts[lo]) / ((hi - lo) as f64 * usual_rate);
+        let audio_hit = db >= audio_threshold && is_peak(&audio_signal, t);
+        let cut_hit = pace >= cut_threshold && is_peak(&cut_signal, t);
+        if !audio_hit && !cut_hit {
+            continue;
+        }
+
+        let audio_points = 60.0 * clamp((db - 2.0) / 8.0);
+        let cut_points = 40.0 * clamp((pace - 1.0) / 1.5);
+        let bonus = if audio_points >= 15.0 && cut_points >= 10.0 { 20.0 } else { 0.0 };
+        let points = match (has_audio, has_cuts) {
+            (true, false) => audio_points * (100.0 / 60.0),
+            (false, true) => cut_points * (100.0 / 40.0),
+            _ => audio_points + cut_points + bonus,
+        };
+        let score = (points.round() as i32).clamp(0, 100);
+        if score >= min_score {
+            let why = format!(
+                "звук громче обычного на {db:.0} дБ: {audio_points:.0} из 60; склейки чаще обычного в {pace:.1} раза: {cut_points:.0} из 40; звук и монтаж совпали: {bonus:.0} из 20"
+            );
+            candidates.push(Candidate { score, second: t, strength: db + pace, why });
+        }
+    }
+
+    let mut picked = select_moments(candidates, Some(audio), length, top_n, margins);
+    picked.sort_by_key(|pick| pick.1);
+    picked
+}
+
+fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<f64>) {
+    let messages = counts_prefix(counts, length);
+    let reactions = counts_prefix(reacts, length);
+    let typical = median(&count_signals(counts, length));
+    // В коротком ролике в окно фона может попасть второй сильный всплеск.
+    // Ограничиваем вклад одиночной секунды только при оценке фона.
+    let cap = (typical * 3.0).ceil().max(3.0) as u32;
+    let background = counts_prefix(&counts.iter().take(length).map(|&v| v.min(cap)).collect::<Vec<_>>(), length);
+    let mut ratio = vec![0.0; length];
+    let mut share = vec![0.0; length];
+    for t in 0..length {
+        let lo = t.saturating_sub(3);
+        let hi = (t + 4).min(length);
+        let cur = messages[hi] - messages[lo];
+        if cur < 5.0 {
+            continue;
+        }
+        let base_lo = lo.saturating_sub(90);
+        let base_hi = (hi + 90).min(length);
+        let other_count = background[lo] - background[base_lo] + background[base_hi] - background[hi];
+        let other_len = lo - base_lo + base_hi - hi;
+        let rate = if other_len == 0 { typical } else { other_count / other_len as f64 };
+        let usual = (rate.max(typical * 0.5) * (hi - lo) as f64).max(1.5);
+        ratio[t] = cur / usual;
+        share[t] = clamp((reactions[hi] - reactions[lo]) / cur);
+    }
+    (ratio, share)
 }
 
 /// Ищет лучшие моменты на шкале записи. Возвращает [(оценка, секунда, разбор)].
@@ -301,103 +391,168 @@ pub fn find_moments(
     sens: u32,
     min_score: i32,
     top_n: usize,
+    margins: (u64, u64, bool),
 ) -> Vec<(i32, usize, String)> {
-    let gap = 45usize;
-    let has_chat = chat_counts.is_some();
-    let has_audio = audio.is_some_and(|a| a.len() > 30);
+    if top_n == 0 || length < 4 {
+        return Vec::new();
+    }
+
+    let counts = chat_counts.unwrap_or_default();
+    let samples = audio.unwrap_or_default();
+    let has_chat = counts.iter().take(length).any(|&count| count > 0);
+    let has_audio = samples.iter().take(length).any(|&db| db.is_finite() && db > -55.0);
+    if !has_chat && !has_audio {
+        return Vec::new();
+    }
+    let counts = count_signals(counts, length);
+    let (ratio, share) = if let Some(messages) = chat_counts.filter(|_| has_chat) {
+        chat_signal(messages, chat_reacts.unwrap_or_default(), length)
+    } else {
+        (vec![0.0; length], vec![0.0; length])
+    };
+    let over = loud_over(samples, length);
     let rthr = ratio_threshold(sens);
     let athr = if has_chat { audio_threshold(sens) } else { [9.0, 8.0, 7.0, 6.0, 5.0][(sens.clamp(1, 5) - 1) as usize] };
-    let n = length;
-    let w = 8usize;
-    let mut ratio = vec![0.0f64; n];
-    let mut share = vec![0.0f64; n];
-    if let Some(cc0) = chat_counts {
-        let cr0 = chat_reacts.unwrap_or(&[]);
-        let at = |v: &[u32], i: usize| *v.get(i).unwrap_or(&0) as f64;
-        let mut pc = vec![0.0f64; n + 1];
-        let mut pr = vec![0.0f64; n + 1];
-        for i in 0..n {
-            pc[i + 1] = pc[i] + at(cc0, i);
-            pr[i + 1] = pr[i] + at(cr0, i);
-        }
-        let total_rate = pc[n] / n.max(1) as f64 * w as f64;
-        for t in w..n {
-            let cur = pc[t + 1] - pc[t + 1 - w];
-            let a = t.saturating_sub(180);
-            let b = t + 1 - w;
-            let mut base = if b - a >= 30 { (pc[b] - pc[a]) / (b - a).max(1) as f64 * w as f64 } else { total_rate };
-            base = base.max(total_rate * 0.3).max(1.5);
-            if cur >= 5.0 {
-                ratio[t] = cur / base;
-                share[t] = (pr[t + 1] - pr[t + 1 - w]) / cur;
-            }
-        }
-    }
-    let mut over = vec![0.0f64; n];
-    if has_audio {
-        let au0 = audio.unwrap();
-        let au: Vec<f64> = (0..n).map(|i| *au0.get(i).unwrap_or(&-90.0)).collect();
-        let mut base = vec![-50.0f64; n];
-        let mut blk = 0;
-        while blk < n {
-            let mut hist: Vec<f64> = au[blk.saturating_sub(180)..blk].iter().copied().filter(|x| *x > -80.0).collect();
-            if hist.is_empty() {
-                hist = au[blk..(blk + 180).min(n)].iter().copied().filter(|x| *x > -80.0).collect();
-            }
-            let b = if hist.is_empty() { -50.0 } else { median(&hist) };
-            for i in blk..(blk + 30).min(n) {
-                base[i] = b;
-            }
-            blk += 30;
-        }
-        for t in 0..n.saturating_sub(1) {
-            if au[t] > -40.0 {
-                over[t] = (au[t] + au[t + 1]) / 2.0 - base[t];
-            }
-        }
-    }
-    let mut cands = vec![];
-    for t in 0..n {
-        let chat_hit = has_chat && ratio[t] >= rthr;
-        let audio_hit = has_audio && over[t] >= athr;
-        if !(chat_hit || audio_hit) {
+    let mut candidates = Vec::new();
+
+    for t in 0..length {
+        let chat_hit = ratio[t] >= rthr && is_peak(&counts, t);
+        let audio_hit = over[t] >= athr && is_peak(&over, t);
+        if !chat_hit && !audio_hit {
             continue;
         }
-        let ev = if chat_hit { t.saturating_sub(5) } else { t };
-        let lo = t.saturating_sub(4);
-        let hi = (t + 10).min(n);
-        let r = ratio[lo..hi].iter().copied().fold(0.0, f64::max);
-        let idx = if has_chat { (lo..hi).max_by(|a, b| ratio[*a].partial_cmp(&ratio[*b]).unwrap()).unwrap_or(t) } else { t };
-        let sh = if has_chat { share[idx] } else { 0.0 };
-        let db = if has_audio { over[ev.saturating_sub(8)..(ev + 8).min(n)].iter().copied().fold(0.0, f64::max) } else { 0.0 };
-        let (sc, why) = score_moment(r, sh, db, has_chat, has_audio);
-        if sc >= min_score {
-            cands.push((sc, ev, why));
+        let nearby = t.saturating_sub(5)..=(t + 5).min(length - 1);
+        let event = if chat_hit && !audio_hit {
+            nearby.clone().filter(|&i| over[i] >= athr && is_peak(&over, i))
+                .max_by(|&a, &b| {
+                    let prominence = |i: usize| over[i] - i.abs_diff(t) as f64 * 0.4;
+                    prominence(a).total_cmp(&prominence(b))
+                }).unwrap_or(t)
+        } else {
+            t
+        };
+        let chat_peak = nearby.filter(|&i| is_peak(&counts, i))
+            .max_by(|&a, &b| ratio[a].total_cmp(&ratio[b]).then_with(|| counts[a].total_cmp(&counts[b])))
+            .unwrap_or(t);
+        let db = over[event];
+        let (score, why) = score_moment(ratio[chat_peak], share[chat_peak], db, has_chat, has_audio);
+        if score >= min_score {
+            candidates.push(Candidate {
+                score,
+                second: event,
+                strength: db + ratio[chat_peak] + counts[t] / 100.0,
+                why,
+            });
         }
     }
-    cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    let mut picked: Vec<(i32, usize, String)> = vec![];
-    for c in cands {
-        if picked.iter().all(|p| (c.1 as i64 - p.1 as i64).unsigned_abs() as usize >= gap) {
-            picked.push(c);
-            if picked.len() >= top_n {
-                break;
-            }
+    select_moments(candidates, audio, length, top_n, margins)
+}
+
+#[cfg(test)]
+mod moment_tests {
+    use super::*;
+
+    fn peaks(moments: &[(i32, usize, String)]) -> Vec<usize> {
+        let mut seconds: Vec<_> = moments.iter().map(|m| m.1).collect();
+        seconds.sort_unstable();
+        seconds
+    }
+
+    #[test]
+    fn short_movie_includes_the_first_and_last_audio_samples() {
+        let audio = [-7.0, -38.0, -40.0, -4.0];
+        let result = find_movie_moments(4, &[], &audio, 3, 60, 10, (0, 1, false));
+        assert_eq!(peaks(&result), [0, 3]);
+        assert!(find_movie_moments(4, &[], &audio, 3, 101, 10, (0, 1, false)).is_empty());
+    }
+
+    #[test]
+    fn short_vod_includes_a_last_sample_with_no_chat() {
+        let audio = [-38.0, -33.0, -37.0, -8.0];
+        let none = find_moments(4, None, None, Some(&audio), 3, 85, 10, (0, 1, false));
+        let zeros = find_moments(4, Some(&[0; 4]), Some(&[0; 4]), Some(&audio), 3, 85, 10, (0, 1, false));
+        assert_eq!(peaks(&none), [3]);
+        assert_eq!(zeros, none);
+        assert!(find_moments(4, None, None, Some(&audio), 3, 101, 10, (0, 1, false)).is_empty());
+    }
+
+    #[test]
+    fn chat_only_localizes_the_actual_burst() {
+        let mut chat = vec![0; 37];
+        chat[4] = 24;
+        chat[25] = 50;
+        assert_eq!(peaks(&find_moments(37, Some(&chat), Some(&chat), None, 3, 50, 10, (1, 2, false))), [4, 25]);
+        let steady_chat = [20; 13];
+        assert!(find_moments(13, Some(&steady_chat), None, None, 5, 0, 10, (0, 1, false)).is_empty());
+    }
+
+    #[test]
+    fn chat_can_confirm_an_earlier_audio_peak_without_an_arbitrary_offset() {
+        let mut audio = vec![-39.0; 36];
+        audio[12] = -3.0;
+        let mut chat = vec![0; 36];
+        chat[16] = 23;
+        let result = find_moments(36, Some(&chat), Some(&chat), Some(&audio), 3, 70, 10, (0, 1, false));
+        assert_eq!(peaks(&result), [12]);
+    }
+
+    #[test]
+    fn requires_a_transient_instead_of_silence_or_sustained_noise() {
+        let mut audio = vec![-38.0; 75];
+        audio[25..43].fill(-8.0);
+        audio[60] = -5.0;
+        assert_eq!(peaks(&find_movie_moments(75, &[], &audio, 5, 30, 10, (0, 1, false))), [60]);
+        assert_eq!(peaks(&find_moments(75, None, None, Some(&audio), 5, 30, 10, (0, 1, false))), [60]);
+        let silence = [-90.0, f64::NAN, f64::NEG_INFINITY, -92.0];
+        assert!(find_movie_moments(4, &[], &silence, 5, 0, 10, (0, 1, false)).is_empty());
+        assert!(find_moments(4, None, None, Some(&silence), 5, 0, 10, (0, 1, false)).is_empty());
+    }
+
+    #[test]
+    fn respects_requested_count_and_uses_actual_clip_overlap() {
+        let len = 42;
+        let mut audio = vec![-40.0; len];
+        for (t, db) in [(2, -3.0), (9, -9.0), (18, -7.0), (23, -10.0), (35, -12.0)] {
+            audio[t] = db;
+        }
+        let finders: [&dyn Fn(usize, (u64, u64, bool)) -> Vec<(i32, usize, String)>; 2] = [
+            &|count, margins| find_movie_moments(len, &[], &audio, 4, 30, count, margins),
+            &|count, margins| find_moments(len, None, None, Some(&audio), 4, 30, count, margins),
+        ];
+        for find in finders {
+            assert_eq!(peaks(&find(10, (1, 1, false))), [2, 9, 18, 23, 35]);
+            assert_eq!(peaks(&find(2, (1, 1, false))), [2, 18]);
+            assert_eq!(peaks(&find(10, (4, 4, false))), [2, 18, 35]);
+            assert!(find(0, (1, 1, false)).is_empty());
         }
     }
-    // ролик без чата и без резких всплесков: всё равно отдаём самые громкие места, а не пустой список
-    if picked.is_empty() && !has_chat && has_audio {
-        let mut order: Vec<usize> = (0..n).filter(|t| over[*t] >= 4.0).collect();
-        order.sort_by(|a, b| over[*b].partial_cmp(&over[*a]).unwrap_or(std::cmp::Ordering::Equal));
-        for t in order {
-            if picked.iter().all(|p| (t as i64 - p.1 as i64).unsigned_abs() as usize >= gap) {
-                let (sc, why) = score_moment(0.0, 0.0, over[t], false, true);
-                picked.push((sc, t, format!("{why}; взят как самый громкий момент ролика")));
-                if picked.len() >= 3.min(top_n) {
-                    break;
-                }
-            }
+
+    #[test]
+    fn movie_can_locate_a_burst_of_edits_without_audio() {
+        let mut cuts = [0; 24];
+        cuts[11] = 2;
+        cuts[12] = 3;
+        cuts[13] = 2;
+        assert_eq!(peaks(&find_movie_moments(24, &cuts, &[], 2, 60, 10, (0, 1, false))), [12]);
+    }
+    #[test]
+    fn context_extension_participates_in_overlap_detection() {
+        let mut audio = [-35.0; 80];
+        audio[20] = -4.0;
+        audio[23] = -90.0;
+        audio[29] = -90.0;
+        audio[30] = -8.0;
+        let finders: [&dyn Fn(bool) -> Vec<(i32, usize, String)>; 2] = [
+            &|context| find_movie_moments(80, &[], &audio, 3, 40, 10, (3, 5, context)),
+            &|context| find_moments(80, None, None, Some(&audio), 3, 40, 10, (3, 5, context)),
+        ];
+        for find in finders {
+            assert_eq!(peaks(&find(false)), [20, 30]);
+            assert_eq!(peaks(&find(true)), [20]);
         }
     }
-    picked
+    #[test]
+    fn pre_only_window_keeps_the_event() {
+        assert_eq!(context_bounds(None, 7, 3, 0, 8, 10, false), (4, 4));
+    }
 }
