@@ -378,7 +378,9 @@ pub struct EditorUi {
     /// отпечаток клипа в момент, когда нажали «Сохранить клип»
     export_stamp: String,
     assets_at: f64,
-    /// у распознавания речи открыто «Ещё»; блок «Вид субтитров» развёрнут
+    /// Раскрытый выбор формы. Состояние не входит в черновик и шаблон.
+    shape_panel: Option<String>,
+    /// Развёрнут блок «Вид субтитров».
     sub_style_open: bool,
     /// шаги для «Отменить» и «Вернуть»: клип до правки, клип после отменённой правки,
     /// последний запомненный клип и его отпечаток
@@ -976,6 +978,7 @@ impl EditorUi {
             saved_ok: false,
             export_stamp: String::new(),
             assets_at: -10.0,
+            shape_panel: None,
             sub_style_open: false,
             timeline_zoom: 1.0,
             timeline_start: 0.0,
@@ -1156,6 +1159,7 @@ impl EditorUi {
         self.e = opened;
         self.e.sub = keep_sub;
         (self.e.stock, self.e.stock_size) = stock;
+        self.shape_panel = None;
         self.clip = Some(c.clone());
         self.timeline_zoom = 1.0;
         self.timeline_start = 0.0;
@@ -3793,7 +3797,7 @@ impl EditorUi {
         if self.e.mode != "split" {
             ui.add_space(4.0);
             let region=if self.e.mode=="fill" {self.e.fill_rect()} else {self.e.crop.unwrap_or([0.,0.,1.,1.])};
-            if frame_ui::picker(ui,p,&mut self.e.shape,"Форма рамки",tex,region,self.e.size) && self.need_blur() { self.make_blur(); }
+            if frame_ui::picker(ui,p,&mut self.e.shape,"Форма рамки",&mut self.shape_panel,tex,region,self.e.size) && self.need_blur() { self.make_blur(); }
             return;
         }
         ui.add_space(4.0);
@@ -3825,7 +3829,7 @@ impl EditorUi {
             else if self.e.rects.len()>2 {format!("Форма камеры {}",active+1)}
             else {"Форма камеры".to_owned()};
         let region=self.e.rects[active].rect;
-        if frame_ui::picker(ui,p,&mut self.e.rects[active].shape,&heading,tex,region,self.e.size) && self.need_blur() { self.make_blur(); }
+        if frame_ui::picker(ui,p,&mut self.e.rects[active].shape,&heading,&mut self.shape_panel,tex,region,self.e.size) && self.need_blur() { self.make_blur(); }
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Доля в клипе", TOOL_LABEL, true);
             let mut v = self.e.shares()[self.e.active.min(self.e.rects.len() - 1)];
