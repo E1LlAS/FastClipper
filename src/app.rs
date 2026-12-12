@@ -354,6 +354,7 @@ pub struct App {
     recording_dlg: Option<RecordingDlg>,
     compilation_dlg: Option<crate::compilation::Dialog>,
     transcript_dlg: Option<crate::transcript::Dialog>,
+    extend_dlg: Option<crate::extend::Dialog>,
     slice_result: Option<Result<(usize, usize), String>>,
     /// Открыто окно удаления программы; внутри галочки: настройки, инструменты, клипы.
     confirm_uninstall: Option<[bool; 3]>,
@@ -515,6 +516,7 @@ impl App {
             recording_dlg: None,
             compilation_dlg: None,
             transcript_dlg: None,
+            extend_dlg: None,
             slice_result: None,
             confirm_uninstall: std::env::var("FC_UNINSTALL").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| [true, true, false]),
             vod_login: first,
@@ -1373,7 +1375,10 @@ impl App {
                     if self.editor.queue.len() > 1 && !self.editor.e.path.is_empty() {
                         self.queue_strip(child, &p);
                     }
-                    self.editor.show(child, &p)
+                    self.editor.show(child, &p);
+                    if let Some(clip) = self.editor.extend_request.take() {
+                        self.extend_dlg = crate::extend::Dialog::new(clip, self.eng.cfg());
+                    }
                 }
                 "Записи" => self.tab_vods(child, &p),
                 "YouTube" => self.tab_youtube(child, &p, now),
@@ -1888,7 +1893,8 @@ impl App {
         }
         ui.painter().text(hr.left_center() + vec2(2.0, 0.0), Align2::LEFT_CENTER, short_hint, w::f(w::T_HINT), hcol);
         // в узком окне кнопки второго плана сжимаются до иконок, подпись уходит в подсказку
-        let compact = ui.available_width() < if sel.len()>1 {1110.0} else {940.0};
+        let extend = sel.len() == 1 && crate::extend::available(&sel[0]);
+        let compact = ui.available_width() < if sel.len() > 1 || extend { 1110.0 } else { 940.0 };
         // кнопкам ниже нужен выбранный клип: без него они тусклые, а нажатие подсказывает, что сделать
         let has = !sel.is_empty();
         ui.horizontal(|ui| {
@@ -1905,6 +1911,14 @@ impl App {
                     },
                     Some(_) => self.open_editor(one.clone(), now),
                     None => self.say_hint("Сначала выбери клип в списке, потом жми «Редактор»."),
+                }
+            }
+            if extend && w::button(ui, p, if ui.available_width() < 660.0 { "Границы" } else { "Изменить границы" }, Kind::Soft)
+                .on_hover_text("Добавить секунды в начало и конец клипа из исходной записи. Сохранится отдельная копия.").clicked() {
+                if self.eng.is_busy() {
+                    self.say_hint("Дождись завершения текущей задачи или останови её.");
+                } else {
+                    self.extend_dlg = crate::extend::Dialog::new(sel[0].clone(), self.eng.cfg());
                 }
             }
             if sel.len()>1 && w::button(ui,p,"Подборка",Kind::Soft).on_hover_text("Выбрать порядок и собрать выделенные клипы в одно видео").clicked() {
@@ -2955,6 +2969,10 @@ impl App {
             if dlg.show(ui.ctx(),p,&self.eng) { self.compilation_dlg=Some(dlg); }
             return;
         }
+        if let Some(mut dlg) = self.extend_dlg.take() {
+            if dlg.show(ui.ctx(), p, &self.eng) { self.extend_dlg = Some(dlg); }
+            return;
+        }
         if let Some(mut dlg)=self.transcript_dlg.take() {
             if dlg.show(ui.ctx(),p,&self.eng) { self.transcript_dlg=Some(dlg); }
             return;
@@ -3583,13 +3601,14 @@ impl App {
                         w::slider_u32(ui,&mut live.min_score,0,90,"");
                         ui.end_row();
                     }
-                    w::form_label(ui,p,"Команда в чате",w::FORM_LABEL,false);
-                    w::check(ui,p,&mut live.command,"Сохранять по слову «клип»");
+                    w::form_label(ui,p,"Голосовая команда",w::FORM_LABEL,false);
+                    w::check(ui,p,&mut live.command,"Сохранять по голосу в эфире");
                     ui.end_row();
                     if live.command { row(ui,"По команде",&mut live.command_pre,&mut live.command_post); }
                 });
                 if live.command {
-                    w::wrap(ui,p,"«Клип», «клипуй», «клипаните» и похожие команды срабатывают без порога оценки. Повторы за 20 секунд дают один клип.",w::T_HINT,true);
+                    w::wrap(ui,p,"«Делайте клип», «клипаните» и «сохрани момент» сработают даже при низкой оценке. Время считается от команды. Повторы за 20 секунд дают один клип.",w::T_HINT,true);
+                    w::wrap(ui,p,"Речь из трансляции распознаётся на компьютере. Слышны и голоса гостей. Модель «Быстро» (≈ 670 МБ) скачается один раз.",w::T_HINT,true);
                 }
                 if !(live.use_chat || live.use_audio || live.command) {
                     w::wrap(ui,p,"Все сигналы выключены. Выбери хотя бы один, чтобы получать клипы.",w::T_HINT,true);

@@ -34,6 +34,7 @@ pub fn sub_live_anim(a: &str) -> bool {
 /// Анимации надписей: первые идут один раз при появлении, «Пульсирует» и «Дрожит» повторяются всё время.
 pub const TEXT_ANIMS: &[&str] = &["Без анимации", "Проявляется", "Выскакивает", "Выезжает снизу", "Выезжает сбоку", "Падает сверху", "Печатается", "Пульсирует", "Дрожит"];
 pub const TEXT_IN: f64 = 0.45;
+pub const TEXT_OUTS: &[&str] = &["Без анимации", "Затухает", "Уменьшается", "Уезжает вниз", "Уезжает вверх", "Уезжает влево", "Уезжает вправо", "Стирается"];
 pub const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "webp"];
 pub const VID_EXT: &[&str] = &["mp4", "mov", "mkv", "webm"];
 pub const AUD_EXT: &[&str] = &["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"];
@@ -193,6 +194,8 @@ pub struct Text {
     /// анимация из TEXT_ANIMS
     #[serde(default = "no_anim")]
     pub anim: String,
+    #[serde(default = "no_anim")]
+    pub out: String,
     /// с какой секунды отрезка видна надпись
     #[serde(default)]
     pub at: f64,
@@ -292,7 +295,10 @@ impl Text {
             return None;
         }
         // Даже на короткой дорожке оставляем время на чтение всей надписи.
-        let intro = (duration * 0.6).min((duration - 1. / 30.).max(0.));
+        let exit = self.out != TEXT_OUTS[0];
+        let budget = (duration - 1. / 30.).max(0.);
+        let intro = if exit { (duration * 0.4).min(budget * 0.5) }
+            else { (duration * 0.6).min(budget) };
         if intro <= 0. { return Some(TextSt::REST); }
         let enter = TEXT_IN.min(intro);
         let k = (u / enter).clamp(0.0, 1.0) as f32;
@@ -347,6 +353,33 @@ impl Text {
                 st.dy = (st.dy * 1000.0).round() / 1000.0;
             }
             _ => {}
+        }
+        if exit && duration - u < enter {
+            let left = ((duration - u) / enter).clamp(0., 1.) as f32;
+            let progress = 1. - left;
+            let shift = progress.powi(3);
+            match self.out.as_str() {
+                "Затухает" => st.alpha = r(left * left * (3. - 2. * left)),
+                "Стирается" => {
+                    let n = self.text.graphemes(true).count();
+                    st.chars = (n as f32 * left).round() as i32;
+                    st.alpha = r((left * 4.).min(1.));
+                }
+                "Уменьшается" => {
+                    st.scale = r(st.scale * (1. - 0.8 * progress.powi(2)));
+                    st.alpha = r(left);
+                }
+                "Уезжает вниз" | "Уезжает вверх" | "Уезжает влево" | "Уезжает вправо" => {
+                    match self.out.as_str() {
+                        "Уезжает вниз" => st.dy += r(shift),
+                        "Уезжает вверх" => st.dy -= r(shift),
+                        "Уезжает влево" => st.dx -= r(shift),
+                        _ => st.dx += r(shift),
+                    }
+                    st.alpha = r((left * 2.).min(1.));
+                }
+                _ => {}
+            }
         }
         Some(st)
     }
@@ -1273,7 +1306,7 @@ impl Edit {
             let states: Vec<Option<TextSt>> = texts.iter().zip(&windows).map(|(t, window)| {
                 let (start,end) = (*window)?;
                 if tt + 1e-8 < start || tt + 1e-8 >= end { return None; }
-                t.state((tt - start).max(0.) + (-t.at).max(0.), end - start)
+                t.state((tt - start).max(0.) + (-t.at).max(0.), end - start + (-t.at).max(0.))
             }).collect();
             let key: Vec<Option<(i32, i32, i32, i32, i32)>> = states.iter().map(|s| s.map(|x| x.key())).collect();
             let path = match files.get(&key) {
@@ -2323,6 +2356,59 @@ mod range_tests {
     }
 
     #[test]
+    fn text_exit_preserves_legacy_titles_and_short_phrases() {
+        let mut t: Text = serde_json::from_str(r#"{"text":"слово","font":"","size":60,"color":"Белый","x":0.5,"y":0.5}"#).unwrap();
+        assert_eq!(t.out, TEXT_OUTS[0]);
+        assert_eq!(t.state(0.99, 1.), Some(TextSt::REST));
+        for out in &TEXT_OUTS[1..] {
+            t.out = out.to_string();
+            for anim in TEXT_ANIMS {
+                t.anim = anim.to_string();
+                let mid = t.state(0.1, 0.2).unwrap();
+                assert_eq!(mid.alpha, 1.);
+                assert_eq!(mid.chars, -1);
+                assert!(t.state(0.19, 0.2).unwrap().alpha < 1.);
+                assert_eq!(t.state(0.2, 0.2).unwrap().alpha, 0.);
+            }
+            let saved = serde_json::to_string(&t).unwrap();
+            assert_eq!(serde_json::from_str::<Text>(&saved).unwrap().out, *out);
+        }
+    }
+
+    #[test]
+    #[ignore = "Renders all text exits with FFmpeg"]
+    fn export_text_exits() {
+        let font = paint::available().into_iter().find(|f| f.contains("Arial") && paint::font(f).is_some())
+            .or_else(|| paint::available().into_iter().find(|f| paint::font(f).is_some())).unwrap();
+        let temp = crate::live::SessionDir::new("text_out").unwrap();
+        let count = TEXT_OUTS.len()-1;
+        let duration = count as f64 * 1.6;
+        let texts = TEXT_OUTS.iter().skip(1).enumerate().map(|(i,out)| Text {
+            text: out.to_string(), font: font.clone(), size: 96., color: "Белый".into(),
+            x:0.5, y:0.5, anim: "Проявляется".into(), out: out.to_string(),
+            at: i as f64 * 1.6, length: Some(1.5),
+        }).collect();
+        let e = Edit { mode: "frame".into(), size:(640,360), dur:duration, b:duration, texts, has_audio:false, ..Default::default() };
+        let (graph,inputs,_) = e.graph(&temp.0,&[]);
+        let source = format!("color=c=0x171323:s=640x360:r=30:d={duration}");
+        let mut args = vec!["-filter_complex_threads","1","-f","lavfi","-i",&source];
+        args.extend(inputs.iter().map(String::as_str));
+        let path = temp.0.join("exit.mp4");
+        args.extend(["-filter_complex",&graph,"-map","[v]","-an","-pix_fmt","yuv420p","-c:v","libx264","-threads","2","-crf","16",path.to_str().unwrap()]);
+        let result=ff::run(&args);
+        assert!(ff::ok(&result),"{}",ff::err_text(&result));
+        let decode=ff::run(&["-i",path.to_str().unwrap(),"-vf","scale=320:180","-pix_fmt","gray","-f","rawvideo","-"]);
+        assert!(ff::ok(&decode));
+        let levels: Vec<usize> = decode.stdout.chunks_exact(320*180).map(|p| p.iter().filter(|v| **v>110).count()).collect();
+        assert_eq!(levels.len(),count*48);
+        for (i,f) in levels.chunks_exact(48).enumerate() {
+            println!("{}: {} {} {} {}",TEXT_OUTS[i+1],f[27],f[39],f[44],f[45]);
+            assert!(f[27]>50 && f[44]<f[27]/2 && f[45..].iter().all(|n| *n==0));
+        }
+        if let Ok(dest) = std::env::var("FC_EXIT_DEMO") { std::fs::copy(path,dest).unwrap(); }
+    }
+
+    #[test]
     fn text_over_blur_renders_only_on_exact_frames() {
         if ff::ffmpeg().is_none() { return; }
         let Some(font) = paint::available().into_iter().find(|name| paint::font(name).is_some()) else { return; };
@@ -2332,7 +2418,7 @@ mod range_tests {
             mode: "frame".into(), size: (320,180), dur: 1.2, b: 1.2, has_audio: false,
             blurs: vec![BlurRegion { rect: [0.25,0.2,0.75,0.8], strength: 100., at: 0., length: None }],
             texts: vec![Text { text: "TEST".into(), font, size: 124., color: "Белый".into(),
-                x: 0.5, y: 0.5, anim: no_anim(), at: 0.3, length: Some(0.6) }],
+                x: 0.5, y: 0.5, anim: no_anim(), out: "Без анимации".into(), at: 0.3, length: Some(0.6) }],
             ..Default::default()
         };
         let (graph,inputs,_) = e.graph(&dir, &[]);
@@ -2373,7 +2459,7 @@ mod range_tests {
             anim: no_anim(), out: no_anim(), vol: 1., sound: video, blur: pause,
         };
         let label = |x| Text { text: "TEST".into(), font: font.clone(), size: 96., color: "Белый".into(),
-            x, y: 0.2, anim: no_anim(), at: 0., length: None };
+            x, y: 0.2, anim: no_anim(), out: "Без анимации".into(), at: 0., length: None };
         let mut e = Edit {
             mode: "frame".into(), size: (320,180), dur: 1.2, b: 1.2, has_audio: false,
             banners: vec![banner(0.1,false,false),banner(0.4,true,true),banner(0.6,true,false),banner(0.9,false,false)],
@@ -2598,7 +2684,7 @@ mod range_tests {
             let out = dir.join(format!("test_{speed}.mp4"));
             let target = e.export(&out).unwrap();
             assert!((target - 10.0 / speed).abs() < 0.001);
-            let info = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries",
+            let info = ff::hide(&mut std::process::Command::new("ffprobe")).args(["-v", "error", "-show_entries",
                 "stream=codec_type,duration,nb_frames", "-of", "json"]).arg(&out).output().unwrap();
             let streams = serde_json::from_slice::<serde_json::Value>(&info.stdout).unwrap();
             println!("{speed}× expected {target:.3} s, {}", streams["streams"]);
@@ -2616,7 +2702,7 @@ mod range_tests {
             pause:true, aspect:180.0/320.0, anim:"Без анимации".into(), out:"Без анимации".into(), vol:0.4, sound:true, blur:true });
         if let Some(font) = paint::available().into_iter().next() {
             e.texts.push(Text { text:"Заголовок".into(), font, size:28.0, color:"Белый".into(), x:0.5, y:0.15,
-                anim:"Без анимации".into(), at:0.5, length:Some(2.0) });
+                anim:"Без анимации".into(), out: "Без анимации".into(), at:0.5, length:Some(2.0) });
             e.subs.push(crate::subs::Phrase { t0:1.0, t1:3.0, text:"Проверка".into() });
         }
         let out = dir.join("combined.mp4");

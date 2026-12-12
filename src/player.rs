@@ -75,7 +75,7 @@ fn decode_still(req: &StillRequest, generation: &AtomicU64, mode: SeekMode, star
     let at = if tail { (req.pos - 0.5).max(0.0) } else { req.pos };
     let time = format!("{at:.6}");
     let scale = format!("scale={w}:{h}");
-    let mut args = vec!["-ss", time.as_str()];
+    let mut args = vec!["-ss", time.as_str(), "-threads", "2"];
     if mode == SeekMode::LastKeyframe { args.push("-noaccurate_seek"); }
     args.extend(["-i", req.path.as_str(), "-an", "-vf", scale.as_str()]);
     if tail {
@@ -121,11 +121,12 @@ fn still_worker(generation: Arc<AtomicU64>) -> crossbeam_channel::Sender<StillRe
             let (w,h) = req.size;
             let current = || generation.load(Ordering::Acquire) == req.generation;
             if !current() { continue; }
-            let started = Instant::now();
+            // У правой границы точный запрос может не вернуть кадр. Под нагрузкой
+            // он не должен расходовать время резервного чтения конца записи.
+            // Смена позиции прерывает любую попытку по generation.
             let rgb = [SeekMode::Exact, SeekMode::Tail, SeekMode::LastKeyframe].into_iter()
-                .take_while(|mode| current() && started.elapsed().as_secs_f32() < 3.0
-                    && (*mode == SeekMode::Exact || req.pos > 0.0))
-                .find_map(|mode| decode_still(&req,&generation,mode,started));
+                .take_while(|mode| current() && (*mode == SeekMode::Exact || req.pos > 0.0))
+                .find_map(|mode| decode_still(&req, &generation, mode, Instant::now()));
             if let Some(rgb) = rgb.filter(|_| current()) {
                 let _ = req.reply.send(Some(Frame { generation: req.generation, pos: req.pos, w, h, rgb }));
             }

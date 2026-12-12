@@ -190,6 +190,7 @@ impl EditorUi {
             color: self.text_hex.clone().unwrap_or_else(|| paint::COLORS[self.text_color].0.into()),
             x: 0.5, y: 0.18 + 0.1 * (n % 5) as f64,
             anim: TEXT_ANIMS[self.text_anim].into(),
+            out: edit::TEXT_OUTS[self.text_out].into(),
             at: time.at, length: time.length,
         };
         text.avoid_overlap(&self.e.texts, self.e.out_size());

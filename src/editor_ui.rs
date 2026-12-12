@@ -274,6 +274,7 @@ pub struct EditorUi {
     pub queue: Vec<Clip>,
     /// Черновики привязаны к клипу, а не к текущей очереди редактора.
     drafts: HashMap<String, Draft>,
+    pub(crate) extend_request: Option<Clip>,
     draft_baseline: String,
     draft_last: String,
     draft_at: std::time::Instant,
@@ -325,6 +326,7 @@ pub struct EditorUi {
     text_hex: Option<String>,
     text_size: f32,
     text_anim: usize,
+    text_out: usize,
     presets: Presets,
     preset_pick: String,
     preset_name: String,
@@ -579,7 +581,7 @@ mod speed_tests {
         ed.e.b = 10.0;
         ed.e.subs = vec![subs::Phrase { t0: 2.0, t1: 4.0, text: "Фраза".into() }];
         ed.e.texts.push(Text { text:"Тест".into(), font:String::new(), size:50.0, color:"Белый".into(),
-            x:0.5, y:0.5, anim:"Без анимации".into(), at:1.0, length:None });
+            x:0.5, y:0.5, anim:"Без анимации".into(), out: "Без анимации".into(), at:1.0, length:None });
         ed.e.banners.push(ed.bn_next.clone());
         ed.e.music = Some(edit::Music { path:"music.wav".into(), at:1.0, from:0.0, vol:1.0, dur:15.0, repeat:false, length:None });
         ed.e.ranges = vec![edit::Range { t0:4.0, t1:6.0, cut:false, beep: 0.0, sound: Default::default() }];
@@ -892,6 +894,7 @@ impl EditorUi {
             cam_cache: HashMap::new(),
             queue: vec![],
             drafts,
+            extend_request: None,
             draft_baseline: String::new(),
             draft_last: String::new(),
             draft_at: std::time::Instant::now(),
@@ -936,6 +939,7 @@ impl EditorUi {
             text_hex: None,
             text_size: 80.0,
             text_anim: 0,
+            text_out: 0,
             presets: Presets::load(),
             preset_pick: String::new(),
             preset_name: String::new(),
@@ -1646,6 +1650,7 @@ impl EditorUi {
         self.text_size = t.size;
         self.text_color = paint::COLORS.iter().position(|c| c.0 == t.color).unwrap_or(0);
         self.text_hex = t.color.starts_with('#').then(|| t.color.clone());
+        self.text_out = edit::TEXT_OUTS.iter().position(|a| *a == t.out).unwrap_or(0);
         self.text_anim = TEXT_ANIMS.iter().position(|a| *a == t.anim).unwrap_or(0);
         self.e.layer = Some(Layer::Text(i));
         self.time_sel = None;
@@ -2396,7 +2401,7 @@ impl EditorUi {
 
     fn time_summary_height(&self, ui: &Ui, p: &Pal) -> f32 {
         let line = ui.painter().layout_no_wrap("0:00".into(), w::f(w::T_HINT), p.muted).size().y.ceil();
-        2.0 * line + 3.0
+        (2.0 * line + 3.0).max(w::CTL_H)
     }
 
     fn source_cell(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
@@ -2598,8 +2603,27 @@ impl EditorUi {
         self.time_summary(ui, p, width, summary_h);
     }
 
-    fn time_summary(&self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
-        let (r, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    fn time_summary(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
+        let (mut r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        if self.clip.as_ref().is_some_and(crate::extend::available) {
+            let label = if width >= 480.0 { "Изменить границы" } else { "Границы" };
+            let bw = w::button_width(ui, label);
+            let area = Rect::from_min_size(pos2(r.right() - bw, r.center().y - w::CTL_H / 2.0), vec2(bw, w::CTL_H));
+            let mut action = ui.new_child(egui::UiBuilder::new().id_salt("extend_recording").max_rect(area));
+            let busy = self.eng.is_busy() || self.is_exporting();
+            let hint = if busy { "Дождись завершения текущей задачи." } else {
+                "Добавить секунды из записи в начало или конец. Копия будет без монтажа."
+            };
+            if w::button_dim(&mut action, p, label, Kind::Soft, !busy, false).on_hover_text(hint).clicked() && !busy {
+                if self.watching() { self.toggle_play(); }
+                censor::stop_audition();
+                self.remember_draft(true);
+                self.extend_request = self.clip.clone();
+            }
+            r.max.x = area.left() - 8.0;
+        }
+        let width = r.width();
+        let resp = ui.interact(r, ui.id().with("time_summary"), Sense::hover());
         let painter = ui.painter_at(r);
         let layout = |s: String| painter.layout_no_wrap(s, w::f(w::T_HINT), p.muted);
         let now = t_fmt(self.timeline_position());
@@ -2614,6 +2638,7 @@ impl EditorUi {
             format!("Итог {length} → {output}")
         } else { format!("Длина {output}") };
         let combined = layout(format!("{}  ·  {result}",line.text()));
+        if line.size().x > width { line = layout(format!("Сейчас {now}")); }
         let inline = combined.size().x + 112. <= width;
         let left_w = if inline {
             let w = combined.size().x;
@@ -2621,7 +2646,8 @@ impl EditorUi {
             w
         } else {
             painter.galley(r.min,line,p.muted);
-            let res = layout(result);
+            let mut res = layout(result);
+            if res.size().x + 70.0 > width { res = layout(output.clone()); }
             let w = res.size().x;
             painter.galley(pos2(r.left(), r.bottom()-res.size().y),res,p.muted);
             w
@@ -3940,7 +3966,7 @@ impl EditorUi {
             }
         });
         ui.horizontal(|ui| {
-            w::form_label(ui, p, "Анимация", 72., true);
+            w::form_label(ui, p, "Начало", 72., true);
             egui::ComboBox::from_id_salt("tanim").selected_text(TEXT_ANIMS[self.text_anim]).width(170.0).show_ui(ui, |ui| {
                 for (k, a) in TEXT_ANIMS.iter().enumerate() {
                     if ui.selectable_value(&mut self.text_anim, k, *a).changed() {
@@ -3950,6 +3976,17 @@ impl EditorUi {
                     }
                 }
             });
+        });
+        ui.horizontal(|ui| {
+            w::form_label(ui, p, "Уход", 72., true);
+            egui::ComboBox::from_id_salt("text_out").selected_text(edit::TEXT_OUTS[self.text_out])
+                .width(170.0).show_ui(ui, |ui| {
+                    for (k, a) in edit::TEXT_OUTS.iter().enumerate() {
+                        if ui.selectable_value(&mut self.text_out, k, *a).changed() {
+                            if let Some(i) = sel_text { self.e.texts[i].out = a.to_string(); }
+                        }
+                    }
+                }).response.on_hover_text("Анимация заканчивается на правом краю надписи на дорожке.");
         });
         hint_help(ui,p,"За середину полоски можно двигать надпись, за края — менять длину.",
             "Нажми на время и введи секунды или минуты и секунды. Кнопка «Здесь» берёт позицию текущего кадра. Чтобы добавить ещё одну надпись, нажми «Новая».");
@@ -5420,7 +5457,10 @@ impl EditorUi {
                     let (a, b) = time.bounds(self.e.span());
                     let start = self.e.mapped_time(a);
                     let elapsed = output_time - start + (-t.at).max(0.);
-                    let st = if playing { t.state(elapsed, self.e.mapped_time(b) - start) } else { Some(edit::TextSt::REST) };
+                    let duration = self.e.mapped_time(b) - start + (-t.at).max(0.);
+                    let st = if playing || (t.out != edit::TEXT_OUTS[0] && duration - elapsed < edit::TEXT_IN.min(duration * 0.4)) {
+                        t.state(elapsed, duration)
+                    } else { Some(edit::TextSt::REST) };
                     let Some(st) = st else { continue };
                     let key = format!("text:{:?}:{:?}:{}:{}:{ow}:{oh}:{}", t.text, t.font, t.size, t.color, st.chars);
                     if let Some((id, _, rgba)) = tex_in(&self.ctx, &mut self.textures, &key, || t.image(ow, oh, st.chars)) {
@@ -5769,7 +5809,7 @@ impl EditorUi {
                 }
                 description_error = store::write_description(&out.with_extension("txt"), &description).err();
                 let mut rest = serde_json::Map::new();
-                for key in ["moment_offset", "moment_clock", "moment_trigger", "source_offset", "source_clock", "source_length", "source_path", "slice_batch", "chat_command", "clip_clock"] {
+                for key in ["moment_offset", "moment_clock", "moment_trigger", "source_offset", "source_clock", "source_length", "source_path", "slice_batch", "chat_command", "voice_command", "clip_clock"] {
                     if let Some(value) = clip.rest.get(key) {
                         rest.insert(key.into(), value.clone());
                     }
@@ -5825,7 +5865,7 @@ impl EditorUi {
         self.e.banners = vec![Banner { path:self.e.path.clone(), video:true, d:3.0, t:2.0, max:self.e.dur, sound:self.e.has_audio,
             aspect:self.e.size.0 as f64 / self.e.size.1.max(1) as f64, ..self.bn_next.clone() }];
         self.e.texts = vec![Text { text: "Надпись".into(), font:self.text_font.clone(), size:56.0, color:"Белый".into(),
-            x:0.5, y:0.4, anim:"Без анимации".into(), at:1.0, length:Some(6.0) }];
+            x:0.5, y:0.4, anim:"Без анимации".into(), out: "Без анимации".into(), at:1.0, length:Some(6.0) }];
         self.e.subs = vec![subs::Phrase { t0:0.5,t1:2.5,text:"Первая фраза".into() },
             subs::Phrase { t0:3.0,t1:3.5,text:"Да".into() },
             subs::Phrase { t0:4.0,t1:self.e.dur.min(8.),text:"Вторая фраза".into() }];
