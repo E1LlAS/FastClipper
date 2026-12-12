@@ -353,6 +353,29 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     Ok(words)
 }
 
+/// Распознавание звука эфира идёт отдельно от субтитров. Для всех эфиров
+/// одновременно запускаем не больше одного процесса с моделью.
+pub(crate) fn stream_words(wav:&Path, start:f64, stop:&AtomicBool, report:impl Fn(String))->R<Vec<Word>> {
+    static LIVE: Mutex<()> = Mutex::new(());
+    let _slot=LIVE.lock().unwrap_or_else(|e|e.into_inner());
+    if stop.load(Ordering::Acquire){return Err("остановлено".into())}
+    let (cli,model)=if ready("Быстро") {
+        (find_cli(&whisper_dir(),"parakeet-cli.exe").ok_or("не найден Parakeet")?,model_path("Быстро"))
+    }else{
+        // Общие каталоги с редактором блокируем только при установке.
+        let _setup=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        if stop.load(Ordering::Acquire){return Err("остановлено".into())}
+        let cli=ensure_cli("parakeet-cli.exe",&report)?;
+        if !have_model("Быстро"){report("Готовлю модель для голосовых команд (около 670 МБ)…".into())}
+        let model=ensure_model("Быстро",stop,&|_|{})?;
+        report("Голосовые команды готовы.".into());
+        (cli,model)
+    };
+    if stop.load(Ordering::Acquire){return Err("остановлено".into())}
+    let threads=std::thread::available_parallelism().map(|n|n.get()/2).unwrap_or(2).clamp(1,3);
+    parakeet(&cli,&model,wav,start,threads,stop,&|_|{})
+}
+
 /// Модель Parakeet: быстрая, язык определяет сама, время каждого куска слова отдаёт сразу.
 fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
     let log = wav.with_extension("log");

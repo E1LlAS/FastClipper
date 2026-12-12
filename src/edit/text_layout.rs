@@ -268,7 +268,7 @@ impl Text {
             let rest = (center * side as f64 - len as f64 / 2.).clamp(lo, hi);
             // Выезд идёт из-за края к уже вписанному положению. Дрожь остаётся внутри.
             let pos = (rest + shift as f64 * side as f64).round();
-            let pos = if self.anim == "Дрожит" { pos.clamp(lo, hi) } else { pos };
+            let pos = if self.anim == "Дрожит" && !self.out.starts_with("Уезжает") { pos.clamp(lo, hi) } else { pos };
             (pos as i64, len)
         };
         let (x, w) = axis(ow, iw, self.x, st.dx);
@@ -287,7 +287,7 @@ mod tests {
     fn title() -> Text {
         Text {
             text: TITLE.into(), font: "Impact".into(), size: 180., color: "Белый".into(),
-            x: 0.5, y: 0.5, anim: TEXT_ANIMS[0].into(), at: 0., length: None,
+            x: 0.5, y: 0.5, anim: TEXT_ANIMS[0].into(), out: "Без анимации".into(), at: 0., length: None,
         }
     }
 

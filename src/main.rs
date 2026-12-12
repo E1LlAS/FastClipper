@@ -10,6 +10,7 @@ mod compilation;
 mod library;
 mod live;
 mod transcript;
+mod extend;
 mod youtube_live;
 mod edit;
 mod editor_ui;
@@ -442,7 +443,7 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     lines.push(format!("рамки до: {:?}", before.iter().map(|r| r.rect).collect::<Vec<_>>()));
     let anims = ["Выскакивает", "Печатается", "Выезжает сбоку", "Пульсирует"];
     for (k, a) in anims.iter().enumerate() {
-        e.texts.push(Text { text: format!("{a} ТЕСТ"), font: pick(["Times New Roman", "Georgia", "Impact", "Comic"][k]), size: 80.0, color: "Жёлтый".into(), x: 0.5, y: 0.12 + 0.12 * k as f64, anim: a.to_string(), at: k as f64 * 0.5, length: None });
+        e.texts.push(Text { text: format!("{a} ТЕСТ"), font: pick(["Times New Roman", "Georgia", "Impact", "Comic"][k]), size: 80.0, color: "Жёлтый".into(), x: 0.5, y: 0.12 + 0.12 * k as f64, anim: a.to_string(), out: "Без анимации".into(), at: k as f64 * 0.5, length: None });
     }
     e.sub.anim = "Печатается".into();
     e.sub.font = pick("Georgia");

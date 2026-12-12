@@ -275,7 +275,8 @@ impl Dialog {
         self.preview_error = "";
         let (Some(index), Some(hit)) = (&self.index, self.selected) else { return };
         let (t0, t1) = index.moment(hit);
-        let window = clip_window(t0, t1, index.transcript.duration, self.before, self.after);
+        let total = index.transcript.duration;
+        let window = clip_window(t0, t1, total, self.before, self.after);
         let source = self.source.clone();
         let title: String = index.transcript.words[hit.first..=hit.last].iter().map(|w| w.text.as_str())
             .collect::<Vec<_>>().join(" ").chars().take(80).collect();
@@ -291,7 +292,10 @@ impl Dialog {
                 *progress.lock().unwrap() = (name.clone(), ratio as f32);
                 e.progress(name, ratio);
             };
-            let result = save_search_clip(&e, &source, &cfg, window, t0, &title, &report);
+            let result = save_search_clip(&e, &source, &cfg, window, t0, &title, &report).map(|mut c| {
+                c.rest.insert("recording_duration".into(), total.into());
+                c
+            });
             if let Ok(clip) = &result {
                 e.add_clip(clip.clone());
             } else if let Err(err) = &result {
@@ -650,6 +654,40 @@ fn save_search_clip(
     report: &dyn Fn(String, f64),
 ) -> Result<Clip, String> {
     let (start, length) = window;
+    let (files, src, duration) = render_section(eng, source, cfg, window, "Поиск по тексту", false, report)?;
+    let title = title.trim().to_owned();
+    let clip = Clip {
+        id: format!("{:016x}", rand::random::<u64>()),
+        files,
+        src,
+        source: "Поиск по тексту".into(),
+        title: title.clone(),
+        desc: title,
+        duration,
+        url: source.page(),
+        rest: serde_json::Map::from_iter([
+            ("source_offset".into(), start.into()),
+            ("source_length".into(), length.into()),
+            ("recording_quality".into(), cfg.quality.into()),
+            ("source_path".into(), source.local_file().unwrap_or_default().into()),
+            ("moment_offset".into(), (moment as u64).into()),
+            ("moment_trigger".into(), "Поиск по тексту".into()),
+            ("movie".into(), (source.home() == "Фильмы").into()),
+            ("home".into(), source.home().into()),
+        ]),
+        ..Default::default()
+    };
+    Engine::write_desc(&clip.files, &clip.desc);
+    report("Клип сохранён".into(), 1.0);
+    Ok(clip)
+}
+
+/// Экспорт из исходной записи. Горизонтальный исходник остаётся доступен редактору.
+pub(crate) fn render_section(
+    eng: &Engine, source: &Source, cfg: &Config, window: (f64, f64), folder: &str,
+    require_full_range: bool, report: &dyn Fn(String, f64),
+) -> Result<(Vec<String>, String, f64), String> {
+    let (start, length) = window;
     crate::ff::ensure_ffmpeg(&|stage| report(stage, 0.01))?;
     let work = Temporary::new()?;
     let (media, trim_start) = if let Some(path) = source.local_file() {
@@ -681,8 +719,11 @@ fn save_search_clip(
     if duration <= 0.0 {
         return Err("У сохранённого клипа нет кадров видео.".into());
     }
-    let tag = format!("текст_{}_{:08x}", chrono::Local::now().format("%Y%m%d_%H%M%S"), rand::random::<u32>());
-    let base = Engine::output_base(cfg, "Нарезки", "Поиск по тексту", &tag);
+    if duration + 0.30 < length && require_full_range {
+        return Err("Исходная запись оказалась короче выбранного отрезка. Проверь её длительность.".into());
+    }
+    let tag = format!("{}_{:08x}", chrono::Local::now().format("%Y%m%d_%H%M%S"), rand::random::<u32>());
+    let base = Engine::output_base(cfg, "Нарезки", folder, &tag);
     let horiz_out = if cfg.format == "vertical" {
         let originals = base.parent().unwrap_or(Path::new(".")).join("исходники");
         std::fs::create_dir_all(&originals).map_err(|e| e.to_string())?;
@@ -697,7 +738,12 @@ fn save_search_clip(
     }
     let mut written = Vec::new();
     for (from, to) in targets {
-        if let Err(err) = copy_new(from, to) {
+        let result = if eng.stopped() {
+            Err(std::io::Error::other("остановлено"))
+        } else {
+            copy_new(from, to)
+        };
+        if let Err(err) = result {
             for path in written {
                 let _ = std::fs::remove_file(path);
             }
@@ -713,30 +759,7 @@ fn save_search_clip(
     if cfg.format != "vertical" {
         files.push(src.clone());
     }
-    let title = title.trim().to_owned();
-    let clip = Clip {
-        id: format!("{:016x}", rand::random::<u64>()),
-        files,
-        src,
-        source: "Поиск по тексту".into(),
-        title: title.clone(),
-        desc: title,
-        duration,
-        url: source.page(),
-        rest: serde_json::Map::from_iter([
-            ("source_offset".into(), start.into()),
-            ("source_length".into(), length.into()),
-            ("source_path".into(), source.local_file().unwrap_or_default().into()),
-            ("moment_offset".into(), (moment as u64).into()),
-            ("moment_trigger".into(), "Поиск по тексту".into()),
-            ("movie".into(), (source.home() == "Фильмы").into()),
-            ("home".into(), source.home().into()),
-        ]),
-        ..Default::default()
-    };
-    Engine::write_desc(&clip.files, &clip.desc);
-    report("Клип сохранён".into(), 1.0);
-    Ok(clip)
+    Ok((files, src, duration))
 }
 
 fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {

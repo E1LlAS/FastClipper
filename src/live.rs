@@ -1,8 +1,10 @@
-//! Настройки и буфер эфира. У стрима независимый порог, у команды чата своё окно.
+//! Настройки и буфер эфира. Для голосовой команды есть своё окно.
+pub mod voice;
+mod commands;
 use crate::{ff,store};
 use serde::{Deserialize,Serialize};
 use std::path::{Path,PathBuf};
-use std::sync::{Arc,LazyLock,atomic::AtomicBool};
+use std::sync::{Arc,atomic::AtomicBool};
 use std::collections::BTreeMap;
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -24,7 +26,7 @@ impl Default for Settings {
 impl Settings {
     pub fn migrate(old:&store::Config) -> Self {
         Self { pre:old.pre, post:old.post, min_score:old.min_score, sensitivity:old.sensitivity,
-            use_chat:old.use_chat, use_audio:old.use_audio, command:old.use_chat, ..Self::default() }
+            use_chat:old.use_chat, use_audio:old.use_audio, ..Self::default() }
     }
 
     pub fn normalize(&mut self) {
@@ -41,27 +43,10 @@ impl Settings {
     }
 }
 
-/// Слово должно быть целым. Не принимаем за команды ссылки, ники и «не клипай».
-pub fn request(text:&str) -> Option<String> {
-    static CLIP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
-        r"^(?:за|на|вы|с|от)?кли+п+(?:ать|овать|нуть|ните|ни|ани|аните|айте|ай|уй|уйте|ануть|ируй(?:те)?|ан[её]те|ан[её]м|а[её]м|н[её]м|у[её]м|а|у|ом|е|ы|ов|ам|ами|ах|чик(?:а|и|ов)?)?$|^(?:clip+|clipping|clipit)$"
-    ).unwrap());
-    let mut negate = 0u8;
-    for piece in text.split_whitespace() {
-        if piece.starts_with('@') || piece.contains("://") || piece.contains("www.") || piece.contains('/') { continue; }
-        for word in piece.split(|c:char| !c.is_alphanumeric() && c!='_').filter(|w| !w.is_empty()) {
-            let w=word.to_lowercase();
-            if matches!(w.as_str(),"не"|"нет"|"без"|"никаких"|"dont"|"don"|"never"|"no"|"not") {
-                negate=3;
-                continue;
-            }
-            if negate==0 && w.len() <= 48 && CLIP.is_match(&w) {
-                return Some(w);
-            }
-            negate=negate.saturating_sub(1);
-        }
-    }
-    None
+#[cfg(test)]
+pub fn request(text:&str)->Option<String>{
+    let w=crate::subs::Word{t0:0.,t1:0.2,text:text.to_owned()};
+    commands::detect(&[w]).into_iter().next().map(|(_,word)|word)
 }
 
 #[derive(Clone,Debug)]
@@ -80,11 +65,11 @@ impl Pending {
     }
 }
 
-/// Один всплеск чата — один клип. У команды приоритет над автоматической реакцией.
+/// Повтор команды (в том числе из перекрывающихся отрезков) не даёт второй клип.
 pub fn enqueue_command(pending:&mut Vec<Pending>, last:&mut f64, time:f64, word:String, settings:&Settings) -> bool {
     if !settings.command || time-*last < 20.0 { return false; }
     pending.retain(|p| p.word.is_some() || (time-p.event).abs()>12.0);
-    pending.push(Pending::new(time,"по команде чата",Some(word),settings));
+    pending.push(Pending::new(time,"по голосу",Some(word),settings));
     *last=time;
     true
 }
@@ -166,8 +151,12 @@ impl Segments {
     }
     pub fn window(&self,m:&Pending)->Option<Window>{
         let origin=self.origin?;
-        let a=(m.event-origin-m.pre as f64).max(self.closed.first_key_value()?.1.start);
-        let b=(m.event-origin+m.post as f64).min(self.closed.last_key_value()?.1.end);
+        self.span(m.event-origin-m.pre as f64,m.event-origin+m.post as f64)
+    }
+    fn span(&self,from:f64,to:f64)->Option<Window>{
+        let origin=self.origin?;
+        let a=from.max(self.closed.first_key_value()?.1.start);
+        let b=to.min(self.closed.last_key_value()?.1.end);
         if b-a < 0.04 { return None; }
         let parts:Vec<_>=self.closed.values().filter(|s|s.end>a && s.start<b).copied().collect();
         let seek=(a-parts.first()?.start).max(0.0);
@@ -209,11 +198,11 @@ impl Window {
 mod tests {
     use super::*;
     #[test]
-    fn chat_variants_and_repeated_requests() {
-        for text in ["КЛИП!", "дайте клип", "заклипуй", "клипните это", "клипуйте", "клипаните!!","Клипни","клипайте", "clip it", "!clip", "КЛИИИППП","клипчик"] {
+    fn voice_variants_and_repeated_requests() {
+        for text in ["КЛИП!", "сделайте клип", "заклипуй", "клипните это", "клипуйте", "клипаните!!","Клипни","клипайте", "clip it", "!clip", "КЛИИИППП","клипчик"] {
             assert!(request(text).is_some(),"{text}");
         }
-        for text in ["клипер", "клипборд", "клиповать123", "не клипайте", "не надо клипать", "не делай клип", "don't clip", "https://x.ru/clip", "@clip", "эклипс", "my_clip"] {
+        for text in ["дайте клип", "клипер", "клипборд", "клиповать123", "не клипайте", "не надо клипать", "не делай клип", "don't clip", "https://x.ru/clip", "@clip", "эклипс", "my_clip"] {
             assert!(request(text).is_none(),"{text}");
         }
         let s=Settings::default();

@@ -73,7 +73,7 @@ impl History {
         clip.edit_url.clear();
         clip.rest.retain(|key, _| matches!(key.as_str(), "home" | "movie" | "source_offset" | "source_length" |
             "source_path" | "moment_offset" | "moment_clock" | "moment_trigger" | "slice_batch" | "views" | "download_bytes" |
-            "recording_quality" | "full_recording" | "chat_command" | "clip_clock"));
+            "recording_quality" | "recording_duration" | "full_recording" | "chat_command" | "voice_command" | "clip_clock"));
         if clip.url.is_empty() && !clip.slug.is_empty() && clip.source == "Клип зрителей" {
             clip.url = if let Some(id) = clip.slug.strip_prefix(crate::kick::CLIP_PREFIX) {
                 format!("https://kick.com/{}/clips/{id}", crate::kick::slug(&clip.login))
@@ -143,7 +143,7 @@ impl Source {
         None
     }
 
-    fn estimate(&self, quality: u32, stop: &AtomicBool) -> Option<(u64, bool)> {
+    pub(crate) fn estimate(&self, quality: u32, stop: &AtomicBool) -> Option<(u64, bool)> {
         match self {
             Self::Direct(slug) => {
                 let url = twitch::clip_download_url_q(slug, quality).ok()?;

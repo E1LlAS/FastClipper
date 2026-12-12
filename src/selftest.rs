@@ -241,7 +241,7 @@ const PLAN: &[S] = &[
         e.mode = "split".into();
         e.set_share(1, 70.0);
         log.push(format!("доли: {:?} высоты {:?}", e.shares().iter().map(|x| x.round()).collect::<Vec<_>>(), e.heights(1920)));
-        e.texts.push(crate::edit::Text { text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), at: 0.0, length: None });
+        e.texts.push(crate::edit::Text { text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), out: "Без анимации".into(), at: 0.0, length: None });
         e.subs = vec![
             crate::subs::Phrase { t0: 0.5, t1: 2.0, text: "Привет, чат".into() },
             crate::subs::Phrase { t0: 2.0, t1: 4.0, text: "сегодня мы играем".into() },
