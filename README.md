@@ -13,7 +13,7 @@
   &nbsp;·&nbsp; <a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
 
-![Лизок в редакторе FastClipper. Слева дорожки, справа вертикальный клип с анимированной надписью](docs/img/text-lizok.gif)
+![FastClipper для Windows. Выбор момента, вебка, субтитры и монтаж с предпросмотром клипов на макете телефона](docs/img/fastclipper-overview.gif)
 
 ## Как начать
 
