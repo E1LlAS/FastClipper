@@ -35,6 +35,8 @@ pub struct Streamer {
     pub name: String,
     #[serde(default = "yes")]
     pub watch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<crate::live::Settings>,
 }
 
 fn yes() -> bool {
@@ -51,6 +53,7 @@ pub struct Config {
     pub quality: u32,
     pub vertical_mode: String,
     pub live: crate::live::Settings,
+    pub shared_live: bool,
     pub pre: u32,
     pub post: u32,
     pub min_score: u32,
@@ -114,6 +117,7 @@ impl Default for Config {
             quality: 1080,
             vertical_mode: "fill".into(),
             live: Default::default(),
+            shared_live: false,
             pre: 10,
             post: 10,
             min_score: 45,
@@ -153,6 +157,23 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn live_for(&self, login: &str) -> &crate::live::Settings {
+        if !self.shared_live {
+            if let Some(settings) = self.streamers.iter()
+                .find(|s| s.login == login).and_then(|s| s.live.as_ref()) {
+                return settings;
+            }
+        }
+        &self.live
+    }
+
+    fn normalize_live(&mut self) {
+        self.live.normalize();
+        for local in self.streamers.iter_mut().filter_map(|s| s.live.as_mut()) {
+            local.normalize();
+        }
+    }
+
     pub fn edited_root(&self) -> PathBuf {
         if self.edited_dir.trim().is_empty() {
             Path::new(&self.out_dir).join("Отредактированные")
@@ -360,7 +381,7 @@ impl Store {
         if migrate_live {
             cfg.live = crate::live::Settings::migrate(&cfg);
         }
-        cfg.live.normalize();
+        cfg.normalize_live();
         if cfg.out_dir.trim().is_empty() {
             cfg.out_dir = Config::default().out_dir;
         }

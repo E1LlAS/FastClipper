@@ -1530,7 +1530,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
     let mut said = false;
     let mut end: Option<End> = None;
     loop {
-        let opts = e.store.lock().unwrap().cfg.live.clone();
+        let opts = e.store.lock().unwrap().cfg.live_for(&login).clone();
         if opts.use_chat && chat_stop.is_none() {
             let stop=Arc::new(AtomicBool::new(false));
             chat_stop=Some(stop.clone());
@@ -1591,7 +1591,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
         let (log_engine,log_login)=(e.clone(),login.clone());
         let heard=voice.tick(&segs,&dir,opts.command,end.is_some(),flag,
             move |msg|log_engine.log(format!("{log_login}: {msg}")));
-        if !opts.command {pending.retain(|p:&Pending|p.word.is_none());}
+        pending.retain(|p| opts.accepts(p));
         for (at,word) in heard {
             if live::enqueue_command(&mut pending,&mut last_command,at,word,&opts) {
                 last_moment=at.max(last_moment);
@@ -1700,8 +1700,9 @@ fn audio_over(audio: &[(f64, f64)], event: f64) -> f64 {
 fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&UserInfo,
     work:&live::SessionDir, window:live::Window, broadcast_start:Option<u64>, ended:bool) -> Result<(),String> {
     let cfg=e.cfg();
-    let opts=&cfg.live;
     let login=&info.login;
+    let opts=cfg.live_for(login);
+    if !opts.accepts(&m) { return Ok(()); }
     let yt=crate::youtube_live::is(login);
     let mut best=(0.,0.);
     if opts.use_chat {

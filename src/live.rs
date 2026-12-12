@@ -7,7 +7,7 @@ use std::path::{Path,PathBuf};
 use std::sync::{Arc,atomic::AtomicBool};
 use std::collections::BTreeMap;
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub pre:u32, pub post:u32,
@@ -36,6 +36,15 @@ impl Settings {
         self.command_post=self.command_post.clamp(1,60);
         self.min_score=self.min_score.min(90);
         self.sensitivity=self.sensitivity.clamp(1,5);
+    }
+
+    pub fn accepts(&self, moment: &Pending) -> bool {
+        if moment.word.is_some() { return self.command; }
+        match moment.by {
+            "чат" => self.use_chat,
+            "звук" => self.use_audio,
+            _ => true,
+        }
     }
 
     pub fn window(&self, command:bool) -> (u32,u32) {
