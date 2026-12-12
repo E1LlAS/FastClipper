@@ -3,6 +3,7 @@
 use crate::ff;
 use crate::store::tools_dir;
 use crate::twitch::{self, R};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,14 +16,14 @@ pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-parakeet
 const OLD_MODELS: &[&str] = &["ggml-base.bin", "ggml-small.bin", "ggml-small-q5_1.bin"];
 pub const LANGS: &[(&str, &str)] = &[("Русский", "ru"), ("English", "en"), ("Сам определи", "auto")];
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub t0: f64,
     pub t1: f64,
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Phrase {
     pub t0: f64,
     pub t1: f64,
@@ -199,6 +200,38 @@ pub fn transcribe_now(path: &str, a: f64, b: f64, quality: &str, lang: &str, sto
 pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
     let g = LOCK.lock().unwrap();
     transcribe_locked(g, path, a, b, quality, lang, stop, step)
+}
+
+/// Читаем длинные записи порциями. На стыке сохраняем слово в той части,
+/// в которой оказалась его середина. Все метки остаются на шкале исходника.
+pub fn transcribe_range(path: &str, start: f64, end: f64, quality: &str, lang: &str, stop: &AtomicBool,
+    report: &dyn Fn(String, f64)) -> R<Vec<Word>> {
+    let span = end - start;
+    if span <= 0.0 || !span.is_finite() { return Err("Не задан отрезок для распознавания.".into()); }
+    let mut words = Vec::new();
+    const CHUNK:f64 = 180.0;
+    let parts = (span / CHUNK).ceil() as usize;
+    for i in 0..parts {
+        if stop.load(Ordering::Relaxed) { return Err("Распознавание остановлено.".into()); }
+        let base = start + i as f64 * CHUNK;
+        let edge = (base + CHUNK).min(end);
+        let progress = (base-start)/span;
+        let from = (base - 1.5).max(start);
+        let to = (edge + 1.5).min(end);
+        let step = |detail:String| {
+            let msg=if parts>1 { format!("Часть {} из {parts} · {detail}",i+1) } else { detail };
+            report(msg,progress);
+        };
+        step("Распознаю речь…".into());
+        let text=transcribe(path,from,to,quality,lang,stop,&step)?;
+        words.extend(text.into_iter().filter(|w| {
+            let middle=(w.t0+w.t1)*0.5;
+            middle>=base && (middle<edge || (i+1==parts && middle<=edge))
+        }));
+    }
+    if stop.load(Ordering::Relaxed) {return Err("Распознавание остановлено.".into());}
+    words.sort_by(|a,b|a.t0.total_cmp(&b.t0));
+    Ok(words)
 }
 
 #[allow(clippy::too_many_arguments)]

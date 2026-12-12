@@ -2,6 +2,7 @@
 use crate::ff;
 use crate::store::{tools_dir, BaseRow};
 use crate::twitch::{self, R};
+use std::time::Duration;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ fn tag(text: &str) -> String {
 pub fn describe(login: &str, name: &str, game: &str, title: &str, key: &str) -> String {
     // стример с Kick хранится как «ник@kick»: в название и хештеги идёт чистый ник и своя площадка
     let kick = crate::kick::is(login);
+    let yt = crate::youtube_live::is(login);
     let (login, name) = (crate::kick::slug(login), crate::kick::slug(name));
     let name = if name.is_empty() { login } else { name };
     let mut title = title.trim().to_string();
@@ -44,7 +46,7 @@ pub fn describe(login: &str, name: &str, game: &str, title: &str, key: &str) -> 
     let mut out: Vec<String> = vec![];
     for t in [tag(login), tag(name), tag(game)]
         .into_iter()
-        .chain([if kick { "#kick" } else { "#twitch" }, if kick { "#кик" } else { "#твич" }, "#стрим", "#стример", "#нарезка", "#клипы", "#моменты", "#рекомендации"].map(String::from))
+        .chain([if yt { "#youtube" } else if kick { "#kick" } else { "#twitch" }, if yt { "#ютуб" } else if kick { "#кик" } else { "#твич" }, "#стрим", "#стример", "#нарезка", "#клипы", "#моменты", "#рекомендации"].map(String::from))
     {
         if !t.is_empty() && !out.contains(&t) {
             out.push(t);
@@ -210,6 +212,7 @@ pub struct YtVideo {
     pub channel: String,
     pub length: u64,
     pub views: u64,
+    pub live: bool,
     pub url: String,
 }
 
@@ -220,13 +223,18 @@ fn yv(e: &Value) -> YtVideo {
         channel: e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or("").into(),
         length: e["duration"].as_f64().unwrap_or(0.0) as u64,
         views: e["view_count"].as_u64().unwrap_or(0),
+        live: e["is_live"].as_bool().unwrap_or(false) || e["live_status"].as_str() == Some("is_live"),
         url: e["webpage_url"].as_str().map(String::from).unwrap_or(format!("https://www.youtube.com/watch?v={id}")),
         id,
     }
 }
 
 pub fn yt_search(q: &str, count: u32) -> R<Vec<YtVideo>> {
-    let out = ytdlp(&["--flat-playlist".into(), "-J".into(), format!("ytsearch{count}:{q}")], None, |_| {})?;
+    yt_search_with_stop(q, count, None)
+}
+
+pub fn yt_search_with_stop(q: &str, count: u32, stop: Option<&AtomicBool>) -> R<Vec<YtVideo>> {
+    let out = ytdlp(&["--flat-playlist".into(), "-J".into(), format!("ytsearch{count}:{q}")], stop, |_| {})?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     Ok(d["entries"].as_array().cloned().unwrap_or_default().iter().filter(|e| e["id"].is_string()).map(|e| {
         let mut v = yv(e);
@@ -235,10 +243,30 @@ pub fn yt_search(q: &str, count: u32) -> R<Vec<YtVideo>> {
     }).collect())
 }
 
+pub fn yt_preview_info(id: &str, stop: &AtomicBool) -> R<YtVideo> {
+    let url = format!("https://www.youtube.com/watch?v={id}");
+    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--ignore-no-formats-error".into(), "--".into(), url], Some(stop), |_| {})?;
+    let data: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
+    let video = yv(&data);
+    if video.id != id || video.title.is_empty() { return Err("YouTube не вернул данные ролика.".into()); }
+    Ok(video)
+}
+
 pub fn yt_info(url: &str) -> R<YtVideo> {
-    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--".into(), url.into()], None, |_| {})?;
+    yt_info_with_stop(url, &AtomicBool::new(false))
+}
+
+pub fn yt_info_with_stop(url: &str, stop: &AtomicBool) -> R<YtVideo> {
+    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--".into(), url.into()], Some(stop), |_| {})?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
-    Ok(yv(&d))
+    let video = yv(&d);
+    if video.live {
+        return Err("Эфир ещё идёт. Для нарезки записи дождись его завершения.".into());
+    }
+    if matches!(d["live_status"].as_str(), Some("is_upcoming" | "post_live")) {
+        return Err("Запись этого эфира пока недоступна.".into());
+    }
+    Ok(video)
 }
 
 fn find_out(folder: &Path, stem: &str) -> Option<PathBuf> {
@@ -274,21 +302,60 @@ pub fn movie_low(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnM
     find_out(folder, "movie").ok_or("видео не скачалось".into())
 }
 
-/// Скачивает отрезок ролика в mp4.
-pub fn yt_cut(url: &str, start: u64, dur: u64, out: &Path, max_h: u32, stop: &AtomicBool) -> R<PathBuf> {
-    let stem = out.with_extension("");
+/// Одна локальная копия видео для последовательной нарезки.
+pub fn download_video(url: &str, folder: &Path, max_h: u32, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
     ytdlp(
         &[
+            "--no-playlist".into(),
             "-f".into(), format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b"),
-            "--merge-output-format".into(), "mp4".into(),
-            "--download-sections".into(), format!("*{start}-{}", start + dur),
-            "-o".into(), format!("{}.%(ext)s", stem.to_string_lossy()),
+            "--merge-output-format".into(), "mkv".into(),
+            "-o".into(), folder.join("source.%(ext)s").to_string_lossy().into(),
             "--".into(), url.into(),
         ],
         Some(stop),
-        |_| {},
+        progress,
     )?;
+    find_out(folder, "source").ok_or("видео не скачалось".into())
+}
+
+/// Скачивает отрезок ролика в mp4.
+pub fn yt_cut(url: &str, start: u64, dur: u64, out: &Path, max_h: u32, stop: &AtomicBool) -> R<PathBuf> {
+    cut_url(url, start as f64, dur as f64, out, max_h, stop, true)
+}
+
+pub fn cut_url(url: &str, start: f64, dur: f64, out: &Path, max_h: u32, stop: &AtomicBool, exact: bool) -> R<PathBuf> {
+    let stem = out.with_extension("");
+    let mut args = vec![
+            "-f".into(), format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b"),
+            "--merge-output-format".into(), "mp4".into(),
+            "--remux-video".into(), "mp4".into(),
+            "--download-sections".into(), format!("*{start:.3}-{:.3}", start + dur),
+            "-o".into(), format!("{}.%(ext)s", stem.to_string_lossy()),
+    ];
+    if exact { args.push("--force-keyframes-at-cuts".into()); }
+    args.extend(["--".into(), url.into()]);
+    ytdlp(&args, Some(stop), |_| {})?;
     if out.exists() { Ok(out.to_path_buf()) } else { Err("YouTube не отдал отрезок".into()) }
+}
+
+/// Прогноз сетевого трафика по выбранным видео- и аудиодорожкам, без скачивания записи.
+pub fn section_bytes(url: &str, seconds: f64, max_h: u32, stop: &AtomicBool) -> Option<u64> {
+    if !ytdlp_path().is_file() { return None; }
+    let data = ytdlp(&["-J".into(), "--skip-download".into(), "-f".into(),
+        format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b"), "--".into(), url.into()], Some(stop), |_| {}).ok()?;
+    let v: Value = serde_json::from_str(data.trim()).ok()?;
+    let length = v["duration"].as_f64().filter(|v| *v > 0.0);
+    let estimate = |track: &Value| {
+        let bytes = track["filesize"].as_f64().or_else(|| track["filesize_approx"].as_f64());
+        match (length, bytes) {
+            (Some(full), Some(bytes)) => Some(bytes * (seconds / full).min(1.0)),
+            _ => track["tbr"].as_f64().map(|rate| rate * 125.0 * seconds),
+        }
+    };
+    let total = if let Some(tracks) = v["requested_formats"].as_array() {
+        tracks.iter().map(estimate).sum::<Option<f64>>()?
+    } else { estimate(&v)? };
+    (total > 0.0).then_some(total.ceil() as u64)
 }
 
 /// Один кадр ролика в момент at, чтобы показать, где чат. Возвращает (путь, длина ролика).
@@ -412,172 +479,73 @@ pub fn live_now(logins: &[String], progress: impl Fn(f64) + Sync) -> Vec<LiveRow
 
 // ---------- стоковые СДВГ-видео ----------
 
-pub const STOCK_QUERIES: &[(&str, &str)] = &[
-    ("Паркур в Minecraft", "minecraft parkour gameplay no copyright 4k"),
-    ("Subway Surfers", "subway surfers gameplay no copyright"),
-    ("GTA мега-рампы", "gta 5 mega ramp gameplay no copyright"),
-    ("Trackmania", "trackmania gameplay no copyright"),
-    ("Geometry Dash", "geometry dash gameplay no copyright"),
-    ("Чистка ковров", "satisfying carpet cleaning no copyright"),
-    ("Резка мыла", "satisfying soap cutting no copyright"),
-    ("Kinetic sand", "satisfying kinetic sand cutting no copyright"),
-    ("Мраморные шарики", "marble run satisfying no copyright"),
-    // шарик отскакивает от стенок вращающихся колец и вылетает в прорезь (ball escape simulation)
-    ("Шарик в кольцах", "bouncing ball escape rotating circles satisfying simulation no copyright"),
-    ("Гидравлический пресс", "hydraulic press satisfying no copyright"),
-    ("Слаймы", "satisfying slime asmr no copyright"),
-    ("Готовка", "satisfying cooking asmr no copyright"),
-];
+pub const STOCK_TOPICS: &[&str] = &["Minecraft — паркур", "GTA V — мега-рампы", "SuperTux — спидран", "Даунхилл — спуск на велосипеде"];
 
-/// Проверенные вручную ролики для тем: чистый геймплей без вебкамеры, логотипов, надписей и чёрных полос,
-/// 1080p, с каналов, которые прямо разрешают брать видео («no copyright / free to use»).
-/// Для каждого ролика: id на YouTube и чистое окно в секундах (без начала и концовки).
-/// Короткие ролики стоят первыми: они скачиваются быстрее. Проверено 09.12.2026.
-pub const STOCK_CURATED: &[(&str, &[(&str, u32, u32)])] = &[
-    ("Паркур в Minecraft", &[
-        ("XBIaqOm0RKQ", 3, 420),    // GameplaysForFree, день, 1080p60 (CC BY: просит указать канал)
-        ("952ILTHDgC4", 20, 1178),  // Orbital - No Copyright Gameplay, ночь с шейдерами, 1080p60
-        ("4JSnckX3ZLg", 20, 1158),  // Rephyr - No Copyright Gameplay, яркие цветные карты, 1080p60
-        ("u7kdVe8q5zs", 20, 1830),  // Orbital - No Copyright Gameplay, 1080p60
-    ]),
-    ("Subway Surfers", &[
-        ("i0M4ARe9v0Y", 3, 305),    // официальный канал Subway Surfers, без интерфейса игры, 1080p30
-        ("dsIOso4gsQI", 3, 370),    // официальный канал, Subway Surfers City, без интерфейса, 1080p60
-        ("Xo16J6fT1bE", 20, 536),   // Kaiju - No Copyright Gameplay, со счётом игры, 1080p60
-        ("qKLi8rkRauU", 20, 576),   // Dope Gameplays, со счётом игры, 1080p60
-    ]),
-    ("GTA мега-рампы", &[
-        ("OoP7csWPmWo", 20, 520),   // Dope Gameplays, 1080p60
-        ("z121mUPexGc", 20, 526),   // Dope Gameplays, 1080p60
-        ("9tp1FAeaVhE", 20, 596),   // OrbitalNCG +, 1080p60
-        ("QqRRG1ZfsAs", 20, 885),   // Dope Gameplays, 1080p60
-    ]),
-    ("Trackmania", &[
-        ("xFuqSVMA2ec", 3, 315),    // Obscure - No Copyright Gameplay, 1080p60
-        ("BIvHJ8jfnOM", 20, 608),   // SlaskNC, 1080p60 (в левом верхнем углу крошечный счётчик кадров)
-    ]),
-    ("Geometry Dash", &[
-        ("Bc337KosgrI", 20, 440),   // IDK Daniel, первые уровни, 1440x1080 60 fps
-    ]),
-];
+const GAMEPLAY: &str = "https://raw.githubusercontent.com/Prixeree/docuforge-assets/af1ecb7a85c0b5d4dfd1af3ebe80bd75cca800b1/clips/hd/";
+const LICENSE: &str = "Creative Commons Attribution 3.0 — https://creativecommons.org/licenses/by/3.0/";
 
-/// Сколько секунд фонового видео берём.
-const STOCK_LEN: u64 = 240;
-/// Ролики не длиннее этого качаем целиком в 4 потока и режем у себя: так в разы быстрее и надёжнее,
-/// чем просить отрезок у сервера (тот идёт в один поток и иногда обрывается).
-const STOCK_WHOLE_MAX: u64 = 1300;
+/// Готовые отрезки с известным источником и автором. Список закреплён на конкретных файлах.
+pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: impl Fn(f64)) -> R<PathBuf> {
+    let (urls, author, source) = match name {
+        "Minecraft — паркур" => (
+            ["BXUA2FncVPI_00.mp4", "BXUA2FncVPI_01.mp4", "BXUA2FncVPI_02.mp4"].map(|file| format!("{GAMEPLAY}{file}")).to_vec(),
+            "Orbital - No Copyright Gameplay",
+            "https://youtu.be/BXUA2FncVPI",
+        ),
+        "GTA V — мега-рампы" => (
+            ["weAUrmRLpnk_00.mp4", "weAUrmRLpnk_01.mp4", "weAUrmRLpnk_02.mp4"].map(|file| format!("{GAMEPLAY}{file}")).to_vec(),
+            "Orbital - No Copyright Gameplay",
+            "https://youtu.be/weAUrmRLpnk",
+        ),
+        "SuperTux — спидран" => (
+            vec!["https://upload.wikimedia.org/wikipedia/commons/c/cc/SuperTux_0.4.0_Ice_in_the_Hole_speedrun.webm".into()],
+            "SuperTux Development Team, brmbrmcar",
+            "https://commons.wikimedia.org/wiki/File:SuperTux_0.4.0_Ice_in_the_Hole_speedrun.webm",
+        ),
+        "Даунхилл — спуск на велосипеде" => (
+            vec!["https://upload.wikimedia.org/wikipedia/commons/9/98/Mountain_biking_Downhill.webm".into()],
+            "Mountain Biking TV",
+            "https://commons.wikimedia.org/wiki/File:Mountain_biking_Downhill.webm",
+        ),
+        _ => return Err("нет такой подборки".into()),
+    };
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let Some((url, out)) = urls.iter().enumerate().find_map(|(i, url)| {
+        let path = folder.join(format!("{name} {:02}.mp4", i + 1));
+        (!path.exists()).then_some((url, path))
+    }) else {
+        return Err("Все видео этой темы уже скачаны.".into());
+    };
 
-/// Скачивает отрезок [start, start+len] ролика id в файл out без звука. whole: качать ролик целиком и резать у себя.
-/// Ok(false) — этот ролик не получился, можно пробовать следующий.
-fn stock_fetch(id: &str, start: u64, len: u64, whole: bool, folder: &Path, out: &Path, stop: &AtomicBool, progress: &impl Fn(f64)) -> R<bool> {
-    let tag = format!("_stock_tmp_{:08x}", rand::random::<u32>());
-    let tmp = folder.join(&tag);
-    let r = ytdlp(
-        &[
-            // сначала H.264 1080p (60 кадров, если есть), потом 720p: такой файл не надо пережимать
-            "-f".to_string(), "bv*[vcodec^=avc1][height<=1080][height>=720]/bv*[height<=1080][height>=720]/bv*[height<=1080]/bv*".into(),
-            "-N".into(), "4".into(),
-        ]
-        .into_iter()
-        .chain(if whole { vec![] } else { vec!["--download-sections".to_string(), format!("*{start}-{}", start + len)] })
-        .chain(["-o".to_string(), format!("{}.%(ext)s", tmp.to_string_lossy()), "--".into(), format!("https://www.youtube.com/watch?v={id}")])
-        .collect::<Vec<String>>(),
-        Some(stop),
-        progress,
-    );
-    let got = find_out(folder, &tag);
-    if r.is_err() || got.is_none() {
-        // недокачанные куски не оставляем в папке
-        if let Ok(rd) = std::fs::read_dir(folder) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&tag) {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
+    let tmp = folder.join(format!("_stock_{:016x}", rand::random::<u64>()));
+    let downloaded = tmp.with_extension("src");
+    let converted = tmp.with_extension("mp4");
+    let result = (|| {
+        twitch::download(url, &downloaded, Some(stop), |p| progress(0.9 * p))?;
+        let src_path = downloaded.to_string_lossy();
+        let dst_path = converted.to_string_lossy();
+        let mut args = vec!["-i", &src_path, "-map", "0:v:0", "-an"];
+        if url.ends_with(".mp4") {
+            args.extend(["-c:v", "copy"]);
+        } else {
+            args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20"]);
+        }
+        let attribution = format!("{name} | {author} | {source} | {LICENSE} | Без звука.");
+        let comment = format!("comment={attribution}");
+        args.extend(["-metadata", &comment, "-movflags", "+faststart", &dst_path]);
+        let encoded = ff::run_stoppable(&args, stop, Duration::from_secs(600));
+        if !ff::ok(&encoded) || ff::video_duration(&dst_path) <= 0.0 {
+            return Err(ff::err_text(&encoded));
         }
         if stop.load(Ordering::Relaxed) {
             return Err("остановлено".into());
         }
-        // сайт закрыт или молчит: другие ролики с него тоже не скачаются, перебирать их незачем
-        if let Err(e) = &r {
-            if e.contains("Похоже на блокировку") {
-                return Err(e.clone());
-            }
-        }
-        return Ok(false);
-    }
-    let got = got.unwrap();
-    let gs = got.to_string_lossy().to_string();
-    let os = out.to_string_lossy().to_string();
-    let (ss, t) = ((if whole { start } else { 0 }).to_string(), len.to_string());
-    // H.264 просто перекладываем в mp4 без звука; другой кодек пережимаем быстро
-    let copy = ff::run(&["-ss", &ss, "-i", &gs, "-t", &t, "-map", "0:v:0", "-an", "-c:v", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", &os]);
-    let mut ok = ff::ok(&copy) && out.exists() && probe_is_h264(&os);
-    if !ok {
-        let _ = std::fs::remove_file(out);
-        let fixed = ff::run(&["-ss", &ss, "-i", &gs, "-t", &t, "-map", "0:v:0", "-an", "-vf", "scale=-2:'min(1080,ih)'", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-movflags", "+faststart", &os]);
-        ok = ff::ok(&fixed) && out.exists();
-        if !ok {
-            let _ = std::fs::remove_file(out);
-        }
-    }
-    let _ = std::fs::remove_file(&got);
-    Ok(ok)
-}
-
-/// Скачивает 4 минуты фонового видео в папку стоков: «Название.mp4», «Название 2.mp4» и так далее.
-/// Сначала берётся следующий ещё не использованный ролик из проверенного списка STOCK_CURATED, отрезок —
-/// со случайного места внутри чистого окна, поэтому два скачивания не совпадают. Когда проверенные ролики темы
-/// кончились или не скачались (удалён, закрыт в регионе), ищем на YouTube: ролики 8–90 минут, сначала те,
-/// где в названии прямо сказано «no copyright / free to use», отрезок с 20% длины, чтобы не попасть на заставку.
-/// Качество 1080p (если нет — 720p), звук убирается, H.264 не пережимается.
-pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: impl Fn(f64)) -> R<PathBuf> {
-    let q = STOCK_QUERIES.iter().find(|x| x.0 == name).map(|x| x.1).ok_or("нет такого стока")?;
-    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let clean: String = name.chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '_').collect();
-    let clean = clean.trim().to_string();
-    let have = (1..100).take_while(|k| folder.join(if *k == 1 { format!("{clean}.mp4") } else { format!("{clean} {k}.mp4") }).exists()).count();
-    let out = folder.join(if have == 0 { format!("{clean}.mp4") } else { format!("{clean} {}.mp4", have + 1) });
-    // какие ролики уже брали в стоки: не качаем один и тот же дважды
-    let used_path = folder.join(".used_stock_ids.txt");
-    let used: Vec<String> = std::fs::read_to_string(&used_path).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect();
-    let done = |id: &str| {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&used_path) {
-            let _ = std::io::Write::write_all(&mut f, format!("{id}\n").as_bytes());
-        }
-    };
-    // 1. проверенные ролики темы
-    let curated = STOCK_CURATED.iter().find(|x| x.0 == name).map(|x| x.1).unwrap_or(&[]);
-    for &(id, from, to) in curated.iter().filter(|v| !used.iter().any(|u| u == v.0)) {
-        let (from, to) = (from as u64, (to as u64).max(from as u64 + 30));
-        let len = STOCK_LEN.min(to - from);
-        let start = from + rand::random::<u32>() as u64 % (to - from - len + 1);
-        if stock_fetch(id, start, len, to <= STOCK_WHOLE_MAX, folder, &out, stop, &progress)? {
-            done(id);
-            return Ok(out);
-        }
-    }
-    // 2. поиск: только длинные ролики, сначала с прямым разрешением в названии
-    let mut list: Vec<YtVideo> = yt_search(q, 15)?.into_iter().filter(|v| v.length >= 480 && v.length <= 5400 && !used.contains(&v.id)).collect();
-    let free = |v: &YtVideo| {
-        let t = v.title.to_lowercase();
-        t.contains("no copyright") || t.contains("no-copyright") || t.contains("copyright free") || t.contains("copyright-free") || t.contains("free to use") || t.contains("free-to-use")
-    };
-    list.sort_by_key(|v| !free(v));
-    for v in &list {
-        let start = v.length / 5;
-        let len = STOCK_LEN.min(v.length - start - 20);
-        if stock_fetch(&v.id, start, len, v.length <= STOCK_WHOLE_MAX, folder, &out, stop, &progress)? {
-            done(&v.id);
-            return Ok(out);
-        }
-    }
-    Err("подходящий ролик не скачался".into())
-}
-
-fn probe_is_h264(path: &str) -> bool {
-    // ff::run ставит «-loglevel error», а при нём описание потоков не печатается: проверка всегда
-    // отвечала «не H.264», и каждый ролик зря пережимался. Возвращаем обычный уровень для этого вызова.
-    let o = ff::run(&["-loglevel", "info", "-hide_banner", "-i", path]);
-    String::from_utf8_lossy(&o.stderr).contains("Video: h264")
+        std::fs::rename(&converted, &out).map_err(|e| e.to_string())?;
+        let _ = std::fs::write(out.with_extension("credits.txt"), attribution.replace(" | ", "\n"));
+        progress(1.0);
+        Ok(out)
+    })();
+    let _ = std::fs::remove_file(downloaded);
+    let _ = std::fs::remove_file(converted);
+    result
 }

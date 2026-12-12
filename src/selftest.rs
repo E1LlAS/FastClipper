@@ -11,11 +11,12 @@ pub struct Test {
     pub emoji: bool,                                 // FC_EMOJI: вместо тура снимаем кадры эмодзи
     pub got: std::sync::Arc<std::sync::atomic::AtomicUsize>, // сколько снимков уже записано
     pub asked: usize,
+    pub input: Vec<egui::Event>,
 }
 
 impl Test {
     pub fn new(dir: String) -> Self {
-        Self { dir: dir.into(), step: 0, wait_until: 0.0, log: vec![], t0: std::time::Instant::now(), emoji: std::env::var_os("FC_EMOJI").is_some(), got: Default::default(), asked: 0 }
+        Self { dir: dir.into(), step: 0, wait_until: 0.0, log: vec![], t0: std::time::Instant::now(), emoji: std::env::var_os("FC_EMOJI").is_some(), got: Default::default(), asked: 0, input: vec![] }
     }
 }
 
@@ -34,7 +35,119 @@ enum S {
     Shot(&'static str),
     Do(fn(&mut App, &egui::Context, &mut Vec<String>)),
     WaitExport,
+    Pointer(f32,f32,Option<bool>),
+    WaitCam,
 }
+
+// Реальный путь открытия и применения фонового результата. Фиксированная
+// пауза пропускает медленные машины и не гарантирует, что рамки уже видны.
+const CAMERA_PLAN: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a, ctx, log| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280., 800.)));
+        log.push(a.test_cam_open());
+        a.editor.tool_top_test(0);
+    }),
+    S::WaitCam,
+    S::Wait(0.5),
+    S::Do(|a, _, log| log.push(a.editor.cam_state_test())),
+    S::Shot("camera"),
+    S::Wait(1.0),
+];
+
+const MASK_PLAN: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,ctx,log|{
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        log.push(a.test_cam_open()); a.editor.tool_top_test(0);
+    }),
+    S::WaitCam,S::Wait(0.8),S::Shot("plain"),
+    S::Do(|a,_,_|a.editor.test_frame_option(crate::edit::FrameShape::RoundedAt(32))),
+    S::Wait(0.7),S::Shot("rounded"),
+    S::Do(|a,_,_|a.editor.test_frame_option(crate::edit::FrameShape::Circle)),
+    S::Wait(0.7),S::Shot("circle"),
+    S::Do(|a,ctx,_|{ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.,800.)));
+        a.editor.test_frame_option(crate::edit::FrameShape::Portrait);}),
+    S::Wait(1.),S::Shot("portrait"),
+    S::Do(|a,_,_|a.editor.test_frame_option(crate::edit::FrameShape::Oval)),
+    S::Wait(0.7),S::Shot("oval"), S::Wait(0.6),
+];
+
+const TEXTFIT_PLAN: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.,800.)));
+        a.test_features(7);
+    }),
+    S::WaitCam, S::Wait(0.6),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(0)), S::Wait(0.7),
+    S::Do(|a,_,_| {
+        for step in [1, 2, 3, 10] { a.editor.overlay_test_scene(step); }
+    }), S::Wait(0.9), S::Shot("overlap"),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1440.,960.)));
+        a.editor.overlay_test_scene(11);
+    }), S::Wait(0.9), S::Shot("long"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(12)), S::Wait(0.7), S::Shot("corner"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(13)), S::Wait(0.7), S::Shot("landscape"),
+    S::Wait(0.5),
+];
+
+const OVERLAY_PLAN: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        a.test_features(7);
+    }),
+    S::WaitCam, S::Wait(0.6),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(0)), S::Wait(0.8), S::Shot("text"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(1)), S::Wait(0.8), S::Shot("blur"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(6)), S::Wait(0.8), S::Shot("large"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(7)), S::Wait(0.3),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(2)), S::Wait(0.8), S::Shot("expanded"),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.,800.)));
+        a.editor.overlay_test_scene(3);
+    }), S::Wait(0.8), S::Shot("overlap"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(4)), S::Wait(0.8), S::Shot("after"),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1440.,960.)));
+        a.editor.overlay_test_scene(5);
+        a.editor.overlay_test_scene(8);
+    }), S::Wait(1.2), S::Shot("under"),
+    S::Do(|a,_,_| a.editor.overlay_test_scene(9)), S::Wait(0.7), S::Shot("above"),
+    S::Do(|a,_,_| {a.editor.overlay_test_scene(5); a.editor.timeline_test_scene();}),
+    S::Wait(0.7), S::Shot("subtitles"),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        a.editor.tool_top_test(3);
+    }), S::Wait(0.7), S::Shot("media"),
+    S::Do(|a,_,_| a.editor.tool_top_test(4)), S::Wait(0.6), S::Shot("background"),
+    S::Do(|a,_,_| a.editor.tool_top_test(5)), S::Wait(0.6), S::Shot("look"),
+    S::Do(|a,_,_| a.editor.tool_top_test(0)), S::Wait(0.6), S::Shot("frames"),
+    S::Do(|a,_,_| {a.go_tab(5,a.now());a.test_page(1,a.now());}), S::Wait(0.7), S::Shot("database"),
+    S::Do(|a,_,_| a.test_page(2,a.now())), S::Wait(0.7), S::Shot("log"),
+    S::Do(|a,_,_| a.test_page(0,a.now())), S::Wait(0.6), S::Shot("settings"),
+    S::Do(|a,_,_| a.go_tab(0,a.now())), S::Wait(0.6), S::Shot("clips"),
+    S::Do(|a,_,_| a.go_tab(2,a.now())), S::Wait(0.6), S::Shot("recordings"),
+    S::Do(|a,_,_| a.go_tab(3,a.now())), S::Wait(0.6), S::Shot("youtube"),
+    S::Do(|a,_,_| a.go_tab(4,a.now())), S::Wait(0.6), S::Shot("files"),
+    S::Do(|a,_,_| a.go_tab(6,a.now())), S::Wait(0.6), S::Shot("history"), S::Wait(0.6),
+];
+
+const CATALOG_PLAN: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,ctx,_| {ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));a.test_features(7);}),
+    S::Wait(0.7),
+    S::Do(|a,_,_|a.editor.test_catalog(2,"https://t.me/addstickers/HotCherry")),
+    S::Wait(9.0), S::Shot("stickers"),
+    S::Do(|a,_,_|a.editor.test_catalog(2,"https://t.me/addemoji/EmojiStatus")),
+    S::Wait(9.0), S::Shot("emoji"),
+    S::Do(|a,_,_|a.editor.test_catalog(0,"кот")),
+    S::Wait(18.0), S::Shot("gif"),
+    S::Do(|a,_,_|a.editor.test_catalog(0,"Giphy stickers")),
+    S::Wait(18.0), S::Shot("gif-art"), S::Wait(1.0),
+];
 
 const PLAN: &[S] = &[
     S::Wait(2.0),
@@ -100,7 +213,7 @@ const PLAN: &[S] = &[
         e.mode = "split".into();
         e.set_share(1, 70.0);
         log.push(format!("доли: {:?} высоты {:?}", e.shares().iter().map(|x| x.round()).collect::<Vec<_>>(), e.heights(1920)));
-        e.texts.push(crate::edit::Text { text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), at: 0.0 });
+        e.texts.push(crate::edit::Text { text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), at: 0.0, length: None });
         e.subs = vec![
             crate::subs::Phrase { t0: 0.5, t1: 2.0, text: "Привет, чат".into() },
             crate::subs::Phrase { t0: 2.0, t1: 4.0, text: "сегодня мы играем".into() },
@@ -169,7 +282,7 @@ const PLAN: &[S] = &[
             log.push(format!("правка: {f} длина {:.2}", crate::ff::media_duration(&f)));
         }
         a.go_tab(0, a.now());
-        a.test_kind(1);
+        a.test_kind(2);
     }),
     S::Wait(0.9),
     S::Shot("08_edited_list"),
@@ -282,6 +395,245 @@ const PLAN: &[S] = &[
     S::Wait(0.5),
 ];
 
+// Два запуска с одной тестовой библиотекой. Второй должен открыть проект с диска.
+// Изолированный профиль содержит черновик с коротким тестовым видео.
+const EXPORT_PROGRESS_PLAN: &[S] = &[
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        a.test_yt_clips();
+        a.go_tab(3,a.now());
+        a.test_kind(3);
+        if let Some(clip)=a.visible(3).into_iter().find(|c|c.id=="qa-first") {
+            a.open_editor(Some(clip),a.now());
+        }
+    }),
+    S::Wait(1.0), S::Shot("before"),
+    S::Do(|a,_,_| a.editor.export_test()),
+    S::Wait(3.2), S::Shot("progress"),
+    S::Wait(2.2), S::Shot("progress_later"),
+    S::Do(|a,_,_| {
+        if std::env::var("FC_TEST_EXPORT_PROGRESS").as_deref()==Ok("stop") {
+            a.editor.stop_export_test();
+        }
+    }),
+    S::WaitExport, S::Wait(0.5), S::Shot("result"),
+    S::Do(|a,_,log| {
+        log.push(format!("Черновик {} · экспорт {:?}",a.editor.has_draft("qa-first"),a.test_edited_file()));
+    }),
+    S::Wait(0.4),
+];
+
+const DRAFT_PLAN: &[S] = &[
+    S::Do(|a, ctx, _| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)));
+        a.test_yt_clips();
+        a.go_tab(3, a.now());
+        a.test_kind(1);
+    }),
+    S::Wait(0.7),
+    S::Shot("work_before"),
+    S::Do(|a, _, log| {
+        log.push(format!("Черновиков при запуске: {}", a.visible(3).len()));
+        a.test_kind(3);
+        let clips = a.visible(3);
+        let Some(clip) = clips.iter().find(|c| c.id == "qa-first") else { return };
+        a.open_editor(Some(clip.clone()), a.now());
+        if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("create") {
+            a.editor.e.volume = 0.63;
+            a.editor.e.speed = 1.25;
+            a.editor.e.subs = vec![crate::subs::Phrase { t0: 0.2, t1: 1.8, text: "Субтитры в черновике".into() }];
+            a.editor.seek_test(0.7);
+        }
+    }),
+    S::Wait(1.2),
+    S::Do(|a, _, log| {
+        log.push(format!("Правки: {} ×{}, {:?}", a.editor.e.volume, a.editor.e.speed, a.editor.e.subs));
+        log.push(a.editor.clock_test());
+        if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("resume") {
+            a.editor.export_test();
+        } else {
+            let second = a.visible(3).into_iter().find(|c| c.id == "qa-second");
+            a.open_editor(second, a.now());
+        }
+    }),
+    S::WaitExport,
+    S::Do(|a, _, log| {
+        a.go_tab(3, a.now());
+        a.test_kind(1);
+        log.push(format!("Черновиков после: {}, без правок: {}", a.visible(3).len(), !a.editor.has_draft("qa-second")));
+        if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("resume") {
+            a.test_kind(2);
+            log.push(format!("Экспорт: {:?}", a.test_edited_file()));
+        }
+    }),
+    S::Wait(0.9),
+    S::Shot("work_after"),
+    S::Wait(0.7),
+];
+
+const SPEED_PLAN: &[S] = &[
+    S::Do(|a, ctx, log| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)));
+        log.push(a.test_history(1));
+        a.editor.speed_test(1.25, 1.0);
+    }),
+    S::Wait(1.2),
+    S::Shot("narrow"),
+    S::Do(|a, _, _| a.editor.speed_test(3.75, 0.6)),
+    S::Wait(0.7),
+    S::Shot("custom"),
+    S::Do(|a, _, _| a.editor.speed_track_test(true)),
+    S::Wait(0.7),
+    S::Shot("zoom_audio"),
+    S::Do(|a, _, _| a.editor.timeline_test_scene()),
+    S::Wait(0.7),
+    S::Shot("tracks"),
+    // Тянем конец последней фразы до соседнего края медиа (5 с).
+    S::Pointer(274.,389.,Some(true)),
+    S::Pointer(198.,389.,None), S::Wait(0.25), S::Shot("snap"),
+    S::Pointer(198.,389.,Some(false)), S::Pointer(6.,48.,None), S::Wait(0.15),
+    S::Do(|a,_,_| a.editor.timeline_test_scene()),
+    S::Do(|a,_,_| a.editor.preview_test_scene(0)), S::Wait(0.7), S::Shot("big_result"),
+    S::Do(|a,_,_| a.editor.preview_test_scene(1)), S::Wait(0.7), S::Shot("big_source"),
+    S::Do(|a,_,_| a.editor.preview_test_scene(2)), S::Wait(0.8), S::Shot("phrase_end"),
+    S::Do(|a,_,_| a.editor.preview_test_scene(3)), S::Wait(0.8), S::Shot("phrase_start"),
+    S::Do(|a, ctx, _| {
+        a.editor.timeline_test_scene();
+        a.editor.speed_track_test(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+        a.editor.speed_test(1.5, 0.6);
+    }),
+    S::Wait(0.8),
+    S::Shot("medium"),
+    S::Do(|a, ctx, _| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1500.0, 880.0)));
+        a.editor.speed_test(5.0, 1.0);
+    }),
+    S::Wait(0.8),
+    S::Shot("wide"),
+    S::Wait(1.0),
+];
+
+const HISTORY_PLAN: &[S] = &[
+    S::Do(|a, ctx, log| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)));
+        log.push(a.test_history(0));
+    }),
+    S::Wait(1.0),
+    S::Shot("history_before"),
+    S::Do(|a, _, log| log.push(a.test_history(1))),
+    S::Wait(1.1),
+    S::Shot("history_open"),
+    S::Do(|a, _, log| log.push(a.test_history(3))),
+    S::Wait(2.5),
+    S::Do(|a, _, log| log.push(a.test_history(4))),
+    S::Do(|a, _, log| log.push(a.test_history(2))),
+    S::Wait(0.7),
+    S::Do(|a, _, log| log.push(a.test_history(0))),
+    S::Wait(1.1),
+    S::Shot("history_after"),
+    S::Wait(0.7),
+];
+
+const FEATURES: &[S] = &[
+    S::Do(|a,ctx,_| {ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));a.test_features(0);}),
+    S::Wait(1.0), S::Shot("clips"),
+    S::Do(|a,_,_|a.test_features(1)), S::Wait(0.7), S::Shot("compilation"),
+    S::Do(|a,_,_|a.test_features(2)), S::Wait(0.7), S::Shot("live"),
+    S::Do(|a,_,_|a.test_features(3)), S::Wait(0.6), S::Shot("recording"),
+    S::Do(|a,_,_|a.test_features(4)), S::Wait(0.7), S::Shot("modes"),
+    S::Do(|a,_,_|a.test_features(5)), S::Wait(0.6), S::Shot("speech"),
+    S::Do(|a,_,_|a.test_features(6)), S::Wait(7.5), S::Shot("search"),
+    S::Do(|a,_,_|a.test_features(7)), S::Wait(1.1), S::Shot("media"),
+    S::Do(|a,_,_|a.test_features(8)), S::Wait(4.0), S::Shot("library"), S::Wait(0.8),
+    S::Do(|a,_,_|a.test_features(9)), S::Wait(0.7), S::Shot("full"),
+    S::Do(|a,_,_|a.test_features(10)), S::Wait(1.7), S::Shot("original"),
+    S::Do(|a,_,_|a.test_features(14)), S::Wait(0.8), S::Shot("shapes"),
+    S::Do(|a,_,_|a.test_features(15)), S::Wait(0.5), S::Shot("undo-shapes"),
+    S::Do(|a,_,_|a.test_features(11)), S::Wait(1.5), S::Shot("expanded"),
+    S::Do(|a,_,_|a.test_features(12)), S::Wait(0.7), S::Shot("drafts"),
+    S::Do(|a,_,_|a.test_features(13)), S::Wait(0.7), S::Shot("history"),
+];
+
+const PREVIEW_PLAN: &[S] = &[
+    S::Do(|a, ctx, _| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)));
+        a.go_tab(3, a.now());
+        a.test_yt_preview(ctx, &std::env::var("FC_TEST_PREVIEW").unwrap_or_default());
+    }),
+    S::Wait(1.0),
+    S::Shot("loading"),
+    S::Wait(8.0),
+    S::Do(|a, _, log| log.push(a.test_yt_status())),
+    S::Shot("results"),
+    S::Wait(6.0),
+    S::Do(|a, _, log| log.push(a.test_yt_status())),
+    S::Shot("final"),
+    S::Wait(0.8),
+];
+
+const RECORDING_PLAN: &[S] = &[
+    S::Do(|a, ctx, _| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)));
+        a.test_recording(0, true, true);
+    }),
+    S::Wait(1.0),
+    S::Shot("recording_moments"),
+    S::Wait(0.5),
+    S::Do(|a, _, _| a.test_recording(1, true, false)),
+    S::Wait(0.6),
+    S::Shot("recording_slices_online"),
+    S::Wait(0.5),
+    S::Do(|a, _, _| a.test_recording(1, false, false)),
+    S::Wait(0.6),
+    S::Shot("recording_slices_local"),
+    S::Wait(0.5),
+    S::Do(|a, _, _| {
+        a.test_close_recording();
+        let Ok(src) = std::env::var("FC_TEST_RECORDING_MEDIA") else { return };
+        let clip = crate::store::Clip {
+            id: "timeline-test".into(),
+            src,
+            title: "Таймкод момента и субтитры".into(),
+            rest: serde_json::Map::from_iter([("moment_offset".into(), 1790u64.into())]),
+            ..Default::default()
+        };
+        a.open_editor(Some(clip), a.now());
+        a.editor.e.b = a.editor.e.dur.min(8.0);
+        a.editor.e.subs = vec![
+            crate::subs::Phrase { t0: 0.5, t1: 2.0, text: "Субтитры можно править здесь".into() },
+            crate::subs::Phrase { t0: 2.6, t1: 3.8, text: "Начало и конец рядом с фразой".into() },
+        ];
+        let _ = a.editor.sub_drag_test();
+        a.editor.tool_top_test(2);
+    }),
+    S::Wait(1.0),
+    S::Shot("recording_editor"),
+    S::Do(|a, _, log| {
+        if std::env::var_os("FC_TEST_RECORDING_MEDIA").is_some() {
+            log.push(a.editor.add_banner_test().unwrap_or_default());
+            a.editor.play_test(0.0);
+        }
+    }),
+    S::Wait(1.3),
+    S::Shot("recording_banner_early"),
+    S::Do(|a, _, log| {
+        a.editor.play_test(0.0);
+        log.push(format!("Пауза: {}", a.editor.clock_test()));
+    }),
+    S::Wait(0.45),
+    S::Do(|a, _, log| {
+        log.push(format!("Пауза через 0,45 с: {}", a.editor.clock_test()));
+        a.editor.play_test(0.0);
+    }),
+    S::Wait(0.6),
+    S::Shot("recording_banner_late"),
+    S::Do(|a, _, log| log.push(format!("После продолжения: {}", a.editor.clock_test()))),
+    S::Wait(2.0),
+    S::Do(|a, _, log| log.push(format!("После медиа: {}", a.editor.clock_test()))),
+    S::Wait(0.3),
+];
+
 /// Один шаг сценария. Возвращает true, когда пора закрыться.
 pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     // FC_LOGO_DEMO: вместо тура снимаем лого в каждом состоянии показа, через секунду после его начала
@@ -300,7 +652,19 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let Some(s) = PLAN.get(t.step) else {
+    let plan = if std::env::var_os("FC_TEST_FEATURES").is_some() { FEATURES }
+        else if std::env::var_os("FC_TEST_TEXTFIT").is_some() { TEXTFIT_PLAN }
+        else if std::env::var_os("FC_TEST_OVERLAYS").is_some() { OVERLAY_PLAN }
+        else if std::env::var_os("FC_TEST_MASKS").is_some() { MASK_PLAN }
+        else if std::env::var_os("FC_TEST_CAMERA").is_some() { CAMERA_PLAN }
+        else if std::env::var_os("FC_TEST_CATALOG").is_some() { CATALOG_PLAN }
+        else if std::env::var_os("FC_TEST_SPEED").is_some() { SPEED_PLAN }
+        else if std::env::var_os("FC_TEST_HISTORY").is_some() { HISTORY_PLAN }
+        else if std::env::var_os("FC_TEST_PREVIEW").is_some() { PREVIEW_PLAN }
+        else if std::env::var_os("FC_TEST_EXPORT_PROGRESS").is_some() { EXPORT_PROGRESS_PLAN }
+        else if std::env::var_os("FC_TEST_DRAFTS").is_some() { DRAFT_PLAN }
+        else if std::env::var_os("FC_TEST_RECORDING").is_some() { RECORDING_PLAN } else { PLAN };
+    let Some(s) = plan.get(t.step) else {
         let _ = std::fs::write(t.dir.join("log.txt"), t.log.join("\n"));
         return true;
     };
@@ -308,6 +672,21 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         S::Wait(sec) => t.wait_until = now + sec,
         S::Shot(name) => shot(ctx, &t.dir, name),
         S::Do(f) => f(app, ctx, &mut t.log),
+        S::Pointer(x,y,button) => {
+            let pos = egui::pos2(*x,*y);
+            t.input.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = *button {
+                t.input.push(egui::Event::PointerButton { pos, button:egui::PointerButton::Primary, pressed, modifiers:Default::default() });
+            }
+        }
+        S::WaitCam if app.editor.cam_pending_test() => {
+            if now < 150.0 {
+                t.wait_until = now + 0.1;
+                return false;
+            }
+            t.log.push("Автопоиск не завершился за отведённое время".into());
+        }
+        S::WaitCam => {}
         S::WaitExport => {
             if app.editor.is_exporting() {
                 t.wait_until = now + 0.3;

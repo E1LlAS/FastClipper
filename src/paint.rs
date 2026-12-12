@@ -367,6 +367,11 @@ pub struct TextStyle {
 /// Рисует строку: левый край x, базовая линия y. Возвращает ширину.
 pub fn draw(img: &mut RgbaImage, f: &FontVec, size: f32, text: &str, x: f32, y: f32, st: &TextStyle) -> f32 {
     let pad = st.stroke.map(|s| s.1 as i32 + 2).unwrap_or(2);
+    draw_padded(img, f, size, text, x, y, st, pad)
+}
+
+/// Надписи могут выступать за ширину набора. Маске нужны те же поля, что и слою.
+pub fn draw_padded(img: &mut RgbaImage, f: &FontVec, size: f32, text: &str, x: f32, y: f32, st: &TextStyle, pad: i32) -> f32 {
     let (w, h, m, base) = mask(f, size, text, pad);
     let ox = (x - pad as f32).round() as i32;
     let oy = (y - base).round() as i32;

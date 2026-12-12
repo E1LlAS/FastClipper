@@ -27,6 +27,15 @@ for p in pk:
                 h = hashlib.sha1(re.sub(r"\s+", " ", t).encode()).hexdigest()[:10]
                 texts.setdefault(h, (t, []))[1].append(f"{p['name']} {p['version']} ({f})")
                 found.append(h)
+    # В сборке без расширений TGS использует встроенные ThorVG и RapidJSON.
+    if p["name"] == "sk-thorvg-sys":
+        for component, path in [("ThorVG", "thorvg/LICENSE"),
+                                ("RapidJSON", "thorvg/src/loaders/lottie/rapidjson/LICENSE")]:
+            with open(os.path.join(root, path), encoding="utf-8") as license_file:
+                t = "\n".join(line.rstrip() for line in license_file.read().splitlines()).strip()
+            h = hashlib.sha1(re.sub(r"\s+", " ", t).encode()).hexdigest()[:10]
+            texts.setdefault(h, (t, []))[1].append(f"{p['name']} {p['version']} ({component})")
+            found.append(h)
     rows.append((p["name"], p["version"], p.get("license") or "см. файл лицензии", p.get("repository") or "", found))
 out = ["THIRD-PARTY NOTICES", "",
        "FastClipper is built from the components below. Each keeps its own licence;",

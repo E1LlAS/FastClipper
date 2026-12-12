@@ -1,6 +1,7 @@
 //! Слежение за эфирами, разбор записей, YouTube и готовых клипов. Всё в фоновых потоках, окну шлются события.
 use crate::extra::{self, LiveRow};
 use crate::ff;
+use crate::live::{self, Pending};
 use crate::score;
 use crate::store::{self, Clip, Shared, Streamer};
 use crate::twitch::{self, UserInfo, Vod};
@@ -10,6 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+pub enum RecordingSource {
+    Twitch(String),
+    YouTube(String),
+    FileOrUrl(String),
+}
 
 pub enum Event {
     Say(String),
@@ -21,14 +29,19 @@ pub enum Event {
     Base,
     LiveFound(Vec<LiveRow>),
     Vods(String, Result<Vec<Vod>, String>),
+    RecordingDuration(u64, f64),
+    SliceFinished(Result<(usize, usize), String>),
     Added(Result<UserInfo, String>, bool),
-    YtFound(Result<Vec<extra::YtVideo>, String>),
     YtFrame(Result<(PathBuf, u64), String>),
     Token(Result<Option<twitch::TokenInfo>, String>),
     Stock(Result<PathBuf, String>),
-    Subs(Result<Vec<crate::subs::Word>, String>, String),
-    SubsStep(String),
+    Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
+    SubsStep(String, Arc<AtomicBool>),
     Edited(Result<Clip, String>),
+    EditorOpened(Clip),
+    OpenEditor(Clip),
+    NeedRestore(Clip),
+    Restored(Result<Clip, String>),
     /// Проверка обновлений: Some — вышла версия новее этой.
     Update(Result<Option<crate::update::Release>, String>),
     Updated(Result<(), String>),
@@ -123,7 +136,7 @@ fn net_key(short: &str) -> String {
 fn ff_reason(lines: &[String]) -> Option<String> {
     let good: Vec<&str> = lines
         .iter()
-        .filter(|l| !l.contains("token=") && !l.contains("sig="))
+        .filter(|l| !l.contains("token=") && !l.contains("sig=") && !l.contains("http://") && !l.contains("https://"))
         .map(|l| l.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|x| x.1).unwrap_or(l.as_str()))
         .collect();
     // «Error opening input…» лишь повторяет строку выше, настоящая причина перед ней
@@ -219,7 +232,7 @@ impl Engine {
         self.emit(Event::Clips);
         // название по речи: для клипов, которые режет сама программа; у клипов зрителей название дали люди.
         // Модель не качаем ради этого: если её ещё нет, остаётся прежнее название
-        if self.cfg().speech_title && c.source != "Клип зрителей" && !c.edited() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
+        if self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
             self.title_queue(c);
         }
     }
@@ -311,23 +324,30 @@ impl Engine {
 
     /// Куда класть клип: общая папка / категория (Клипы, Записи, YouTube, Фильмы) / кто / файл.
     fn out_base(&self, cat: &str, login: &str, tag: &str) -> PathBuf {
-        let folder = Path::new(&self.cfg().out_dir).join(cat).join(store::safe_name(login));
+        Self::output_base(&self.cfg(), cat, login, tag)
+    }
+
+    pub(crate) fn output_base(cfg: &store::Config, cat: &str, login: &str, tag: &str) -> PathBuf {
+        let folder = Path::new(&cfg.out_dir).join(cat).join(store::safe_name(login));
         let _ = std::fs::create_dir_all(&folder);
         folder.join(format!("{}_{}", store::safe_name(login), tag))
     }
 
     /// Сохраняет клип в выбранном формате и исходник для редактора. Возвращает (файлы, исходник).
     pub fn save_clip(&self, src: &str, base: &Path, start: Option<f64>, dur: Option<f64>) -> Result<(Vec<String>, String), String> {
-        let cfg = self.cfg();
+        Self::save_clip_with_config(&self.cfg(), src, base, (start, dur), None)
+    }
+
+    pub(crate) fn save_clip_with_config(cfg: &store::Config, src: &str, base: &Path, trim: (Option<f64>, Option<f64>), stop: Option<&AtomicBool>) -> Result<(Vec<String>, String), String> {
         let fmt = if cfg.format == "vertical" { "both" } else { cfg.format.as_str() };
-        let files = ff::make_clip(src, base, fmt, start, dur, &cfg.vertical_mode)?;
+        let files = ff::make_clip(src, base, fmt, trim, &cfg.vertical_mode, stop)?;
         let horiz = format!("{}.mp4", base.to_string_lossy());
         if cfg.format == "vertical" {
             let keep = base.parent().unwrap_or(Path::new(".")).join("исходники");
             let _ = std::fs::create_dir_all(&keep);
             let moved = keep.join(base.file_name().map(|n| format!("{}.mp4", n.to_string_lossy())).unwrap_or_default());
-            let _ = std::fs::rename(&horiz, &moved);
-            return Ok((files.into_iter().filter(|f| *f != horiz).collect(), moved.to_string_lossy().into()));
+            let source = if std::fs::rename(&horiz, &moved).is_ok() { moved.to_string_lossy().into_owned() } else { horiz.clone() };
+            return Ok((files.into_iter().filter(|f| *f != horiz).collect(), source));
         }
         Ok((files, horiz))
     }
@@ -546,7 +566,9 @@ impl Engine {
                             url: c.url.clone(),
                             ..Default::default()
                         };
+                        add_viewer_time(&mut clip,&c);
                         clip.rest.insert("views".into(), c.views.into());
+                        if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
                         self.add_clip(clip);
                         kept += 1;
                     }
@@ -630,7 +652,9 @@ impl Engine {
                     url: c.url.clone(),
                     ..Default::default()
                 };
+                add_viewer_time(&mut clip,&c);
                 clip.rest.insert("views".into(), c.views.into());
+                if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
                 self.add_clip(clip);
                 self.log(format!("{login}: клип «{}» добавлен по ссылке", c.title.chars().take(40).collect::<String>()));
                 self.progress("Клип добавлен, он в списке «Клипы»", 1.0);
@@ -645,13 +669,9 @@ impl Engine {
 
     // ----- YouTube -----
 
-    pub fn analyze_youtube(&self, url: String, login: String) {
-        self.start(move |e| e.yt_job(url, login));
-    }
-
-    fn yt_job(&self, url: String, login: String) {
-        let cfg = self.cfg();
-        let work = store::tmp_dir().join("yt").join(format!("{:08x}", rand::random::<u32>()));
+    fn yt_job(&self, url: String, login: String, cfg: store::Config) {
+        let tag = format!("{:016x}", rand::random::<u64>());
+        let work = store::tmp_dir().join("yt").join(&tag);
         let _ = std::fs::create_dir_all(&work);
         let r = (|| -> Result<(), String> {
             self.progress("YouTube: проверяю ролик", 0.02);
@@ -682,14 +702,16 @@ impl Engine {
             if self.stopped() {
                 return Err("остановлено".into());
             }
-            let audio = extra::yt_audio(&url, &work, &self.stop, |p| self.progress(format!("YouTube: скачиваю звук {:.0}%", p * 100.0), 0.35 + p * 0.1))?;
-            self.progress("YouTube: слушаю звук", 0.45);
-            let lv = if cfg.use_audio || chat.is_none() { Some(ff::levels(&audio.to_string_lossy(), None, None, Some(&self.stop), |_| {})) } else { None };
+            let lv = if cfg.use_audio || chat.is_none() {
+                let audio = extra::yt_audio(&url, &work, &self.stop, |p| self.progress(format!("YouTube: скачиваю звук {:.0}%", p * 100.0), 0.35 + p * 0.1))?;
+                self.progress("YouTube: слушаю звук", 0.45);
+                Some(ff::levels(&audio.to_string_lossy(), None, None, Some(&self.stop), |_| {}))
+            } else { None };
             if self.stopped() {
                 return Err("остановлено".into());
             }
             let zeros = chat.as_ref().map(|c| vec![0u32; c.len()]);
-            let moments = score::find_moments(info.length as usize, chat.as_deref(), zeros.as_deref(), lv.as_deref(), cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize);
+            let moments = score::find_moments(info.length as usize, chat.as_deref(), zeros.as_deref(), lv.as_deref(), cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize, (cfg.pre as u64, cfg.post as u64, cfg.context));
             if moments.is_empty() {
                 self.log(format!("YouTube: моментов с оценкой от {} не нашлось", cfg.min_score));
             }
@@ -706,8 +728,9 @@ impl Engine {
                 let (start, len) = score::context_bounds(lv.as_deref(), ev, pre, post, 8, info.length as usize, cfg.context);
                 let st = stamp(start);
                 let part = work.join(format!("cut{i}.mp4"));
+                let base = Self::output_base(&cfg, "YouTube", &who, &store::safe_name(&format!("yt{}_{tag}_{start:06}_{sc}", info.id)));
                 let saved = extra::yt_cut(&url, start, len, &part, cfg.quality, &self.stop)
-                    .and_then(|p| self.save_clip(&p.to_string_lossy(), &self.out_base("YouTube", &who, &store::safe_name(&format!("yt{}_{start:06}_{sc}", info.id))), None, None));
+                    .and_then(|p| Self::save_clip_with_config(&cfg, &p.to_string_lossy(), &base, (None, None), Some(&self.stop)));
                 let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 self.progress(format!("YouTube: готово клипов {k} из {total}"), 0.5 + 0.5 * k as f64 / total.max(1) as f64);
                 match saved {
@@ -720,6 +743,7 @@ impl Engine {
                             desc,
                             login: who.clone(),
                             source: "YouTube".into(),
+                            rest: serde_json::Map::from_iter([("moment_offset".into(), (ev as u64).into()), ("source_offset".into(), start.into()), ("source_length".into(), len.into())]),
                             title: format!("{} · {st}", info.title.chars().take(60).collect::<String>()),
                             duration: len as f64,
                             score: sc,
@@ -739,7 +763,7 @@ impl Engine {
                 return Err("остановлено".into());
             }
             let total = made.iter().sum::<usize>();
-            self.log(format!("YouTube: ролик разобран, клипов {total}. Они во вкладке YouTube → «Готовые клипы»."));
+            self.log(format!("YouTube: ролик разобран, клипов {total}. Они во вкладке YouTube → «Клипы»."));
             self.progress("Готово", 1.0);
             Ok(())
         })();
@@ -754,13 +778,7 @@ impl Engine {
 
     // ----- фильмы, сериалы, мультики -----
 
-    /// src: ссылка на страницу с видео (любой сайт, который понимает yt-dlp) или путь к файлу на компьютере.
-    pub fn analyze_movie(&self, src: String) {
-        self.start(move |e| e.movie_job(src));
-    }
-
-    fn movie_job(&self, src: String) {
-        let cfg = self.cfg();
+    fn movie_job(&self, src: String, cfg: store::Config) {
         let work = store::tmp_dir().join("movie").join(format!("{:08x}", rand::random::<u32>()));
         let _ = std::fs::create_dir_all(&work);
         let is_url = src.starts_with("http");
@@ -783,9 +801,9 @@ impl Engine {
             };
             let fs = file.to_string_lossy().to_string();
             let (dur, _, has_audio) = ff::probe(&fs);
-            let length = dur as usize;
-            if length < 60 {
-                return Err("видео короче минуты, моменты искать не в чем".into());
+            let length = dur.ceil() as usize;
+            if dur < 4.0 {
+                return Err("Для поиска моментов нужно хотя бы 4 секунды видео.".into());
             }
             if self.stopped() {
                 return Err("остановлено".into());
@@ -813,7 +831,8 @@ impl Engine {
             if self.stopped() {
                 return Err("остановлено".into());
             }
-            let moments = score::find_movie_moments(length, &cuts, &lv, cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize);
+            let moments = score::find_movie_moments(length, &cuts, &lv, cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize,
+                (cfg.pre as u64, cfg.post as u64, cfg.context));
             if moments.is_empty() {
                 self.log(format!("Фильм: моментов с оценкой от {} не нашлось. Попробуй поднять чувствительность в настройках.", cfg.min_score));
             }
@@ -834,7 +853,7 @@ impl Engine {
                 let (start, len) = score::context_bounds(Some(lv.as_slice()), ev, pre, post, 8, length, cfg.context);
                 let start = start.min((length as u64).saturating_sub(len));
                 let st = stamp(start);
-                let base_out = self.out_base("Фильмы", &who, &format!("{start:06}_{sc}"));
+                let base_out = Self::output_base(&cfg, "Фильмы", &who, &format!("{key}_{start:06}_{sc}"));
                 // по ссылке берём отрезок в хорошем качестве, если сайт отдаёт; иначе режем из того, что есть
                 let mut cut: Option<PathBuf> = None;
                 if is_url {
@@ -844,19 +863,14 @@ impl Engine {
                     }
                 }
                 let saved = match &cut {
-                    Some(p) => self.save_clip(&p.to_string_lossy(), &base_out, None, None),
+                    Some(p) => Self::save_clip_with_config(&cfg, &p.to_string_lossy(), &base_out, (None, None), Some(&self.stop)),
                     None => {
                         let part = work.join(format!("re{i}.mp4"));
-                        let r = ff::run(&[
-                            "-ss".to_string(), start.to_string(), "-t".into(), len.to_string(), "-i".into(), fs.clone(),
-                            "-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(), "-c:v".into(), "libx264".into(),
-                            "-preset".into(), "veryfast".into(), "-crf".into(), "18".into(), "-c:a".into(), "aac".into(),
-                            "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into(), part.to_string_lossy().to_string(),
-                        ]);
+                        let r = ff::cut_exact(&fs, start as f64, len as f64, &part, &self.stop);
                         if !ff::ok(&r) {
                             Err(ff::err_text(&r))
                         } else {
-                            self.save_clip(&part.to_string_lossy(), &base_out, None, None)
+                            Self::save_clip_with_config(&cfg, &part.to_string_lossy(), &base_out, (None, None), Some(&self.stop))
                         }
                     }
                 };
@@ -870,6 +884,8 @@ impl Engine {
                             desc,
                             login: who.clone(),
                             source: "Фильм".into(),
+                            rest: serde_json::Map::from_iter([("moment_offset".into(), (ev as u64).into()), ("source_offset".into(), start.into()), ("source_length".into(), len.into()),
+                                ("source_path".into(), if is_url { String::new() } else { fs.clone() }.into())]),
                             title: format!("{} · {st}", title.chars().take(60).collect::<String>()),
                             duration: len as f64,
                             score: sc,
@@ -893,6 +909,185 @@ impl Engine {
             }
         }
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Без длины части запускает поиск моментов. Настройки относятся только к этой работе.
+    pub fn cut_recording(&self, source: RecordingSource, cfg: store::Config, part_seconds: Option<u32>) {
+        self.start(move |e| {
+            if let Some(seconds) = part_seconds {
+                let batch = format!("{:016x}", rand::random::<u64>());
+                let work = store::tmp_dir().join("slice").join(&batch);
+                let result = std::fs::create_dir_all(&work)
+                    .map_err(|err| err.to_string())
+                    .and_then(|_| e.slice_job(source, &cfg, seconds.max(1), &batch, &work));
+                if let Err(err) = &result {
+                    if !e.stopped() {
+                        e.log(format!("Нарезка: {err}"));
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&work);
+                e.emit(Event::SliceFinished(result));
+                return;
+            }
+            match source {
+                RecordingSource::Twitch(id) => e.vod_job(id, cfg),
+                RecordingSource::YouTube(url) => e.yt_job(url, String::new(), cfg),
+                RecordingSource::FileOrUrl(src) => e.movie_job(src, cfg),
+            }
+        });
+    }
+
+    fn slice_job(&self, source: RecordingSource, cfg: &store::Config, seconds: u32, batch: &str, work: &Path) -> Result<(usize, usize), String> {
+        self.progress("Нарезка: открываю видео", 0.02);
+        let download = |url: &str| {
+            extra::download_video(url, work, cfg.quality, &self.stop, |p| {
+                self.progress(format!("Нарезка: скачиваю видео {:.0}%", p * 100.0), 0.02 + p * 0.33);
+            })
+        };
+        let (file, title, login, home, page) = match source {
+            RecordingSource::Twitch(id) => {
+                let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
+                let (video, _) = twitch::vod_urls(&id, cfg.quality)?;
+                let video = video.ok_or("нет видеопотока")?;
+                let file = work.join("source.mkv");
+                self.progress(if crate::kick::is_vod(&id) { "Нарезка: скачиваю запись Kick" } else { "Нарезка: скачиваю запись Twitch" }, 0.05);
+                let result = ff::run_stoppable(
+                    &["-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", &video,
+                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", &file.to_string_lossy()],
+                    &self.stop, Duration::from_secs(4 * 60 * 60),
+                );
+                if !ff::ok(&result) {
+                    return Err(ff::err_text(&result));
+                }
+                (file, info.title, info.login, "Клипы", twitch::vod_page(&id))
+            }
+            RecordingSource::YouTube(url) => {
+                let info = extra::yt_info(&url)?;
+                let file = download(&url)?;
+                (file, info.title, info.channel, "YouTube", url)
+            }
+            RecordingSource::FileOrUrl(src) if src.starts_with("http") => {
+                let info = extra::yt_info(&src)?;
+                let file = download(&src)?;
+                let title = info.title;
+                let login = title.chars().take(30).collect();
+                (file, title, login, "Фильмы", src)
+            }
+            RecordingSource::FileOrUrl(src) => {
+                let file = PathBuf::from(src);
+                let title = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Видео").to_string();
+                let login = title.chars().take(30).collect();
+                (file, title, login, "Фильмы", String::new())
+            }
+        };
+        let src = file.to_string_lossy();
+        let duration = ff::video_duration_stoppable(&src, &self.stop);
+        if duration <= 0.0 {
+            return Err("не удалось определить длительность видео".into());
+        }
+        let total = slice_count(duration, seconds);
+        let digits = total.to_string().len().max(2);
+        let short_title: String = title.chars().take(70).collect();
+        let login: String = login.chars().take(30).collect();
+        let progress_start = if page.is_empty() { 0.02 } else { 0.35 };
+        let vertical = matches!(cfg.format.as_str(), "vertical" | "both");
+        let mut gpu = cfg.gpu_encode;
+        let began = Instant::now();
+        let mut copy = if cfg.format == "horizontal" {
+            ff::SliceCopy::plan(&file, seconds, total, duration, &self.stop)
+        } else { None };
+        let mut saved = 0;
+        for i in 0..total {
+            if self.stopped() {
+                break;
+            }
+            let (start, len) = slice_range(duration, seconds, i);
+            let number = i + 1;
+            let base = Self::output_base(cfg, "Нарезки", &login, &format!("{batch}_{number:0digits$}"));
+            let horiz = if cfg.format == "vertical" {
+                let keep = base.parent().unwrap_or(Path::new(".")).join("исходники");
+                std::fs::create_dir_all(&keep).map_err(|e| e.to_string())?;
+                keep.join(format!("{}.mp4", base.file_name().unwrap_or_default().to_string_lossy()))
+            } else {
+                PathBuf::from(format!("{}.mp4", base.display()))
+            };
+            let vert = PathBuf::from(format!("{}_9x16.mp4", base.display()));
+            let mut last = 0.0_f64;
+            let mut report = |fraction: f64| {
+                last = last.max(fraction);
+                let done = (start + last * len) / duration;
+                let elapsed = began.elapsed().as_secs_f64();
+                let eta = if elapsed >= 4.0 && done > 0.01 && done < 0.999 {
+                    let left = (elapsed * (1.0 - done) / done).ceil() as u64;
+                    format!(" · осталось ≈ {}:{:02}", left / 60, left % 60)
+                } else { String::new() };
+                self.progress(format!("Нарезка: часть {number} из {total} · {:.0}%{eta}", last * 100.0),
+                    progress_start + (1.0 - progress_start) * done);
+            };
+            report(0.0);
+            let was_gpu = gpu;
+            let result = if copy.as_ref().is_some_and(|plan|
+                plan.try_part(i, (start, len), &horiz, &self.stop, &mut report)) {
+                Ok(())
+            } else {
+                if self.stopped() { break; }
+                if copy.take().is_some() {
+                    self.log("Нарезка: не удалось подтвердить точность копирования, продолжаю с перекодированием.");
+                }
+                ff::slice_exact(&src, (start, len), &horiz, vertical.then_some((&vert, cfg.vertical_mode.as_str())),
+                    &mut gpu, &self.stop, &mut report)
+            };
+            if was_gpu && !gpu {
+                self.log("Нарезка: аппаратный кодировщик не принял видео, продолжаю на процессоре.");
+            }
+            match result {
+                Ok(()) => {
+                    let src = horiz.to_string_lossy().into_owned();
+                    let out_duration = ff::video_duration(&src);
+                    if out_duration <= 0.0 || (vertical && ff::video_duration(&vert.to_string_lossy()) <= 0.0) {
+                        let _ = std::fs::remove_file(&horiz);
+                        let _ = std::fs::remove_file(&vert);
+                        self.log(format!("Нарезка: в части {number} нет кадров видео"));
+                        continue;
+                    }
+                    let mut files = vec![];
+                    if vertical {
+                        files.push(vert.to_string_lossy().into_owned());
+                    }
+                    if cfg.format != "vertical" {
+                        files.push(src.clone());
+                    }
+                    report(1.0);
+                    let part_title = format!("Часть {number:0digits$}/{total} · {short_title}");
+                    Self::write_desc(&files, &part_title);
+                    self.add_clip(Clip {
+                        files,
+                        src,
+                        login: login.clone(),
+                        source: "Нарезка".into(),
+                        title: part_title.clone(),
+                        desc: part_title,
+                        duration: out_duration,
+                        url: page.clone(),
+                        rest: serde_json::Map::from_iter([
+                            ("slice_batch".into(), batch.into()),
+                            ("source_offset".into(), (start as u64).into()),
+                            ("source_length".into(), len.into()),
+                            ("source_path".into(), if page.is_empty() { file.to_string_lossy().into_owned() } else { String::new() }.into()),
+                            ("movie".into(), (home == "Фильмы").into()),
+                            ("home".into(), home.into()),
+                        ]),
+                        ..Default::default()
+                    });
+                    saved += 1;
+                }
+                Err(err) if !self.stopped() => self.log(format!("Нарезка: часть {number} не сохранилась ({err})")),
+                Err(_) => break,
+            }
+        }
+        let msg = format!("Нарезка: сохранено {saved} из {total} частей");
+        self.log(&msg);
+        Ok((saved, total))
     }
 
     // ----- база стримеров -----
@@ -935,17 +1130,15 @@ impl Engine {
 
     // ----- запись стрима -----
 
-    pub fn analyze_vod(&self, id: String) {
-        self.start(move |e| e.vod_job(id));
-    }
-
-    fn vod_job(&self, id: String) {
-        let cfg = self.cfg();
-        let work = store::tmp_dir().join("vod").join(format!("{:08x}", rand::random::<u32>()));
+    fn vod_job(&self, id: String, cfg: store::Config) {
+        let batch = format!("{:016x}", rand::random::<u64>());
+        let work = store::tmp_dir().join("vod").join(&batch);
         let r = (|| -> Result<(), String> {
             let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
             let login = info.login.clone();
             let length = info.length as usize;
+            if length == 0 { return Err("Не удалось определить длительность записи.".into()); }
+            if crate::kick::is_vod(&id) && !cfg.use_audio { return Err("Для записей Kick включи анализ громкости в настройках записей.".into()); }
             self.log(format!("{login}: разбираю запись «{}», {} мин", info.title.chars().take(50).collect::<String>(), length / 60));
             let (video_url, audio_url) = twitch::vod_urls(&id, cfg.quality)?;
             let video_url = video_url.ok_or("нет видеопотока")?;
@@ -960,7 +1153,7 @@ impl Engine {
             };
             let counts = Arc::new(Mutex::new(None::<(Vec<u32>, Vec<u32>)>));
             let mut chat_thread = None;
-            if cfg.use_chat {
+            if cfg.use_chat && !crate::kick::is_vod(&id) {
                 let first = twitch::vod_chat_page(&id, 0).ok().flatten();
                 let probe = match &first {
                     Some(p) if !p.is_empty() => first.clone(),
@@ -1002,7 +1195,7 @@ impl Engine {
                 *done_chat.lock().unwrap() = 1.0;
             }
             let mut audio: Option<Vec<f64>> = None;
-            if let (true, Some(au)) = (cfg.use_audio, audio_url.as_ref()) {
+            if let (true, Some(au)) = (cfg.use_audio, audio_url.as_ref().or(Some(&video_url))) {
                 let parts = if length > 1200 { 4 } else { 1 };
                 let size = length as f64 / parts as f64;
                 let prog: Vec<AtomicUsize> = (0..parts).map(|_| AtomicUsize::new(0)).collect();
@@ -1024,7 +1217,9 @@ impl Engine {
                     ch.resize(want, -90.0);
                     a.extend(ch);
                 }
-                audio = Some(a);
+                if a.iter().any(|v| *v > -80.0) {
+                    audio = Some(a);
+                }
             }
             *done_audio.lock().unwrap() = 1.0;
             if let Some(t) = chat_thread {
@@ -1048,6 +1243,7 @@ impl Engine {
                 cfg.sensitivity,
                 cfg.min_score as i32,
                 cfg.vod_top as usize,
+                (cfg.pre as u64, cfg.post as u64, cfg.context),
             );
             let (pre, post) = (cfg.pre as u64, cfg.post as u64);
             let total = moments.len();
@@ -1066,22 +1262,16 @@ impl Engine {
                 self.progress(format!("{login}: вырезаю клип {} из {total}", i + 1), i as f64 / total as f64);
                 let (start, len) = score::context_bounds(audio.as_deref(), ev, pre, post, 8, length, cfg.context);
                 let st = stamp(start);
-                let tag = format!("vod{id}_{start:06}_{sc}");
+                let tag = format!("vod{}_{batch}_{start:06}_{sc}",store::safe_name(&id));
                 // из сети режем сами во временный файл: так вырезку можно остановить и она не висит на оборванной связи
                 let part = work.join(format!("cut{i}.mp4"));
                 let ps = part.to_string_lossy().to_string();
-                let (ss, tt) = (format!("{start}"), format!("{len}"));
-                let cut = ff::run_stoppable(
-                    &["-ss", ss.as_str(), "-t", tt.as_str(), "-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", video_url.as_str(),
-                      "-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero", ps.as_str()],
-                    &self.stop,
-                    Duration::from_secs(600),
-                );
+                let cut = ff::cut_exact(&video_url, start as f64, len as f64, &part, &self.stop);
                 if self.stopped() {
                     return Err("остановлено".into());
                 }
                 let made = if ff::ok(&cut) {
-                    self.save_clip(&ps, &self.out_base("Клипы", &login, &tag), None, None)
+                    Self::save_clip_with_config(&cfg, &ps, &Self::output_base(&cfg, "Клипы", &login, &tag), (None, None), Some(&self.stop))
                 } else {
                     Err(format!("ffmpeg не смог вырезать клип: {}", ff::err_text(&cut)))
                 };
@@ -1097,6 +1287,8 @@ impl Engine {
                             desc,
                             login: login.clone(),
                             source: "Запись стрима".into(),
+                            rest: serde_json::Map::from_iter([("moment_offset".into(), (ev as u64).into()), ("source_offset".into(), start.into()), ("source_length".into(), len.into())]),
+                            url: twitch::vod_page(&id),
                             title: format!("{} · {st}", info.title.chars().take(60).collect::<String>()),
                             duration: len as f64,
                             score: sc,
@@ -1140,8 +1332,50 @@ impl Engine {
 
 // ---------- слежение за одним стримером ----------
 
+pub fn slice_count(duration: f64, seconds: u32) -> usize {
+    // У контейнера бывает хвост короче одного вертикального кадра без отдельного кадра видео.
+    // Оставляем его в последней части, чтобы не создавать пустой файл.
+    if duration <= 0.0 { return 0; }
+    ((duration - 1.0 / 30.0) / f64::from(seconds.max(1))).ceil().max(1.0) as usize
+}
+
+fn slice_range(duration: f64, seconds: u32, index: usize) -> (f64, f64) {
+    let seconds = f64::from(seconds);
+    let start = index as f64 * seconds;
+    let remaining = duration - start;
+    (start, if remaining <= seconds + 1.0 / 30.0 { remaining } else { seconds })
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::*;
+
+    #[test]
+    fn contiguous_parts_keep_only_the_video_remainder() {
+        assert_eq!(slice_count(600.0, 60), 10);
+        assert_eq!(slice_count(60.00306, 20), 3);
+        assert_eq!(slice_range(60.00306, 20, 2), (40.0, 60.00306 - 40.0));
+        assert_eq!(slice_count(60.05, 20), 4);
+        assert_eq!(slice_count(0.01, 20), 1);
+        assert_eq!(slice_range(600.0, 60, 9), (540.0, 60.0));
+        assert_eq!(slice_count(600.5, 60), 11);
+        assert_eq!(slice_range(600.5, 60, 10), (600.0, 0.5));
+        assert_eq!(slice_count(0.5, 60), 1);
+        assert_eq!(slice_range(0.5, 60, 0), (0.0, 0.5));
+    }
+}
+
 const SEG: f64 = 4.0;
 const KEEP: f64 = 240.0;
+
+fn add_viewer_time(clip:&mut Clip, info:&twitch::TopClip) {
+    if let Some(offset)=info.offset {
+        clip.rest.insert("source_offset".into(),offset.into());
+    } else if let Some(time)=twitch::timestamp(&info.created)
+        .and_then(|s|chrono::DateTime::from_timestamp(s as i64,0)) {
+        clip.rest.insert("clip_clock".into(),time.with_timezone(&chrono::Local).format("%H:%M:%S").to_string().into());
+    }
+}
 /// Столько секунд ждём новый кусок видео, прежде чем считать, что эфир не идёт.
 const STALL: f64 = 40.0;
 /// Сессия короче этого не считается удачной: паузы между попытками после неё не сбрасываются.
@@ -1240,39 +1474,27 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
     e.set_status(&login, |st| st.rec = false);
 }
 
-struct Pending {
-    event: f64,
-    due: f64,
-    by: &'static str,
-}
-
-/// quiet: до этого подряд были неудачные подключения, и «слежу» пишем, только когда видео идёт уверенно.
+/// quiet: при повторном подключении ждём, пока видео пойдёт устойчиво.
 fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> Result<End, String> {
     let cfg = e.cfg();
     let login = info.login.clone();
-    // у каждой сессии своя папка: кусок прошлой сессии, который не удалился (был занят сборкой клипа),
-    // новая сессия принимала за своё видео и потом писала ложное «видео не идёт»
-    let live = store::tmp_dir().join("live");
-    if let Ok(rd) = std::fs::read_dir(&live) {
-        for d in rd.flatten() {
-            let n = d.file_name().to_string_lossy().to_string();
-            // у логинов Twitch бывают подчёркивания: «buster» не должен стереть папку «buster__x»
-            if n == login || n.strip_prefix(&format!("{login}__")).is_some_and(|x| x.len() == 8 && x.chars().all(|c| c.is_ascii_hexdigit())) {
-                let _ = std::fs::remove_dir_all(d.path());
-            }
-        }
-    }
-    let buf = live.join(format!("{login}__{:08x}", rand::random::<u32>()));
-    std::fs::create_dir_all(&buf).map_err(|x| x.to_string())?;
-    let (video, _) = twitch::live_urls(&login, cfg.quality)?;
+    let yt = crate::youtube_live::is(&login);
+    let stream = if yt && !info.id.is_empty() { format!("yt:{}",info.id) } else { login.clone() };
+    let (video,audio) = twitch::live_urls(&stream, cfg.quality)?;
     let video = video.ok_or("нет видеопотока")?;
-    let pattern = buf.join("seg_%06d.ts");
-    let mut rec = ff::spawn_logged(
-        &["-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", &video, "-c", "copy", "-f", "segment", "-segment_time", &format!("{SEG}"), "-segment_format", "mpegts", &pattern.to_string_lossy()],
-    )
-    .map_err(|x| format!("ffmpeg не запустился: {x}"))?;
+    let broadcast_start = info.started_at.or_else(|| if yt { crate::youtube_live::stream_start(&stream).ok().flatten() } else {None});
+    if flag.load(Ordering::Acquire) { return Ok(End::Stopped); }
+    let dir = live::SessionDir::new(&login)?;
+    let buf = &dir.0;
+    let mut args = Vec::<String>::new();
+    let mut input = |url:&str| args.extend(["-rw_timeout",ff::RW_TIMEOUT,"-user_agent",ff::UA,"-i",url].map(String::from));
+    input(&video);
+    let separate = yt && audio.is_some();
+    if let Some(au)=audio.as_deref().filter(|_|separate) { input(au); }
+    args.extend(["-map","0:v:0","-map",if separate { "1:a:0" } else { "0:a:0?" }].map(String::from));
+    args.extend(segment_args(buf));
+    let mut rec=ff::spawn_logged(&args).map_err(|x|format!("ffmpeg не запустился ({x})"))?;
     e.recs.lock().unwrap().insert(login.clone(), rec.id());
-    // последние строки ошибок ffmpeg: по ним объясняем, почему видео не идёт
     let errs: Arc<Mutex<VecDeque<String>>> = Default::default();
     if let Some(se) = rec.stderr.take() {
         let errs = errs.clone();
@@ -1280,155 +1502,156 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
             use std::io::BufRead;
             for line in std::io::BufReader::new(se).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line).trim().to_string();
-                if !line.is_empty() {
+                if !line.is_empty() && !line.contains("://") {
                     let mut g = errs.lock().unwrap();
+                    if g.len() >= 8 { g.pop_front(); }
                     g.push_back(line);
-                    if g.len() > 8 {
-                        g.pop_front();
-                    }
                 }
             }
         });
     }
-    let emotes = if cfg.use_chat { twitch::seventv_emotes(&info.id) } else { HashSet::new() };
     let chat: Arc<Mutex<VecDeque<(f64, bool)>>> = Default::default();
-    let chat_stop = Arc::new(AtomicBool::new(false));
-    if cfg.use_chat {
-        let c = chat.clone();
-        twitch::live_chat(login.clone(), chat_stop.clone(), move |text| {
-            c.lock().unwrap().push_back((now(), score::is_reaction(text, &emotes)));
-        });
-    }
-    let mut segs: HashMap<usize, f64> = HashMap::new();
+    let (cmd_tx,requests) = crossbeam_channel::bounded::<(f64,String)>(128);
+    let mut chat_stop:Option<Arc<AtomicBool>> = None;
+    let mut segs = live::Segments::default();
     let mut audio: VecDeque<(f64, f64)> = VecDeque::new();
-    let mut analyzed: i64 = -1;
-    let mut pending: Vec<Pending> = vec![];
+    let mut pending = Vec::new();
     let mut last_moment = 0.0;
+    let mut last_command = 0.0;
     let started = now();
-    let mut last_check = now();
-    // когда пришёл первый кусок видео и когда последний новый: по ним видно, идёт ли эфир на самом деле
+    let mut last_check = started;
     let mut first_seg: Option<f64> = None;
-    let mut last_seg = now();
-    // старший номер куска: новым считается только кусок с номером больше, а не старый файл, который не удалился
-    let mut top: Option<usize> = None;
+    let mut last_seg = started;
     let mut said = false;
-    let thr_r = score::ratio_threshold(cfg.sensitivity);
-    let result = loop {
-        if flag.load(Ordering::Relaxed) {
-            break End::Stopped;
+    let mut end: Option<End> = None;
+    loop {
+        let opts = e.store.lock().unwrap().cfg.live.clone();
+        if (opts.use_chat || opts.command) && chat_stop.is_none() {
+            let stop=Arc::new(AtomicBool::new(false));
+            chat_stop=Some(stop.clone());
+            let (c,tx,user,account)=(chat.clone(),cmd_tx.clone(),stream.clone(),info.id.clone());
+            std::thread::spawn(move|| {
+                let emotes = if yt {HashSet::new()} else { twitch::seventv_emotes(&account) };
+                if stop.load(Ordering::Acquire) { return; }
+                twitch::live_chat(user,stop,move |text| {
+                    let at=now();
+                    if let Some(word)=live::request(text) { let _=tx.try_send((at,word)); }
+                    let mut events=c.lock().unwrap();
+                    if events.len()>=100_000 { events.pop_front(); }
+                    events.push_back((at,score::is_reaction(text,&emotes)));
+                });
+            });
+        } else if !opts.use_chat && !opts.command {
+            if let Some(stop)=chat_stop.take(){stop.store(true,Ordering::Release);}
         }
-        std::thread::sleep(Duration::from_millis(500));
-        let t = now();
-        let exited = matches!(rec.try_wait(), Ok(Some(_)));
-        if let Ok(rd) = std::fs::read_dir(&buf) {
-            for f in rd.filter_map(|x| x.ok()) {
-                let name = f.file_name().to_string_lossy().to_string();
-                if let Some(idx) = name.strip_prefix("seg_").and_then(|r| r.strip_suffix(".ts")).and_then(|r| r.parse::<usize>().ok()) {
-                    segs.entry(idx).or_insert(t);
-                    if top.is_none_or(|m| idx > m) {
-                        top = Some(idx);
-                        last_seg = t;
-                        if first_seg.is_none() {
-                            first_seg = Some(t);
-                            // статус «слежу за эфиром» — только когда видео действительно пришло
-                            e.set_status(&login, |st| st.rec = true);
-                        }
+        std::thread::sleep(Duration::from_millis(450));
+        let t=now();
+        let exited=matches!(rec.try_wait(),Ok(Some(_)));
+        if flag.load(Ordering::Acquire) { end=Some(End::Stopped); }
+        if end.is_none() && (exited || t-last_seg>STALL || t-last_check>60.0) {
+            last_check=t;
+            match twitch::user_info(&login) {
+                Ok(Some(st)) if st.live && (!yt || st.id==info.id) => {
+                    e.set_status(&login,|s|{s.viewers=st.viewers;s.title=st.title;});
+                }
+                Ok(_) => end=Some(End::Offline),
+                Err(_) => {}
+            }
+            if end.is_none() && (exited || t-last_seg>STALL) {
+                let lines:Vec<String>=errs.lock().unwrap().iter().cloned().collect();
+                let why=ff_reason(&lines).unwrap_or_else(|| if exited {"видеопоток закрыт".into()} else {format!("нет новых кадров {STALL:.0} с")});
+                end=Some(End::Dead(why,first_seg.map_or(0.0,|f|last_seg-f)));
+            }
+        }
+        if end.is_some() {
+            if let Some(stop)=chat_stop.take(){stop.store(true,Ordering::Release);}
+            if !exited { let _=rec.kill(); }
+            let _=rec.wait();
+            let mut active=e.recs.lock().unwrap();
+            if active.get(&login)==Some(&rec.id()) { active.remove(&login); }
+            drop(active);
+            if matches!(end,Some(End::Stopped)) { break; }
+        }
+        let added=segs.update(buf,t,end.is_some());
+        if !added.is_empty() {
+            last_seg=t;
+            if first_seg.is_none() {
+                first_seg=Some(t);
+                e.set_status(&login,|s|s.rec=true);
+            }
+        }
+        if !said && first_seg.is_some_and(|f|!quiet || t-f>=SETTLED) {
+            said=true;
+            e.log(format!("{login}: видео эфира пошло, слежу"));
+        }
+        for (at,word) in requests.try_iter() {
+            if live::enqueue_command(&mut pending,&mut last_command,at,word,&opts) {
+                last_moment=at;
+                e.log(format!("{login}: команда «клип» в чате, сохраняю момент"));
+            }
+        }
+        if opts.use_audio {
+            for seg in added {
+                let at=segs.origin.unwrap_or(t)+seg.start;
+                let lv=ff::levels(&live::segment(buf,seg.index).to_string_lossy(),None,None,None,|_|{});
+                for (i,&v) in lv.iter().enumerate() {
+                    audio.push_back((at+(seg.end-seg.start)*i as f64/lv.len() as f64,v));
+                }
+                if let Some(hit)=audio_hit(&audio,at,opts.sensitivity) {
+                    if t-last_moment>45.0 {
+                        pending.push(Pending::new(hit,"звук",None,&opts));
+                        last_moment=t;
                     }
                 }
             }
         }
-        if !said && first_seg.is_some_and(|f| !quiet || t - f >= SETTLED) {
-            said = true;
-            e.log(if quiet { format!("{login}: видео эфира пошло, слежу") } else { format!("{login}: в эфире, слежу") });
-        }
-        // ffmpeg завершился сам или завис без новых кусков: выходим с причиной, а не молча
-        if exited || t - last_seg > STALL {
-            let lived = first_seg.map(|f| last_seg - f).unwrap_or(0.0);
-            // эфир мог просто закончиться: тогда это не сбой
-            if twitch::user_info(&login).is_ok_and(|u| u.is_none_or(|u| !u.live)) {
-                break End::Offline;
-            }
-            let lines: Vec<String> = errs.lock().unwrap().iter().cloned().collect();
-            let why = match (ff_reason(&lines), exited) {
-                (Some(r), _) => r,
-                (None, true) => "ffmpeg завершился и не объяснил почему".to_string(),
-                (None, false) => format!("видео не приходит уже {STALL:.0} с"),
-            };
-            break End::Dead(why, lived);
-        }
-        // звук завершённых кусков
-        if cfg.use_audio && !segs.is_empty() {
-            let newest = *segs.keys().max().unwrap();
-            let mut todo: Vec<usize> = segs.keys().copied().filter(|i| (*i as i64) > analyzed && *i < newest).collect();
-            todo.sort();
-            for idx in todo {
-                let lv = ff::levels(&buf.join(format!("seg_{idx:06}.ts")).to_string_lossy(), None, None, None, |_| {});
-                let span = segs.get(&(idx + 1)).map(|n| (n - segs[&idx]).max(1.0)).unwrap_or(SEG);
-                for (k, v) in lv.iter().enumerate() {
-                    audio.push_back((segs[&idx] + span * k as f64 / lv.len().max(1) as f64, *v));
-                }
-                analyzed = idx as i64;
-                if let Some(hit) = audio_hit(&audio, segs[&idx], cfg.sensitivity) {
-                    if t - last_moment > 45.0 && t - started > 60.0 {
-                        pending.push(Pending { event: hit, due: t + cfg.post as f64 + 6.0, by: "звук" });
-                        last_moment = t;
-                    }
-                }
-            }
-        }
-        while audio.front().is_some_and(|a| t - a.0 > 400.0) {
-            audio.pop_front();
-        }
-        let snap: Vec<(f64, bool)> = {
-            let mut c = chat.lock().unwrap();
-            while c.front().is_some_and(|x| t - x.0 > 400.0) {
-                c.pop_front();
-            }
+        while audio.front().is_some_and(|a| t-a.0>400.0) { audio.pop_front(); }
+        let snap:Vec<_>={
+            let mut c=chat.lock().unwrap();
+            while c.front().is_some_and(|x|t-x.0>400.0){c.pop_front();}
             c.iter().copied().collect()
         };
-        if cfg.use_chat && t - last_moment > 45.0 && t - started > 60.0 {
-            let (ratio, _) = chat_ratio(&snap, t, 8.0);
-            if ratio >= thr_r {
-                pending.push(Pending { event: t - 4.0, due: t + cfg.post as f64 + 6.0, by: "чат" });
-                last_moment = t;
+        if opts.use_chat && t-last_moment>45.0 && t-started>20.0 {
+            let (ratio,_) = chat_ratio(&snap,t,8.0);
+            if ratio>=score::ratio_threshold(opts.sensitivity) {
+                pending.push(Pending::new(t-4.0,"чат",None,&opts));
+                last_moment=t;
             }
         }
-        // вырезка созревших моментов
-        let (ready, rest): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|m| t >= m.due);
-        pending = rest;
+        let (ready,rest):(Vec<_>,Vec<_>)=pending.into_iter().partition(|m|end.is_some()||segs.through().is_some_and(|until|until>=m.due));
+        pending=rest;
         for m in ready {
-            let (e2, snap2, audio2, segs2, info2, buf2) = (e.clone(), snap.clone(), audio.iter().copied().collect::<Vec<_>>(), segs.clone(), info.clone(), buf.clone());
-            std::thread::spawn(move || finish(&e2, m, &snap2, &audio2, &segs2, &info2, &buf2));
-        }
-        // чистка буфера
-        let old: Vec<usize> = segs.iter().filter(|(_, tt)| t - **tt > KEEP).map(|(i, _)| *i).collect();
-        for i in old {
-            let _ = std::fs::remove_file(buf.join(format!("seg_{i:06}.ts")));
-            segs.remove(&i);
-        }
-        if t - last_check > 60.0 {
-            last_check = t;
-            if let Ok(Some(st)) = twitch::user_info(&login) {
-                if !st.live {
-                    break End::Offline;
+            let Some(window)=segs.window(&m) else {
+                e.log(format!("{login}: к моменту не успело поступить видео"));
+                continue;
+            };
+            let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log(format!("{login}: не удалось подготовить запись ({err})"));continue;} };
+            let (e2,info2,snap2,audio2,keep)=(e.clone(),info.clone(),snap.clone(),audio.iter().copied().collect::<Vec<_>>(),dir.clone());
+            let ended=end.is_some();
+            std::thread::spawn(move||{
+                let _session=keep;
+                if let Err(why)=finish(&e2,m,&snap2,&audio2,&info2,&work,window,broadcast_start,ended) {
+                    e2.log(format!("{}: не удалось сохранить момент ({why})",info2.login));
                 }
-                e.set_status(&login, |x| {
-                    x.viewers = st.viewers;
-                    x.title = st.title.clone();
-                });
-            }
+                drop(work);
+            });
         }
-    };
-    let _ = rec.kill();
-    let _ = rec.wait();
-    e.recs.lock().unwrap().remove(&login);
-    chat_stop.store(true, Ordering::SeqCst);
-    e.set_status(&login, |st| st.rec = false);
-    std::thread::sleep(Duration::from_secs(1));
-    let _ = std::fs::remove_dir_all(&buf);
-    Ok(result)
+        segs.trim(buf,KEEP);
+        if end.is_some(){break;}
+    }
+    let end=end.unwrap_or(End::Stopped);
+    e.set_status(&login,|st|{
+        st.rec=false;
+        if matches!(end,End::Offline) {st.live=false;st.viewers=0;st.title.clear();}
+    });
+    Ok(end)
 }
 
+fn segment_args(buf:&Path)->Vec<String> {
+    ["-c","copy","-f","segment","-segment_time",&format!("{SEG}"),"-segment_format","mpegts",
+     "-segment_list_type","csv","-segment_list_size","180","-segment_list_flags","+live",
+     "-segment_list",&buf.join("segments.csv").to_string_lossy(),&buf.join("seg_%06d.ts").to_string_lossy()].map(String::from).to_vec()
+}
 /// Во сколько раз чат быстрее обычного в окне перед моментом at, и доля реакций.
 fn chat_ratio(snap: &[(f64, bool)], at: f64, window: f64) -> (f64, f64) {
     let cur: Vec<bool> = snap.iter().filter(|(t, _)| at - window < *t && *t <= at).map(|x| x.1).collect();
@@ -1466,100 +1689,135 @@ fn audio_over(audio: &[(f64, f64)], event: f64) -> f64 {
     (near[0] + near[1]) / 2.0 - score::median(&hist)
 }
 
-fn finish(e: &Engine, m: Pending, snap: &[(f64, bool)], audio: &[(f64, f64)], segs: &HashMap<usize, f64>, info: &UserInfo, buf: &Path) {
-    let cfg = e.cfg();
-    let login = &info.login;
-    let event = m.event;
-    let (mut best_r, mut best_s) = (0.0, 0.0);
-    if cfg.use_chat {
+fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&UserInfo,
+    work:&live::SessionDir, window:live::Window, broadcast_start:Option<u64>, ended:bool) -> Result<(),String> {
+    let cfg=e.cfg();
+    let opts=&cfg.live;
+    let login=&info.login;
+    let yt=crate::youtube_live::is(login);
+    let mut best=(0.,0.);
+    if opts.use_chat {
         for off in -2..13 {
-            let (r, s) = chat_ratio(snap, event + 4.0 + off as f64, 8.0);
-            if r > best_r {
-                (best_r, best_s) = (r, s);
-            }
+            let pair=chat_ratio(snap,m.event+4.+off as f64,8.);
+            if pair.0>best.0 { best=pair; }
         }
     }
-    let db = if cfg.use_audio { audio_over(audio, event) } else { 0.0 };
-    let (sc, why) = score::score_moment(best_r, best_s, db, cfg.use_chat, cfg.use_audio);
-    if sc < cfg.min_score as i32 {
-        e.log(format!("{login}: момент по сигналу «{}» получил {sc}, ниже порога, пропускаю", m.by));
-        return;
-    }
-    let (a, b) = (event - cfg.pre as f64, event + cfg.post as f64);
-    let newest = segs.keys().max().copied().unwrap_or(0);
-    let mut ids: Vec<usize> = segs.iter().filter(|(i, t)| **t + SEG > a && **t < b && **i < newest).map(|(i, _)| *i).collect();
-    ids.sort();
-    if ids.len() < 2 {
-        return;
-    }
-    let tmp = buf.join(format!("cut_{}.ts", event as i64));
-    if let Ok(mut out) = std::fs::File::create(&tmp) {
-        for i in &ids {
-            if let Ok(mut f) = std::fs::File::open(buf.join(format!("seg_{i:06}.ts"))) {
-                let _ = std::io::copy(&mut f, &mut out);
-            }
-        }
-    }
-    let want_tw = !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login);
-    // название по речи до клипа на Twitch: переименовать его потом Twitch не даёт. Быстрая модель,
-    // не дольше нескольких секунд; если она занята или не скачана, клип создаётся как раньше
-    let t_speech = std::time::Instant::now();
-    let speech = if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
-        static NEVER: AtomicBool = AtomicBool::new(false);
-        // слушаем только сам момент (12 с до него и всё после): так распознавание идёт вдвое быстрее
-        crate::subs::transcribe_now(&tmp.to_string_lossy(), (cfg.pre as f64 - 12.0).max(0.0), b - a, "Быстро", "auto", &NEVER).ok().and_then(|w| crate::subs::title_from(&w))
+    let db=if opts.use_audio { audio_over(audio,m.event) } else {0.};
+    let has_chat = opts.use_chat && snap.iter().any(|(t, _)| (t - m.event).abs() <= 180.0);
+    let has_audio = opts.use_audio && audio.iter().any(|(t, v)| (t - m.event).abs() <= 8.0 && *v > -80.0);
+    let (sc,mut why)=score::score_moment(best.0,best.1,db,has_chat,has_audio);
+    let signal=if let Some(word)=&m.word {
+        why=format!("Команда чата «{word}». {why}");
+        format!("чат «{word}»")
     } else {
-        None
+        if sc < opts.min_score as i32 {
+            e.log(format!("{login}: момент по сигналу «{}» получил {sc}, ниже порога, пропускаю",m.by));
+            return Ok(());
+        }
+        m.by.to_owned()
     };
-    let spent = t_speech.elapsed().as_secs_f64();
-    let mut tw = None;
-    // клип с аккаунта зрителя создаётся только на Twitch
+    let tmp=window.materialize(work)?;
+    let want_tw=!ended && !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login) && !yt;
+    let t_speech=Instant::now();
+    let speech=if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
+        static NEVER:AtomicBool=AtomicBool::new(false);
+        let at=(m.event-window.start-12.0).clamp(0.0,window.len);
+        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.len-at,"Быстро","auto",&NEVER).ok().and_then(|w|crate::subs::title_from(&w))
+    } else {None};
+    let mut tw=None;
     if want_tw {
-        match twitch::create_clip(&cfg.token, &cfg.token_client, &info.id, Some(cfg.pre + cfg.post), speech.as_deref(), spent) {
-            Ok(c) => {
-                e.log(format!("{login}: создал клип на Twitch с аккаунта {}", cfg.token_login));
-                tw = Some(c);
-            }
-            Err(x) => e.log(format!("{login}: клип на Twitch не создан ({x})")),
+        let duration=(m.pre+m.post).min(60);
+        match twitch::create_clip(&cfg.token,&cfg.token_client,&info.id,Some(duration),speech.as_deref(),t_speech.elapsed().as_secs_f64()) {
+            Ok(c)=>{e.log(format!("{login}: клип создан на Twitch"));tw=Some(c);}
+            Err(x)=>e.log(format!("{login}: Twitch не создал клип ({x}). Сохраняю на компьютере.")),
         }
     }
-    let when = chrono::DateTime::from_timestamp(event as i64, 0).map(|d| d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
-    let tag = format!("{}_{sc}", when.format("%Y%m%d_%H%M%S"));
-    match e.save_clip(&tmp.to_string_lossy(), &e.out_base("Записи", login, &tag), None, None) {
-        Ok((files, src)) => {
-            let dur = ff::media_duration(&files[0]).round();
-            let desc = extra::describe(login, &info.name, &info.game, speech.as_deref().unwrap_or(""), &tag);
-            Engine::write_desc(&files, &desc);
-            let mut rest = serde_json::Map::new();
-            // быстрое название уже есть: повторно быстрой моделью не проходим, только точной
-            if speech.is_some() {
-                rest.insert("speech_fast".into(), true.into());
-            }
-            let title = speech.clone().unwrap_or_else(|| format!("{} · {}", info.title.chars().take(60).collect::<String>(), when.format("%H:%M")));
-            e.add_clip(Clip {
-                files,
-                src,
-                desc,
-                login: login.clone(),
-                source: "Эфир".into(),
-                title,
-                rest,
-                duration: dur,
-                score: sc,
-                why,
-                url: tw.as_ref().map(|t| t.url.clone()).unwrap_or_default(),
-                edit_url: tw.as_ref().map(|t| t.edit_url.clone()).unwrap_or_default(),
-                ..Default::default()
-            });
-            e.log(format!("{login}: клип готов, оценка {sc} ({})", score::grade(sc)));
-            if let Some(t) = tw {
-                std::thread::sleep(Duration::from_secs_f64((20.0 - (now() - m.due)).max(0.0)));
-                if !twitch::clip_exists(&cfg.token, &cfg.token_client, &t.id) {
-                    e.log(format!("{login}: Twitch не сохранил клип, возможно, стример ограничил клипы"));
-                }
-            }
-        }
-        Err(x) => e.log(format!("{login}: клип не сохранился ({x})")),
+    let when=chrono::DateTime::from_timestamp(m.event as i64,0).map(|d|d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
+    let tag=format!("{}_{sc}_{:08x}",when.format("%Y%m%d_%H%M%S"),rand::random::<u32>());
+    let base=e.out_base("Записи",login,&tag);
+    let mut horiz=PathBuf::from(format!("{}.mp4",base.display()));
+    if cfg.format=="vertical" {
+        let keep=base.parent().unwrap_or(Path::new(".")).join("исходники");
+        std::fs::create_dir_all(&keep).map_err(|e|e.to_string())?;
+        horiz=keep.join(horiz.file_name().unwrap_or_default());
     }
-    let _ = std::fs::remove_file(&tmp);
+    let vert=PathBuf::from(format!("{}_9x16.mp4",base.display()));
+    let vertical=matches!(cfg.format.as_str(),"vertical"|"both");
+    let mut gpu=cfg.gpu_encode;
+    ff::slice_exact(&tmp.to_string_lossy(),(window.seek,window.len),&horiz,
+        vertical.then_some((&vert,cfg.vertical_mode.as_str())),&mut gpu,&AtomicBool::new(false),|_|{})?;
+    let src=horiz.to_string_lossy().into_owned();
+    let dur=ff::video_duration(&src);
+    if dur<=0.0 || (vertical && ff::video_duration(&vert.to_string_lossy())<=0.0) {
+        let _=std::fs::remove_file(horiz);
+        let _=std::fs::remove_file(vert);
+        return Err("нет кадров в сохранённом фрагменте".into());
+    }
+    let mut files=Vec::new();
+    if vertical {files.push(vert.to_string_lossy().into_owned());}
+    if cfg.format!="vertical"{files.push(src.clone());}
+    let desc=extra::describe(login,&info.name,&info.game,speech.as_deref().unwrap_or(""),&tag);
+    Engine::write_desc(&files,&desc);
+    let mut rest=serde_json::Map::new();
+    rest.insert("moment_clock".into(),when.format("%H:%M:%S").to_string().into());
+    rest.insert("moment_trigger".into(),signal.into());
+    if let Some(word)=m.word {rest.insert("chat_command".into(),word.into());}
+    if speech.is_some(){rest.insert("speech_fast".into(),true.into());}
+    let mut url=tw.as_ref().map(|t|t.url.clone()).unwrap_or_default();
+    if yt {
+        url=crate::youtube_live::channel_url(&format!("yt:{}",info.id));
+    }
+    if let Some(zero)=broadcast_start.filter(|&s|s>0 && (s as f64)<=window.start && (s as f64)<=m.event) {
+        rest.insert("source_offset".into(),(window.start-zero as f64).into());
+        rest.insert("source_length".into(),dur.into());
+        rest.insert("moment_offset".into(),(m.event as u64-zero).into());
+    }
+    let title=speech.unwrap_or_else(|| format!("{} · {}",info.title.chars().take(60).collect::<String>(),when.format("%H:%M")));
+    e.add_clip(Clip{ files,src,desc,login:login.clone(),source:"Эфир".into(),title,rest,duration:dur,score:sc,why,url,
+        slug:tw.as_ref().map(|t|t.id.clone()).unwrap_or_default(),
+        edit_url:tw.as_ref().map(|t|t.edit_url.clone()).unwrap_or_default(),..Default::default() });
+    e.log(format!("{login}: момент сохранён, {dur:.1} с · {sc} баллов"));
+    if let Some(t)=tw {
+        std::thread::sleep(Duration::from_secs_f64((20.0-(now()-m.due)).max(0.0)));
+        if !twitch::clip_exists(&cfg.token,&cfg.token_client,&t.id) {e.log(format!("{login}: Twitch не сохранил клип, локальный файл доступен"));}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    #[test]
+    #[ignore="Локальный прогон ffmpeg, без подключения к сервисам"]
+    fn end_of_stream_with_command() {
+        store::NO_SAVE.store(true, Ordering::Relaxed);
+        let fixture=live::SessionDir::new("test_live").unwrap();
+        let buf=&fixture.0;
+        let mut args=["-f","lavfi","-i","testsrc2=s=320x180:r=30:d=12","-f","lavfi","-i",
+            "sine=frequency=600:sample_rate=48000:duration=12","-c:v","libx264","-g","60","-bf","0","-c:a","aac"].map(String::from).to_vec();
+        let seg_args=segment_args(buf);
+        args.extend_from_slice(&seg_args[2..]);
+        let result=ff::run(&args);
+        assert!(ff::ok(&result),"{}",ff::err_text(&result));
+        let mut segs=live::Segments::default();
+        assert_eq!(segs.update(buf,112.,true).len(),3);
+        let cfg=store::Config{ out_dir:buf.join("out").to_string_lossy().into(), speech_title:false,
+            format:"horizontal".into(),gpu_encode:false, ..Default::default() };
+        let shared=Arc::new(Mutex::new(store::Store{cfg,clips:vec![]}));
+        let engine=Engine::new(shared.clone(),crossbeam_channel::unbounded().0);
+        let info=UserInfo{login:"test@kick".into(),title:"Эфир".into(),..Default::default()};
+        let settings=live::Settings{command_pre:2,command_post:2,..Default::default()};
+        for (i,(event,want)) in [(106.,4.),(111.5,2.5)].into_iter().enumerate() {
+            let m=Pending::new(event,"чат",live::request("клипаните"),&settings);
+            let win=segs.window(&m).unwrap();
+            let work=win.pin(buf).unwrap();
+            if i==1 { segs.trim(buf,0.0); }
+            finish(&engine,m,&[],&[],&info,&work,win,None,true).unwrap();
+            let c=shared.lock().unwrap().clips[0].clone();
+            assert!(c.moment_label().unwrap().contains("клипаните"));
+            assert!((c.duration-want).abs()<0.12,"{} vs {want}",c.duration);
+            println!("live capture {event} -> {:.3} s (expected {want}), command, audio {}",c.duration,ff::probe(&c.src).2);
+            assert!(ff::probe(&c.src).2);
+        }
+    }
 }

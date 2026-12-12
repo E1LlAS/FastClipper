@@ -1,13 +1,21 @@
 //! Модель редактора без окна: виды клипа, рамки, надписи, баннеры, СДВГ-видео, субтитры, сборка ffmpeg и сохранение.
 use crate::ff;
+use crate::export_progress::{Progress,Stage};
 use crate::paint::{self, TextStyle};
 use crate::subs::{Phrase, Word};
 use image::{Rgba, RgbaImage};
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
+
+mod text_layout;
 
 pub const SDVG_H: u32 = 640;
+pub const SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.5..=5.0;
+pub fn bounded_speed(speed: f64) -> f64 {
+    if speed.is_finite() { speed.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end()) } else { 1.0 }
+}
 pub const SLIDE: f64 = 0.35;
 pub const SUB_IN: f64 = 0.2;
 pub const MODES: &[(&str, &str)] = &[("На весь экран", "fill"), ("Вебка + игра", "split"), ("С размытым фоном", "fit"), ("Вырезать область", "frame")];
@@ -31,16 +39,19 @@ pub const VID_EXT: &[&str] = &["mp4", "mov", "mkv", "webm"];
 pub const AUD_EXT: &[&str] = &["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"];
 
 /// Участок клипа, который вырезается целиком или остаётся без звука. Секунды от начала отрезка.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Range {
     pub t0: f64,
     pub t1: f64,
     /// true — участок вырезан из клипа, false — картинка идёт, звука нет.
     pub cut: bool,
+    /// Уровень сигнала для замены речи. У старых участков остаётся тишина.
+    #[serde(default)]
+    pub beep: f32,
 }
 
 /// Своё аудио под клип.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Music {
     pub path: String,
     /// Громкость трека: 1.0 — как в файле.
@@ -53,13 +64,17 @@ pub struct Music {
     pub dur: f64,
     /// Играть по кругу, если аудио короче клипа. Голосовому или звуку это не нужно, музыке — бывает.
     pub repeat: bool,
+    /// Ограничение дорожки на шкале. Без него звучит до конца трека или клипа.
+    #[serde(default)]
+    pub length: Option<f64>,
 }
 
 impl Music {
     /// Сколько секунд аудио звучит с места включения: без повтора — до конца файла.
     pub fn plays(&self) -> f64 {
         // длина неизвестна (ffmpeg её не назвал): считаем, что аудио хватит до конца клипа
-        if self.repeat || self.dur <= 0.0 { f64::INFINITY } else { (self.dur - self.from).max(0.0) }
+        let available = if self.repeat || self.dur <= 0.0 { f64::INFINITY } else { (self.dur - self.from).max(0.0) };
+        available.min(self.length.unwrap_or(f64::INFINITY))
     }
 }
 
@@ -78,11 +93,86 @@ pub fn even(v: f64) -> u32 {
 
 pub type Rect4 = [f64; 4];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameShape {
+    #[default]
+    Rect,
+    Rounded,
+    Circle,
+    Oval,
+    /// Явный радиус в процентах короткой стороны. Старое Rounded остаётся 18 %.
+    RoundedAt(u8),
+    /// Овал с соотношением 4:5. Старые проекты с Oval всегда следуют размеру рамки.
+    Portrait,
+}
+
+impl FrameShape {
+    pub fn dim_backdrop(self)->bool {
+        matches!(self, Self::Circle|Self::Oval|Self::Portrait)
+    }
+
+    pub fn rounded_pct(self) -> Option<u8> {
+        match self {
+            Self::Rounded => Some(18),
+            Self::RoundedAt(n) => Some(n.clamp(1, 50)),
+            _ => None,
+        }
+    }
+
+    pub fn mask_aspect(self) -> Option<f32> {
+        match self {
+            Self::Circle => Some(1.0),
+            Self::Portrait => Some(0.8),
+            _ => None,
+        }
+    }
+
+    // FFmpeg вычисляет маску один раз. alphamerge повторяет её до конца потока,
+    // дорожки текста, медиа и субтитров накладываются уже после этой операции.
+    fn shaped_graph(self, src: &str, tag: &str, canvas: (u32,u32), fit: Option<(u32,u32)>, mirror: bool, y: &str) -> String {
+        let (w,h) = canvas;
+        let (fw,fh) = if let Some((sw,sh)) = fit {
+            let k = (w as f64 / sw.max(1) as f64).min(h as f64 / sh.max(1) as f64);
+            (even(sw as f64 * k).min(w), even(sh as f64 * k).min(h))
+        } else { (w,h) };
+        // Берём центр без растяжения лица. Положение у стыка задаётся после обрезки.
+        let (crop, fw, fh) = if let Some(aspect) = self.mask_aspect() {
+            let a = aspect as f64;
+            (format!("crop='min(iw,ih*{a:.3})':'min(ih,iw/{a:.3})',"),
+                fw.min(even(fh as f64*a)), fh.min(even(fw as f64/a)))
+        } else { (String::new(),fw,fh) };
+        let x = "abs(X+0.5-W/2)";
+        let v = "abs(Y+0.5-H/2)";
+        let radius = fw.min(fh) as f64 / 2.0;
+        let distance = match self {
+            Self::Rounded | Self::RoundedAt(_) => {
+                let r = radius * f64::from(self.rounded_pct().unwrap_or(18)) / 50.;
+                format!("{r:.3}-hypot(max(0,{x}-W/2+{r:.3}),max(0,{v}-H/2+{r:.3}))")
+            }
+            Self::Circle => format!("{radius}-hypot({x},{v})"),
+            Self::Oval | Self::Portrait => format!("{radius}*(1-hypot({x}*2/W,{v}*2/H))"),
+            Self::Rect => unreachable!("обычная рамка не требует маски"),
+        };
+        let flip = if mirror { "hflip," } else { "" };
+        // Как в предпросмотре, поверх зеркального фона овала и круга 14 % чёрного.
+        let shade=if self.dim_backdrop() {"drawbox=color=black@0.14:t=fill,"} else {""};
+        let (bw,bh) = (even(w as f64 / 4.0).max(32), even(h as f64 / 4.0).max(32));
+        format!("{src}split[sa{tag}][sb{tag}];\
+            [sa{tag}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},{flip}boxblur=6:2,eq=brightness=-0.08,{shade}scale={w}:{h}:flags=bilinear[bg{tag}];\
+            [sb{tag}]{crop}scale={fw}:{fh}:flags=lanczos,setsar=1[fg{tag}];\
+            nullsrc=s={fw}x{fh}:r=1,format=gray,trim=end_frame=1,geq=lum='clip(({distance}+0.5)*255,0,255)'[alpha{tag}];\
+            [fg{tag}][alpha{tag}]alphamerge[oval{tag}];\
+            [bg{tag}][oval{tag}]overlay=(W-w)/2:{y},setsar=1[{tag}]")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameRect {
     pub name: String,
     pub rect: Rect4,
     pub weight: f64,
+    #[serde(default)]
+    pub shape: FrameShape,
     /// Свободная обрезка: область любой формы целиком вписывается в своё место в клипе,
     /// пустые края заполняет сильно размытое зеркало этой же области.
     #[serde(default)]
@@ -103,6 +193,55 @@ pub struct Text {
     /// с какой секунды отрезка видна надпись
     #[serde(default)]
     pub at: f64,
+    #[serde(default)]
+    pub length: Option<f64>,
+}
+
+/// Область в долях готового кадра. Время относительно начала отрезка
+/// с исходной скоростью, как у надписи. При обрезке слева at бывает < 0.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BlurRegion {
+    pub rect: Rect4,
+    pub strength: f64,
+    #[serde(default)]
+    pub at: f64,
+    #[serde(default)]
+    pub length: Option<f64>,
+}
+
+impl BlurRegion {
+    /// Исключаем пустые области, нечисловые координаты и перевёрнутые
+    /// границы. Для YUV 4:2:0 округляем внутрь до чётных границ, чтобы
+    /// фильтр не менял ни одной соседней пары пикселей вне выделения.
+    pub fn pixel_rect(&self, ow: u32, oh: u32) -> Option<[u32; 4]> {
+        if !self.rect.iter().all(|v| v.is_finite()) { return None; }
+        let edge = |v: f64, size: u32, start: bool| {
+            let p = v.clamp(0., 1.) * size as f64 / 2.;
+            let n = if start { (p - 1e-8).ceil() } else { (p + 1e-8).floor() };
+            (n as u32).min(size / 2) * 2
+        };
+        let [l,t,r,b] = self.rect;
+        let (x0,y0) = (edge(l,ow,true), edge(t,oh,true));
+        let (x1,y1) = (edge(r,ow,false), edge(b,oh,false));
+        (x1.saturating_sub(x0) >= 4 && y1.saturating_sub(y0) >= 4).then_some([x0,y0,x1,y1])
+    }
+
+    pub fn radius(&self, ow: u32, oh: u32) -> u32 {
+        let Some([l,t,r,b]) = self.pixel_rect(ow,oh) else { return 0; };
+        let k = if self.strength.is_finite() { self.strength.clamp(1.,100.) } else { 1. };
+        let radius = (k * ow.min(oh) as f64 / 1800.).round() as u32;
+        // Диаметр 2r+1 должен помещаться в обе стороны прямоугольника.
+        radius.clamp(1, (r-l).min(b-t) / 2 - 1)
+    }
+}
+
+/// Сначала вычисляем исходный конец. Если обрезали начало клипа,
+/// у видимой части остаётся только остаток длительности.
+fn visible_interval(at: f64, length: Option<f64>, span: f64) -> Option<(f64, f64)> {
+    if !at.is_finite() || length.is_some_and(|d| !d.is_finite() || d <= 0.) { return None; }
+    let start = at.max(0.);
+    let end = length.map_or(span, |d| (at+d).min(span));
+    (start < end).then_some((start,end))
 }
 
 fn no_anim() -> String {
@@ -145,11 +284,15 @@ impl SubSt {
 
 impl Text {
     /// Как выглядит надпись через u секунд после своего появления. None — надписи ещё нет.
-    pub fn state(&self, u: f64) -> Option<TextSt> {
+    pub fn state(&self, u: f64, duration: f64) -> Option<TextSt> {
         if u < 0.0 {
             return None;
         }
-        let k = (u / TEXT_IN).clamp(0.0, 1.0) as f32;
+        // Даже на короткой дорожке оставляем время на чтение всей надписи.
+        let intro = (duration * 0.6).min((duration - 1. / 30.).max(0.));
+        if intro <= 0. { return Some(TextSt::REST); }
+        let enter = TEXT_IN.min(intro);
+        let k = (u / enter).clamp(0.0, 1.0) as f32;
         let e = 1.0 - (1.0 - k).powi(3);
         let r = |v: f32| (v * 100.0).round() / 100.0;
         let pop = |k: f32| 0.55 + 0.45 * (1.0 - (1.0 - k).powi(3)) + 0.12 * (std::f32::consts::PI * k).sin();
@@ -175,8 +318,8 @@ impl Text {
                 st.alpha = r((k * 3.0).min(1.0));
             }
             "Печатается" => {
-                let n = self.text.chars().count();
-                let per = (1.2 / n.max(1) as f64).min(0.07);
+                let n = self.text.graphemes(true).count();
+                let per = (intro.min(1.2) / n.max(1) as f64).min(0.07);
                 st.chars = ((u / per) as usize).min(n) as i32;
                 if st.chars as usize >= n {
                     st.chars = -1;
@@ -188,7 +331,7 @@ impl Text {
                     st.scale = r(pop(k));
                     st.alpha = r((k * 3.0).min(1.0));
                 } else {
-                    let ph = ((u - TEXT_IN) * 30.0).round() / 30.0;
+                    let ph = ((u - enter) * 30.0).round() / 30.0;
                     st.scale = r(1.0 + 0.07 * (2.0 * std::f64::consts::PI * ph).sin() as f32);
                 }
             }
@@ -411,6 +554,7 @@ impl Look {
 pub struct Preset {
     pub name: String,
     pub mode: String,
+    pub shape: FrameShape,
     pub rects: Vec<FrameRect>,
     pub crop: Option<Rect4>,
     pub fill_x: f64,
@@ -421,6 +565,8 @@ pub struct Preset {
     pub stock: Option<String>,
     pub sub: Option<SubStyle>,
     pub texts: Vec<Text>,
+    pub blurs: Vec<BlurRegion>,
+    pub track_order: Vec<VideoTrack>,
     pub banners: Vec<Banner>,
     pub volume: f32,
     pub look: Look,
@@ -478,9 +624,19 @@ impl Presets {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Layer {
     Text(usize),
+    Blur(usize),
     Banner(usize),
     Sdvg,
     Subs,
+}
+
+/// Порядок дорожек в редакторе и шаблоне — от переднего плана к фону.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoTrack {
+    Banner(usize),
+    Text(usize),
+    Subs,
+    Blur(usize),
 }
 
 /// Откуда берётся картинка участка результата.
@@ -494,7 +650,8 @@ pub enum Src {
     Black,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Edit {
     pub path: String,
     pub dur: f64,
@@ -503,12 +660,16 @@ pub struct Edit {
     pub a: f64,
     pub b: f64,
     pub mode: String,
+    pub shape: FrameShape,
     pub crop: Option<Rect4>,
     pub fill_x: f64,
     pub rects: Vec<FrameRect>,
     pub active: usize,
     pub texts: Vec<Text>,
+    pub blurs: Vec<BlurRegion>,
+    pub track_order: Vec<VideoTrack>,
     pub banners: Vec<Banner>,
+    #[serde(skip)]
     pub layer: Option<Layer>,
     pub sdvg: bool,
     pub sdvg_top: bool,
@@ -521,6 +682,7 @@ pub struct Edit {
     pub sub: SubStyle,
     /// Громкость клипа: 1.0 — как в исходнике.
     pub volume: f32,
+    pub speed: f64,
     /// Вырезанные и заглушённые участки.
     pub ranges: Vec<Range>,
     pub music: Option<Music>,
@@ -540,11 +702,14 @@ impl Default for Edit {
             a: 0.0,
             b: 0.0,
             mode: "fill".into(),
+            shape: FrameShape::Rect,
             crop: None,
             fill_x: 0.5,
             rects: vec![],
             active: 0,
             texts: vec![],
+            blurs: vec![],
+            track_order: vec![],
             banners: vec![],
             layer: None,
             sdvg: false,
@@ -557,6 +722,7 @@ impl Default for Edit {
             words: vec![],
             sub: SubStyle::default(),
             volume: 1.0,
+            speed: 1.0,
             ranges: vec![],
             music: None,
             look: Look::default(),
@@ -568,6 +734,27 @@ impl Default for Edit {
 }
 
 impl Edit {
+    /// Исключаем устаревшие индексы и повторы. В старых проектах порядок
+    /// пуст, а место для субтитров сохраняется даже до распознавания речи.
+    pub fn video_tracks(&self) -> Vec<VideoTrack> {
+        use VideoTrack::*;
+        let default = (0..self.banners.len()).rev().map(Banner)
+            .chain((0..self.texts.len()).rev().map(Text))
+            .chain(std::iter::once(Subs))
+            .chain((0..self.blurs.len()).rev().map(Blur));
+        if self.track_order.is_empty() { return default.collect(); }
+        let mut seen = std::collections::HashSet::new();
+        self.track_order.iter().copied().chain(default).filter(|&track| {
+            let valid = match track {
+                Banner(i) => i < self.banners.len(),
+                Text(i) => i < self.texts.len(),
+                Subs => true,
+                Blur(i) => i < self.blurs.len(),
+            };
+            valid && seen.insert(track)
+        }).collect()
+    }
+
     pub fn open(path: &str) -> Self {
         let (dur, size, has_audio) = ff::probe(path);
         let mut e = Self { path: path.into(), dur, size, has_audio, a: 0.0, b: dur, ..Default::default() };
@@ -578,6 +765,14 @@ impl Edit {
 
     pub fn span(&self) -> f64 {
         self.b - self.a
+    }
+
+    pub fn frame_shape(&self, index: usize) -> FrameShape {
+        if self.mode == "split" {
+            self.rects.get(index).map(|r| r.shape).unwrap_or_default()
+        } else {
+            self.shape
+        }
     }
 
     pub fn has_sdvg(&self) -> bool {
@@ -591,9 +786,7 @@ impl Edit {
 
     pub fn out_size(&self) -> (u32, u32) {
         if self.mode == "frame" {
-            let (w, h) = self.size;
-            let [x0, y0, x1, y1] = self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-            (even((x1 - x0) * w as f64), even((y1 - y0) * h as f64))
+            self.crop_size(self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]))
         } else {
             (1080, 1920)
         }
@@ -681,8 +874,8 @@ impl Edit {
 
     pub fn default_rects(&mut self) {
         self.rects = vec![
-            FrameRect { name: "Камера".into(), rect: [0.64, 0.62, 1.0, 1.0], weight: 50.0, free: false },
-            FrameRect { name: "Игра".into(), rect: [0.0, 0.0, 1.0, 1.0], weight: 50.0, free: false },
+            FrameRect { name: "Камера".into(), rect: [0.64, 0.62, 1.0, 1.0], weight: 50.0, free: false, shape: FrameShape::Rect },
+            FrameRect { name: "Игра".into(), rect: [0.0, 0.0, 1.0, 1.0], weight: 50.0, free: false, shape: FrameShape::Rect },
         ];
         self.active = 0;
         self.refit();
@@ -714,51 +907,37 @@ impl Edit {
                 let asp = (x1 - x0) * w / ((y1 - y0) * h).max(1.0);
                 let mut share = 1080.0 / asp / mh;
                 let (fcx, fcy) = ((face[0] + face[2]) / 2.0, (face[1] + face[3]) / 2.0);
+                let mut free = false;
                 if share < 0.2 {
                     // вебка слишком тонкая и широкая: режем по ширине вокруг лица
                     share = 0.2;
                     let pw = (y1 - y0) * h * (1080.0 / (share * mh)) / w;
-                    let nx0 = (fcx - pw / 2.0).clamp(x0, x1 - pw);
-                    (x0, x1) = (nx0, nx0 + pw);
+                    if pw >= (face[2]-face[0]) * 1.18 {
+                        let nx0 = (fcx - pw / 2.0).clamp(x0, (x1 - pw).max(x0));
+                        (x0, x1) = (nx0, nx0 + pw);
+                    } else { free = true; }
                 } else if share > 0.5 {
                     // вебка слишком узкая и высокая: режем по высоте, лицо чуть выше середины
                     share = 0.5;
                     let ph = (x1 - x0) * w / (1080.0 / (share * mh)) / h;
-                    let ny0 = (fcy - ph * 0.42).clamp(y0, y1 - ph);
-                    (y0, y1) = (ny0, ny0 + ph);
+                    if ph >= (face[3]-face[1]) * 1.4 {
+                        let ny0 = (fcy - ph * 0.42).clamp(y0, (y1 - ph).max(y0));
+                        (y0, y1) = (ny0, ny0 + ph);
+                    } else { free = true; }
                 }
                 let cam_r = [x0, y0, x1, y1];
-                // игра: прямоугольник формы своего места, как можно крупнее, без вебки и ближе к середине
-                let ratio = 1080.0 / (mh * (1.0 - share));
-                let (mut gw, mut gh) = (h * ratio / w, 1.0);
-                if gw > 1.0 {
-                    gw = 1.0;
-                    gh = w / ratio / h;
-                }
-                let overlap = |gx: f64, gy: f64| {
-                    let ix = ((gx + gw).min(x1) - gx.max(x0)).max(0.0);
-                    let iy = ((gy + gh).min(y1) - gy.max(y0)).max(0.0);
-                    ix * iy
-                };
-                let mut best = (f64::MAX, f64::MAX, 0.0, 0.0);
-                for i in 0..=100 {
-                    let gx = (1.0 - gw) * i as f64 / 100.0;
-                    for j in 0..=20 {
-                        let gy = (1.0 - gh) * j as f64 / 20.0;
-                        let key = (overlap(gx, gy), (gx + gw / 2.0 - 0.5).abs() + (gy + gh / 2.0 - 0.5).abs());
-                        if key.0 < best.0 - 1e-6 || (key.0 <= best.0 + 1e-6 && key.1 < best.1) {
-                            best = (key.0, key.1, gx, gy);
-                        }
-                    }
-                }
-                let game = [best.2, best.3, best.2 + gw, best.3 + gh];
+                // Высота совпадает с реальным округлением при экспорте.
+                let game_h = (mh - even(mh*share) as f64).max(2.);
+                let game = crate::camfind::game_region(*cam, 1080.0*h/(game_h*w), self.size);
+                let shape_cam = self.frame_shape(0);
+                let shape_game = if self.mode == "split" { self.frame_shape(self.rects.len().saturating_sub(1)) }
+                    else { FrameShape::Rect };
                 self.rects = vec![
-                    FrameRect { name: "Камера".into(), rect: cam_r, weight: share * 100.0, free: false },
-                    FrameRect { name: "Игра".into(), rect: game, weight: (1.0 - share) * 100.0, free: false },
+                    FrameRect { name: "Камера".into(), rect: cam_r, weight: share * 100.0, free, shape: shape_cam },
+                    FrameRect { name: "Игра".into(), rect: game, weight: (1.0 - share) * 100.0, free: false, shape: shape_game },
                 ];
                 self.active = 0;
                 self.mode = "split".into();
-                self.refit();
             }
         }
     }
@@ -780,7 +959,7 @@ impl Edit {
         }
         let n = self.rects.len() - 1;
         let y = 0.2 * (n as f64 - 1.0);
-        self.rects.insert(n, FrameRect { name: String::new(), rect: [0.64, y, 1.0, y + 0.36], weight: 25.0, free: false });
+        self.rects.insert(n, FrameRect { name: String::new(), rect: [0.64, y, 1.0, y + 0.36], weight: 25.0, free: false, shape: FrameShape::Rect });
         self.rename();
         self.refit();
         self.active = n;
@@ -882,6 +1061,7 @@ impl Edit {
         Preset {
             name: name.trim().to_string(),
             mode: self.mode.clone(),
+            shape: self.shape,
             rects: self.rects.clone(),
             crop: self.crop,
             fill_x: self.fill_x,
@@ -892,6 +1072,8 @@ impl Edit {
             stock: self.stock.clone(),
             sub: Some(self.sub.clone()),
             texts: self.texts.clone(),
+            blurs: self.blurs.clone(),
+            track_order: self.track_order.clone(),
             banners: self.banners.clone(),
             volume: self.volume,
             look: self.look.clone(),
@@ -910,6 +1092,7 @@ impl Edit {
             self.active = 0;
         }
         self.crop = p.crop;
+        self.shape = p.shape;
         self.fill_x = p.fill_x;
         self.sdvg = p.sdvg;
         self.sdvg_top = p.sdvg_top;
@@ -933,17 +1116,29 @@ impl Edit {
             }
         }
         self.texts = p.texts.clone();
+        self.blurs = p.blurs.clone();
         self.look = p.look.clone();
-        let span0 = self.span();
         for t in &mut self.texts {
             if !fonts.contains(&t.font) {
                 miss.push(format!("шрифт {}", t.font));
                 t.font = fonts.first().cloned().unwrap_or_default();
             }
-            t.at = t.at.min((span0 - 0.5).max(0.0));
         }
         let span = self.span();
-        self.banners = p.banners.iter().filter(|b| Path::new(&b.path).is_file()).cloned().map(|mut b| { b.t = b.t.min((span - 0.5).max(0.0)); b.sound = b.video && ff::probe(&b.path).2; b }).collect();
+        self.banners.clear();
+        let mut indices = vec![None; p.banners.len()];
+        for (i, source) in p.banners.iter().enumerate() {
+            if !Path::new(&source.path).is_file() { continue; }
+            indices[i] = Some(self.banners.len());
+            let mut b = source.clone();
+            b.t = b.t.min((span - 0.5).max(0.0));
+            b.sound = b.video && ff::probe(&b.path).2;
+            self.banners.push(b);
+        }
+        self.track_order = p.track_order.iter().filter_map(|&track| match track {
+            VideoTrack::Banner(i) => indices.get(i).copied().flatten().map(VideoTrack::Banner),
+            other => Some(other),
+        }).collect();
         if self.banners.len() < p.banners.len() {
             miss.push("часть медиа".into());
         }
@@ -985,9 +1180,14 @@ impl Edit {
         }
         let f = |r: Rect4| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
         match self.mode.as_str() {
-            "fill" => out.push(([0.0, top, w, top + mh], Src::Frame(f(self.fill_rect())))),
+            "fill" => {
+                if self.shape != FrameShape::Rect {
+                    out.push(([0.0, top, w, top + mh], Src::Mirror(f(self.fill_rect()))));
+                }
+                out.push(([0.0, top, w, top + mh], Src::Frame(f(self.fill_rect()))));
+            }
             "split" => {
-                let hs = self.heights(1920);
+                let hs = self.heights(self.main_h());
                 let total: u32 = hs.iter().sum();
                 let mut y = top;
                 let last = self.rects.len() - 1;
@@ -999,6 +1199,7 @@ impl Edit {
                         let ph = (r.rect[3] - r.rect[1]) as f32 * self.size.1 as f32;
                         let k = (w / pw.max(1.0)).min(part / ph.max(1.0));
                         let (fw, fh) = (pw * k, ph * k);
+                        let fh = r.shape.mask_aspect().map_or(fh, |a|fh.min(fw/a));
                         out.push(([0.0, y, w, y + part], Src::Mirror(f(r.rect))));
                         // область прижата к соседней части (камера сверху – вниз, к игре; нижняя – вверх),
                         // размытое заполнение остаётся только с дальней стороны
@@ -1006,6 +1207,9 @@ impl Edit {
                         let x0 = (w - fw) / 2.0;
                         out.push(([x0, y0, x0 + fw, y0 + fh], Src::Frame(f(r.rect))));
                     } else {
+                        if r.shape != FrameShape::Rect {
+                            out.push(([0.0, y, w, y + part], Src::Mirror(f(r.rect))));
+                        }
                         out.push(([0.0, y, w, y + part], Src::Frame(f(r.rect))));
                     }
                     y += part;
@@ -1017,7 +1221,8 @@ impl Edit {
                 let ph = (c[3] - c[1]) as f32 * self.size.1 as f32;
                 let k = (w / pw).min(mh / ph);
                 let (fw, fh) = (pw * k, ph * k);
-                out.push(([0.0, top, w, top + mh], if self.mode == "fit" { Src::Blur } else { Src::Black }));
+                out.push(([0.0, top, w, top + mh], if self.mode == "fit" { Src::Blur }
+                    else if self.shape != FrameShape::Rect { Src::Mirror(f(c)) } else { Src::Black }));
                 let (x0, y0) = ((w - fw) / 2.0, top + (mh - fh) / 2.0);
                 out.push(([x0, y0, x0 + fw, y0 + fh], Src::Frame(f(c))));
             }
@@ -1027,34 +1232,14 @@ impl Edit {
 
     // ---------- надписи ----------
 
-    /// Картинка надписи в масштабе клипа шириной ow и её размер.
-    pub fn text_image(&self, t: &Text, ow: u32) -> Option<RgbaImage> {
-        self.text_image_n(t, ow, -1)
-    }
-
-    /// То же, но видны только первые chars букв (-1 — все); размер картинки как у всей надписи.
-    pub fn text_image_n(&self, t: &Text, ow: u32, chars: i32) -> Option<RgbaImage> {
-        let f = paint::font(&t.font)?;
-        let size = (t.size * ow as f32 / 1080.0).max(6.0);
-        let tw = paint::width(&f, size, &t.text);
-        let (asc, desc) = paint::vmetrics(&f, size);
-        let pad = (size / 10.0).ceil() + 4.0;
-        let mut im = RgbaImage::new((tw + pad * 2.0).ceil() as u32 + 2, (asc - desc + pad * 2.0).ceil() as u32 + 2);
-        let fill = paint::color(&t.color);
-        let stroke = if fill == [0, 0, 0] { [255, 255, 255] } else { [0, 0, 0] };
-        let shown: String = if chars >= 0 { t.text.chars().take(chars as usize).collect() } else { t.text.clone() };
-        paint::draw(&mut im, &f, size, &shown, pad, pad + asc, &TextStyle { fill, stroke: Some((stroke, (size / 14.0).max(1.0) as usize)), alpha: 1.0 });
-        Some(im)
-    }
-
-    /// Все надписи на прозрачном кадре ow x oh в момент out секунд итогового клипа.
-    fn text_layer(&self, ow: u32, oh: u32, states: &[Option<TextSt>]) -> RgbaImage {
+    /// Смежные дорожки надписей объединяем в один прозрачный кадр.
+    fn text_layer(&self, ow: u32, oh: u32, texts: &[&Text], states: &[Option<TextSt>]) -> RgbaImage {
         let mut layer = RgbaImage::new(ow, oh);
-        for (t, st) in self.texts.iter().zip(states) {
+        for (&t, st) in texts.iter().zip(states) {
             let Some(st) = st else { continue };
-            let Some(mut im) = self.text_image_n(t, ow, st.chars) else { continue };
-            if (st.scale - 1.0).abs() > 0.005 {
-                let (w, h) = ((im.width() as f32 * st.scale).round().max(1.0) as u32, (im.height() as f32 * st.scale).round().max(1.0) as u32);
+            let Some(mut im) = t.image(ow, oh, st.chars) else { continue };
+            let (x, y, w, h) = t.placement((ow, oh), im.dimensions(), *st);
+            if im.dimensions() != (w, h) {
                 im = image::imageops::resize(&im, w, h, image::imageops::FilterType::Triangle);
             }
             if st.alpha < 0.995 {
@@ -1062,28 +1247,37 @@ impl Edit {
                     px[3] = (px[3] as f32 * st.alpha.max(0.0)).round() as u8;
                 }
             }
-            let cx = (t.x + st.dx as f64) * ow as f64;
-            let cy = (t.y + st.dy as f64) * oh as f64;
-            image::imageops::overlay(&mut layer, &im, (cx - im.width() as f64 / 2.0) as i64, (cy - im.height() as f64 / 2.0) as i64);
+            image::imageops::overlay(&mut layer, &im, x, y);
         }
         layer
     }
 
     /// Надписи для ffmpeg: кадры состояний и список «какой кадр сколько идёт». late переводит секунду отрезка во время клипа с остановками.
-    fn text_frames(&self, work: &Path, ow: u32, oh: u32, total: f64, late: &dyn Fn(f64) -> f64) -> Option<PathBuf> {
+    fn text_frames(&self, work: &Path, ow: u32, oh: u32, total: f64, late: &dyn Fn(f64) -> f64, tracks: &[usize]) -> Option<PathBuf> {
+        let group = *tracks.first()?;
+        let texts: Vec<_> = tracks.iter().map(|&i| &self.texts[i]).collect();
         let frames = (total * 30.0).round().max(1.0) as i64;
-        let starts: Vec<f64> = self.texts.iter().map(|t| late(t.at.clamp(0.0, self.span().max(0.0)))).collect();
+        let windows: Vec<_> = texts.iter().map(|t| {
+            let (start,end) = visible_interval(t.at,t.length,self.span())?;
+            let (start,end) = (late(start),late(end).min(total));
+            (start < end).then_some((start,end))
+        }).collect();
+        if windows.iter().all(Option::is_none) { return None; }
         let mut files: HashMap<Vec<Option<(i32, i32, i32, i32, i32)>>, String> = HashMap::new();
         let mut seq: Vec<(String, i64)> = vec![];
         for f in 0..frames {
             let tt = f as f64 / 30.0;
-            let states: Vec<Option<TextSt>> = self.texts.iter().zip(&starts).map(|(t, s0)| t.state(tt - s0)).collect();
+            let states: Vec<Option<TextSt>> = texts.iter().zip(&windows).map(|(t, window)| {
+                let (start,end) = (*window)?;
+                if tt + 1e-8 < start || tt + 1e-8 >= end { return None; }
+                t.state((tt - start).max(0.) + (-t.at).max(0.), end - start)
+            }).collect();
             let key: Vec<Option<(i32, i32, i32, i32, i32)>> = states.iter().map(|s| s.map(|x| x.key())).collect();
             let path = match files.get(&key) {
                 Some(p) => p.clone(),
                 None => {
-                    let path = work.join(format!("txt{}.png", files.len()));
-                    self.text_layer(ow, oh, &states).save(&path).ok()?;
+                    let path = work.join(format!("txt{group}_{}.png", files.len()));
+                    self.text_layer(ow, oh, &texts, &states).save(&path).ok()?;
                     let p = path.file_name()?.to_string_lossy().to_string();
                     files.insert(key, p.clone());
                     p
@@ -1094,16 +1288,19 @@ impl Edit {
                 _ => seq.push((path, 1)),
             }
         }
-        let list = work.join("texts.txt");
-        let mut text = String::from("ffconcat version 1.0
-");
+        let list = work.join(format!("texts{group}.txt"));
+        // Без явной частоты PNG получают шкалу 25 fps и могут сдвинуть
+        // появление и исчезновение надписи на один кадр. Микросекунды
+        // считаем от начала, чтобы не копить погрешность коротких кадров.
+        let mut text = String::from("ffconcat version 1.0\n");
+        let (mut count, mut prev_us) = (0_i64, 0_i64);
         for (p, n) in &seq {
-            text += &format!("file '{p}'
-duration {:.5}
-", *n as f64 / 30.0);
+            count += *n;
+            let us = (count * 1_000_000 + 15) / 30;
+            text += &format!("file '{p}'\noption framerate 30\nduration {:.6}\n", (us-prev_us) as f64 / 1e6);
+            prev_us = us;
         }
-        text += &format!("file '{}'
-", seq.last()?.0);
+        text += &format!("file '{}'\noption framerate 30\n", seq.last()?.0);
         std::fs::write(&list, text).ok()?;
         Some(list)
     }
@@ -1291,6 +1488,21 @@ duration {:.5}
         t - self.cuts().iter().map(|(a, b)| (t.min(*b) - a).max(0.0)).sum::<f64>()
     }
 
+    fn mapped_pauses(&self) -> Vec<(f64, f64)> {
+        self.pauses().into_iter().map(|(t,d)| (self.cm(t),Self::frames(d))).collect()
+    }
+
+    fn mapped_with(&self, rel: f64, pauses: &[(f64, f64)]) -> f64 {
+        let r = self.cm(rel.clamp(0., self.span().max(0.)));
+        r + pauses.iter().filter(|(t,_)| *t < r).map(|(_,d)| *d).sum::<f64>()
+    }
+
+    /// Секунды от начала отрезка → время слоя после вырезок и остановок.
+    /// Скорость применяется к уже собранному видео с его слоями.
+    pub fn mapped_time(&self, rel: f64) -> f64 {
+        self.mapped_with(rel, &self.mapped_pauses())
+    }
+
     /// Вырезан ли этот момент отрезка; если да — где участок кончается.
     pub fn cut_at(&self, t: f64) -> Option<f64> {
         self.cuts().into_iter().find(|(a, b)| t >= *a && t < *b - 0.02).map(|c| c.1)
@@ -1308,15 +1520,21 @@ duration {:.5}
 
     /// Сколько длится готовый клип: отрезок без вырезанного плюс остановки под медиа.
     pub fn out_dur(&self) -> f64 {
-        self.span() - self.cut_total() + self.stop_total()
+        (self.span() - self.cut_total() + self.stop_total()) / self.speed
     }
 
     // ---------- баннеры и остановки ----------
 
     /// Остановки клипа под баннеры: [(секунда отрезка, сколько стоим)], совпавшие склеены.
     pub fn pauses(&self) -> Vec<(f64, f64)> {
+        self.pauses_except(None)
+    }
+
+    pub fn pauses_except(&self, skip: Option<usize>) -> Vec<(f64, f64)> {
         let span = self.span();
-        let mut v: Vec<(f64, f64)> = self.banners.iter().filter(|b| b.pause && b.t < span && !self.cut_inside(b.t)).map(|b| (b.t, b.d)).collect();
+        let mut v: Vec<(f64, f64)> = self.banners.iter().enumerate()
+            .filter(|(i,b)| Some(*i) != skip && b.pause && b.t < span && !self.cut_inside(b.t))
+            .map(|(_,b)| (b.t,b.d)).collect();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mut out: Vec<(f64, f64)> = vec![];
         for (t, d) in v {
@@ -1354,10 +1572,16 @@ duration {:.5}
         }
     }
 
-    fn px(&self, r: Rect4) -> String {
+    fn crop_size(&self, r: Rect4) -> (u32,u32) {
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         let cw = (((r[2] - r[0]) * w) as u32 / 2 * 2).max(2);
         let ch = (((r[3] - r[1]) * h) as u32 / 2 * 2).max(2);
+        (cw,ch)
+    }
+
+    fn px(&self, r: Rect4) -> String {
+        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+        let (cw,ch) = self.crop_size(r);
         format!("crop={cw}:{ch}:{}:{}", (r[0] * w) as u32, (r[1] * h) as u32)
     }
 
@@ -1366,6 +1590,13 @@ duration {:.5}
         let mh = self.main_h();
         let mut inputs: Vec<String> = vec![];
         let mut chain = match self.mode.as_str() {
+            mode if mode != "split" && self.shape != FrameShape::Rect => {
+                let crop = if mode == "fill" { self.fill_rect() } else { self.crop.unwrap_or([0.,0.,1.,1.]) };
+                let canvas = if mode == "frame" { self.out_size() } else { (1080,mh) };
+                let skin = self.look.skin_filter().map(|f| f + ",").unwrap_or_default();
+                self.shape.shaped_graph(&format!("[0:v]{},{skin}", self.px(crop)), "m", canvas,
+                    (mode == "fit").then(|| self.crop_size(crop)), mode != "fit", "(H-h)/2")
+            }
             "fill" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
             "split" => {
                 let n = self.rects.len();
@@ -1374,7 +1605,12 @@ duration {:.5}
                 let mut parts = vec![format!("[0:v]split={n}{}", (0..n).map(|k| format!("[i{k}]")).collect::<String>())];
                 let last = self.rects.len() - 1;
                 for (k, (r, h)) in self.rects.iter().zip(self.heights(mh)).enumerate() {
-                    if r.free {
+                    if r.shape != FrameShape::Rect {
+                        let input = format!("[i{k}]{},{}", self.px(r.rect), skin(k));
+                        let fit = r.free.then(|| self.crop_size(r.rect));
+                        parts.push(r.shape.shaped_graph(&input, &format!("p{k}"), (1080,h), fit, true,
+                            if !r.free { "(H-h)/2" } else if k < last { "H-h" } else { "0" }));
+                    } else if r.free {
                         // прижата к соседней части: камера сверху – вниз, нижняя – вверх
                         let oy = if k < last { "H-h" } else { "0" };
                         // область целиком по центру, фон — она же: увеличена до краёв, отзеркалена и сильно размыта
@@ -1421,7 +1657,7 @@ duration {:.5}
         let mut abase = "[0:a]".to_string();
         if self.has_audio && (!cuts.is_empty() || !mutes.is_empty()) {
             // сначала глушим (время ещё исходное), потом вырезаем
-            let mute = if mutes.is_empty() { "anull".to_string() } else { format!("volume=0:enable='{}'", between(&mutes)) };
+            let mute = crate::censor::filter(&self.ranges, 0.0, self.span()).unwrap_or_else(|| "anull".into());
             // оставшиеся куски звука режутся точно по отсчётам и склеиваются: aselect выбрасывал звук целыми
             // кадрами по ~23 мс, и на каждой вырезке звук расходился с картинкой
             let mut keep: Vec<(f64, f64)> = vec![];
@@ -1461,7 +1697,9 @@ duration {:.5}
         let (ow, oh) = self.out_size();
         let span = self.span();
         let span_out = span - self.cut_total();
-        let pauses: Vec<(f64, f64)> = self.pauses().into_iter().map(|(t, d)| (self.cm(t), d)).collect();
+        let pauses = self.mapped_pauses();
+        let late_all = |rel: f64| self.mapped_with(rel,&pauses);
+        let total = span_out + pauses.iter().map(|x| x.1).sum::<f64>();
         let mut amap = if abase == "[0:a]" { "0:a?".to_string() } else { abase.clone() };
         if !pauses.is_empty() {
             // клип замирает на кадре, где начинается баннер: кадр повторяется, пока идёт баннер
@@ -1487,21 +1725,6 @@ duration {:.5}
                 amap = "[aout]".into();
             }
         }
-        // пока клип стоит ради баннера с размытием, кадр под баннером размыт
-        let blurs: Vec<String> = self
-            .banners
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.pause && b.blur && b.t < span && !self.cut_inside(b.t))
-            .map(|(k, b)| {
-                let t0 = self.cm(b.t) + self.shift(k);
-                format!("between(t,{:.2},{:.2})", t0, t0 + b.d)
-            })
-            .collect();
-        if !blurs.is_empty() {
-            chain += &format!(";[{cur}]boxblur=luma_radius='min(26,min(w,h)/2)':luma_power=2:chroma_radius='min(13,min(cw,ch)/2)':chroma_power=2:enable='{}'[bl]", blurs.join("+"));
-            cur = "bl".into();
-        }
         // громкость клипа: тот же множитель, что слышен при просмотре
         if self.has_audio && (self.volume - 1.0).abs() > 0.01 {
             let src = if amap == "0:a?" { "[0:a]".to_string() } else { amap.clone() };
@@ -1509,61 +1732,120 @@ duration {:.5}
             amap = "[avol]".into();
         }
         let mut bsound: Vec<String> = vec![];
-        for (k, bn) in self.banners.iter().enumerate() {
-            let Some(Some(img)) = banner_imgs.get(k) else { continue };
-            // медиа, которое начинается внутри вырезанного куска, вырезано вместе с ним
-            if bn.t >= span || self.cut_inside(bn.t) {
-                continue;
-            }
-            let bw = even(bn.w * ow as f64);
-            let bh = even(bw as f64 / bn.aspect.max(0.01));
-            let x = (bn.x * ow as f64 - bw as f64 / 2.0) as i64;
-            let y = (bn.y * oh as f64 - bh as f64 / 2.0) as i64;
-            let t0 = self.cm(bn.t) + self.shift(k);
-            let t1 = t0 + bn.d;
-            let idx = 1 + inputs.iter().filter(|a| *a == "-i").count();
-            let anim = bn.anim.as_str();
-            // «Выскакивает» у картинки — заранее посчитанные кадры: масштаб по времени ffmpeg в scale не берёт
-            let pop = anim == "Выскакивает" && !bn.video;
-            let same_out = bn.out != "Растворяется" && bn.out != "Без анимации";
-            let pop_list = if pop { Self::pop_frames(work, k, img, bw as u32, bh as u32, bn.d, same_out) } else { None };
-            if bn.video {
-                if bn.path.to_lowercase().ends_with(".webm") {
-                    inputs.extend(["-c:v".into(), "libvpx-vp9".into()]);
+        let count_inputs = |v: &Vec<String>| v.iter().filter(|a| *a == "-i").count();
+        // Рисуем от нижней дорожки к верхней. Файлы подключаются по мере
+        // обхода, поэтому у видео и его звука всегда один и тот же индекс.
+        let mut tracks = self.video_tracks().into_iter().rev().peekable();
+        while let Some(track) = tracks.next() {
+            match track {
+                VideoTrack::Blur(i) => {
+                    let area = &self.blurs[i];
+                    let Some([x,y,right,bottom]) = area.pixel_rect(ow,oh) else { continue; };
+                    let Some((a,b)) = visible_interval(area.at,area.length,span) else { continue; };
+                    let (start,end) = (late_all(a),late_all(b));
+                    if end <= start { continue; }
+                    let (w,h) = (right-x,bottom-y);
+                    let radius = area.radius(ow,oh);
+                    let chroma = radius / 2;
+                    let active = format!("gte(t,{start:.9}-0.0000001)*lt(t,{end:.9}-0.0000001)");
+                    chain += &format!(
+                        ";[{cur}]split=2[base{i}][roi{i}];[roi{i}]crop={w}:{h}:{x}:{y},\
+                         boxblur=luma_radius={radius}:luma_power=2:chroma_radius={chroma}:chroma_power=2:enable='{active}'[patch{i}];\
+                         [base{i}][patch{i}]overlay=x={x}:y={y}:enable='{active}':eof_action=pass[blurred{i}]"
+                    );
+                    cur = format!("blurred{i}");
                 }
-                inputs.extend(["-i".into(), bn.path.clone()]);
-            } else if let Some(list) = &pop_list {
-                inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
-            } else {
-                inputs.extend(["-loop".into(), "1".into(), "-framerate".into(), "30".into(), "-t".into(), format!("{:.2}", bn.d), "-i".into(), img.clone()]);
+                VideoTrack::Banner(k) => {
+                    let bn = &self.banners[k];
+                    let Some(Some(img)) = banner_imgs.get(k) else { continue };
+                    // медиа, которое начинается внутри вырезанного куска, вырезано вместе с ним
+                    if bn.t >= span || self.cut_inside(bn.t) {
+                        continue;
+                    }
+                    let bw = even(bn.w * ow as f64);
+                    let bh = even(bw as f64 / bn.aspect.max(0.01));
+                    let x = (bn.x * ow as f64 - bw as f64 / 2.0) as i64;
+                    let y = (bn.y * oh as f64 - bh as f64 / 2.0) as i64;
+                    let t0 = self.cm(bn.t) + self.shift(k);
+                    let t1 = t0 + bn.d;
+                    let idx = 1 + count_inputs(&inputs);
+                    let anim = bn.anim.as_str();
+                    // «Выскакивает» у картинки — заранее посчитанные кадры: масштаб по времени ffmpeg в scale не берёт
+                    let pop = anim == "Выскакивает" && !bn.video;
+                    let same_out = bn.out != "Растворяется" && bn.out != "Без анимации";
+                    let pop_list = if pop { Self::pop_frames(work, k, img, bw as u32, bh as u32, bn.d, same_out) } else { None };
+                    if bn.video {
+                        if let Some(decoder) = ff::webm_decoder(&bn.path) {
+                            inputs.extend(["-c:v".into(), decoder.into()]);
+                        }
+                        inputs.extend(["-i".into(), bn.path.clone()]);
+                    } else if let Some(list) = &pop_list {
+                        inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
+                    } else {
+                        inputs.extend(["-loop".into(), "1".into(), "-framerate".into(), "30".into(), "-t".into(), format!("{:.2}", bn.d), "-i".into(), img.clone()]);
+                    }
+                    // звук видео-баннера идёт со своей секунды и со своей громкостью
+                    // файл баннера могли заменить другим с тем же именем, поэтому звук проверяется ещё раз перед сборкой
+                    if bn.video && bn.sound && bn.vol > 0.01 && ff::probe(&bn.path).2 {
+                        chain += &format!(";[{idx}:a]atrim=0:{:.2},asetpts=PTS-STARTPTS,adelay={}:all=1,volume={:.2}[ba{k}]", bn.d, (t0 * 1000.0).round() as u64, bn.vol.clamp(0.0, 2.0));
+                        bsound.push(format!("[ba{k}]"));
+                    }
+                    // баннер начинается на своей секунде, появляется за SLIDE секунд выбранной анимацией,
+                    // а в конце уходит: так же, как появился, растворяясь или сразу
+                    let lin_in = format!("min(1,max(0,(t-{t0:.9})/{SLIDE}))");
+                    let lin = if same_out { format!("min({lin_in},min(1,max(0,({t1:.9}-t)/{SLIDE})))") } else { lin_in };
+                    let out = format!("(1-pow(1-{lin},3))");
+                    let (xe, ye) = match anim {
+                        "Выезжает сверху" => (format!("{x}"), format!("{y}-({y}+{bh})*(1-{out})")),
+                        "Выезжает сбоку" => (format!("{x}+({ow}-{x})*(1-{out})"), format!("{y}")),
+                        "Проявляется" | "Выскакивает" | "Без анимации" => (format!("{x}"), format!("{y}")),
+                        _ => (format!("{x}"), format!("{y}+({oh}-{y})*(1-{out})")),
+                    };
+                    let fades_in = anim == "Проявляется" || (anim == "Выскакивает" && pop_list.is_none());
+                    let mut fade = if fades_in { format!(",fade=t=in:st={t0:.9}:d={SLIDE}:alpha=1") } else { String::new() };
+                    if bn.out == "Растворяется" || (same_out && fades_in) {
+                        fade += &format!(",fade=t=out:st={:.2}:d={SLIDE}:alpha=1", (t1 - SLIDE).max(t0));
+                    }
+                    // Размываем уже собранный нижний план, пока идёт этот баннер.
+                    // Интервал [t0,t1) общий с overlay, включая смежные остановки.
+                    let active = format!("gte(t,{t0:.9}-0.0000001)*lt(t,{t1:.9}-0.0000001)");
+                    if bn.pause && bn.blur {
+                        chain += &format!(";[{cur}]boxblur=luma_radius='min(26,min(w,h)/2)':luma_power=2:chroma_radius='min(13,min(cw,ch)/2)':chroma_power=2:enable='{active}'[fog{k}]");
+                        cur = format!("fog{k}");
+                    }
+                    let fps = if pop_list.is_some() { "fps=30," } else { "" };
+                    chain += &format!(
+                        ";[{idx}:v]{fps}scale={bw}:{bh},format=rgba,settb=AVTB,setpts=PTS-STARTPTS+floor({t0:.9}/TB){fade}[bn{k}];[{cur}][bn{k}]overlay=x='{xe}':y='{ye}':eof_action=pass:eval=frame:enable='{active}'[l{k}]"
+                    );
+                    cur = format!("l{k}");
+                }
+                VideoTrack::Text(i) => {
+                    let mut group = vec![i];
+                    while let Some(&VideoTrack::Text(j)) = tracks.peek() {
+                        group.push(j);
+                        tracks.next();
+                    }
+                    if let Some(list) = self.text_frames(work, ow, oh, total, &late_all, &group) {
+                        let idx = 1 + count_inputs(&inputs);
+                        inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
+                        chain += &format!(";[{idx}:v]fps=30,format=rgba[tx{i}];[{cur}][tx{i}]overlay=0:0:eof_action=pass:format=auto[tv{i}]");
+                        cur = format!("tv{i}");
+                    }
+                }
+                VideoTrack::Subs => {
+                    // субтитры: готовые картинки одной дорожкой
+                    if !self.subs.is_empty() && !paint::available().is_empty() {
+                        if let Some(list) = self.sub_frames(work, ow, total, &late_all) {
+                            let sh = self.sub_strip_h(ow) as i64;
+                            let sy = ((self.sub.y * oh as f64) as i64 - sh / 2).clamp(0, (oh as i64 - sh).max(0));
+                            let idx = 1 + count_inputs(&inputs);
+                            inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
+                            chain += &format!(";[{idx}:v]fps=30,format=rgba[sbt];[{cur}][sbt]overlay=0:{sy}:eof_action=pass:format=auto[sv]");
+                            cur = "sv".into();
+                        }
+                    }
+                }
             }
-            // звук видео-баннера идёт со своей секунды и со своей громкостью
-            // файл баннера могли заменить другим с тем же именем, поэтому звук проверяется ещё раз перед сборкой
-            if bn.video && bn.sound && bn.vol > 0.01 && ff::probe(&bn.path).2 {
-                chain += &format!(";[{idx}:a]atrim=0:{:.2},asetpts=PTS-STARTPTS,adelay={}:all=1,volume={:.2}[ba{k}]", bn.d, (t0 * 1000.0).round() as u64, bn.vol.clamp(0.0, 2.0));
-                bsound.push(format!("[ba{k}]"));
-            }
-            // баннер начинается на своей секунде, появляется за SLIDE секунд выбранной анимацией,
-            // а в конце уходит: так же, как появился, растворяясь или сразу
-            let lin_in = format!("min(1,max(0,(t-{t0:.2})/{SLIDE}))");
-            let lin = if same_out { format!("min({lin_in},min(1,max(0,({t1:.2}-t)/{SLIDE})))") } else { lin_in };
-            let out = format!("(1-pow(1-{lin},3))");
-            let (xe, ye) = match anim {
-                "Выезжает сверху" => (format!("{x}"), format!("{y}-({y}+{bh})*(1-{out})")),
-                "Выезжает сбоку" => (format!("{x}+({ow}-{x})*(1-{out})"), format!("{y}")),
-                "Проявляется" | "Выскакивает" | "Без анимации" => (format!("{x}"), format!("{y}")),
-                _ => (format!("{x}"), format!("{y}+({oh}-{y})*(1-{out})")),
-            };
-            let fades_in = anim == "Проявляется" || (anim == "Выскакивает" && pop_list.is_none());
-            let mut fade = if fades_in { format!(",fade=t=in:st={t0:.2}:d={SLIDE}:alpha=1") } else { String::new() };
-            if bn.out == "Растворяется" || (same_out && fades_in) {
-                fade += &format!(",fade=t=out:st={:.2}:d={SLIDE}:alpha=1", (t1 - SLIDE).max(t0));
-            }
-            let fps = if pop_list.is_some() { "fps=30," } else { "" };
-            chain += &format!(
-                ";[{idx}:v]{fps}scale={bw}:{bh},format=rgba,setpts=PTS-STARTPTS+{t0:.2}/TB{fade}[bn{k}];[{cur}][bn{k}]overlay=x='{xe}':y='{ye}':eof_action=pass:eval=frame:enable='between(t,{t0:.2},{t1:.2})'[l{k}]"
-            );
-            cur = format!("l{k}");
         }
         // звук баннеров подмешивается к звуку клипа, громкость клипа не меняется
         if !bsound.is_empty() {
@@ -1577,44 +1859,11 @@ duration {:.5}
             }
             amap = "[amx]".into();
         }
-        let count_inputs = |v: &Vec<String>| v.iter().filter(|a| *a == "-i").count();
-        // надписи: кадры с анимацией одной дорожкой (без анимации это одна картинка на весь клип)
-        let stops_all: Vec<(f64, f64)> = pauses.iter().map(|(t, d)| (*t, Self::frames(*d))).collect();
-        // секунда отрезка → секунда готового клипа: минус вырезанное раньше, плюс остановки раньше
-        let late_all = |rel: f64| {
-            let r = self.cm(rel);
-            r + stops_all.iter().filter(|(t, _)| *t < r).map(|x| x.1).sum::<f64>()
-        };
-        if !self.texts.is_empty() {
-            let total = span_out + stops_all.iter().map(|x| x.1).sum::<f64>();
-            if let Some(list) = self.text_frames(work, ow, oh, total, &late_all) {
-                let idx = 1 + count_inputs(&inputs);
-                inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
-                chain += &format!(";[{idx}:v]fps=30,format=rgba[tx];[{cur}][tx]overlay=0:0:eof_action=pass:format=auto[tv]");
-                cur = "tv".into();
-            }
-        }
-        // субтитры: готовые картинки одной дорожкой
-        if !self.subs.is_empty() && !paint::available().is_empty() {
-            let stops: Vec<(f64, f64)> = pauses.iter().map(|(t, d)| (*t, Self::frames(*d))).collect();
-            let late = |rel: f64| {
-                let r = self.cm(rel);
-                r + stops.iter().filter(|(t, _)| *t < r).map(|x| x.1).sum::<f64>()
-            };
-            if let Some(list) = self.sub_frames(work, ow, span_out + stops.iter().map(|x| x.1).sum::<f64>(), &late) {
-                let sh = self.sub_strip_h(ow) as i64;
-                let sy = ((self.sub.y * oh as f64) as i64 - sh / 2).clamp(0, (oh as i64 - sh).max(0));
-                let idx = 1 + count_inputs(&inputs);
-                inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
-                chain += &format!(";[{idx}:v]fps=30,format=rgba[sbt];[{cur}][sbt]overlay=0:{sy}:eof_action=pass:format=auto[sv]");
-                cur = "sv".into();
-            }
-        }
         // своё аудио: идёт по кругу до конца клипа, начинается со своей секунды, подмешивается к звуку клипа
         // файл могли подменить другим без звука: проверяем ещё раз, иначе ffmpeg упадёт с непонятной ошибкой
         if let Some(m) = self.music.as_ref().filter(|m| m.vol > 0.005 && Path::new(&m.path).is_file() && ff::probe(&m.path).2) {
-            let total = span_out + stops_all.iter().map(|x| x.1).sum::<f64>();
             let at = late_all(m.at.clamp(0.0, span));
+            let end = m.length.map_or(total, |d| late_all((m.at+d).min(span))).min(total);
             if at < total - 0.1 {
                 let idx = 1 + count_inputs(&inputs);
                 if m.repeat {
@@ -1622,7 +1871,7 @@ duration {:.5}
                 }
                 inputs.extend(["-i".into(), m.path.clone()]);
                 chain += &format!(
-                    ";[{idx}:a]atrim=start={:.2},asetpts=PTS-STARTPTS,volume={:.2},adelay={}:all=1,atrim=0:{total:.2}[mus]",
+                    ";[{idx}:a]atrim=start={:.2},asetpts=PTS-STARTPTS,volume={:.2},adelay={}:all=1,atrim=0:{end:.2}[mus]",
                     m.from.max(0.0),
                     m.vol.clamp(0.0, 3.0),
                     (at * 1000.0).round() as u64
@@ -1642,6 +1891,15 @@ duration {:.5}
                     chain += &format!(";[mus]apad=whole_dur={total:.2}[amu]");
                 }
                 amap = "[amu]".into();
+            }
+        }
+        if (self.speed - 1.0).abs() > 0.001 {
+            chain += &format!(";[{cur}]settb=AVTB,setpts=(PTS-STARTPTS)/{:.4}[speedv]", self.speed);
+            cur = "speedv".into();
+            let aud = if amap == "0:a?" { self.has_audio.then_some("[0:a]") } else { Some(amap.as_str()) };
+            if let Some(aud) = aud {
+                chain += &format!(";{aud}{}[speeda]", ff::tempo_filter(self.speed));
+                amap = "[speeda]".into();
             }
         }
         chain += &format!(";[{cur}]fps=30,format=yuv420p[v]");
@@ -1764,18 +2022,88 @@ duration {:.5}
 
     /// Сохранение со строкой хода работы: её видно, пока нейросеть улучшает кадры.
     pub fn export_with(&self, out: &Path, step: &dyn Fn(String)) -> Result<f64, String> {
+        // CLI принимает явный путь и при повторном прогоне заменяет прежний
+        // результат только после успешной сборки. Исходники всегда защищены.
+        if let Ok(existing) = out.canonicalize() {
+            let inputs = std::iter::once(self.path.as_str())
+                .chain(self.music.iter().map(|m| m.path.as_str()))
+                .chain(self.banners.iter().map(|b| b.path.as_str()))
+                .chain(self.stock.as_deref());
+            if inputs.into_iter().any(|src| Path::new(src).canonicalize().is_ok_and(|p| p == existing)) {
+                return Err("нельзя сохранить клип поверх исходника. Выбери другое имя.".into());
+            }
+        }
+        self.publish_export(out, step, true, &Progress::default())
+    }
+
+    pub fn export_new(&self, out: &Path, step: &dyn Fn(String)) -> Result<f64, String> {
+        self.export_tracked(out, step, &Progress::default())
+    }
+
+    pub fn export_tracked(&self, out:&Path, step:&dyn Fn(String), progress:&Progress) -> Result<f64,String> {
+        self.publish_export(out,step,false,progress)
+    }
+
+    fn publish_export(&self, out: &Path, step: &dyn Fn(String), replace: bool, progress:&Progress) -> Result<f64, String> {
+        progress.check()?;
+        use crate::store::{disk_hint, PendingFile};
+        if !self.path.starts_with("https://") && !self.path.starts_with("http://") && !Path::new(&self.path).is_file() {
+            return Err("исходный файл недоступен. Проверь папку или восстанови его через историю.".into());
+        }
+        if self.banners.iter().any(|b| !Path::new(&b.path).is_file()) {
+            return Err("файл добавленного медиа недоступен. Верни его в папку или замени в редакторе.".into());
+        }
+        if self.music.as_ref().is_some_and(|m| !Path::new(&m.path).is_file()) {
+            return Err("добавленное аудио недоступно. Верни или замени файл.".into());
+        }
+        if self.has_sdvg() && self.stock.as_ref().is_some_and(|s| !Path::new(s).is_file()) {
+            return Err("фоновое видео недоступно. Выбери его заново.".into());
+        }
+        let (pending, handle) = PendingFile::create(out, "mp4")
+            .map_err(|e|format!("не удалось создать файл в папке экспорта. {}", disk_hint(&e)))?;
+        drop(handle);
+        let duration = self.render_to(pending.path(), step,progress)?;
+        progress.begin(Stage::Verify);
+        progress.check()?;
+        let tmp = pending.path().to_string_lossy();
+        let actual = ff::export_duration(&tmp,&progress.stop);
+        progress.check()?;
+        if !actual.is_finite() || actual <= 0.0 || actual + 0.5_f64.max(duration * 0.005) < duration {
+            return Err("экспорт оборвался до конца ролика. Проверь свободное место и повтори.".into());
+        }
+        progress.begin(Stage::Publish);
+        progress.check()?;
+        if replace {
+            std::fs::rename(pending.path(), out)
+        } else {
+            pending.publish_new(out)
+        }.map_err(|e|format!("не удалось записать готовое видео. {}", disk_hint(&e)))?;
+        Ok(duration)
+    }
+
+    /// FFmpeg запускается с -y, поэтому ему передаётся только наш временный файл.
+    fn render_to(&self, out: &Path, step: &dyn Fn(String),progress:&Progress) -> Result<f64, String> {
+        progress.check()?;
+        if self.span() - self.cut_total() < 0.5 {
+            return Err("вырезано почти всё. Убери или укороти вырезанные куски.".into());
+        }
+        if !SPEED_RANGE.contains(&self.speed) {
+            let mut corrected = self.clone();
+            corrected.speed = bounded_speed(self.speed);
+            return corrected.render_to(out, step,progress);
+        }
         if self.look.sharp {
             // сначала отрезок вдвое чётче, потом обычная сборка из него: рамки заданы долями кадра и не съезжают
             let work = std::env::temp_dir().join(format!("fc_up_{:08x}", rand::random::<u32>()));
             std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-            let r = crate::upscale::segment(&self.path, self.a, self.span(), &work, step).and_then(|(up, w, h)| {
+            let r = crate::upscale::segment(&self.path, self.a, self.span(), &work, step,progress).and_then(|(up, w, h)| {
                 let mut e2 = self.clone();
                 e2.look.sharp = false;
                 e2.path = up.to_string_lossy().to_string();
                 e2.size = (w, h);
                 e2.src_ss = Some(0.0);
                 step("Сохраняю клип…".into());
-                e2.export(out)
+                e2.render_to(out, step,progress)
             });
             let _ = std::fs::remove_dir_all(&work);
             return r.map_err(|e| if e == "остановлено" { e } else { format!("чёткость нейросетью не получилась: {e}") });
@@ -1786,12 +2114,11 @@ duration {:.5}
         let imgs: Vec<Option<String>> = self.banners.iter().map(|b| Some(b.path.clone())).collect();
         let (graph, inputs, amap) = self.graph(&work, &imgs);
         let dur = self.out_dur();
-        if self.span() - self.cut_total() < 0.5 {
-            let _ = std::fs::remove_dir_all(&work);
-            return Err("вырезано почти всё: в клипе ничего не осталось. Убери или укороти вырезанные куски".into());
-        }
         let gf = work.join("graph.txt");
-        std::fs::write(&gf, &graph).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::write(&gf, &graph) {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(crate::store::disk_hint(&e));
+        }
         let mut head: Vec<String> = vec!["-ss".into(), format!("{:.2}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.2}", self.span()), "-i".into(), self.path.clone()];
         head.extend(inputs);
         let tail_for = |gpu: bool| -> (Vec<String>, bool) {
@@ -1802,6 +2129,7 @@ duration {:.5}
             (t, used)
         };
         let (mut tail, mut on_gpu) = tail_for(true);
+        let ready = |r:&std::process::Output| ff::ok(r) && out.metadata().is_ok_and(|m|m.is_file() && m.len()>0);
         let mut last = String::new();
         let mut ok = false;
         // цепочку отдаём файлом: в командной строке Windows длинная не помещается; старый ffmpeg знает другой ключ
@@ -1809,21 +2137,23 @@ duration {:.5}
             let mut args = head.clone();
             args.extend(way.clone());
             args.extend(tail.clone());
-            let mut r = ff::run(&args);
+            if progress.cancelled() { break; }
+            let mut r = progress.ffmpeg(Stage::Encode,dur,&args);
+            if progress.cancelled() { break; }
             // видеокарта не справилась: тот же клип на процессоре
-            if on_gpu && !(ff::ok(&r) && out.exists()) {
+            if on_gpu && !ready(&r) {
                 on_gpu = false;
                 tail = tail_for(false).0;
                 let mut args = head.clone();
                 args.extend(way.clone());
                 args.extend(tail.clone());
-                r = ff::run(&args);
+                r = progress.ffmpeg(Stage::Encode,dur,&args);
             }
-            if ff::ok(&r) && out.exists() {
+            if ready(&r) {
                 ok = true;
                 break;
             }
-            last = ff::err_text(&r);
+            last = export_error(&r.stderr);
             // другой ключ пробуем, только если ffmpeg не узнал этот; настоящая ошибка повторится и с другим ключом
             let all = String::from_utf8_lossy(&r.stderr);
             if !(all.contains("Unrecognized option") || all.contains("Option not found")) {
@@ -1831,14 +2161,35 @@ duration {:.5}
             }
         }
         let _ = std::fs::remove_dir_all(&work);
+        progress.check()?;
         if ok {
             Ok(dur)
         } else {
-            // недописанный файл не должен остаться рядом с готовыми клипами
-            let _ = std::fs::remove_file(out);
             Err(if last.is_empty() { "видео не удалось обработать".into() } else { last })
         }
     }
+}
+
+// Строки FFmpeg могут содержать локальные пути, URL с токенами и текст субтитров.
+fn export_error(stderr: &[u8]) -> String {
+    let s = String::from_utf8_lossy(stderr).to_lowercase();
+    if s.contains("no space left") || s.contains("disk full") || s.contains("нет места") {
+        "на диске нет места. Освободи место в папке экспорта и на системном диске."
+    } else if s.contains("permission denied") || s.contains("access is denied") {
+        "файл занят или закрыт для записи. Закрой его в другой программе и проверь права на папку."
+    } else if s.contains("file name too long") || s.contains("filename too long") || s.contains("os error 206") {
+        "путь слишком длинный. Выбери папку экспорта ближе к корню диска."
+    } else if s.contains("no such file") || s.contains("error opening input") {
+        "не удалось открыть исходник или добавленные медиа. Проверь их в папке проекта."
+    } else if s.contains("ffmpeg не запустился") {
+        "не удалось запустить обработку видео. Проверь установку FFmpeg."
+    } else if s.contains("invalid data found") || s.contains("moov atom not found") {
+        "исходник или добавленное видео повреждено. Проверь воспроизведение файла."
+    } else if s.contains("filter") {
+        "не удалось применить эффекты. Проверь добавленные медиа и повтори экспорт."
+    } else {
+        "видео не удалось обработать. Проверь исходник и свободное место на диске."
+    }.to_owned()
 }
 
 #[cfg(test)]
@@ -1846,9 +2197,402 @@ mod range_tests {
     use super::*;
 
     #[test]
+    fn blur_times_geometry_and_preset_round_trip() {
+        let mut edit: Edit = serde_json::from_str(r#"{"b":3.0,"dur":3.0}"#).unwrap();
+        let old: Preset = serde_json::from_str(r#"{"name":"old"}"#).unwrap();
+        assert!(old.blurs.is_empty() && edit.blurs.is_empty());
+        assert!(old.track_order.is_empty() && edit.track_order.is_empty());
+        assert_eq!(edit.video_tracks(), vec![VideoTrack::Subs]);
+        let mut area = BlurRegion { rect: [-0.5, 0.1, 0.5, 1.1], strength: 150., at: -0.5, length: Some(1.25) };
+        assert_eq!(area.pixel_rect(320,180), Some([0,18,160,180]));
+        assert_eq!(area.radius(1080,1920), 60);
+        assert_eq!(visible_interval(area.at,area.length,3.), Some((0.,0.75)));
+        assert_eq!(visible_interval(-3.,Some(2.),3.), None);
+        assert_eq!(visible_interval(3.,None,3.), None);
+        assert_eq!(visible_interval(2.,Some(9.),3.), Some((2.,3.)));
+        edit.blurs.push(area.clone());
+        edit.track_order = vec![VideoTrack::Blur(0), VideoTrack::Blur(0), VideoTrack::Banner(1), VideoTrack::Text(3)];
+        assert_eq!(edit.video_tracks(), vec![VideoTrack::Blur(0), VideoTrack::Subs]);
+        area.rect = [0.8, 0., 0.4, 1.];
+        assert_eq!(area.pixel_rect(320,180),None);
+        area.rect = [0., f64::NAN, 1., 1.];
+        assert_eq!(area.pixel_rect(320,180),None);
+        area.rect = [0.,0.,2./320.,1.];
+        assert_eq!(area.radius(320,180),0);
+        area.rect = [0.,0.,4./320.,1.];
+        assert_eq!(area.radius(320,180),1);
+        let saved: Edit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        let preset: Preset = serde_json::from_str(&serde_json::to_string(&saved.to_preset("blur")).unwrap()).unwrap();
+        let mut reopened = Edit::default();
+        reopened.apply_preset(&preset);
+        assert_eq!(reopened.blurs,edit.blurs);
+        assert_eq!(reopened.video_tracks(),edit.video_tracks());
+    }
+
+    #[test]
+    fn blur_render_clips_to_rectangle_and_obeys_cut_pause_and_speed() {
+        if ff::ffmpeg().is_none() { return; }
+        let dir = std::env::temp_dir().join(format!("fc_blur_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let image = dir.join("square.png");
+        image::RgbaImage::from_pixel(32,32,image::Rgba([255;4])).save(&image).unwrap();
+        let mut e = Edit {
+            mode: "frame".into(), size: (320,180), a: 0., b: 3., dur: 3., speed: 2., has_audio: false,
+            ..Default::default()
+        };
+        e.ranges.push(Range { t0: 0.4, t1: 0.8, cut: true, beep: 0. });
+        e.banners.push(Banner {
+            path: image.to_string_lossy().into_owned(), x: 0.5, y: 0.5, w: 0.1, t: 1.2,
+            d: 0.6, max: 60., video: false, pause: true, aspect: 1.,
+            anim: "Без анимации".into(), out: "Без анимации".into(), vol: 0., sound: false, blur: false,
+        });
+        let region = |rect,at,length| BlurRegion { rect, at, length: Some(length), strength: 100. };
+        e.blurs = vec![
+            region([0.1,0.2,0.6,0.8],1.,0.7),
+            region([0.4,0.2,0.9,0.8],1.2,1.2),
+            region([0.,0.,0.2,0.2],-0.2,0.5),
+            region([0.,0.,4./320.,4./180.],0.,3.),
+            region([0.,0.,1.,1.],0.5,0.2), // полностью вырезано
+        ];
+        assert_eq!(e.mapped_time(-1.),0.);
+        assert!((e.mapped_time(1.2)-0.8).abs() < 1e-8);
+        assert!((e.mapped_time(1.7)-1.9).abs() < 1e-8);
+        assert!((e.mapped_time(4.)-3.2).abs() < 1e-8);
+        let (graph,inputs,_) = e.graph(&dir, &[Some(e.banners[0].path.clone())]);
+        let source = "nullsrc=s=320x180:r=30:d=3,geq=lum='if(mod(floor(X/2),2),230,20)':cb=128:cr=128";
+        let mut args = vec!["-filter_complex_threads","1","-f","lavfi","-i",source];
+        args.extend(inputs.iter().map(String::as_str));
+        args.extend(["-filter_complex",&graph,"-map","[v]","-an","-pix_fmt","gray","-f","rawvideo","-"]);
+        let result = ff::run(&args);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ff::ok(&result),"{}",String::from_utf8_lossy(&result.stderr));
+        let raw = &result.stdout;
+        assert!((47*320*180..=49*320*180).contains(&raw.len()));
+        let px = |f:usize,x:usize,y:usize| raw[(f*180+y)*320+x];
+        let sharp = |f,x,y| px(f,x,y).abs_diff(px(f,x+2,y)) > 160;
+        // Две области пересекаются. С учётом скорости ×2 первая видна
+        // с 0,30 до 0,95 с, вторая с 0,40 до 1,30 с. Кадр 16 внутри паузы.
+        for (frame,left,right) in [(3,true,true),(11,false,true),(16,false,false),
+                                   (24,false,false),(33,true,false),(43,true,true)] {
+            assert!(sharp(frame,16,90) && sharp(frame,304,90));
+            assert_eq!(sharp(frame,64,90),left,"Слева, кадр {frame}");
+            assert_eq!(sharp(frame,240,90),right,"Справа, кадр {frame}");
+            assert_eq!(sharp(frame,136,90),left && right,"Пересечение, кадр {frame}");
+        }
+        assert!(!sharp(3,32,20) && sharp(11,32,20));
+        // Белый баннер поверх двух размытий остаётся непрозрачным до края.
+        assert!(px(16,144,90) > 240 && px(16,143,90) < 160);
+    }
+
+    #[test]
+    fn text_over_blur_renders_only_on_exact_frames() {
+        if ff::ffmpeg().is_none() { return; }
+        let Some(font) = paint::available().into_iter().find(|name| paint::font(name).is_some()) else { return; };
+        let dir = std::env::temp_dir().join(format!("fc_text_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let e = Edit {
+            mode: "frame".into(), size: (320,180), dur: 1.2, b: 1.2, has_audio: false,
+            blurs: vec![BlurRegion { rect: [0.25,0.2,0.75,0.8], strength: 100., at: 0., length: None }],
+            texts: vec![Text { text: "TEST".into(), font, size: 124., color: "Белый".into(),
+                x: 0.5, y: 0.5, anim: no_anim(), at: 0.3, length: Some(0.6) }],
+            ..Default::default()
+        };
+        let (graph,inputs,_) = e.graph(&dir, &[]);
+        let source = "nullsrc=s=320x180:r=30:d=1.2,geq=lum='if(mod(floor(X/2),2),230,20)':cb=128:cr=128";
+        let mut args = vec!["-filter_complex_threads","1","-f","lavfi","-i",source];
+        args.extend(inputs.iter().map(String::as_str));
+        args.extend(["-filter_complex",&graph,"-map","[v]","-an","-pix_fmt","gray","-f","rawvideo","-"]);
+        let result = ff::run(&args);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ff::ok(&result),"{}",String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.stdout.len(),36*320*180);
+        for (frame,px) in result.stdout.chunks_exact(320*180).enumerate() {
+            let white = (52..128).any(|y| px[y*320+100..y*320+220].iter().any(|&v| v>225));
+            assert_eq!(white,(9..27).contains(&frame),"Надпись на кадре {frame}");
+            assert!(px[90*320+16].abs_diff(px[90*320+18]) > 160);
+            assert!((105..=150).contains(&px[48*320+160]));
+        }
+    }
+
+    #[test]
+    fn banner_blur_follows_track_order_on_adjacent_pauses() {
+        if ff::ffmpeg().is_none() { return; }
+        let Some(font) = paint::available().into_iter().find(|name| paint::font(name).is_some()) else { return; };
+        use VideoTrack as V;
+        let dir = std::env::temp_dir().join(format!("fc_tracks_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let square = dir.join("square.png");
+        image::RgbaImage::from_pixel(32,32,image::Rgba([255;4])).save(&square).unwrap();
+        let clip = dir.join("tone.mkv");
+        let generated = ff::run(&["-f","lavfi","-i","color=white:s=32x32:r=30:d=0.3",
+            "-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-c:v","ffv1","-c:a","pcm_s16le",clip.to_str().unwrap()]);
+        assert!(ff::ok(&generated),"{}",String::from_utf8_lossy(&generated.stderr));
+        let banner = |x, pause:bool, video:bool| Banner {
+            path: (if video { &clip } else { &square }).to_string_lossy().into_owned(),
+            x, y: 0.5, w: 0.05, t: if pause { 0.3 } else { 0. },
+            d: if pause { 0.3 } else { 1.8 }, max: 60., video, pause, aspect: 1.,
+            anim: no_anim(), out: no_anim(), vol: 1., sound: video, blur: pause,
+        };
+        let label = |x| Text { text: "TEST".into(), font: font.clone(), size: 96., color: "Белый".into(),
+            x, y: 0.2, anim: no_anim(), at: 0., length: None };
+        let mut e = Edit {
+            mode: "frame".into(), size: (320,180), dur: 1.2, b: 1.2, has_audio: false,
+            banners: vec![banner(0.1,false,false),banner(0.4,true,true),banner(0.6,true,false),banner(0.9,false,false)],
+            texts: vec![label(0.25),label(0.75)],
+            subs: vec![Phrase { t0: 0., t1: 1.2, text: "SUB".into() }],
+            sub: SubStyle { font, y: 0.8, anim: no_anim(), size: 86., ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(e.video_tracks(),vec![V::Banner(3),V::Banner(2),V::Banner(1),V::Banner(0),V::Text(1),V::Text(0),V::Subs]);
+        // Переносим левую надпись и левый квадрат над обоими баннерами.
+        e.track_order = vec![V::Text(0),V::Banner(0),V::Banner(2),V::Banner(1),V::Banner(3),V::Text(1),V::Subs];
+        let imgs: Vec<_> = e.banners.iter().map(|b| Some(b.path.clone())).collect();
+        let (graph,inputs,audio) = e.graph(&dir, &imgs);
+        assert_eq!(audio,"[amx]");
+        let sound = dir.join("out.pcm");
+        let mut args = vec!["-filter_complex_threads","1","-f","lavfi","-i","color=black:s=320x180:r=30:d=1.2"];
+        args.extend(inputs.iter().map(String::as_str));
+        args.extend(["-filter_complex",&graph,"-map","[v]","-frames:v","60","-an","-pix_fmt","gray","-f","rawvideo","-",
+            "-map",&audio,"-vn","-f","s16le",sound.to_str().unwrap()]);
+        let result = ff::run(&args);
+        assert!(ff::ok(&result),"{}",String::from_utf8_lossy(&result.stderr));
+        let pcm = std::fs::read(&sound).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(pcm[..28000].iter().all(|&b| b==0) && pcm[30000..55000].iter().any(|&b| b!=0));
+        assert_eq!(result.stdout.len(),54*320*180);
+        for (frame,px) in result.stdout.chunks_exact(320*180).enumerate() {
+            let sharp = |x:usize,y:usize| (y-24..y+24).any(|row| px[row*320+x-54..row*320+x+54].iter().any(|&v| v>225));
+            let active = (9..27).contains(&frame);
+            assert!(sharp(80,36) && px[90*320+32]>225, "Передний план, кадр {frame}");
+            assert_eq!(sharp(240,36),!active,"Надпись, кадр {frame}");
+            assert_eq!(sharp(160,142),!active,"Субтитры, кадр {frame}");
+            assert_eq!(px[90*320+288]>225,!active,"Нижнее медиа, кадр {frame}");
+            assert_eq!(px[90*320+128]>225,(9..18).contains(&frame),"Первый баннер, кадр {frame}");
+            assert_eq!(px[90*320+192]>225,(18..27).contains(&frame),"Второй баннер, кадр {frame}");
+        }
+    }
+
+    #[test]
+    fn failed_export_keeps_both_source_and_previous_result() {
+        let dir = std::env::temp_dir().join(format!("fc_export_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("input.mp4");
+        let out = dir.join("out.mp4");
+        std::fs::write(&input, b"source").unwrap();
+        std::fs::write(&out, b"previous").unwrap();
+        let edit = Edit {
+            path: input.to_string_lossy().to_string(), a: 0.0, b: 0.1, dur: 0.1,
+            ..Default::default()
+        };
+        assert!(edit.export(&input).unwrap_err().contains("поверх исходника"));
+        assert!(edit.export(&out).unwrap_err().contains("вырезано"));
+        assert_eq!(std::fs::read(&input).unwrap(), b"source");
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_hints_never_echo_ffmpeg_input() {
+        let msg = export_error(b"Permission denied: https://example.invalid/?token=test");
+        assert!(msg.contains("занят"));
+        assert!(!msg.contains("token"));
+        assert!(export_error(b"No space left on device").contains("нет места"));
+    }
+
+    #[test]
+    fn frame_shapes_keep_old_files_and_independent_slots() {
+        let mut old: Edit = serde_json::from_str(r#"{"mode":"split","rects":[{"name":"Камера","rect":[0,0,1,1],"weight":40},{"name":"Игра","rect":[0,0,1,1],"weight":60}]}"#).unwrap();
+        assert_eq!(old.frame_shape(0), FrameShape::Rect);
+        assert_eq!(old.shape, FrameShape::Rect);
+        old.rects[0].shape = FrameShape::Circle;
+        old.rects[1].shape = FrameShape::Rounded;
+        old.shape = FrameShape::Oval;
+        let saved: Edit = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        let preset: Preset = serde_json::from_str(&serde_json::to_string(&saved.to_preset("test")).unwrap()).unwrap();
+        let mut reopened = Edit::default();
+        reopened.apply_preset(&preset);
+        assert_eq!(reopened.frame_shape(0), FrameShape::Circle);
+        assert_eq!(reopened.frame_shape(1), FrameShape::Rounded);
+        reopened.mode = "fit".into();
+        assert_eq!(reopened.frame_shape(0), FrameShape::Oval);
+    }
+
+    #[test]
+    #[ignore = "Проверка пикселей и длительности сохранённого видео через FFmpeg"]
+    fn frame_shapes_export_matches_preview() {
+        let dir = std::env::temp_dir().join(format!("fc_shapes_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("input.mp4");
+        let result = ff::run(&["-f","lavfi","-i","color=c=white:s=320x180:r=30:d=0.8",
+            "-c:v","libx264","-pix_fmt","yuv420p",&input.to_string_lossy()]);
+        assert!(ff::ok(&result));
+        let mut edit = Edit::open(&input.to_string_lossy());
+        use FrameShape::*;
+        for (mode, shape) in [("frame",Rect),("frame",Rounded),("frame",Circle),("frame",Oval),
+                              ("frame",RoundedAt(42)),("frame",Portrait),
+                              ("split",Circle),("fit",Oval),("fill",Rounded)] {
+            edit.mode = mode.to_string();
+            edit.shape = shape;
+            edit.rects[0].shape = Circle;
+            edit.rects[0].free = true;
+            edit.rects[1].shape = Rounded;
+            let out = dir.join(format!("{mode}_{shape:?}.mp4"));
+            edit.export(&out).unwrap();
+            if mode == "frame" && shape == Rect {
+                edit.export(&out).unwrap();
+                let ui_out = dir.join("Готовый клип.mp4");
+                edit.export_new(&ui_out, &|_| {}).unwrap();
+                assert!((ff::media_duration(&ui_out.to_string_lossy()) - 0.8).abs() < 0.06);
+            }
+            let (duration, (w,h),_) = ff::probe(&out.to_string_lossy());
+            assert_eq!((w,h),edit.out_size());
+            assert!((duration-0.8).abs() < 0.06, "{mode} {shape:?} {duration}");
+            let raw = ff::run(&["-ss","0.25","-i",&out.to_string_lossy(),"-frames:v","1","-pix_fmt","gray","-f","rawvideo","-"]);
+            assert_eq!(raw.stdout.len(), (w*h) as usize);
+            let bright = |x:u32,y:u32| raw.stdout[(y*w+x) as usize] > 245;
+            assert_eq!(bright(1,1),shape == Rect, "{mode} {shape:?}");
+            if mode == "split" {
+                assert!(bright(w/2,h/4) && bright(w/2,h*3/4));
+                assert!(!bright(2,h/2+2));
+            } else {
+                assert!(bright(w/2,h/2));
+            }
+            if mode == "frame" {
+                assert_eq!(bright(40,90),!matches!(shape,Circle|Portrait));
+                assert_eq!(bright(19,33),matches!(shape,Rect|Rounded|RoundedAt(_)));
+                if shape==Portrait {assert!(!bright(80,90) && bright(92,90));}
+                if shape==RoundedAt(42) {assert!(!bright(12,12) && bright(42,12));}
+                if shape==Rounded {assert!(bright(12,12));}
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tempo_preserves_every_speed_step() {
+        assert_eq!(bounded_speed(0.0), 0.5);
+        assert_eq!(bounded_speed(90.0), 5.0);
+        assert_eq!(bounded_speed(f64::NAN), 1.0);
+        for n in 50..=500 {
+            let speed = n as f64 / 100.0;
+            let tempo = ff::tempo_filter(speed);
+            let product = tempo.split(',').map(|s| {
+                let part = s.strip_prefix("atempo=").unwrap().parse::<f64>().unwrap();
+                assert!((0.5..=2.0).contains(&part));
+                part
+            }).product::<f64>();
+            assert!((product - speed).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    #[ignore = "Требуются локальные ffmpeg и ffprobe"]
+    fn speed_export_audio_video() {
+        let dir = std::env::temp_dir().join(format!("fc_tempo_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("input.mp4");
+        let result = ff::run(&["-f", "lavfi", "-i", "testsrc2=s=180x320:r=30:d=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &input.to_string_lossy()]);
+        assert!(ff::ok(&result));
+        let mut e = Edit::open(&input.to_string_lossy());
+        e.mode = "frame".into();
+        {
+            let mut player = crate::player::Player::default();
+            player.set_volume(0.0);
+            player.open(&e.path, e.size);
+            let last = ff::run(&["-i", &e.path, "-vf", "select=eq(n\\,299)", "-frames:v",
+                "1", "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+            assert_eq!(last.stdout.len(), 180*320*3);
+            player.seek(4.0);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let started = std::time::Instant::now();
+            for step in 0..=100 { player.seek(step as f64 / 10.0); }
+            let submitted = started.elapsed();
+            let end_frame = loop {
+                if let Some(frame) = player.poll() { break frame; }
+                assert!(player.pending_frame() && started.elapsed().as_secs_f64()<5.0, "last frame missing");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            assert_eq!(end_frame.pos,10.0);
+            assert!(end_frame.rgb == last.stdout, "the preview should display the last frame");
+            println!("101 seeks queued in {submitted:?}, exact last frame in {:?}",started.elapsed());
+            player.set_speed(5.0);
+            player.play(0.0, 10.0);
+            let start = std::time::Instant::now();
+            let mut first: Option<f64> = None;
+            let mut frames = 0;
+            let mut drift = 0.0f64;
+            while player.playing && start.elapsed().as_secs_f64() < 8.0 {
+                if let Some(frame) = player.poll() {
+                    if let Some(base) = first {
+                        drift = drift.max((start.elapsed().as_secs_f64() - base - frame.pos/5.0f64).abs());
+                    } else { first = Some(start.elapsed().as_secs_f64()); }
+                    frames += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            let elapsed = start.elapsed().as_secs_f64() - first.unwrap();
+            println!("preview 5x: {frames} frames in {elapsed:.3}s, {} max drift {drift:.3}s", player.clock_name());
+            assert!(player.ended && frames >= 40 && player.pos >= 9.8 && (elapsed - 2.0).abs() < 0.40);
+            let slow = dir.join("one-fps.mp4");
+            let slow = slow.to_string_lossy();
+            assert!(ff::ok(&ff::run(&["-f","lavfi","-i","testsrc2=s=180x320:r=1:d=3",
+                "-c:v","libx264","-pix_fmt","yuv420p",&slow])));
+            let reference = ff::run(&["-i",&slow,"-vf","select=eq(n\\,2)","-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","-"]);
+            player.open(&slow,e.size);
+            player.seek(3.0);
+            let begin = std::time::Instant::now();
+            loop {
+                if let Some(frame) = player.poll() {
+                    assert!(frame.pos == 3.0 && frame.rgb == reference.stdout);
+                    println!("1 fps: exact last frame in {:?}",begin.elapsed());
+                    break;
+                }
+                assert!(player.pending_frame() && begin.elapsed().as_secs_f64()<5.0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        for speed in [0.5, 1.0, 1.25, 1.5, 2.0, 3.75, 5.0] {
+            e.speed = speed;
+            let out = dir.join(format!("test_{speed}.mp4"));
+            let target = e.export(&out).unwrap();
+            assert!((target - 10.0 / speed).abs() < 0.001);
+            let info = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries",
+                "stream=codec_type,duration,nb_frames", "-of", "json"]).arg(&out).output().unwrap();
+            let streams = serde_json::from_slice::<serde_json::Value>(&info.stdout).unwrap();
+            println!("{speed}× expected {target:.3} s, {}", streams["streams"]);
+            for kind in ["video", "audio"] {
+                let stream = streams["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == kind).unwrap();
+                let real: f64 = stream["duration"].as_str().unwrap().parse().unwrap();
+                assert!((real - target).abs() < 0.04, "{kind} at {speed}× {real} vs {target}");
+            }
+        }
+        // Те же ручки дорожек в одном проекте с паузой, вырезкой и звуком.
+        e.speed = 5.0;
+        e.ranges.push(Range { t0:4.0, t1:5.0, cut:true, beep: 0.0 });
+        e.music = Some(Music { path:e.path.clone(), vol:0.2, at:0.5, from:0.0, dur:10.0, repeat:false, length:Some(2.0) });
+        e.banners.push(Banner { path:e.path.clone(), x:0.5, y:0.5, w:0.4, t:2.0, d:1.0, max:10.0, video:true,
+            pause:true, aspect:180.0/320.0, anim:"Без анимации".into(), out:"Без анимации".into(), vol:0.4, sound:true, blur:true });
+        if let Some(font) = paint::available().into_iter().next() {
+            e.texts.push(Text { text:"Заголовок".into(), font, size:28.0, color:"Белый".into(), x:0.5, y:0.15,
+                anim:"Без анимации".into(), at:0.5, length:Some(2.0) });
+            e.subs.push(crate::subs::Phrase { t0:1.0, t1:3.0, text:"Проверка".into() });
+        }
+        let out = dir.join("combined.mp4");
+        let duration = e.export(&out).unwrap();
+        let (actual,_,audio) = ff::probe(&out.to_string_lossy());
+        println!("composite: {duration:.3} s, actual {actual:.3} s, audio {audio}");
+        assert!(audio && (duration-2.0).abs()<0.001 && (actual-duration).abs()<0.04);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cuts_map_time() {
         let mut e = Edit { a: 10.0, b: 30.0, ..Default::default() };
-        e.ranges = vec![Range { t0: 5.0, t1: 8.0, cut: true }, Range { t0: 7.0, t1: 9.0, cut: true }, Range { t0: 12.0, t1: 13.0, cut: false }, Range { t0: 18.0, t1: 40.0, cut: true }];
+        e.ranges = vec![Range { t0: 5.0, t1: 8.0, cut: true, beep: 0.0 }, Range { t0: 7.0, t1: 9.0, cut: true, beep: 0.0 }, Range { t0: 12.0, t1: 13.0, cut: false, beep: 0.0 }, Range { t0: 18.0, t1: 40.0, cut: true, beep: 0.0 }];
         // пересекающиеся склеены, выходящий за отрезок обрезан по его концу
         assert_eq!(e.cuts(), vec![(5.0, 9.0), (18.0, 20.0)]);
         assert_eq!(e.mutes(), vec![(12.0, 13.0)]);

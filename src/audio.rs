@@ -51,18 +51,22 @@ pub struct Audio {
 
 impl Audio {
     /// Начинает готовить звук отрезка. Играть он начнёт после open_gate.
-    pub fn start(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>) -> Self {
-        Self::start_with(path, from, dur, volume, false)
+    pub fn start(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64) -> Self {
+        Self::start_with(path, from, dur, volume, false, speed, None)
+    }
+
+    pub fn edited(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64, filter: Option<String>) -> Self {
+        Self::start_with(path, from, dur, volume, false, speed, filter)
     }
 
     /// Аудио под клипом: звучит сразу, не дожидаясь картинки; looped — по кругу, если короче клипа.
-    pub fn start_under(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool) -> Self {
-        let a = Self::start_with(path, from, dur, volume, looped);
+    pub fn start_under(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64) -> Self {
+        let a = Self::start_with(path, from, dur, volume, looped, speed, None);
         a.open_gate();
         a
     }
 
-    fn start_with(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool) -> Self {
+    fn start_with(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>) -> Self {
         let sh = Arc::new(Shared {
             buf: Mutex::new(VecDeque::new()),
             before: AtomicU64::new(0),
@@ -79,7 +83,7 @@ impl Audio {
             base: Instant::now(),
         });
         let (s2, path) = (sh.clone(), path.to_string());
-        std::thread::spawn(move || run(s2, path, from, dur, volume, looped));
+        std::thread::spawn(move || run(s2, path, from, dur, volume, looped, speed, filter));
         Self { sh }
     }
 
@@ -177,7 +181,7 @@ where
     dev.build_output_stream(cfg, cb, |_| {}, None).ok()
 }
 
-fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool) {
+fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>) {
     let no_device = |sh: &Shared| sh.no_device.store(true, Ordering::SeqCst);
     let Some(dev) = cpal::default_host().default_output_device() else { return no_device(&sh) };
     let Ok(sup) = dev.default_output_config() else { return no_device(&sh) };
@@ -185,14 +189,6 @@ fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32
     let cfg: cpal::StreamConfig = sup.into();
     let rate = cfg.sample_rate.0.max(8000);
     sh.rate.store(rate, Ordering::SeqCst);
-    let mut args: Vec<String> = if looped { vec!["-stream_loop".into(), "-1".into()] } else { vec![] };
-    args.extend([
-        "-ss".into(), format!("{from:.3}"), "-t".into(), format!("{:.3}", dur.max(0.1)), "-i".into(), path,
-        "-vn".into(), "-ac".into(), "2".into(), "-ar".into(), rate.to_string(), "-f".into(), "f32le".into(), "-".into(),
-    ]);
-    let Ok(mut child) = ff::spawn(&args, true) else { return sh.no_track.store(true, Ordering::SeqCst) };
-    let Some(mut so) = child.stdout.take() else { return sh.no_track.store(true, Ordering::SeqCst) };
-    *sh.child.lock().unwrap() = Some(child);
     let stream = match fmt {
         cpal::SampleFormat::F32 => build::<f32>(&dev, &cfg, sh.clone(), volume),
         cpal::SampleFormat::I16 => build::<i16>(&dev, &cfg, sh.clone(), volume),
@@ -204,6 +200,36 @@ fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32
     if stream.play().is_err() {
         return no_device(&sh);
     }
+    let mut args: Vec<std::ffi::OsString> = if looped { vec!["-stream_loop".into(), "-1".into()] } else { vec![] };
+    args.extend([std::ffi::OsString::from("-ss"), format!("{from:.3}").into(), "-t".into(), format!("{:.3}", dur.max(0.1)).into(), "-i".into(), path.into()]);
+    let mut af: Vec<String> = filter.into_iter().collect();
+    if (speed - 1.0).abs() > 0.001 { af.push(ff::tempo_filter(speed)); }
+    let filter = if af.is_empty() {
+        None
+    } else {
+        match crate::censor::PreviewFilter::new(af.join(",")) {
+            Ok(filter) => Some(filter),
+            Err(_) => return sh.no_track.store(true, Ordering::SeqCst),
+        }
+    };
+    if let Some(filter) = &filter {
+        args.extend(filter.args().map(std::ffi::OsStr::to_os_string));
+    }
+    args.extend(["-vn", "-ac", "2", "-ar", &rate.to_string(), "-f", "f32le", "-"].map(std::ffi::OsString::from));
+
+    let Ok(mut child) = ff::spawn(&args, true) else { return sh.no_track.store(true, Ordering::SeqCst) };
+    let stdout = child.stdout.take();
+    let mut current = sh.child.lock().unwrap();
+    let mut so = match stdout {
+        Some(so) if !sh.stop.load(Ordering::SeqCst) => so,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return sh.no_track.store(true, Ordering::SeqCst);
+        }
+    };
+    *current = Some(child);
+    drop(current);
     // держим в запасе не больше 0,6 с звука: остальное ffmpeg отдаст, когда понадобится
     let cap = rate as usize * 2 * 6 / 10;
     let mut raw = vec![0u8; 16384];

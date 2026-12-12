@@ -1,0 +1,133 @@
+//! Положение строки определяет порядок отрисовки. Верхняя строка рисуется последней.
+//! Громкость, длительность и время начала от перестановки не меняются.
+use super::*;
+use edit::VideoTrack as V;
+
+#[derive(Clone,Copy)]
+pub(super) struct Row {
+    pub kind: Lane,
+    pub index: Option<usize>,
+    pub rect: Rect,
+    track: Option<V>,
+}
+
+impl EditorUi {
+    pub(super) fn remove_track(&mut self, which:V) {
+        self.track_drag = None;
+        if self.e.track_order.is_empty() { return; }
+        self.e.track_order.retain(|t|*t!=which);
+        for id in &mut self.e.track_order {
+            match (id,which) {
+                (V::Banner(i),V::Banner(n)) | (V::Text(i),V::Text(n)) | (V::Blur(i),V::Blur(n)) if *i>n => *i-=1,
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn video_rows(&self,r:Rect) -> Vec<Row> {
+        let stack = self.e.video_tracks();
+        let mut rows = vec![];
+        let mut y=r.top()+46.;
+        let mut add = |kind,index,track| {
+            let height = if kind == Lane::Sub {32.} else {24.};
+            let rect = Rect::from_min_max(pos2(r.left()+8.,y),pos2(r.right()-8.,y+height));
+            rows.push(Row { kind, index, rect, track });
+            y += height+4.;
+        };
+        // Не показываем пустые дорожки поверх заполненных, если порядок уже настроен.
+        let placeholders = !self.compact_lanes && self.e.track_order.is_empty();
+        if placeholders && self.e.banners.is_empty() { add(Lane::Banner,None,None); }
+        let mut need_text = placeholders && self.e.texts.is_empty();
+        for t in stack {
+            if need_text && !matches!(t,V::Banner(_)) {
+                add(Lane::Text,None,None);
+                need_text=false;
+            }
+            match t {
+                V::Banner(i) => add(Lane::Banner,Some(i),Some(t)),
+                V::Text(i) => add(Lane::Text,Some(i),Some(t)),
+                V::Blur(i) => add(Lane::Blur,Some(i),Some(t)),
+                V::Subs => add(Lane::Sub,None,Some(t)),
+            }
+        }
+        if self.e.music.is_some() { add(Lane::Music,Some(0),None); }
+        rows
+    }
+
+    pub(super) fn line_h(&self) -> f32 {
+        let empty = if !self.compact_lanes && self.e.track_order.is_empty() {
+            self.e.banners.is_empty() as usize + self.e.texts.is_empty() as usize
+        } else { 0 };
+        84. + 28. * (self.e.texts.len()+self.e.blurs.len()+self.e.banners.len()
+            +self.e.music.is_some() as usize + empty) as f32
+    }
+
+    pub(super) fn timeline_panel(&mut self,ui:&mut Ui,p:&Pal,width:f32) {
+        let movable = !self.e.texts.is_empty() || !self.e.banners.is_empty() || !self.e.blurs.is_empty();
+        if !movable {
+            self.track_drag = None;
+            self.timeline(ui,p,width);
+            return;
+        }
+        let gutter = 23.;
+        let origin = ui.cursor().min;
+        let area = Rect::from_min_size(origin,vec2(width,self.line_h()));
+        let rows = self.video_rows(area);
+        ui.scope_builder(egui::UiBuilder::new().id_salt("timeline_body")
+            .max_rect(Rect::from_min_max(area.min+vec2(gutter,0.),area.max)), |ui| {
+                self.timeline(ui,p,(width-gutter).max(40.));
+            });
+        let mut insert = None;
+        for row in &rows {
+            let Some(t) = row.track else {continue};
+            let rect = Rect::from_center_size(pos2(origin.x+11.,row.rect.center().y),vec2(22.,row.rect.height()));
+            let response = ui.interact(rect,ui.scope_id().with(("track_grip",t)),Sense::click_and_drag());
+            if response.drag_started_by(egui::PointerButton::Primary) { self.track_drag=Some(t); }
+            let on = self.track_drag == Some(t);
+            let hot = response.hovered();
+            if hot || on { ui.painter().rect_filled(rect,5.,if on {p.accent} else {p.soft_hover}); }
+            let color = if on {p.on_accent} else if hot {p.text} else {p.muted};
+            for x in [-2.5,2.5] {
+                for y in [-5.,0.,5.] { ui.painter().circle_filled(rect.center()+vec2(x,y),1.35,color); }
+            }
+            response.on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Тяни вверх или вниз. Верхние дорожки видны поверх нижних.");
+        }
+        if let Some(t) = self.track_drag {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let (pointer,down) = ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_down()));
+            if let Some(pt) = pointer {
+                let mut stack = self.e.video_tracks();
+                if let Some(old) = stack.iter().position(|v|*v==t) {
+                    let others:Vec<_> = rows.iter().filter(|r| r.track.is_some() && r.track!=Some(t)).collect();
+                    let new = others.iter().filter(|r|pt.y>=r.rect.center().y).count();
+                    if old != new {
+                        let y = if new < old {others[new].rect.top()-2.} else {others[new-1].rect.bottom()+2.};
+                        ui.painter().hline(area.x_range(),y,Stroke::new(2.,p.accent));
+                        ui.painter().circle_filled(pos2(origin.x+4.,y),3.,p.accent);
+                        if !down {
+                            stack.remove(old);
+                            stack.insert(new,t);
+                            insert=Some(stack);
+                        }
+                    }
+                    if down && (pt.y<ui.clip_rect().top()+20. || pt.y>ui.clip_rect().bottom()-20.) {
+                        ui.scroll_to_rect(Rect::from_center_size(pt,vec2(2.,48.)),None);
+                    }
+                }
+            }
+            if !down { self.track_drag=None; }
+            ui.ctx().request_repaint();
+        }
+        if let Some(stack) = insert { self.e.track_order=stack; }
+    }
+}
+
+pub(super) fn blur_hint(ui:&mut Ui,p:&Pal) {
+    let (r,resp) = ui.allocate_exact_size(vec2(22.,24.),Sense::hover());
+    let c = r.center();
+    let ink = if resp.hovered() {p.text} else {p.muted};
+    ui.painter().circle_stroke(c,8.,Stroke::new(1.3,ink));
+    ui.painter().text(c,Align2::CENTER_CENTER,"i",w::fb(12.),ink);
+    resp.on_hover_text("Пока идёт баннер, размываются видео и все дорожки ниже него. Сам баннер и дорожки выше остаются чёткими.\n\nЧтобы текст остался чётким, перетащи его дорожку выше баннера за точки слева. После баннера размытие выключится.");
+}

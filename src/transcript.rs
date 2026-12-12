@@ -1,0 +1,858 @@
+//! Индекс речи записи и точная вырезка выбранного результата.
+use crate::audio::{Audio, Pos};
+use crate::engine::{Engine, Event};
+use crate::store::{self, Clip, Config};
+use crate::subs::{self, LANGS, MODELS};
+use crate::w::{self, Kind, Pal};
+use egui::{Context, Id, RichText};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+pub enum Source {
+    Twitch(String),
+    YouTube(String),
+    FileOrUrl(String),
+}
+
+impl Source {
+    fn local_file(&self) -> Option<&str> {
+        match self {
+            Self::FileOrUrl(s) if !s.starts_with("https://") && !s.starts_with("http://") => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn home(&self) -> &'static str {
+        match self {
+            Self::Twitch(_) => "Клипы",
+            Self::YouTube(_) => "YouTube",
+            Self::FileOrUrl(_) => "Фильмы",
+        }
+    }
+
+    fn page(&self) -> String {
+        match self {
+            Self::Twitch(id) => crate::twitch::vod_page(id),
+            Self::YouTube(url) => url.clone(),
+            Self::FileOrUrl(url) if self.local_file().is_none() => url.clone(),
+            Self::FileOrUrl(_) => String::new(),
+        }
+    }
+
+    fn cache_id(&self) -> Result<String, String> {
+        match self {
+            Self::Twitch(id) => Ok(format!("vod:{id}")),
+            Self::YouTube(url) => Ok(format!("youtube:{}", crate::yt_preview::video_id(url).unwrap_or(url))),
+            Self::FileOrUrl(url) if self.local_file().is_none() => Ok(format!("url:{url}")),
+            Self::FileOrUrl(file) => {
+                let path = std::fs::canonicalize(file).map_err(|e| format!("Не удалось открыть файл записи: {e}"))?;
+                let meta = path.metadata().map_err(|e| e.to_string())?;
+                if !meta.is_file() {
+                    return Err("Для распознавания нужен файл записи.".into());
+                }
+                let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|t| t.as_nanos()).unwrap_or_default();
+                Ok(format!("file:{}:{}:{modified}", path.display(), meta.len()))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Word {
+    t0: f64,
+    t1: f64,
+    text: String,
+}
+
+impl From<subs::Word> for Word {
+    fn from(word: subs::Word) -> Self {
+        Self { t0: word.t0, t1: word.t1, text: word.text }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Transcript {
+    duration: f64,
+    words: Vec<Word>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Hit {
+    first: usize,
+    last: usize,
+}
+
+struct Index {
+    transcript: Transcript,
+    words: Vec<(String, usize)>,
+}
+
+impl Index {
+    fn new(transcript: Transcript) -> Self {
+        let words = transcript.words.iter().enumerate()
+            .flat_map(|(i, word)| tokens(&word.text).into_iter().map(move |token| (token, i))).collect();
+        Self { transcript, words }
+    }
+
+    fn search(&self, query: &str) -> Vec<Hit> {
+        let query = tokens(query);
+        if query.is_empty() || query.len() > self.words.len() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for window in self.words.windows(query.len()) {
+            if window.iter().zip(&query).all(|((candidate, _), term)| candidate == term) {
+                let hit = Hit { first: window[0].1, last: window[window.len() - 1].1 };
+                if hits.last() != Some(&hit) {
+                    hits.push(hit);
+                }
+            }
+        }
+        hits
+    }
+
+    fn moment(&self, hit: Hit) -> (f64, f64) {
+        (self.transcript.words[hit.first].t0, self.transcript.words[hit.last].t1)
+    }
+}
+
+fn tokens(value: &str) -> Vec<String> {
+    value.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase().replace('ё', "е")).collect()
+}
+
+enum Finished {
+    Text(Result<(Transcript, bool), String>),
+    Clip(Result<Clip, String>),
+}
+
+const RESULTS_PER_PAGE: usize = 100;
+
+pub struct Dialog {
+    source: Source,
+    title: String,
+    cfg: Config,
+    duration_hint: Option<f64>,
+    video_bytes: Option<u64>,
+    model: usize,
+    lang: usize,
+    query: String,
+    index: Option<Index>,
+    hits: Vec<Hit>,
+    page: usize,
+    selected: Option<Hit>,
+    job: Option<mpsc::Receiver<Finished>>,
+    progress: Arc<Mutex<(String, f32)>>,
+    version: u64,
+    before: u32,
+    after: u32,
+    error: String,
+    cached: bool,
+    saved: Option<Clip>,
+    preview: Option<Audio>,
+    preview_error: &'static str,
+}
+
+impl Dialog {
+    pub fn new(source: Source, title: String, cfg: &Config) -> Self {
+        Self {
+            source,
+            title,
+            cfg: cfg.clone(),
+            duration_hint: None,
+            video_bytes: None,
+            model: 1,
+            lang: 0,
+            query: String::new(),
+            index: None,
+            hits: Vec::new(),
+            page: 0,
+            selected: None,
+            job: None,
+            progress: Arc::new(Mutex::new((String::new(), 0.0))),
+            version: 0,
+            before: cfg.pre,
+            after: cfg.post,
+            error: String::new(),
+            cached: false,
+            saved: None,
+            preview: None,
+            preview_error: "",
+        }
+    }
+
+    pub fn with_download_info(mut self, duration: Option<f64>, video_bytes: Option<u64>) -> Self {
+        self.duration_hint = duration.filter(|t| t.is_finite() && *t > 0.);
+        self.video_bytes = video_bytes;
+        self
+    }
+
+    fn audio_download_hint(&self) -> Option<String> {
+        if self.source.local_file().is_some() { return None; }
+        // Это пример при указанном битрейте, а не размер видеозаписи.
+        // Если у сервиса нет отдельного звука, FFmpeg читает общий поток.
+        let seconds = self.duration_hint.unwrap_or(3600.);
+        let unit = if self.duration_hint.is_some() { "" } else { " за час" };
+        if matches!(self.source, Source::Twitch(_)) {
+            let size = crate::app::download_size((seconds * 128_000. / 8.).ceil() as u64);
+            return Some(format!("Если звук доступен отдельно, при 128 кбит/с это ≈ {size}{unit}. Иначе для распознавания придётся загрузить поток с видео."));
+        }
+        let size = crate::app::audio_size_example(seconds);
+        Some(format!("Если текст ещё не готов, понадобится звук{unit} {size}. Без отдельной звуковой дорожки загрузка будет больше."))
+    }
+
+    pub fn test_run(&mut self,eng:&Engine) {
+        self.model=0;
+        self.start_recognition(eng);
+    }
+
+    pub fn test_search(&mut self, phrase: &str) {
+        self.query.clear();
+        self.query.push_str(phrase);
+        self.refresh_query();
+    }
+
+    fn refresh_query(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.hits = self.index.as_ref().map(|index| index.search(&self.query)).unwrap_or_default();
+        self.selected = match self.hits.as_slice() {
+            [hit] => Some(*hit),
+            _ => None,
+        };
+        self.page = 0;
+        self.saved = None;
+        self.preview = None;
+        self.preview_error = "";
+    }
+
+    fn collect_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        match job.try_recv() {
+            Ok(Finished::Text(Ok((text, cached)))) => {
+                self.index = Some(Index::new(text));
+                self.cached = cached;
+                self.refresh_query();
+            }
+            Ok(Finished::Clip(Ok(clip))) => self.saved = Some(clip),
+            Ok(Finished::Text(Err(err)) | Finished::Clip(Err(err))) => self.error = err,
+            Err(mpsc::TryRecvError::Disconnected) => self.error = "Обработка записи прервалась.".into(),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        self.job = None;
+    }
+
+    fn start_recognition(&mut self, eng: &Engine) {
+        let source = self.source.clone();
+        let (quality, model) = (MODELS[self.model].0, MODELS[self.model].1);
+        let lang = if self.model == 0 { LANGS[LANGS.len() - 1].0 } else { LANGS[self.lang].0 };
+        let progress = self.progress.clone();
+        let (tx, rx) = mpsc::channel();
+        self.error.clear();
+        self.saved = None;
+        self.job = Some(rx);
+        *progress.lock().unwrap() = ("Проверяю, готова ли расшифровка…".into(), 0.0);
+        eng.start(move |e| {
+            let report = |name: String, ratio: f64| {
+                *progress.lock().unwrap() = (name.clone(), ratio as f32);
+                e.progress(name, ratio);
+            };
+            let cache = cache_path(&store::app_dir().join("transcripts"), &source, model, lang);
+            let result = cache.and_then(|path| prepare(&e, &source, quality, lang, &path, &report));
+            if let Err(err) = &result {
+                e.log(format!("Поиск по тексту: {err}"));
+            }
+            let _ = tx.send(Finished::Text(result));
+        });
+    }
+
+    fn start_clip(&mut self, eng: &Engine) {
+        self.preview = None;
+        self.preview_error = "";
+        let (Some(index), Some(hit)) = (&self.index, self.selected) else { return };
+        let (t0, t1) = index.moment(hit);
+        let window = clip_window(t0, t1, index.transcript.duration, self.before, self.after);
+        let source = self.source.clone();
+        let title: String = index.transcript.words[hit.first..=hit.last].iter().map(|w| w.text.as_str())
+            .collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        let cfg = self.cfg.clone();
+        let progress = self.progress.clone();
+        let (tx, rx) = mpsc::channel();
+        self.error.clear();
+        self.saved = None;
+        self.job = Some(rx);
+        *progress.lock().unwrap() = ("Открываю исходную запись…".into(), 0.0);
+        eng.start(move |e| {
+            let report = |name: String, ratio: f64| {
+                *progress.lock().unwrap() = (name.clone(), ratio as f32);
+                e.progress(name, ratio);
+            };
+            let result = save_search_clip(&e, &source, &cfg, window, t0, &title, &report);
+            if let Ok(clip) = &result {
+                e.add_clip(clip.clone());
+            } else if let Err(err) = &result {
+                e.log(format!("Клип из текста: {err}"));
+            }
+            let _ = tx.send(Finished::Clip(result));
+        });
+    }
+}
+
+
+impl Dialog {
+    fn poll_preview(&mut self, ctx: &Context) {
+        let Some(preview) = &self.preview else { return };
+        match preview.pos() {
+            Pos::NoTrack => self.preview_error = "В записи нет звука.",
+            Pos::NoDevice => self.preview_error = "Устройство вывода звука недоступно.",
+            Pos::Done(_) => (),
+            Pos::Waiting | Pos::At(_) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+        }
+        self.preview = None;
+    }
+
+    fn listen(&mut self, from: f64, duration: f64, ctx: &Context) {
+        let was_playing = self.preview.take().is_some();
+        self.preview_error = "";
+        if was_playing { return; }
+        let Some(path) = self.source.local_file() else { return };
+        if !Path::new(path).is_file() {
+            self.preview_error = "Исходный файл записи не найден.";
+            return;
+        }
+        let volume = Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()));
+        self.preview = Some(Audio::start_under(path, from, duration, volume, false, 1.0));
+        ctx.request_repaint();
+    }
+
+    /// Возвращает false, когда окно можно закрыть.
+    pub fn show(&mut self, ctx: &Context, p: &Pal, eng: &Engine) -> bool {
+        self.collect_job();
+        self.poll_preview(ctx);
+        let working = self.job.is_some();
+        let available = !working && !eng.is_busy();
+        let (mut recognize, mut cut, mut close) = (false, false, false);
+        let mut listen = None;
+        let modal = egui::Modal::new(Id::unique("transcript"))
+            .backdrop_color(w::backdrop(p))
+            .frame(w::card(p).inner_margin(22))
+            .show(ctx, |ui| {
+                let area = ui.ctx().content_rect().size();
+                ui.set_width((area.x - 64.0).clamp(240.0, 620.0));
+                w::title(ui, p, "Поиск по тексту записи", w::T_TITLE);
+                ui.add(egui::Label::new(RichText::new(&self.title).color(p.muted)).truncate()).on_hover_text(&self.title);
+                ui.add_space(w::GAP_S);
+                if self.index.is_none() {
+                    ui.add_enabled_ui(available, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            w::label(ui, p, "Модель", w::T_TEXT, false);
+                            let model_names = [MODELS[0].0, MODELS[1].0];
+                            w::seg(ui, p, "index_model", &model_names, &mut self.model);
+                            if self.model != 0 {
+                                egui::ComboBox::from_id_salt("index_language").selected_text(LANGS[self.lang].0)
+                                    .width(112.0).show_ui(ui, |ui| {
+                                        for (i, (name, _)) in LANGS.iter().enumerate() {
+                                            ui.selectable_value(&mut self.lang, i, *name);
+                                        }
+                                    });
+                            }
+                        });
+                        w::wrap(ui, p, "Речь распознаётся на компьютере. Подготовленный текст сохранится для следующих поисков.", w::T_HINT, true);
+                        if let Some(hint) = self.audio_download_hint() {
+                            w::wrap(ui, p, hint, w::T_HINT, true);
+                        }
+                    });
+                } else {
+                    if self.cached {
+                        w::label(ui, p, "Загружена сохранённая расшифровка", w::T_HINT, true);
+                    }
+                    if ui.add_enabled(!working, egui::TextEdit::singleline(&mut self.query).hint_text("Слово или фраза").desired_width(f32::INFINITY)).changed() {
+                        self.refresh_query();
+                    }
+                    let summary = if tokens(&self.query).is_empty() {
+                        "Введи слово или фразу.".into()
+                    } else {
+                        format!("Найдено: {}", self.hits.len())
+                    };
+                    w::label(ui, p, summary, w::T_HINT, true);
+                    if let Some(index) = &self.index {
+                        if index.transcript.words.is_empty() {
+                            w::wrap(ui, p, "У этой записи не удалось распознать речь.", w::T_HINT, true);
+                        }
+                        if !self.hits.is_empty() {
+                            let first = self.page * RESULTS_PER_PAGE;
+                            let last = (first + RESULTS_PER_PAGE).min(self.hits.len());
+                            egui::ScrollArea::vertical().id_salt(("transcript_hits", self.version, self.page))
+                                .max_height((area.y - 390.0).clamp(90.0, 300.0)).show(ui, |ui| {
+                                    for &hit in &self.hits[first..last] {
+                                        let active = self.selected == Some(hit);
+                                        let label = hit_label(index, hit, p, ui);
+                                        let row = egui::Frame::new().fill(if active { p.sel } else { p.field })
+                                            .corner_radius(8).inner_margin(8).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(subs::stamp(index.moment(hit).0)).strong().color(p.text));
+                                                    ui.add(egui::Label::new(label).wrap());
+                                                });
+                                            });
+                                        let response = ui.interact(row.response.rect, ui.id().with(("hit", hit.first, hit.last)), egui::Sense::click());
+                                        if response.hovered() && !working {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            if !active {
+                                                ui.painter().rect_stroke(response.rect, 8, egui::Stroke::new(1.0, p.muted), egui::StrokeKind::Inside);
+                                            }
+                                        }
+                                        if response.clicked() && !working {
+                                            if !active {
+                                                self.selected = Some(hit);
+                                                self.saved = None;
+                                                self.preview = None;
+                                                self.preview_error = "";
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                    let pages = self.hits.len().div_ceil(RESULTS_PER_PAGE);
+                    if pages > 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            let back = !working && self.page > 0;
+                            let forward = !working && self.page + 1 < pages;
+                            let previous = w::button_dim(ui, p, "Предыдущая", Kind::Soft, back, true).clicked() && back;
+                            w::label(ui, p, format!("{} из {pages}", self.page + 1), w::T_HINT, true);
+                            let next = w::button_dim(ui, p, "Следующая", Kind::Soft, forward, true).clicked() && forward;
+                            if previous || next {
+                                self.page = if previous { self.page - 1 } else { self.page + 1 };
+                                self.selected = None;
+                                self.saved = None;
+                                self.preview = None;
+                                self.preview_error = "";
+                            }
+                        });
+                    }
+
+                    if let (Some(index), Some(hit)) = (&self.index, self.selected) {
+                        ui.add_space(w::GAP_S);
+                        ui.add_enabled_ui(available, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                w::label(ui, p, "До фразы", w::T_TEXT, false);
+                                ui.add(egui::DragValue::new(&mut self.before).range(0..=120).suffix(" с"));
+                                w::label(ui, p, "После фразы", w::T_TEXT, false);
+                                ui.add(egui::DragValue::new(&mut self.after).range(0..=120).suffix(" с"));
+                            });
+                        });
+                        let (a, b) = index.moment(hit);
+                        let (start, length) = clip_window(a, b, index.transcript.duration, self.before, self.after);
+                        ui.horizontal_wrapped(|ui| {
+                            let mut range = format!("Отрезок {} — {}", subs::stamp(start), subs::stamp(start + length));
+                            if self.source.local_file().is_none() {
+                                if let Some(bytes) = self.video_bytes {
+                                    let size = (bytes as f64 * (length / index.transcript.duration).min(1.)).ceil() as u64;
+                                    range += &format!(" · загрузка ≈ {}", crate::app::download_size(size));
+                                } else {
+                                    range += " · размер загрузки неизвестен";
+                                }
+                            }
+                            w::label(ui, p, range, w::T_HINT, true);
+                            if self.source.local_file().is_some() {
+                                let label = if self.preview.is_some() { "Остановить звук" } else { "Прослушать фразу" };
+                                if w::button_dim(ui, p, label, Kind::Soft, available, true).clicked() && available {
+                                    let from = (a - 0.18).max(0.0);
+                                    let to = (b + 0.18).min(index.transcript.duration);
+                                    listen = Some((from, (to - from).max(0.1)));
+                                }
+                            }
+                        });
+                        if !self.preview_error.is_empty() {
+                            w::wrap(ui, p, self.preview_error, w::T_HINT, true);
+                        }
+                    }
+                }
+                if !self.error.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&self.error).color(p.danger)).wrap());
+                }
+                if working {
+                    let (label, fraction) = self.progress.lock().unwrap().clone();
+                    ui.add(egui::ProgressBar::new(fraction).text(label));
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                } else if eng.is_busy() {
+                    w::label(ui, p, "Дождись завершения текущей задачи.", w::T_HINT, true);
+                }
+                if self.saved.is_some() {
+                    w::label(ui, p, "Клип сохранён.", w::T_HINT, true);
+                }
+                ui.add_space(w::GAP_S);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if working {
+                        if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
+                            eng.cancel();
+                        }
+                        return;
+                    }
+                    if let Some(clip) = &self.saved {
+                        if w::button(ui, p, "Открыть в редакторе", Kind::Accent).clicked() {
+                            eng.emit(Event::OpenEditor(clip.clone()));
+                            close = true;
+                        }
+                    } else if self.index.is_none() {
+                        recognize = w::button_dim(ui, p, "Подготовить текст", Kind::Accent, available, false).clicked() && available;
+                    } else {
+                        let enabled = available && self.selected.is_some();
+                        cut = w::button_dim(ui, p, "Вырезать клип", Kind::Accent, enabled, false).clicked() && enabled;
+                    }
+                    if w::button(ui, p, "Закрыть", Kind::Soft).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some((from, duration)) = listen {
+            self.listen(from, duration, ctx);
+        }
+        if recognize {
+            self.start_recognition(eng);
+        }
+        if cut {
+            self.start_clip(eng);
+        }
+        !(close || (!working && modal.should_close()))
+    }
+}
+
+fn hit_label(index: &Index, hit: Hit, p: &Pal, ui: &egui::Ui) -> egui::text::LayoutJob {
+    let words = &index.transcript.words;
+    let left = hit.first.saturating_sub(4);
+    let right = (hit.last + 5).min(words.len());
+    let mut label = egui::text::LayoutJob::default();
+    for (i, word) in words.iter().enumerate().take(right).skip(left) {
+        let matched = (hit.first..=hit.last).contains(&i);
+        let style = egui::TextFormat {
+            font_id: if matched { w::fb(w::T_TEXT) } else { w::f(w::T_TEXT) },
+            color: if matched { p.text } else { p.muted },
+            ..Default::default()
+        };
+        let mut text: String = word.text.chars().take(200).collect();
+        if i==left && left>0 {text.insert(0,'…');}
+        if i+1==right && right<words.len() && !text.ends_with(['.','!','?','…']) {text.push('…');}
+        label.append(&text, if i == left { 0.0 } else { ui.spacing().item_spacing.x * 0.65 }, style);
+    }
+    label
+}
+
+
+struct Temporary(PathBuf);
+
+impl Temporary {
+    fn new() -> Result<Self, String> {
+        let root = store::tmp_dir();
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let path = root.join(format!("transcript-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cache_path(root: &Path, source: &Source, model: &str, language: &str) -> Result<PathBuf, String> {
+    let identity = source.cache_id()?;
+    let hash = Sha256::digest(format!("v1\0{identity}\0{model}\0{language}").as_bytes());
+    Ok(root.join(format!("{hash:x}.json")))
+}
+
+fn valid_cache(text: &Transcript) -> bool {
+    text.duration.is_finite() && text.duration > 0.0 && text.words.iter()
+        .all(|w| w.t0.is_finite() && w.t1.is_finite() && w.t0 >= 0.0 && w.t1 >= w.t0 && w.t1 <= text.duration + 0.1)
+}
+
+fn audio_source(eng: &Engine, source: &Source, work: &Path, report: &dyn Fn(String, f64)) -> Result<PathBuf, String> {
+    if let Some(path) = source.local_file() {
+        return Ok(path.into());
+    }
+    let path = match source {
+        Source::Twitch(id) => {
+            let (video, audio) = crate::twitch::vod_urls(id, 480)?;
+            let url = audio.or(video).ok_or("У записи нет доступного потока.")?;
+            let path = work.join("audio.mka");
+            report("Скачиваю звук записи…".into(), 0.05);
+            let args = ["-rw_timeout", crate::ff::RW_TIMEOUT, "-user_agent", crate::ff::UA,
+                "-i", &url, "-map", "0:a:0", "-vn", "-c:a", "copy", &path.to_string_lossy()];
+            let result = crate::ff::run_stoppable(&args, &eng.stop, Duration::from_secs(8 * 60 * 60));
+            if !crate::ff::ok(&result) {
+                return Err(crate::ff::err_text(&result));
+            }
+            path
+        }
+        Source::YouTube(url) | Source::FileOrUrl(url) => {
+            crate::extra::ensure_ytdlp(&|label| report(label, 0.03))?;
+            report("Скачиваю звук записи…".into(), 0.05);
+            crate::extra::yt_audio(url, work, &eng.stop, |fraction| {
+                report("Скачиваю звук записи…".into(), 0.05 + fraction * 0.15);
+            })?
+        }
+    };
+    Ok(path)
+}
+
+fn prepare(eng: &Engine, source: &Source, quality: &str, lang: &str, cache: &Path, report: &dyn Fn(String, f64)) -> Result<(Transcript, bool), String> {
+    if let Some(text) = store::read_json::<Transcript>(cache).filter(valid_cache) {
+        report("Расшифровка найдена".into(), 1.0);
+        return Ok((text, true));
+    }
+    if eng.stopped() {
+        return Err("Распознавание остановлено.".into());
+    }
+    crate::ff::ensure_ffmpeg(&|label| report(label, 0.02))?;
+    let work = Temporary::new()?;
+    let path = audio_source(eng, source, &work.0, report)?;
+    let path = path.to_string_lossy();
+    let (duration, _, has_audio) = crate::ff::probe(&path);
+    if !has_audio {
+        return Err("В записи нет звуковой дорожки.".into());
+    }
+    if !duration.is_finite() || duration < 0.05 {
+        return Err("Не удалось определить длительность записи.".into());
+    }
+
+    let words = subs::transcribe_range(&path,0.0,duration,quality,lang,&eng.stop,&|msg,progress|{
+        report(msg,0.205+0.785*progress);
+    })?.into_iter().map(Word::from).collect();
+    let text = Transcript { duration, words };
+    if let Some(dir) = cache.parent() {
+        match std::fs::create_dir_all(dir).and_then(|_| store::write_json(cache, &text)) {
+            Ok(()) => (),
+            Err(err) => eng.log(format!("Расшифровка готова, кэш не записан: {err}")),
+        }
+    }
+    report("Расшифровка готова".into(), 1.0);
+    Ok((text, false))
+}
+
+fn clip_window(t0: f64, t1: f64, duration: f64, before: u32, after: u32) -> (f64, f64) {
+    let start = (t0 - f64::from(before)).clamp(0.0, (duration - 0.05).max(0.0));
+    let end = (t1 + f64::from(after)).clamp((start + 0.05).min(duration), duration);
+    (start, end - start)
+}
+
+fn save_search_clip(
+    eng: &Engine, source: &Source, cfg: &Config, window: (f64, f64), moment: f64, title: &str,
+    report: &dyn Fn(String, f64),
+) -> Result<Clip, String> {
+    let (start, length) = window;
+    crate::ff::ensure_ffmpeg(&|stage| report(stage, 0.01))?;
+    let work = Temporary::new()?;
+    let (media, trim_start) = if let Some(path) = source.local_file() {
+        (path.to_string(), start)
+    } else {
+        match source {
+            Source::Twitch(id) => {
+                let (video, _) = crate::twitch::vod_urls(id, cfg.quality)?;
+                (video.ok_or("У записи нет доступного видео.")?, start)
+            }
+            Source::YouTube(url) | Source::FileOrUrl(url) => {
+                report("Скачиваю выбранный отрезок…".into(), 0.05);
+                let path = crate::extra::cut_url(url, start, length, &work.0.join("moment.mp4"), cfg.quality, &eng.stop, true)?;
+                (path.to_string_lossy().into_owned(), 0.0)
+            }
+        }
+    };
+    let vertical = matches!(cfg.format.as_str(), "vertical" | "both");
+    let horiz = work.0.join("source.mp4");
+    let vert = work.0.join("source_9x16.mp4");
+    let mut gpu = cfg.gpu_encode;
+    crate::ff::slice_exact(&media, (trim_start, length), &horiz, vertical.then_some((&vert, cfg.vertical_mode.as_str())), &mut gpu, &eng.stop,
+        |v| report("Сохраняю выбранный клип…".into(), 0.28 + 0.69 * v))?;
+    if eng.stopped() {
+        return Err("Сохранение клипа остановлено.".into());
+    }
+    let duration = crate::ff::video_duration_hint(&horiz.to_string_lossy())
+        .unwrap_or_else(|| crate::ff::media_duration(&horiz.to_string_lossy()));
+    if duration <= 0.0 {
+        return Err("У сохранённого клипа нет кадров видео.".into());
+    }
+    let tag = format!("текст_{}_{:08x}", chrono::Local::now().format("%Y%m%d_%H%M%S"), rand::random::<u32>());
+    let base = Engine::output_base(cfg, "Нарезки", "Поиск по тексту", &tag);
+    let horiz_out = if cfg.format == "vertical" {
+        let originals = base.parent().unwrap_or(Path::new(".")).join("исходники");
+        std::fs::create_dir_all(&originals).map_err(|e| e.to_string())?;
+        originals.join(Path::new(&base).with_extension("mp4").file_name().ok_or("У файла нет имени.")?)
+    } else {
+        base.with_extension("mp4")
+    };
+    let vert_out = base.with_file_name(format!("{}_9x16.mp4", base.file_name().unwrap_or_default().to_string_lossy()));
+    let mut targets = vec![(&horiz, &horiz_out)];
+    if vertical {
+        targets.push((&vert, &vert_out));
+    }
+    let mut written = Vec::new();
+    for (from, to) in targets {
+        if let Err(err) = copy_new(from, to) {
+            for path in written {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(format!("Не удалось сохранить клип: {err}"));
+        }
+        written.push(to);
+    }
+    let src = horiz_out.to_string_lossy().into_owned();
+    let mut files = Vec::new();
+    if vertical {
+        files.push(vert_out.to_string_lossy().into_owned());
+    }
+    if cfg.format != "vertical" {
+        files.push(src.clone());
+    }
+    let title = title.trim().to_owned();
+    let clip = Clip {
+        id: format!("{:016x}", rand::random::<u64>()),
+        files,
+        src,
+        source: "Поиск по тексту".into(),
+        title: title.clone(),
+        desc: title,
+        duration,
+        url: source.page(),
+        rest: serde_json::Map::from_iter([
+            ("source_offset".into(), start.into()),
+            ("source_length".into(), length.into()),
+            ("source_path".into(), source.local_file().unwrap_or_default().into()),
+            ("moment_offset".into(), (moment as u64).into()),
+            ("moment_trigger".into(), "Поиск по тексту".into()),
+            ("movie".into(), (source.home() == "Фильмы").into()),
+            ("home".into(), source.home().into()),
+        ]),
+        ..Default::default()
+    };
+    Engine::write_desc(&clip.files, &clip.desc);
+    report("Клип сохранён".into(), 1.0);
+    Ok(clip)
+}
+
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(from)?;
+    let mut output = std::fs::File::options().write(true).create_new(true).open(to)?;
+    let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(output);
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires FFmpeg, a local speech model and FC_TRANSCRIPT_FIXTURE"]
+    fn local_video_speech_search_cache_and_clip() {
+        let media = PathBuf::from(std::env::var_os("FC_TRANSCRIPT_FIXTURE")
+            .expect("Set FC_TRANSCRIPT_FIXTURE to a video with audible speech"));
+        assert!(media.is_file(), "Fixture not found: {}", media.display());
+        let phrase = std::env::var("FC_TRANSCRIPT_PHRASE").unwrap_or_else(|_| "красный автомобиль".into());
+        let language = std::env::var("FC_TRANSCRIPT_LANG").unwrap_or_else(|_| "ru".into());
+        let quality = std::env::var("FC_TRANSCRIPT_MODEL").unwrap_or_else(|_| MODELS[1].0.into());
+        let lang = LANGS.iter().find(|lang| language == lang.0 || language == lang.1)
+            .expect("FC_TRANSCRIPT_LANG must be ru, en, or auto").0;
+        let model = MODELS.iter().find(|m| m.0 == quality)
+            .expect("FC_TRANSCRIPT_MODEL must be Быстро or Точнее").1;
+        assert!(subs::ready(&quality), "Install the local speech model and tool before running this test");
+        assert!(crate::ff::ffmpeg().is_some(), "FFmpeg must be installed before the test");
+
+        let work = Temporary::new().unwrap();
+        let cfg = Config {
+            out_dir: work.0.to_string_lossy().into_owned(),
+            format: "horizontal".into(),
+            gpu_encode: false,
+            ..Default::default()
+        };
+        let store = Arc::new(Mutex::new(store::Store { cfg: cfg.clone(), clips: Vec::new() }));
+        let eng = Engine::new(store, crossbeam_channel::unbounded().0);
+        let source = Source::FileOrUrl(media.to_string_lossy().into_owned());
+        let cache = cache_path(&work.0.join("cache"), &source, model, lang).unwrap();
+        let report = |stage: String, progress: f64| eprintln!("{progress:.2} {stage}");
+        let (text, cached) = prepare(&eng, &source, &quality, lang, &cache, &report).unwrap();
+        assert!(!cached && cache.is_file());
+        assert!(valid_cache(&text));
+
+        let (saved, cached) = prepare(&eng, &source, &quality, lang, &cache, &report).unwrap();
+        assert!(cached);
+        assert!((text.duration - saved.duration).abs() < 1e-8);
+        assert_eq!(text.words.len(), saved.words.len());
+        for (original, loaded) in text.words.iter().zip(&saved.words) {
+            assert_eq!(original.text, loaded.text);
+            assert!((original.t0 - loaded.t0).abs() < 1e-8);
+            assert!((original.t1 - loaded.t1).abs() < 1e-8);
+        }
+
+        let index = Index::new(saved);
+        let found = index.search(&phrase);
+        assert!(!found.is_empty(), "could not find {phrase:?} in {:?}", index.transcript.words);
+        let (begin, end) = index.moment(found[0]);
+        assert!(begin >= 0.0 && begin < end && end <= index.transcript.duration + 0.1);
+        let window = clip_window(begin, end, index.transcript.duration, 1, 1);
+        let clip = save_search_clip(&eng, &source, &cfg, window, begin, &phrase, &report).unwrap();
+        assert_eq!(clip.title, phrase);
+        assert_eq!(clip.rest["source_offset"].as_f64(), Some(window.0));
+        assert_eq!(clip.rest["moment_offset"].as_u64(), Some(begin as u64));
+        let path = clip.file().expect("exported clip");
+        let (duration, _, has_audio) = crate::ff::probe(path);
+        assert!(has_audio);
+        assert!((duration - window.1).abs() < 0.13, "clip duration={duration}, expected={}", window.1);
+    }
+    fn index() -> Index {
+        Index::new(Transcript {
+            duration: 10.0,
+            words: ["Ну,", "всё,", "запись", "готова.", "Запись!"].into_iter().enumerate()
+                .map(|(i, text)| Word { t0: i as f64, t1: i as f64 + 0.5, text: text.into() }).collect(),
+        })
+    }
+
+    #[test]
+    fn word_and_phrase_search_with_punctuation_and_yo() {
+        let index = index();
+        assert_eq!(index.search("ВСЕ запись"), vec![Hit { first: 1, last: 2 }]);
+        assert_eq!(index.search("запись").len(), 2);
+        assert!(index.search("пис").is_empty());
+        assert!(index.search("??").is_empty());
+        assert_eq!(index.moment(Hit { first: 1, last: 2 }), (1.0, 2.5));
+    }
+
+    #[test]
+    fn search_keeps_matches_beyond_the_first_result_page() {
+        let matches = 2 * RESULTS_PER_PAGE + 1;
+        let index = Index::new(Transcript {
+            duration: matches as f64,
+            words: (0..matches).map(|i| Word { text: "клип".into(), t0: i as f64, t1: i as f64 + 0.5 }).collect(),
+        });
+        let hits = index.search("клип");
+        assert_eq!(hits.len(), matches);
+        assert_eq!(index.moment(hits[matches - 1]).0, (matches - 1) as f64);
+    }
+
+    #[test]
+    fn clip_window_respects_start_and_end_of_recording() {
+        assert_eq!(clip_window(1.0, 2.0, 10.0, 3, 5), (0.0, 7.0));
+        assert_eq!(clip_window(7.5, 9.0, 10.0, 3, 5), (4.5, 5.5));
+        assert_eq!(clip_window(5.0, 6.0, 10.0, 0, 0), (5.0, 1.0));
+    }
+
+    #[test]
+    fn uploading_the_same_youtube_url_in_two_forms_reuses_the_identity() {
+        let long = Source::YouTube("https://www.youtube.com/watch?v=abcdefghijk".into());
+        let short = Source::YouTube("https://youtu.be/abcdefghijk".into());
+        assert_eq!(long.cache_id().unwrap(), short.cache_id().unwrap());
+    }
+}
+

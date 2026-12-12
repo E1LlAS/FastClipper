@@ -84,6 +84,7 @@ fn n(v: &Value, k: &str) -> u64 {
 
 /// Логин из ника или ссылки twitch.tv/ник.
 pub fn parse_login(text: &str) -> Option<String> {
+    if let Some(yt) = crate::youtube_live::parse_login(text) { return Some(yt); }
     if let Some(k) = crate::kick::parse_login(text) {
         return Some(k);
     }
@@ -95,6 +96,7 @@ pub fn parse_login(text: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct UserInfo {
+    pub started_at: Option<u64>,
     pub id: String,
     pub login: String,
     pub name: String,
@@ -105,6 +107,7 @@ pub struct UserInfo {
 }
 
 pub fn user_info(login: &str) -> R<Option<UserInfo>> {
+    if crate::youtube_live::is(login) { return crate::youtube_live::user_info(login); }
     if crate::kick::is(login) {
         return crate::kick::user_info(login);
     }
@@ -116,6 +119,7 @@ pub fn user_info(login: &str) -> R<Option<UserInfo>> {
     }
     let st = &u["stream"];
     Ok(Some(UserInfo {
+        started_at: timestamp(&s(st,"createdAt")),
         id: s(u, "id"),
         login: s(u, "login"),
         name: s(u, "displayName"),
@@ -154,37 +158,65 @@ pub fn query(pairs: &[(&str, &str)]) -> String {
     pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }
 
-fn variants(master: &str) -> R<Vec<(String, u32, String)>> {
+type Variant = (String, u32, String, u64);
+
+fn variants(master: &str) -> R<Vec<Variant>> {
     let (code, text) = get_text(master)?;
     if code != 200 {
         return Err(format!("плейлист недоступен ({code})"));
     }
+    parse_variants(master, &text)
+}
+
+fn parse_variants(master: &str, text: &str) -> R<Vec<Variant>> {
+    let base = url::Url::parse(master).map_err(|_| "Некорректный адрес плейлиста.")?;
+    let mut pending = false;
     let re_name = regex::Regex::new(r#"NAME="([^"]+)""#).unwrap();
     let re_res = regex::Regex::new(r"RESOLUTION=\d+x(\d+)").unwrap();
+    let re_rate = regex::Regex::new(r"(?:[:,])BANDWIDTH=(\d+)").unwrap();
+    let mut bandwidth = 0;
     let re_vid = regex::Regex::new(r#"VIDEO="([^"]+)""#).unwrap();
     let (mut out, mut name, mut height) = (vec![], None::<String>, 0u32);
-    for line in text.lines() {
+    for line in text.lines().map(str::trim) {
         if line.starts_with("#EXT-X-MEDIA") {
             name = re_name.captures(line).map(|m| m[1].to_string());
         } else if line.starts_with("#EXT-X-STREAM-INF") {
+            pending = true;
+            bandwidth = re_rate.captures(line).and_then(|m| m[1].parse().ok()).unwrap_or(0);
             height = re_res.captures(line).and_then(|m| m[1].parse().ok()).unwrap_or(0);
             if name.is_none() {
                 name = re_vid.captures(line).map(|m| m[1].to_string());
             }
-        } else if line.starts_with("http") {
-            out.push((name.take().unwrap_or_default(), height, line.trim().to_string()));
+        } else if pending && !line.is_empty() && !line.starts_with('#') {
+            pending = false;
+            if let Ok(uri) = base.join(line) {
+                if matches!(uri.scheme(), "http" | "https") {
+                    out.push((name.take().unwrap_or_default(), height, uri.into(), bandwidth));
+                }
+            }
+            name = None;
+            bandwidth = 0;
             height = 0;
         }
     }
     Ok(out)
 }
 
-fn pick(v: Vec<(String, u32, String)>, max_h: u32) -> (Option<String>, Option<String>) {
+fn pick(v: Vec<Variant>, max_h: u32) -> (Option<String>, Option<String>) {
     let mut video: Vec<_> = v.iter().filter(|x| x.1 > 0).cloned().collect();
     let audio = v.iter().find(|x| x.1 == 0 || x.0.to_lowercase().contains("audio")).map(|x| x.2.clone());
     video.sort_by(|a, b| b.1.cmp(&a.1));
     let best = video.iter().find(|x| x.1 <= max_h).or(video.last()).map(|x| x.2.clone());
     (best, audio)
+}
+
+#[test]
+fn relative_and_absolute_stream_playlists() {
+    let playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhttps://cdn.example/hi.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1100000,RESOLUTION=854x480\n../low/index.m3u8?q=2\n#EXTINF:2\nhttps://cdn.example/part.ts";
+    let v = parse_variants("https://cdn.example/video/stream/master.m3u8", playlist).unwrap();
+    assert_eq!(v.len(), 2);
+    assert_eq!(v[1].3, 1100000);
+    assert_eq!(pick(v, 720).0.as_deref(), Some("https://cdn.example/video/low/index.m3u8?q=2"));
 }
 
 fn rnd() -> String {
@@ -193,6 +225,7 @@ fn rnd() -> String {
 
 /// Ссылки на эфир: (видео, только звук).
 pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
+    if crate::youtube_live::is(login) { return crate::youtube_live::live_urls(login,max_h); }
     if crate::kick::is(login) {
         return Ok(pick(variants(&crate::kick::live_master(login)?)?, max_h));
     }
@@ -203,9 +236,25 @@ pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)>
 
 /// Ссылки на запись стрима: (видео, только звук).
 pub fn vod_urls(vod: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
+    Ok(pick(vod_variants(vod)?, max_h))
+}
+
+pub fn vod_bandwidth(vod: &str, max_h: u32) -> Option<u64> {
+    let variants = vod_variants(vod).ok()?;
+    let selected = pick(variants.clone(), max_h).0?;
+    variants.iter().find(|v| v.2 == selected && v.3 > 0).map(|v| v.3)
+}
+
+fn vod_variants(vod: &str) -> R<Vec<Variant>> {
+    if crate::kick::is_vod(vod) {
+        let master=crate::kick::vod_master(vod)?;
+        let mut choices=parse_variants(&master,&crate::kick::playlist(&master)?)?;
+        if !choices.iter().any(|v| v.1>0) { choices.push((String::new(),1,master,0)); }
+        return Ok(choices);
+    }
     let (v, sig) = token(None, Some(vod))?;
     let q = query(&[("sig", &sig), ("token", &v), ("allow_source", "true"), ("allow_audio_only", "true"), ("player", "twitchweb"), ("p", &rnd())]);
-    Ok(pick(variants(&format!("https://usher.ttvnw.net/vod/{vod}.m3u8?{q}"))?, max_h))
+    variants(&format!("https://usher.ttvnw.net/vod/{vod}.m3u8?{q}"))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,7 +271,7 @@ pub struct Vod {
 
 pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
     if crate::kick::is(login) {
-        return Err("Kick пока не отдаёт записи прошедших стримов. Эфир и клипы зрителей работают.".into());
+        return crate::kick::list_vods(login,count);
     }
     let q = "query($login:String!,$n:Int!){user(login:$login){videos(first:$n,type:ARCHIVE,sort:TIME){edges{node{id title lengthSeconds publishedAt viewCount game{name}}}}}}";
     let d = gql(q, json!({"login": login, "n": count}))?;
@@ -243,7 +292,12 @@ pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
     Ok(out)
 }
 
+pub fn vod_page(id:&str) -> String {
+    crate::kick::vod_web_url(id).unwrap_or_else(||format!("https://www.twitch.tv/videos/{id}"))
+}
+
 pub fn vod_info(id: &str) -> R<Option<Vod>> {
+    if crate::kick::is_vod(id) { return crate::kick::vod_info(id); }
     let q = "query($id:ID!){video(id:$id){id title lengthSeconds publishedAt owner{login displayName}}}";
     let d = gql(q, json!({"id": id}))?;
     let v = &d["video"];
@@ -261,8 +315,16 @@ pub fn vod_info(id: &str) -> R<Option<Vod>> {
     }))
 }
 
+pub fn timestamp(s: &str) -> Option<u64> {
+    let seconds=chrono::DateTime::parse_from_rfc3339(s).map(|d|d.timestamp()).or_else(|_|{
+        chrono::NaiveDateTime::parse_from_str(s,"%Y-%m-%d %H:%M:%S").map(|d|d.and_utc().timestamp())
+    }).ok()?;
+    u64::try_from(seconds).ok()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TopClip {
+    pub offset: Option<u64>,
     pub slug: String,
     pub title: String,
     pub views: u64,
@@ -278,7 +340,7 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
     if crate::kick::is(login) {
         return crate::kick::top_clips(login, period, count);
     }
-    let q = "query($login:String!,$n:Int!,$p:ClipsPeriod!){user(login:$login){clips(first:$n,criteria:{period:$p,sort:VIEWS_DESC}){edges{node{slug title viewCount durationSeconds createdAt url game{name} broadcast{title}}}}}}";
+    let q = "query($login:String!,$n:Int!,$p:ClipsPeriod!){user(login:$login){clips(first:$n,criteria:{period:$p,sort:VIEWS_DESC}){edges{node{slug title viewCount durationSeconds videoOffsetSeconds createdAt url game{name} broadcast{title}}}}}}";
     let d = gql(q, json!({"login": login, "n": count, "p": period}))?;
     Ok(d["user"]["clips"]["edges"]
         .as_array()
@@ -288,6 +350,7 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
         .map(|e| {
             let x = &e["node"];
             TopClip {
+                offset: x["videoOffsetSeconds"].as_u64(),
                 slug: s(x, "slug"),
                 title: s(x, "title"),
                 views: n(x, "viewCount"),
@@ -328,7 +391,7 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
     if slug.starts_with(crate::kick::CLIP_PREFIX) {
         return crate::kick::clip_info(slug);
     }
-    let q = "query($slug:ID!){clip(slug:$slug){slug title viewCount durationSeconds createdAt url game{name} broadcast{title} broadcaster{login}}}";
+    let q = "query($slug:ID!){clip(slug:$slug){slug title viewCount durationSeconds videoOffsetSeconds createdAt url game{name} broadcast{title} broadcaster{login}}}";
     let d = gql(q, json!({"slug": slug}))?;
     let x = &d["clip"];
     if x.is_null() {
@@ -337,6 +400,7 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
     let login = s(&x["broadcaster"], "login");
     Ok(Some((
         TopClip {
+            offset: x["videoOffsetSeconds"].as_u64(),
             slug: s(x, "slug"),
             title: s(x, "title"),
             views: n(x, "viewCount"),
@@ -383,7 +447,12 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     if std::env::var_os("FC_DL_CURL").is_some() {
         return download_curl(url, path, stop);
     }
-    let r = match agent_long().get(url).call() {
+    let agent = agent_long();
+    let mut request = agent.get(url);
+    if url.starts_with("https://upload.wikimedia.org/") {
+        request = request.header("User-Agent", concat!("FastClipper/", env!("CARGO_PKG_VERSION"), " (https://github.com/E1LlAS/FastClipper)"));
+    }
+    let r = match request.call() {
         Ok(r) => r,
         // не соединились вовсе: у части людей программу не пускает антивирус или провайдер, а системный curl проходит
         Err(e) => return download_curl(url, path, stop).map_err(|c| no_link(url, &e.to_string(), &c)),
@@ -561,6 +630,9 @@ pub fn seventv_emotes(user_id: &str) -> HashSet<String> {
 
 /// Анонимное чтение чата в отдельном потоке. on_message вызывается на каждое сообщение.
 pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
+    if crate::youtube_live::is(&login) {
+        return crate::youtube_live::live_chat(login, stop, on_message);
+    }
     if crate::kick::is(&login) {
         return crate::kick::live_chat(login, stop, on_message);
     }
