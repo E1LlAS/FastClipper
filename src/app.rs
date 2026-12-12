@@ -326,7 +326,10 @@ struct ClipList {
     anchor: Option<String>,
 }
 
+mod live_options;
+
 pub struct App {
+    live_dialogs: std::collections::VecDeque<live_options::Dialog>,
     pub store: Shared,
     pub eng: Engine,
     rx: Receiver<Event>,
@@ -506,6 +509,7 @@ impl App {
             progress: 0.0,
             busy: false,
             logs: vec![],
+            live_dialogs: Default::default(),
             add_text: String::new(),
             kind: 0,
             search: String::new(),
@@ -1137,20 +1141,10 @@ impl App {
                 },
                 Event::Base => self.base = store::load_base(),
                 Event::LiveFound(rows) => {
-                    let have: HashSet<String> = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
-                    let new: Vec<_> = rows.into_iter().filter(|r| !have.contains(&r.login)).collect();
-                    self.set_cfg(|c| {
-                        for r in &new {
-                            c.streamers.push(Streamer { login: r.login.clone(), id: r.id.clone(), name: r.name.clone(), watch: true });
-                        }
-                    });
-                    self.eng.sync_watchers();
-                    let names: Vec<String> = new.iter().take(8).map(|r| r.name.clone()).collect();
-                    if new.is_empty() {
-                        self.say_hint("Из базы сейчас никто не в эфире или все уже в списке.");
-                    } else {
-                        self.say_ok(format!("Добавил стримеров в эфире: {}. {}", new.len(), names.join(", ")));
-                    }
+                    let streamers = rows.into_iter().map(|r| Streamer {
+                        login: r.login, id: r.id, name: r.name, watch: true, live: None,
+                    }).collect();
+                    self.queue_streamers(streamers, true);
                 }
                 Event::SliceFinished(result) => self.slice_result = Some(result),
                 Event::RecordingDuration(id, duration) => {
@@ -1190,18 +1184,9 @@ impl App {
                         self.say_err(e);
                     }
                     Ok(u) => {
-                        // двойное нажатие «Добавить» до ответа Twitch не должно завести стримера дважды
-                        self.set_cfg(|c| {
-                            if !c.streamers.iter().any(|s| s.login == u.login) {
-                                c.streamers.push(Streamer { login: u.login.clone(), id: u.id.clone(), name: u.name.clone(), watch: true });
-                            }
-                        });
-                        self.add_text.clear();
-                        self.eng.sync_watchers();
-                        if self.vod_login.is_empty() && !crate::youtube_live::is(&u.login) {
-                            self.vod_login = u.login.clone();
-                        }
-                        self.say_ok(format!("{} добавлен. Слежу за эфиром.", u.name));
+                        self.queue_streamers(vec![Streamer {
+                            login: u.login, id: u.id, name: u.name, watch: true, live: None,
+                        }], false);
                     }
                 },
                 Event::YtFrame(r) => match r {
@@ -1641,6 +1626,7 @@ impl App {
         let status = self.eng.status.lock().unwrap().clone();
         let mut remove = None;
         let mut toggle = None;
+        let shared_live = self.cfg(|c| c.shared_live);
         // кто сейчас в эфире, стоит первым: не надо листать и искать. Внутри групп порядок прежний,
         // по зрителям не сортируем: число меняется, и карточки прыгали бы под мышкой
         let mut streamers = streamers.clone();
@@ -1662,7 +1648,7 @@ impl App {
                     }
                     w::dot(ui, r.center(), 4.5, if live { p.live } else { p.idle });
                     let name = if s.name.is_empty() { crate::kick::slug(&s.login) } else { &s.name };
-                    let reserved = if self.remove_ask.as_ref().is_some_and(|(l,_)| l==&s.login) { 100.0 } else { 88.0 };
+                    let reserved = if self.remove_ask.as_ref().is_some_and(|(l,_)| l==&s.login) { 100.0 } else { 88.0 + w::CTL_H + 4.0 + ui.spacing().item_spacing.x };
                     let max = (ui.available_width()-reserved).max(46.0);
                     ui.add_sized(vec2(max,w::CTL_H),egui::Label::new(egui::RichText::new(name).font(w::fb(w::T_HEAD)).color(p.text)).truncate()).on_hover_text(name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1676,6 +1662,12 @@ impl App {
                         } else {
                             if w::button_sized(ui, p, "✕", Kind::Ghost, 28.0).on_hover_text("Убрать из списка").clicked() {
                                 ask = Some(s.login.clone());
+                            }
+                            let own = !shared_live && s.live.is_some();
+                            let tip = if own { "Настройки эфира · личные" } else { "Настройки эфира · общие" };
+                            if w::button_compact(ui, p, "Настройки", if own { Kind::Accent } else { Kind::Ghost }, true)
+                                .on_hover_text(tip).clicked() {
+                                self.edit_live(s.clone());
                             }
                             let mut on = s.watch;
                             if w::toggle(ui, p, &mut on).on_hover_text(if s.watch { "Следить за эфиром: включено. Клипы с эфира этого стримера появляются сами" } else { "Следить за эфиром: выключено. Включи, чтобы клипы с эфира появлялись сами" }).changed() {
@@ -2686,6 +2678,10 @@ impl App {
     }
 
     fn modals(&mut self, ui: &mut Ui, p: &Pal) {
+        if !self.live_dialogs.is_empty() {
+            self.live_dialog(ui,p);
+            return;
+        }
         if self.restore.is_some() {
             self.restore_window(ui, p);
             return;
@@ -3573,47 +3569,14 @@ impl App {
                 });
             }),
             "live" => section(ui, p, "Клипы во время эфира", |ui| {
-                let live=&mut cfg.live;
-                let row=|ui:&mut Ui, label:&str, pre:&mut u32, post:&mut u32| {
-                    w::form_label(ui,p,label,w::FORM_LABEL,false);
-                    ui.horizontal_wrapped(|ui| {
-                        w::label(ui,p,"До",w::T_TEXT,false);
-                        ui.add(egui::DragValue::new(pre).range(3..=120).suffix(" с"));
-                        w::label(ui,p,"После",w::T_TEXT,false);
-                        ui.add(egui::DragValue::new(post).range(1..=60).suffix(" с"));
-                        w::label(ui,p,format!("Всего {} с",*pre+*post),w::T_HINT,true);
-                    });
-                    ui.end_row();
-                };
-                egui::Grid::new("liveopts").num_columns(2).spacing([w::GAP_L,w::GAP_S]).show(ui,|ui|{
-                    row(ui,"Обычный момент",&mut live.pre,&mut live.post);
-                    w::form_label(ui,p,"Сигналы",w::FORM_LABEL,false);
-                    ui.horizontal_wrapped(|ui| {
-                        w::check(ui,p,&mut live.use_chat,"Реакция чата");
-                        w::check(ui,p,&mut live.use_audio,"Громкость");
-                    });
-                    ui.end_row();
-                    if live.use_chat || live.use_audio {
-                        w::form_label(ui,p,"Чувствительность",w::FORM_LABEL,false);
-                        w::slider_u32(ui,&mut live.sensitivity,1,5,"");
-                        ui.end_row();
-                        w::form_label(ui,p,"Сохранять с оценкой от",w::FORM_LABEL,false);
-                        w::slider_u32(ui,&mut live.min_score,0,90,"");
-                        ui.end_row();
-                    }
-                    w::form_label(ui,p,"Голосовая команда",w::FORM_LABEL,false);
-                    w::check(ui,p,&mut live.command,"Сохранять по голосу в эфире");
-                    ui.end_row();
-                    if live.command { row(ui,"По команде",&mut live.command_pre,&mut live.command_post); }
-                });
-                if live.command {
-                    w::wrap(ui,p,"«Делайте клип», «клипаните» и «сохрани момент» сработают даже при низкой оценке. Время считается от команды. Повторы за 20 секунд дают один клип.",w::T_HINT,true);
-                    w::wrap(ui,p,"Речь из трансляции распознаётся на компьютере. Слышны и голоса гостей. Модель «Быстро» (≈ 670 МБ) скачается один раз.",w::T_HINT,true);
-                }
-                if !(live.use_chat || live.use_audio || live.command) {
-                    w::wrap(ui,p,"Все сигналы выключены. Выбери хотя бы один, чтобы получать клипы.",w::T_HINT,true);
-                }
-                w::wrap(ui,p,"На Twitch клип длится до 60 секунд. Полный выбранный отрезок сохраняется на компьютере. Моменты YouTube и Kick сохраняются локально.",w::T_HINT,true);
+                w::check(ui,p,&mut cfg.shared_live,"Общие настройки эфира для всех стримеров");
+                w::wrap(ui,p,if cfg.shared_live {
+                    "Новые стримеры добавляются сразу. Личные настройки сохранены и снова заработают, если снять галочку."
+                } else {
+                    "При добавлении откроется настройка эфира. Изменить её можно шестерёнкой на карточке стримера слева."
+                },w::T_HINT,true);
+                ui.add_space(w::GAP_S);
+                live_options::controls(ui,p,&mut cfg.live);
             }),
             "find" => section(ui, p, "Записи и ролики", |ui| {
                 egui::Grid::new("findopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
