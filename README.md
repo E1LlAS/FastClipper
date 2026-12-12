@@ -23,17 +23,23 @@
 
 ## Что умеет FastClipper
 
-| Эфиры и клипы зрителей | Записи и ролики |
-| --- | --- |
-| [![Библиотека клипов разных стримеров](docs/img/library.png)](docs/img/library.png) | [![Границы клипа Лизок в исходной записи](docs/img/bounds-lizok.png)](docs/img/bounds-lizok.png) |
-
-| Субтитры и звук | Картинка и монтаж |
-| --- | --- |
-| [![Субтитры на клипе Evelone](docs/img/captions-evelone.png)](docs/img/captions-evelone.png) | [![Настройки изображения на клипе Buster](docs/img/color-buster.png)](docs/img/color-buster.png) |
-
-| Вебка и игра | Шаблоны и подборки |
-| --- | --- |
-| [![Кадрирование клипа Nix](docs/img/layout-nix.png)](docs/img/layout-nix.png) | [![Вертикальная компоновка клипа Shadowkekw](docs/img/layout-shadow.png)](docs/img/layout-shadow.png) |
+<table>
+  <tr><th width="50%">Эфиры и клипы зрителей</th><th width="50%">Записи и ролики</th></tr>
+  <tr>
+    <td width="50%"><a href="docs/img/library.png"><img src="docs/img/library.png" width="100%" alt="Библиотека клипов разных стримеров"></a></td>
+    <td width="50%"><a href="docs/img/bounds-lizok.png"><img src="docs/img/bounds-lizok.png" width="100%" alt="Границы клипа Лизок в исходной записи"></a></td>
+  </tr>
+  <tr><th width="50%">Субтитры и звук</th><th width="50%">Картинка и монтаж</th></tr>
+  <tr>
+    <td width="50%"><a href="docs/img/captions-evelone.png"><img src="docs/img/captions-evelone.png" width="100%" alt="Субтитры на клипе Evelone"></a></td>
+    <td width="50%"><a href="docs/img/color-buster.png"><img src="docs/img/color-buster.png" width="100%" alt="Настройки изображения на клипе Buster"></a></td>
+  </tr>
+  <tr><th width="50%">Вебка и игра</th><th width="50%">Шаблоны и подборки</th></tr>
+  <tr>
+    <td width="50%"><a href="docs/img/layout-nix.png"><img src="docs/img/layout-nix.png" width="100%" alt="Кадрирование клипа Nix"></a></td>
+    <td width="50%"><a href="docs/img/layout-shadow.png"><img src="docs/img/layout-shadow.png" width="100%" alt="Вертикальная компоновка клипа Shadowkekw"></a></td>
+  </tr>
+</table>
 
 <details>
 <summary><b>Как настроить голосовые команды</b></summary>
