@@ -32,10 +32,6 @@
 ## Что нового в 0.8.1
 
 <p align="center">
-  <a href="https://github.com/E1LlAS/FastClipper/releases/download/v0.8.1/FastClipper-0.8.1.mp4"><img src="docs/img/v081-film.jpg" width="840" alt="Фастик показывает, как звучат четыре сигнала для замены речи"></a>
-  <br>
-  <a href="https://github.com/E1LlAS/FastClipper/releases/download/v0.8.1/FastClipper-0.8.1.mp4"><b>▶ Ролик с Фастиком · 32 секунды</b></a>
-  &nbsp;·&nbsp;
   <a href="https://github.com/E1LlAS/FastClipper/releases/download/v0.8.1/signals.wav">Послушать сигналы без музыки · 4 секунды</a>
 </p>
 
