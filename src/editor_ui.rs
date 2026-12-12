@@ -1,4 +1,5 @@
 //! Экран редактора: ролик с рамками, шкала времени, инструменты и окно «Что получится».
+use crate::censor::{self, Sound};
 use crate::edit::{self, Banner, Edit, Layer, Presets, Rect4, Src, Text, MODES, SUB_ANIMS, TEXT_ANIMS};
 use crate::engine::{Engine, Event};
 use crate::extra;
@@ -63,6 +64,23 @@ enum Grab {
 enum TimeSel {
     Range(usize),
     Music,
+}
+
+/// Слова меняются только при загрузке, распознавании, удалении фраз и отмене.
+/// Во время воспроизведения сверяем только занятые интервалы и версию словаря.
+struct CensorMatches {
+    revision: u64,
+    trim: (f64, f64),
+    occupied: Vec<(f64, f64)>,
+    proposed: Vec<edit::Range>,
+}
+
+impl CensorMatches {
+    fn current(&self, edit: &Edit, revision: u64) -> bool {
+        self.revision == revision && self.trim == (edit.a, edit.b)
+            && self.occupied.len() == edit.ranges.len()
+            && self.occupied.iter().copied().eq(edit.ranges.iter().map(|r| (r.t0, r.t1)))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -342,6 +360,11 @@ pub struct EditorUi {
     sub_note: (String, bool),
     sub_busy: bool,
     sub_stop: Arc<AtomicBool>,
+    /// Повторный поиск мата не меняет ни фразы, ни слова для пересборки субтитров.
+    censor_words: Option<Vec<subs::Word>>,
+    censor_matches: Option<CensorMatches>,
+    /// Выбор для новых сигналов. Существующие хранят свой звук в Range.
+    beep_sound: Sound,
     exporting: Option<Arc<crate::export_progress::Progress>>,
     last_saved: Option<String>,
     pub want_editor: bool,
@@ -559,7 +582,7 @@ mod speed_tests {
             x:0.5, y:0.5, anim:"Без анимации".into(), at:1.0, length:None });
         ed.e.banners.push(ed.bn_next.clone());
         ed.e.music = Some(edit::Music { path:"music.wav".into(), at:1.0, from:0.0, vol:1.0, dur:15.0, repeat:false, length:None });
-        ed.e.ranges = vec![edit::Range { t0:4.0, t1:6.0, cut:false, beep: 0.0 }];
+        ed.e.ranges = vec![edit::Range { t0:4.0, t1:6.0, cut:false, beep: 0.0, sound: Default::default() }];
         ed.player.path = String::new();
         let frame = |ed: &mut EditorUi, events| {
             let input = egui::RawInput { screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(516.0,220.0))), events, ..Default::default() };
@@ -631,7 +654,7 @@ mod speed_tests {
         assert!((overlay.t+ed.e.shift(1)+overlay.d-6.0).abs()<0.001);
         // Даже на одной вертикали с головкой должен нажиматься крестик.
         ed.e.banners.clear();
-        ed.e.ranges = vec![edit::Range { t0:4.9,t1:5.1,cut:true, beep: 0.0 }];
+        ed.e.ranges = vec![edit::Range { t0:4.9,t1:5.1,cut:true, beep: 0.0, sound: Default::default() }];
         ed.time_sel = Some(TimeSel::Range(0));
         ed.bn_hold = None;
         ed.player.pos = 5.0;
@@ -706,8 +729,8 @@ mod speed_tests {
         ed.e.subs = vec![subs::Phrase { t0: 120.0, t1: 120.5, text: "Слово".into() }];
         ed.sub_sel = Some(0);
         ed.e.ranges = vec![
-            edit::Range { t0:0.0, t1:0.5, cut:false, beep:0.45 },
-            edit::Range { t0:599.5, t1:600.0, cut:false, beep:0.45 },
+            edit::Range { t0:0.0, t1:0.5, cut:false, beep:0.45, sound: Default::default() },
+            edit::Range { t0:599.5, t1:600.0, cut:false, beep:0.45, sound: Default::default() },
         ];
         let frame = |ed:&mut EditorUi, events| {
             let input = egui::RawInput { screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(616.0,220.0))), events, ..Default::default() };
@@ -748,6 +771,107 @@ mod speed_tests {
         frame(&mut ed,vec![button(pos2(141.,116.),false)]);
         assert_eq!(ed.timeline_zoom, 1.0);
         assert_eq!((ed.e.subs[0].t0,ed.e.subs[0].t1),(130.,130.5));
+    }
+}
+
+#[cfg(test)]
+mod censor_ui_tests {
+    use super::*;
+
+    fn editor() -> EditorUi {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let store = Arc::new(std::sync::Mutex::new(store::Store { cfg: Default::default(), clips: vec![] }));
+        let mut ed = EditorUi::new(store.clone(), Engine::new(store, crossbeam_channel::unbounded().0), ctx);
+        ed.e.dur = 3605.;
+        ed.e.b = ed.e.dur;
+        ed.e.has_audio = true;
+        ed
+    }
+
+    fn signal(t: f64, volume: f32, sound: Sound) -> edit::Range {
+        edit::Range { t0: t, t1: t + 0.25, cut: false, beep: volume, sound }
+    }
+
+    #[test]
+    fn apply_to_all_preserves_levels_cuts_silence_and_undo() {
+        let mut ed = editor();
+        ed.e.ranges = vec![
+            signal(3., 0.337, Sound::Double), signal(14., 0.82, Sound::Robot),
+            signal(17., 0., Sound::Classic), edit::Range { cut: true, ..signal(39., 0., Sound::Low) },
+        ];
+        let before = ed.e.ranges.clone();
+        ed.commit_step();
+        ed.apply_beep_sound_to_all(Sound::Low);
+        ed.commit_step();
+        let mut expected = before.clone();
+        expected[0].sound = Sound::Low;
+        expected[1].sound = Sound::Low;
+        assert_eq!(ed.e.ranges, expected);
+        ed.undo_step();
+        assert_eq!(ed.e.ranges, before);
+        ed.redo_step();
+        assert_eq!(ed.e.ranges, expected);
+        let saved: Edit = serde_json::from_slice(&serde_json::to_vec(&ed.e).unwrap()).unwrap();
+        assert_eq!(saved.ranges, expected);
+    }
+
+    #[test]
+    fn recheck_updates_signal_times_without_changing_captions() {
+        let mut ed = editor();
+        assert_eq!(subs::MODELS[ed.sub_quality].0, "Точнее");
+        ed.e.a = 10.;
+        ed.e.b = 18.;
+        let word = |at| subs::Word { t0: at, t1: at + 0.25, text: "shit".into() };
+        ed.e.words = vec![word(11.)];
+        ed.e.subs = vec![Phrase { t0: 11., t1: 12.8, text: "Моя фраза".into() }];
+        let original = ed.e.subs.clone();
+        assert_eq!(ed.censor_count(), 1);
+        let cache = ed.censor_matches.as_ref().unwrap();
+        assert!(!cache.current(&ed.e, cache.revision.wrapping_add(1)));
+        let job = ed.sub_stop.clone();
+        ed.event(Event::Subs(Ok(vec![word(14.)]), job.clone(), true));
+        assert_eq!(ed.e.subs, original);
+        assert_eq!(ed.e.words, [word(11.)]);
+        ed.e.b = 12.;
+        assert_eq!(ed.censor_count(), 0);
+        ed.e.b = 18.;
+        assert_eq!(ed.censor_count(), 1);
+        ed.beep_sound = Sound::Robot;
+        ed.apply_suggested_beeps();
+        assert_eq!(ed.e.ranges[0].sound, Sound::Robot);
+        assert!((ed.e.ranges[0].t0 - 3.945).abs() < 1e-6);
+        assert_eq!(ed.censor_count(), 0);
+        ed.e.ranges[0].t0 = 5.;
+        ed.e.ranges[0].t1 = 5.5;
+        assert_eq!(ed.censor_count(), 1);
+        ed.e.ranges.clear();
+        ed.player.pos = 14.1;
+        ed.add_beep();
+        assert_eq!(ed.e.ranges[0].sound, Sound::Robot);
+        assert!((ed.e.ranges[0].t1 - 4.325).abs() < 1e-6);
+        ed.e.ranges.clear();
+        ed.event(Event::Subs(Ok(vec![]), job, true));
+        assert_eq!(ed.censor_count(), 0);
+        assert_eq!(ed.e.subs, original);
+    }
+
+    #[test]
+    fn long_signal_fields_fit_narrow_sidebar_and_preserve_volume() {
+        let mut ed = editor();
+        let p = w::palette("dark");
+        ed.e.ranges = vec![signal(3601.03, 0.337, Sound::Classic), signal(1.0, 0.2, Sound::Low)];
+        ed.select_beep(0);
+        let original = ed.e.ranges.clone();
+        for width in [286., 306., 326., 418.] {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))), ..Default::default() };
+            ed.ctx.clone().run_ui(input, |ui| {
+                ui.set_width(width);
+                ed.tool_time(ui, &p);
+                assert!(ui.min_rect().width() <= width + 1., "width {width}, {:?}", ui.min_rect());
+            }).textures_delta.clear();
+            assert_eq!(ed.e.ranges, original);
+        }
     }
 }
 
@@ -837,6 +961,9 @@ impl EditorUi {
             sub_note: (String::new(), false),
             sub_busy: false,
             sub_stop: Arc::new(AtomicBool::new(false)),
+            censor_words: None,
+            censor_matches: None,
+            beep_sound: Sound::default(),
             exporting: None,
             last_saved: None,
             want_editor: false,
@@ -960,6 +1087,8 @@ impl EditorUi {
             self.cam_job = None;
             self.leave();
             self.e = Edit::default();
+            self.censor_words = None;
+            self.censor_matches = None;
         }
         self.queue.retain(|c| !gone.contains(&c.id));
         for id in gone {
@@ -972,6 +1101,7 @@ impl EditorUi {
     }
 
     pub fn leave(&mut self) {
+        censor::stop_audition();
         self.scrub = None;
         self.track_drag = None;
         self.line_drag = None;
@@ -1010,6 +1140,7 @@ impl EditorUi {
         if self.draft_media(&c.id).is_some_and(|d| !d.compatible(opened.size, opened.dur)) {
             return Err("Исходник черновика изменился. Верни исходный файл, чтобы продолжить монтаж.".into());
         }
+        censor::stop_audition();
         self.player.stop();
         self.cam_job = None;
         self.music_audio = None;
@@ -1043,6 +1174,8 @@ impl EditorUi {
         self.sub_stop.store(true, Ordering::SeqCst);
         self.sub_stop=Arc::new(AtomicBool::new(false));
         self.sub_busy=false;
+        self.censor_words = None;
+        self.censor_matches = None;
         self.frame_img = None;
         self.text_input.clear();
         self.blur_drag = None;
@@ -1077,6 +1210,8 @@ impl EditorUi {
             // свой шаблон не выбран: рамки ставит поиск вебки (вертикальным клипам он не нужен)
             self.start_cam(&path, false);
         }
+        self.beep_sound = self.e.ranges.iter().rev().find(|r| !r.cut && r.beep > 0.0)
+            .map(|r| r.sound).unwrap_or_default();
         self.player.open(&path, self.e.size);
         self.player.set_speed(self.e.speed);
         self.player.set_volume(self.e.volume);
@@ -1343,6 +1478,7 @@ impl EditorUi {
 
     /// Ставит клип из истории и обновляет всё, что от него зависит: размытие, фоновое видео, громкость.
     fn restore(&mut self, mut s: Edit) {
+        censor::stop_audition();
         let stock_was = self.e.stock.clone();
         if s.stock.is_none() {
             (s.stock, s.stock_size) = (self.e.stock.clone(), self.e.stock_size);
@@ -1352,6 +1488,7 @@ impl EditorUi {
         self.text_input.clear();
         s.active = s.active.min(s.rects.len().saturating_sub(1));
         self.e = s;
+        self.censor_matches = None;
         // после отмены шага аудио могло смениться или пропасть, а выбранного куска может уже не быть
         self.music_audio = None;
         self.banner_previews.clear();
@@ -1377,6 +1514,7 @@ impl EditorUi {
         }
         self.player.set_speed(self.e.speed);
         self.player.set_volume(self.e.volume);
+        self.player.sound_edits(self.e.a, &self.e.ranges);
         self.hist_base = self.e.clone();
         self.hist_stamp = stamp(&self.e);
         self.dirty = false;
@@ -1698,14 +1836,27 @@ impl EditorUi {
                 }
                 match r {
                     Err(e) => self.sub_note = (format!("Не получилось: {e}."), true),
+                    Ok(words) if find_only => {
+                        self.censor_matches = None;
+                        let empty = words.is_empty();
+                        if !empty && self.e.subs.is_empty() {
+                            // Первое распознавание пригодится и для «Пересобрать».
+                            // Готовые субтитры и исходные слова к ним не трогаем.
+                            self.e.words = words;
+                            self.censor_words = None;
+                        } else {
+                            self.censor_words = Some(words);
+                        }
+                        self.sub_note = (if empty {
+                            "В выбранном отрезке не удалось распознать речь.".into()
+                        } else { String::new() }, false);
+                    }
                     Ok(words) if words.is_empty() => self.sub_note = ("Речи в этом отрезке не нашлось. Фразы можно вписать руками в список ниже.".into(), false),
                     Ok(words) => {
+                        self.censor_matches = None;
+                        self.censor_words = None;
                         self.e.words = words;
-                        if find_only {
-                            let count=crate::censor::suggested(&self.e.words,self.e.a,self.e.b,&self.e.ranges).len();
-                            self.sub_note=(if count==0 {"Новых совпадений по словарю нет. Можно отметить участок вручную.".into()}
-                                else {format!("Найдено участков: {count}. Нажми «Запикать мат» и проверь их на слух.")},false);
-                        } else {self.rechunk();}
+                        self.rechunk();
                     }
                 }
                 None
@@ -1996,7 +2147,7 @@ impl EditorUi {
         tu.set_clip_rect(tl.intersect(ui.clip_rect()));
         tu.multiply_opacity(e.max(0.02));
         frame_ui::scroll_hint(&mut tu);
-        egui::ScrollArea::vertical().id_salt(("edtool", self.tool)).auto_shrink([false, false]).show(&mut tu, |ui| {
+        egui::ScrollArea::vertical().id_salt(("edtool", self.tool, self.time_sel.is_some())).auto_shrink([false, false]).show(&mut tu, |ui| {
             // справа остаётся место под полосу прокрутки
             let inner = tl.width() - 24.0 - 10.0;
             w::panel(p).show(ui, |ui| {
@@ -2131,7 +2282,7 @@ impl EditorUi {
         let mut tools = ui.new_child(egui::UiBuilder::new().id_salt("big_tools").max_rect(side).layout(layout));
         tools.set_clip_rect(side.intersect(ui.clip_rect()));
         frame_ui::scroll_hint(&mut tools);
-        egui::ScrollArea::vertical().id_salt(("big_tool", self.tool)).auto_shrink([false,false]).show(&mut tools, |ui| {
+        egui::ScrollArea::vertical().id_salt(("big_tool", self.tool, self.time_sel.is_some())).auto_shrink([false,false]).show(&mut tools, |ui| {
             self.tool_panel(ui, p, w - 34., ui.input(|i| i.time));
         });
     }
@@ -2214,7 +2365,7 @@ impl EditorUi {
             tools.set_clip_rect(side.intersect(frame.clip_rect()));
             w::seg(&mut tools, p, "expanded_sidebar_tabs", &["Инструменты", "Клип"], &mut self.tracks_sidebar_tab);
             frame_ui::scroll_hint(&mut tools);
-            egui::ScrollArea::vertical().id_salt(("expanded_sidebar_scroll",self.tracks_sidebar_tab,self.tool)).auto_shrink([false, false]).show(&mut tools, |ui| {
+            egui::ScrollArea::vertical().id_salt(("expanded_sidebar_scroll",self.tracks_sidebar_tab,self.tool,self.time_sel.is_some())).auto_shrink([false, false]).show(&mut tools, |ui| {
                 if self.tracks_sidebar_tab == 0 {
                     let inner = ui.available_width() - 24.0;
                     self.tool_panel(ui, p, inner, now);
@@ -2388,9 +2539,20 @@ impl EditorUi {
                 if w::button_compact(ui, p, "Убрать звук", Kind::Soft, tight).on_hover_text("Оставить картинку и заглушить звук на выбранном участке").clicked() {
                     self.add_range(false);
                 }
-                if self.e.has_audio && w::button_compact(ui, p, "Запикать", Kind::Soft, tight)
-                    .on_hover_text("Заменить слово сигналом. Границы можно сдвинуть мышью. Поиск мата по словам доступен в субтитрах.").clicked() {
-                    self.add_beep();
+                if self.e.has_audio {
+                    let add = w::button_compact(ui, p, "Запикать", Kind::Soft, tight)
+                        .on_hover_text(format!("Заменить слово сигналом «{}». Правой кнопкой можно выбрать другой звук. Для поиска по всему клипу открой «Субтитры».", self.beep_sound.label()));
+                    if add.clicked() { self.add_beep(); }
+                    add.context_menu(|ui| {
+                        w::label(ui, p, "Запикать слово", w::T_HINT, true);
+                        for &sound in censor::SOUNDS {
+                            if ui.selectable_label(sound == self.beep_sound, sound.label()).clicked() {
+                                self.beep_sound = sound;
+                                self.add_beep();
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             }
             if self.e.music.is_none() {
@@ -2565,6 +2727,7 @@ impl EditorUi {
     }
 
     fn toggle_play(&mut self) {
+        censor::stop_audition();
         self.audition_end=None;
         if let Some(hold) = &mut self.bn_hold {
             if hold.running_since.is_some() {
@@ -2590,6 +2753,7 @@ impl EditorUi {
         // раньше места паузы (стояли в конце клипа, нажали «Смотреть» или «Показать»)
         let just_finished_hold = self.last_hold_end.is_some_and(|at| (at - from).abs() < 0.00001);
         self.bn_prev = from - self.e.a + if just_finished_hold { 0.00001 } else { -0.001 };
+        self.player.sound_edits(self.e.a, &self.e.ranges);
         self.player.play(from, self.e.b);
     }
 
@@ -2897,15 +3061,56 @@ impl EditorUi {
         }
     }
 
+    fn words_for_censor(&self) -> &[subs::Word] {
+        self.censor_words.as_deref().unwrap_or(&self.e.words)
+    }
+
+    fn censor_count(&mut self) -> usize {
+        let revision = crate::user_words::revision();
+        if let Some(matches) = &self.censor_matches {
+            if matches.current(&self.e, revision) { return matches.proposed.len(); }
+        }
+        let proposed = censor::suggested(self.words_for_censor(), self.e.a, self.e.b, &self.e.ranges);
+        let count = proposed.len();
+        self.censor_matches = Some(CensorMatches {
+            revision, trim: (self.e.a, self.e.b),
+            occupied: self.e.ranges.iter().map(|r| (r.t0, r.t1)).collect(),
+            proposed,
+        });
+        count
+    }
+
+    fn select_beep(&mut self, index: usize) {
+        self.time_sel = Some(TimeSel::Range(index));
+        if self.tracks_expanded {
+            self.tracks_sidebar_tab = 0;
+            self.tracks_sidebar = true;
+        }
+    }
+
+    fn apply_suggested_beeps(&mut self) {
+        if self.censor_count() == 0 { return; }
+        let Some(mut found) = self.censor_matches.take() else { return };
+        let count = found.proposed.len();
+        let first = self.e.ranges.len();
+        let at = self.e.a + found.proposed[0].t0;
+        for r in &mut found.proposed { r.sound = self.beep_sound; }
+        self.e.ranges.extend(found.proposed);
+        self.select_beep(first);
+        self.seek_preview(at);
+        self.zoom_timeline((self.timeline_length() / 12.0 / self.timeline_zoom).max(1.0), self.timeline_position(), Some(0.45));
+        self.say(format!("Сигналов добавлено: {count}. Проверь границы на слух."));
+    }
+
     fn add_beep(&mut self) {
         let abs = self.player.now_pos().clamp(self.e.a, self.e.b);
         let span = self.e.span();
         let here = (abs - self.e.a).min((span - 0.1).max(0.0));
-        let (t0,t1) = self.e.words.iter().find(|w| w.t0 <= abs && abs < w.t1)
+        let (t0,t1) = self.words_for_censor().iter().find(|w| w.t0 <= abs && abs < w.t1)
             .map(|w| ((w.t0 - 0.055 - self.e.a).max(0.),(w.t1 + 0.075 - self.e.a).min(span)))
             .unwrap_or((here,(here+0.5).min(span)));
-        self.e.ranges.push(edit::Range { t0, t1, cut:false, beep:crate::censor::DEFAULT });
-        self.time_sel=Some(TimeSel::Range(self.e.ranges.len()-1));
+        self.e.ranges.push(edit::Range { t0, t1, cut:false, beep:censor::DEFAULT, sound:self.beep_sound });
+        self.select_beep(self.e.ranges.len()-1);
     }
 
     /// Новый кусок на месте просмотра: 2 секунды, сразу выбран.
@@ -2913,7 +3118,7 @@ impl EditorUi {
         let span = self.e.span();
         let here = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
         let t0 = here.min((span - 0.5).max(0.0));
-        self.e.ranges.push(edit::Range { t0, t1: (t0 + 2.0).min(span), cut, beep: 0.0 });
+        self.e.ranges.push(edit::Range { t0, t1: (t0 + 2.0).min(span), cut, beep: 0.0, sound: Default::default() });
         self.time_sel = Some(TimeSel::Range(self.e.ranges.len() - 1));
     }
 
@@ -3750,6 +3955,83 @@ impl EditorUi {
             "Нажми на время и введи секунды или минуты и секунды. Кнопка «Здесь» берёт позицию текущего кадра. Чтобы добавить ещё одну надпись, нажми «Новая».");
     }
 
+    /// Короткая проба звучит отдельно от ролика. Сам ролик на паузе не перематываем.
+    fn sound_picker(&mut self, ui: &mut Ui, p: &Pal, mut sound: Sound, volume: f32) -> Sound {
+        let prior = sound;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let play_w = w::button_width(ui, "Прослушать").max(w::button_width(ui, "Стоп"));
+            if ui.available_width() >= 52. + 126. + play_w + 16. {
+                w::form_label(ui, p, "Сигнал", 52., true);
+            }
+            // В horizontal_wrapped available_width() отдаёт всю строку даже после подписи.
+            let combo_w = (ui.available_rect_before_wrap().width() - play_w - 10.).clamp(126., 180.);
+            egui::ComboBox::from_id_salt("beep_sound").selected_text(sound.label()).width(combo_w)
+                .show_ui(ui, |ui| {
+                    for &candidate in censor::SOUNDS {
+                        ui.selectable_value(&mut sound, candidate, candidate.label());
+                    }
+                }).response.on_hover_text("Выбрать звук сигнала");
+            if sound != prior { censor::stop_audition(); }
+            let playing = censor::auditioning();
+            if playing { ui.ctx().request_repaint_after(std::time::Duration::from_millis(60)); }
+            if w::button_exact(ui, p, if playing { "Стоп" } else { "Прослушать" }, Kind::Soft, play_w)
+                .on_hover_text(if playing { "Остановить образец" } else { "Послушать только сигнал" }).clicked() {
+                if playing {
+                    censor::stop_audition();
+                } else {
+                    if self.watching() { self.toggle_play(); }
+                    self.music_audio = None;
+                    for preview in self.banner_previews.values_mut() { preview.audio = None; }
+                    censor::audition(sound, volume);
+                }
+                ui.ctx().request_repaint();
+            }
+        });
+        sound
+    }
+
+    fn censor_controls(&mut self, ui: &mut Ui, p: &Pal) {
+        if !self.e.has_audio { return; }
+        if !self.sub_busy {
+            let model = subs::MODELS[self.sub_quality].0;
+            let language = subs::LANGS[self.sub_lang].0;
+            if self.words_for_censor().is_empty() && self.censor_words.is_none() {
+                if w::button(ui, p, "Найти мат", Kind::Soft)
+                    .on_hover_text("Распознать речь и найти слова по словарю. Субтитры и их время останутся как есть.").clicked() {
+                    self.start_recognition(true);
+                }
+            } else if matches!(self.line_drag, Some(LineDrag::A(_) | LineDrag::B(_))) {
+                // На длинной записи пересчёт каждого сдвига ручки тормозил бы перемотку.
+                w::label(ui, p, "Проверю слова, когда отпустишь край отрезка.", w::T_HINT, true);
+            } else {
+                let count = self.censor_count();
+                if count > 0 {
+                    self.beep_sound = self.sound_picker(ui, p, self.beep_sound, censor::DEFAULT);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    let hint = if count > 0 {
+                        "Использует уже распознанные слова. Заменит звук только на свободных участках. Текст и время субтитров сохранятся."
+                    } else {
+                        "Среди уже распознанных слов нет новых совпадений. Добавь свои слова или проверь речь заново."
+                    };
+                    if w::button_dim(ui, p, &format!("Запикать мат ({count})"), Kind::Soft, count > 0, false)
+                        .on_hover_text(hint).clicked() && count > 0 {
+                        self.apply_suggested_beeps();
+                    }
+                    if w::button(ui, p, "Проверить заново", Kind::Soft)
+                        .on_hover_text(format!("Ещё раз распознать речь для поиска мата. Модель «{model}», язык «{language}». Субтитры, их время и добавленные сигналы останутся как есть.")).clicked() {
+                        self.start_recognition(true);
+                    }
+                });
+            }
+        }
+        let revision = crate::user_words::revision();
+        crate::user_words::controls(ui,p);
+        if revision != crate::user_words::revision() { ui.ctx().request_repaint(); }
+    }
+
     fn tool_subs(&mut self, ui: &mut Ui, p: &Pal) {
         // 1. распознать речь; модель и длина фраз на виду: от модели зависит и качество, и время ожидания
         ui.horizontal_wrapped(|ui| {
@@ -3776,24 +4058,7 @@ impl EditorUi {
             }
 
         }
-        if self.e.words.is_empty() && self.e.has_audio && !self.sub_busy {
-            if w::button(ui,p,"Найти мат",Kind::Soft).on_hover_text("Распознать слова и предложить участки для сигнала, не добавляя субтитры").clicked() {
-                self.start_recognition(true);
-            }
-        } else if !self.e.words.is_empty() && self.e.has_audio && !self.sub_busy {
-            let proposed=crate::censor::suggested(&self.e.words,self.e.a,self.e.b,&self.e.ranges);
-            let count=proposed.len();
-            if w::button_dim(ui,p,&format!("Запикать мат ({count})"),Kind::Soft,count>0,false)
-                .on_hover_text("По распознанной речи. Заменит звук в отмеченных местах, текст субтитров сохранится. Проверь слова на слух.").clicked() && count>0 {
-                let first=self.e.ranges.len();
-                let at=proposed[0].t0+self.e.a;
-                self.e.ranges.extend(proposed);
-                self.time_sel=Some(TimeSel::Range(first));
-                self.seek_preview(at);
-                self.zoom_timeline((self.timeline_length()/12.0/self.timeline_zoom).max(1.0),self.timeline_position(),Some(0.45));
-                self.say(format!("Сигналов добавлено: {count}. Проверь границы на слух."));
-            }
-        }
+        self.censor_controls(ui, p);
         if !self.sub_note.0.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(&self.sub_note.0).font(w::f(w::T_HINT)).color(if self.sub_note.1 { p.danger } else { p.muted })).wrap());
             // модель не скачалась: даём прямой путь к архиву с ней и к инструкции, куда его положить
@@ -3973,6 +4238,7 @@ impl EditorUi {
             if btn_if(ui, p, "Убрать все", Kind::Ghost, any).on_hover_text("Убрать все субтитры. Одну выбранную фразу убирает клавиша Delete").clicked() && any {
                 self.e.subs.clear();
                 self.e.words.clear();
+                self.censor_matches = None;
                 self.sub_sel = None;
                 self.sub_note = ("Субтитры убраны. Вернуть их можно кнопкой «Отменить».".into(), false);
             }
@@ -4448,11 +4714,65 @@ impl EditorUi {
         }
     }
 
+    fn apply_beep_sound_to_all(&mut self, sound: Sound) {
+        for r in &mut self.e.ranges {
+            if !r.cut && r.beep > 0.0 { r.sound = sound; }
+        }
+        self.beep_sound = sound;
+        self.player.sound_edits(self.e.a, &self.e.ranges);
+    }
+
+    fn signal_settings(&mut self, ui: &mut Ui, p: &Pal, i: usize, r: &mut edit::Range) {
+        let sound = self.sound_picker(ui, p, r.sound, r.beep);
+        if sound != r.sound {
+            r.sound = sound;
+            self.beep_sound = sound;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            w::form_label(ui, p, "Громкость", 74., true);
+            ui.spacing_mut().slider_width = (ui.available_rect_before_wrap().width() - 68.).max(60.);
+            let mut percent = (r.beep * 100.).round() as u32;
+            if w::slider_u32(ui, &mut percent, 1, 100, "%") {
+                r.beep = percent as f32 / 100.;
+            }
+        });
+        let mut signals: Vec<_> = self.e.ranges.iter().enumerate()
+            .filter(|(idx, other)| *idx == i || (!other.cut && other.beep > 0.))
+            .map(|(idx, other)| (idx, other.t0)).collect();
+        let len = signals.len();
+        if len <= 1 { return; }
+        signals.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let Some(at) = signals.iter().position(|(idx, _)| *idx == i) else { return };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            let prev = w::button_sized(ui, p, "‹", Kind::Soft, w::CTL_H).on_hover_text("Предыдущий сигнал").clicked();
+            w::label(ui, p, format!("{} из {len}", at + 1), w::T_HINT, true).on_hover_text("Номер сигнала в клипе");
+            let next = w::button_sized(ui, p, "›", Kind::Soft, w::CTL_H).on_hover_text("Следующий сигнал").clicked();
+            if prev || next {
+                let (id, t) = signals[if prev { (at + len - 1) % len } else { (at + 1) % len }];
+                censor::stop_audition();
+                self.select_beep(id);
+                self.seek_preview(self.e.a + t);
+                self.zoom_timeline(1.0, self.timeline_position(), Some(0.5));
+            }
+            let changed = signals.iter().any(|&(idx, _)| idx != i && self.e.ranges[idx].sound != r.sound);
+            let hint = if changed { "Заменить только звук всех сигналов клипа. Громкость и границы каждого сохранятся." }
+                else { "У всех сигналов клипа уже выбран этот звук." };
+            if w::button_dim(ui, p, "Применить ко всем", Kind::Soft, changed, false)
+                .on_hover_text(hint).clicked() && changed {
+                self.apply_beep_sound_to_all(r.sound);
+                self.say(format!("Сигнал «{}» применён ко всем участкам. Громкость и время сохранены.", r.sound.label()));
+            }
+        });
+    }
+
     /// Настройки того, что выбрано на шкале: вырезанный кусок, кусок без звука или аудио под клипом.
     fn tool_time(&mut self, ui: &mut Ui, p: &Pal) {
         let span = self.e.span();
         let here = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
         if w::button(ui, p, "Назад к инструментам", Kind::Soft).on_hover_text("Закрыть эти настройки и вернуться к выбранной вкладке").clicked() {
+            censor::stop_audition();
             self.time_sel = None;
             return;
         }
@@ -4464,37 +4784,16 @@ impl EditorUi {
                     w::label(ui,p,"Вырезано",w::T_TEXT,false);
                     w::wrap(ui,p,"Этот участок исчезнет вместе со звуком.",w::T_HINT,true);
                 } else {
-                    w::label(ui,p,"Звук на участке",w::T_TEXT,false);
-                    let mut mode=usize::from(r.beep>0.0);
-                    if w::seg(ui,p,"range_audio",&["Тишина","Сигнал"],&mut mode) {
-                        r.beep=if mode==0 {0.0} else {crate::censor::DEFAULT};
-                    }
-                    if r.beep>0.0 {
-                        let mut percent=(r.beep*100.).round() as u32;
-                        w::label(ui,p,"Громкость сигнала",w::T_HINT,true);
-                        ui.scope(|ui|{
-                            ui.spacing_mut().slider_width=(ui.available_width()-70.).max(60.);
-                            w::slider_u32(ui,&mut percent,1,100,"%");
-                        });
-                        r.beep=percent as f32 / 100.;
-                        let mut signals:Vec<_>=self.e.ranges.iter().enumerate().filter(|(_,r)| !r.cut && r.beep>0.).map(|(i,r)|(i,r.t0)).collect();
-                        signals.sort_by(|a,b|a.1.total_cmp(&b.1));
-                        if let Some(at)=signals.iter().position(|(idx,_)|*idx==i).filter(|_|signals.len()>1) {
-                            ui.horizontal_wrapped(|ui|{
-                                let len=signals.len();
-                                let prev=w::button(ui,p,"‹",Kind::Soft).on_hover_text("Предыдущий сигнал").clicked();
-                                w::label(ui,p,format!("Сигнал {} из {len}",at+1),w::T_HINT,true);
-                                let next=w::button(ui,p,"›",Kind::Soft).on_hover_text("Следующий сигнал").clicked();
-                                if prev || next {
-                                    let (id,t)=signals[if prev {(at+len-1)%len} else {(at+1)%len}];
-                                    self.time_sel=Some(TimeSel::Range(id));
-                                    self.seek_preview(self.e.a+t);
-                                    self.zoom_timeline(1.0,self.timeline_position(),Some(0.5));
-                                }
-                            });
+                    ui.horizontal_wrapped(|ui| {
+                        w::label(ui, p, "Звук на участке", w::T_TEXT, false);
+                        let mut mode = usize::from(r.beep > 0.);
+                        if w::seg(ui, p, "range_audio", &["Тишина", "Сигнал"], &mut mode) {
+                            censor::stop_audition();
+                            r.beep = if mode == 0 { 0. } else { censor::DEFAULT };
                         }
-                    }
-                    w::wrap(ui,p,"Меняется только звук исходника. Музыка и медиа продолжают играть.",w::T_HINT,true);
+                        w::help(ui, p, "Меняется только звук исходника. Музыка и добавленные медиа продолжают играть.");
+                    });
+                    if r.beep > 0. { self.signal_settings(ui, p, i, &mut r); }
                 }
                 // Автоматический сигнал между ручными участками тишины бывает короче
                 // 0,1 с. При открытии его нельзя расширять за счёт соседнего участка.
@@ -4505,7 +4804,7 @@ impl EditorUi {
                     let lo = r.t0.min(0.0);
                     let hi = (r.t1 - gap).max(r.t0);
                     w::stepper(ui, p, &mut r.t0, 0.1, lo, hi, 2, " с");
-                    let compact = ui.available_width() < w::button_width(ui, "Здесь");
+                    let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
                     if w::button_compact(ui, p, "Здесь", Kind::Soft, compact).on_hover_text("Кусок начнётся там, где сейчас стоит просмотр").clicked() && here <= hi {
                         r.t0 = here;
                     }
@@ -4516,14 +4815,14 @@ impl EditorUi {
                     let lo = (r.t0 + gap).min(r.t1);
                     let hi = (self.e.dur - self.e.a).max(span).max(r.t1);
                     w::stepper(ui, p, &mut r.t1, 0.1, lo, hi, 2, " с");
-                    let compact = ui.available_width() < w::button_width(ui, "Здесь");
+                    let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
                     if w::button_compact(ui, p, "Здесь", Kind::Soft, compact).on_hover_text("Кусок закончится там, где сейчас стоит просмотр").clicked() && here >= lo {
                         r.t1 = here;
                     }
                 });
                 let mut gone = false;
                 ui.horizontal_wrapped(|ui| {
-                    if w::button(ui, p, if r.cut {"Показать"} else {"Прослушать"}, Kind::Soft).on_hover_text("Проиграть клип чуть раньше этого куска").clicked() {
+                    if w::button(ui, p, if r.cut {"Показать"} else {"Проверить в клипе"}, Kind::Soft).on_hover_text("Проиграть участок с полутора секундами до и после него").clicked() {
                         self.seek_preview(self.e.a + (r.t0 - 1.5).max(0.0));
                         if !self.player.playing {
                             self.toggle_play();
@@ -4535,11 +4834,13 @@ impl EditorUi {
                     }
                 });
                 if gone {
+                    censor::stop_audition();
                     self.delete_selected();
                 } else if r != self.e.ranges[i] {
                     self.e.ranges[i] = r;
+                    self.player.sound_edits(self.e.a, &self.e.ranges);
                 }
-                hint_help(ui, p, "Кусок двигается мышью на шкале, за края меняется длина.", "Тяни сам кусок, чтобы сдвинуть, и его края, чтобы сделать длиннее или короче. Вырезанное на шкале выглядит тёмной заштрихованной «дырой», кусок без звука — тёмной полосой внизу. В просмотре всё идёт так же, как в сохранённом клипе.");
+                hint_help(ui, p, "Тяни участок или его края на шкале.", "Тяни сам участок, чтобы сдвинуть его, и края, чтобы изменить длину. Вырезанные участки заштрихованы, тишина отмечена тёмной полосой внизу.");
             }
             Some(TimeSel::Music) if self.e.music.is_some() => {
                 let old = self.e.music.clone().unwrap();
@@ -5727,7 +6028,9 @@ impl EditorUi {
         self.library.open=false;
         self.e.ranges.clear();
         let offset=if self.e.dur>=600. {570.} else {0.};
+        self.beep_sound = Sound::Low;
         self.test_set_beep_at(offset+2.);
+        self.beep_sound = Sound::Classic;
         self.test_set_beep_at(offset+4.);
         if offset>0. {
             self.timeline_zoom=1.;
@@ -5778,8 +6081,8 @@ impl EditorUi {
     /// Для проверки: вырезанный кусок, кусок без звука и аудио под клипом; what — что выбрать (0 — кусок, 1 — аудио).
     pub fn montage_test(&mut self, what: u8) {
         if self.e.ranges.is_empty() {
-            self.e.ranges.push(edit::Range { t0: 3.0, t1: 4.5, cut: true, beep: 0.0 });
-            self.e.ranges.push(edit::Range { t0: 7.0, t1: 9.0, cut: false, beep: 0.0 });
+            self.e.ranges.push(edit::Range { t0: 3.0, t1: 4.5, cut: true, beep: 0.0, sound: Default::default() });
+            self.e.ranges.push(edit::Range { t0: 7.0, t1: 9.0, cut: false, beep: 0.0, sound: Default::default() });
             let wav = std::env::temp_dir().join("fc_montage_test.wav");
             let _ = crate::ff::run(&["-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=3", &wav.to_string_lossy()]);
             self.e.music = Some(edit::Music { path: wav.to_string_lossy().into(), vol: 0.5, at: 1.0, from: 0.0, dur: 3.0, repeat: false, length: None });

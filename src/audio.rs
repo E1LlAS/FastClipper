@@ -52,21 +52,28 @@ pub struct Audio {
 impl Audio {
     /// Начинает готовить звук отрезка. Играть он начнёт после open_gate.
     pub fn start(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64) -> Self {
-        Self::start_with(path, from, dur, volume, false, speed, None)
+        Self::start_with(Some(path), from, dur, volume, false, speed, None)
     }
 
     pub fn edited(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64, filter: Option<String>) -> Self {
-        Self::start_with(path, from, dur, volume, false, speed, filter)
+        Self::start_with(Some(path), from, dur, volume, false, speed, filter)
     }
 
     /// Аудио под клипом: звучит сразу, не дожидаясь картинки; looped — по кругу, если короче клипа.
     pub fn start_under(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64) -> Self {
-        let a = Self::start_with(path, from, dur, volume, looped, speed, None);
+        let a = Self::start_with(Some(path), from, dur, volume, looped, speed, None);
         a.open_gate();
         a
     }
 
-    fn start_with(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>) -> Self {
+    /// Короткий синтезированный звук тем же фильтром, что используется для клипа.
+    pub(crate) fn signal(dur: f64, filter: String) -> Self {
+        let a = Self::start_with(None, 0.0, dur, Arc::new(AtomicU32::new(1f32.to_bits())), false, 1.0, Some(filter));
+        a.open_gate();
+        a
+    }
+
+    fn start_with(path: Option<&str>, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>) -> Self {
         let sh = Arc::new(Shared {
             buf: Mutex::new(VecDeque::new()),
             before: AtomicU64::new(0),
@@ -82,7 +89,7 @@ impl Audio {
             child: Mutex::new(None),
             base: Instant::now(),
         });
-        let (s2, path) = (sh.clone(), path.to_string());
+        let (s2, path) = (sh.clone(), path.map(str::to_owned));
         std::thread::spawn(move || run(s2, path, from, dur, volume, looped, speed, filter));
         Self { sh }
     }
@@ -181,7 +188,7 @@ where
     dev.build_output_stream(cfg, cb, |_| {}, None).ok()
 }
 
-fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>) {
+fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>) {
     let no_device = |sh: &Shared| sh.no_device.store(true, Ordering::SeqCst);
     let Some(dev) = cpal::default_host().default_output_device() else { return no_device(&sh) };
     let Ok(sup) = dev.default_output_config() else { return no_device(&sh) };
@@ -201,7 +208,11 @@ fn run(sh: Arc<Shared>, path: String, from: f64, dur: f64, volume: Arc<AtomicU32
         return no_device(&sh);
     }
     let mut args: Vec<std::ffi::OsString> = if looped { vec!["-stream_loop".into(), "-1".into()] } else { vec![] };
-    args.extend([std::ffi::OsString::from("-ss"), format!("{from:.3}").into(), "-t".into(), format!("{:.3}", dur.max(0.1)).into(), "-i".into(), path.into()]);
+    if let Some(path) = path {
+        args.extend([std::ffi::OsString::from("-ss"), format!("{from:.6}").into(), "-t".into(), format!("{:.6}", dur.max(0.1)).into(), "-i".into(), path.into()]);
+    } else {
+        args.extend(["-f", "lavfi", "-i", &format!("anullsrc=r={rate}:cl=stereo:d={dur:.6}")].map(std::ffi::OsString::from));
+    }
     let mut af: Vec<String> = filter.into_iter().collect();
     if (speed - 1.0).abs() > 0.001 { af.push(ff::tempo_filter(speed)); }
     let filter = if af.is_empty() {

@@ -135,6 +135,34 @@ const OVERLAY_PLAN: &[S] = &[
     S::Do(|a,_,_| a.go_tab(6,a.now())), S::Wait(0.6), S::Shot("history"), S::Wait(0.6),
 ];
 
+// Узкая панель с предложенными и уже добавленными сигналами на том же клипе.
+const CENSOR_PLAN: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        a.test_kind(3);
+        a.test_open_first(a.now());
+        a.editor.tool_top_test(2);
+    }),
+    S::Wait(1.3), S::Shot("words"),
+    S::Do(|a,ctx,_|{
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.,840.)));
+        a.editor.e.words=vec![
+            crate::subs::Word {t0:1.4,t1:1.8,text:"хуйня".into()},
+            crate::subs::Word {t0:2.2,t1:2.7,text:"орбита".into()},
+            crate::subs::Word {t0:3.1,t1:3.7,text:"сюрприз".into()},
+        ];
+        a.editor.seek_test(3.0);
+    }),
+    S::Wait(0.9), S::Shot("proposed"),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        a.editor.test_bleep();
+    }),
+    S::Wait(1.2), S::Shot("signals"),
+    S::Wait(0.7),
+];
+
 const CATALOG_PLAN: &[S] = &[
     S::Wait(0.5),
     S::Do(|a,ctx,_| {ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));a.test_features(7);}),
@@ -652,7 +680,8 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let plan = if std::env::var_os("FC_TEST_FEATURES").is_some() { FEATURES }
+    let plan = if std::env::var_os("FC_TEST_CENSOR").is_some() { CENSOR_PLAN }
+        else if std::env::var_os("FC_TEST_FEATURES").is_some() { FEATURES }
         else if std::env::var_os("FC_TEST_TEXTFIT").is_some() { TEXTFIT_PLAN }
         else if std::env::var_os("FC_TEST_OVERLAYS").is_some() { OVERLAY_PLAN }
         else if std::env::var_os("FC_TEST_MASKS").is_some() { MASK_PLAN }

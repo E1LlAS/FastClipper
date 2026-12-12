@@ -207,8 +207,8 @@ impl Player {
         self.kill();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (fw, fh) = self.dec_size();
-        let mut args: Vec<String> = vec!["-ss".into(), format!("{start:.3}"), "-i".into(), self.path.clone()];
-        args.extend(["-t".into(), format!("{:.3}", (end - start).max(0.1))]);
+        let mut args: Vec<String> = vec!["-ss".into(), format!("{start:.6}"), "-i".into(), self.path.clone()];
+        args.extend(["-t".into(), format!("{:.6}", (end - start).max(0.1))]);
         args.extend(["-an", "-vf"].map(String::from));
         // При 5× выдаём 30 кадров в секунду показа, а не 150 полноразмерных кадров.
         let fps = FPS / self.speed.max(1.0);
@@ -293,7 +293,7 @@ impl Player {
         let vol = (f32::from_bits(self.volume.load(Ordering::Relaxed)) * 100.0).round().clamp(0.0, 100.0);
         let mut c = std::process::Command::new(fp);
         ff::hide(&mut c);
-        c.args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", &format!("{vol:.0}"), "-ss", &format!("{:.2}", self.start), "-t", &format!("{:.2}", (self.end - self.start).max(0.1))]);
+        c.args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", &format!("{vol:.0}"), "-ss", &format!("{:.6}", self.start), "-t", &format!("{:.6}", (self.end - self.start).max(0.1))]);
         let mut af: Vec<_> = crate::censor::filter(&self.sound_edits, 0.0, self.end - self.range_start).into_iter().collect();
         if !af.is_empty() { af.insert(0, format!("asetpts=PTS-{:.6}/TB", self.range_start)); }
         if (self.speed - 1.0).abs() > 0.001 { af.push(ff::tempo_filter(self.speed)); }
