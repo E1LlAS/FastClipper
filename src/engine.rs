@@ -876,7 +876,7 @@ impl Engine {
                 };
                 match saved {
                     Ok((files, srcf)) => {
-                        let desc = format!("{title}\n#фильм #нарезка #моменты");
+                        let desc = extra::tagged_description(&title, ["#фильм", "#нарезка", "#моменты"].map(String::from));
                         Self::write_desc(&files, &desc);
                         self.add_clip(Clip {
                             files,

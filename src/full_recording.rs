@@ -360,7 +360,7 @@ mod tests {
         editor.load(&c).unwrap();
         editor.e.a=editor.e.dur-2.0;
         editor.e.mode="frame".into();
-        editor.e.ranges.push(crate::edit::Range{t0:0.3,t1:0.9,cut:false,beep:crate::censor::DEFAULT});
+        editor.e.ranges.push(crate::edit::Range{t0:0.3,t1:0.9,cut:false,beep:crate::censor::DEFAULT, sound: Default::default()});
         editor.export_test();
         let rendered=loop {
             if let Event::Edited(result)=rx.recv_timeout(Duration::from_secs(60)).unwrap(){

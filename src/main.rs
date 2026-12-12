@@ -5,6 +5,7 @@ mod audio;
 mod blur_preview;
 mod camfind;
 mod censor;
+mod user_words;
 mod compilation;
 mod library;
 mod live;
@@ -500,7 +501,7 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     // субтитры и надписи после вырезки должны сдвинуться раньше)
     let mut e4 = e3.clone();
     e4.subs = vec![crate::subs::Phrase { t0: 0.2, t1: 1.0, text: "до вырезки".into() }, crate::subs::Phrase { t0: 4.2, t1: 5.5, text: "после вырезки".into() }];
-    e4.ranges = vec![crate::edit::Range { t0: 2.0, t1: 3.5, cut: true, beep: 0.0 }, crate::edit::Range { t0: 4.0, t1: 5.0, cut: false, beep: 0.0 }];
+    e4.ranges = vec![crate::edit::Range { t0: 2.0, t1: 3.5, cut: true, beep: 0.0, sound: Default::default() }, crate::edit::Range { t0: 4.0, t1: 5.0, cut: false, beep: 0.0, sound: Default::default() }];
     let music = dir.join("music_test.wav");
     let _ = ff::run(&["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", &music.to_string_lossy()]);
     e4.music = Some(crate::edit::Music { path: music.to_string_lossy().into(), vol: 0.5, at: 0.5, from: 0.0, dur: 2.0, repeat: true, length: None });
@@ -521,7 +522,7 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     // три вырезки подряд: картинка и звук должны остаться одной длины, расхождение не копится
     let mut e7 = e4.clone();
     e7.music = None;
-    e7.ranges = vec![crate::edit::Range { t0: 0.5, t1: 1.0, cut: true, beep: 0.0 }, crate::edit::Range { t0: 2.0, t1: 2.5, cut: true, beep: 0.0 }, crate::edit::Range { t0: 3.5, t1: 4.0, cut: true, beep: 0.0 }];
+    e7.ranges = vec![crate::edit::Range { t0: 0.5, t1: 1.0, cut: true, beep: 0.0, sound: Default::default() }, crate::edit::Range { t0: 2.0, t1: 2.5, cut: true, beep: 0.0, sound: Default::default() }, crate::edit::Range { t0: 3.5, t1: 4.0, cut: true, beep: 0.0, sound: Default::default() }];
     let out7 = dir.join("edit6_three_cuts.mp4");
     let r7 = e7.export(&out7);
     lines.push(format!("сохранение 6 (три вырезки): {:?}, ждём {:.2} с, в файле {:.2} с", r7, e7.out_dur(), ff::probe(&out7.to_string_lossy()).0));

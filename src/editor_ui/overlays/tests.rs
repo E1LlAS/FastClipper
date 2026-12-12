@@ -323,7 +323,7 @@ fn snap_body_both_edges_resize_and_release() {
 #[test]
 fn magnet_zoom_alt_and_timeout_do_not_block_dragging() {
     let mut ed = editor();
-    ed.e.ranges = vec![edit::Range {t0:5.,t1:6.,cut:false,beep:0.}];
+    ed.e.ranges = vec![edit::Range {t0:5.,t1:6.,cut:false,beep:0., sound: Default::default()}];
     let layer = Layer::Text(0);
     let d = LineDrag::Overlay(layer,2,0.,ed.timing(layer).unwrap());
     ed.magnet = ed.drag_marks(d);

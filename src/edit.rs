@@ -48,6 +48,9 @@ pub struct Range {
     /// Уровень сигнала для замены речи. У старых участков остаётся тишина.
     #[serde(default)]
     pub beep: f32,
+    /// Вид сигнала. Нулевая громкость сохраняет тишину при любом выборе.
+    #[serde(default)]
+    pub sound: crate::censor::Sound,
 }
 
 /// Своё аудио под клип.
@@ -1653,11 +1656,13 @@ impl Edit {
         if let Some(cf) = self.look.color_filter() {
             chain = format!("[0:v]{cf}[cc];{}", chain.replace("[0:v]", "[cc]"));
         }
-        let mutes = self.mutes();
+        // После обрезки может остаться меньше 40 мс закрытого слова.
+        // Экспорт и плеер должны обрабатывать даже такой короткий хвост одинаково.
+        let replacement = if self.has_audio { crate::censor::filter(&self.ranges, 0.0, self.span()) } else { None };
         let mut abase = "[0:a]".to_string();
-        if self.has_audio && (!cuts.is_empty() || !mutes.is_empty()) {
+        if self.has_audio && (!cuts.is_empty() || replacement.is_some()) {
             // сначала глушим (время ещё исходное), потом вырезаем
-            let mute = crate::censor::filter(&self.ranges, 0.0, self.span()).unwrap_or_else(|| "anull".into());
+            let mute = replacement.as_deref().unwrap_or("anull");
             // оставшиеся куски звука режутся точно по отсчётам и склеиваются: aselect выбрасывал звук целыми
             // кадрами по ~23 мс, и на каждой вырезке звук расходился с картинкой
             let mut keep: Vec<(f64, f64)> = vec![];
@@ -1716,11 +1721,17 @@ impl Edit {
                 chain += &format!(";{abase}asplit={}{}", n + 1, (0..=n).map(|i| format!("[q{i}]")).collect::<String>());
                 let mut prev = 0.0;
                 for (i, (t, d)) in pauses.iter().enumerate() {
-                    let end = (prev + 0.05f64).max(*t);
-                    chain += &format!(";[q{i}]atrim=start={prev:.3}:end={end:.3},asetpts=PTS-STARTPTS,apad=pad_dur={:.3}[r{i}]", Self::frames(*d));
-                    prev = end;
+                    if *t - prev < 0.000125 {
+                        // При остановке на первом кадре или сразу после вырезки
+                        // нет аудио до паузы. Пустой atrim лишает apad метки PTS.
+                        // Одного обнулённого отсчёта хватает, чтобы сохранить формат.
+                        chain += &format!(";[q{i}]atrim=end_sample=1,asetpts=PTS-STARTPTS,volume=0,apad=whole_dur={d:.6}[r{i}]");
+                    } else {
+                        chain += &format!(";[q{i}]atrim=start={prev:.6}:end={t:.6},asetpts=PTS-STARTPTS,apad=pad_dur={d:.6}[r{i}]");
+                        prev = *t;
+                    }
                 }
-                chain += &format!(";[q{n}]atrim=start={prev:.3},asetpts=PTS-STARTPTS[r{n}]");
+                chain += &format!(";[q{n}]atrim=start={prev:.6},asetpts=PTS-STARTPTS[r{n}]");
                 chain += &format!(";{}concat=n={}:v=0:a=1[aout]", (0..=n).map(|i| format!("[r{i}]")).collect::<String>(), n + 1);
                 amap = "[aout]".into();
             }
@@ -2119,11 +2130,11 @@ impl Edit {
             let _ = std::fs::remove_dir_all(&work);
             return Err(crate::store::disk_hint(&e));
         }
-        let mut head: Vec<String> = vec!["-ss".into(), format!("{:.2}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.2}", self.span()), "-i".into(), self.path.clone()];
+        let mut head: Vec<String> = vec!["-ss".into(), format!("{:.6}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.6}", self.span()), "-i".into(), self.path.clone()];
         head.extend(inputs);
         let tail_for = |gpu: bool| -> (Vec<String>, bool) {
             let (v, used) = ff::video_args(18, false, gpu);
-            let mut t: Vec<String> = ["-map", "[v]", "-map", &amap, "-t", &format!("{dur:.2}")].iter().map(|s| s.to_string()).collect();
+            let mut t: Vec<String> = ["-map", "[v]", "-map", &amap, "-t", &format!("{dur:.6}")].iter().map(|s| s.to_string()).collect();
             t.extend(v);
             t.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", &out.to_string_lossy()].iter().map(|s| s.to_string()));
             (t, used)
@@ -2230,6 +2241,33 @@ mod range_tests {
     }
 
     #[test]
+    fn pause_at_start_keeps_censored_tail_after_silence() {
+        if ff::ffmpeg().is_none() { return; }
+        let mut e = Edit {
+            mode: "frame".into(), size: (160,90), b: 1.0, dur: 1.0, has_audio: true,
+            ..Default::default()
+        };
+        e.ranges.push(Range { t0: -0.2, t1: 0.02, cut: false, beep: crate::censor::DEFAULT, sound: crate::censor::Sound::Low });
+        e.banners.push(Banner {
+            path: String::new(), x: 0.5, y: 0.5, w: 0.1, t: 0.0, d: 0.5, max: 60.,
+            video: false, pause: true, aspect: 1., anim: "Без анимации".into(),
+            out: "Без анимации".into(), vol: 0., sound: false, blur: false,
+        });
+        let (mut graph, _, audio) = e.graph(&std::env::temp_dir(), &[None]);
+        graph.push_str(";[v]nullsink");
+        let source = "color=s=160x90:r=30:d=1[out0];aevalsrc=0.25:s=48000:d=1[out1]";
+        let result = ff::run(&["-filter_complex_threads","1","-f","lavfi","-i",source,
+            "-filter_complex",&graph,"-map",&audio,"-f","f32le","-"]);
+        assert!(ff::ok(&result), "{}", ff::err_text(&result));
+        let pcm: Vec<_> = result.stdout.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
+        assert_eq!(pcm.len(), 72_000);
+        assert!(pcm[..24_000].iter().all(|v| v.abs() < 1e-6));
+        let peak = pcm[24_000..24_960].iter().fold(0.0_f32, |m,x| m.max(x.abs()));
+        assert!((0.115..0.119).contains(&peak), "{peak}");
+        assert!((pcm[25_000] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
     fn blur_render_clips_to_rectangle_and_obeys_cut_pause_and_speed() {
         if ff::ffmpeg().is_none() { return; }
         let dir = std::env::temp_dir().join(format!("fc_blur_{:016x}", rand::random::<u64>()));
@@ -2240,7 +2278,7 @@ mod range_tests {
             mode: "frame".into(), size: (320,180), a: 0., b: 3., dur: 3., speed: 2., has_audio: false,
             ..Default::default()
         };
-        e.ranges.push(Range { t0: 0.4, t1: 0.8, cut: true, beep: 0. });
+        e.ranges.push(Range { t0: 0.4, t1: 0.8, cut: true, beep: 0., sound: Default::default() });
         e.banners.push(Banner {
             path: image.to_string_lossy().into_owned(), x: 0.5, y: 0.5, w: 0.1, t: 1.2,
             d: 0.6, max: 60., video: false, pause: true, aspect: 1.,
@@ -2572,7 +2610,7 @@ mod range_tests {
         }
         // Те же ручки дорожек в одном проекте с паузой, вырезкой и звуком.
         e.speed = 5.0;
-        e.ranges.push(Range { t0:4.0, t1:5.0, cut:true, beep: 0.0 });
+        e.ranges.push(Range { t0:4.0, t1:5.0, cut:true, beep: 0.0, sound: Default::default() });
         e.music = Some(Music { path:e.path.clone(), vol:0.2, at:0.5, from:0.0, dur:10.0, repeat:false, length:Some(2.0) });
         e.banners.push(Banner { path:e.path.clone(), x:0.5, y:0.5, w:0.4, t:2.0, d:1.0, max:10.0, video:true,
             pause:true, aspect:180.0/320.0, anim:"Без анимации".into(), out:"Без анимации".into(), vol:0.4, sound:true, blur:true });
@@ -2592,7 +2630,7 @@ mod range_tests {
     #[test]
     fn cuts_map_time() {
         let mut e = Edit { a: 10.0, b: 30.0, ..Default::default() };
-        e.ranges = vec![Range { t0: 5.0, t1: 8.0, cut: true, beep: 0.0 }, Range { t0: 7.0, t1: 9.0, cut: true, beep: 0.0 }, Range { t0: 12.0, t1: 13.0, cut: false, beep: 0.0 }, Range { t0: 18.0, t1: 40.0, cut: true, beep: 0.0 }];
+        e.ranges = vec![Range { t0: 5.0, t1: 8.0, cut: true, beep: 0.0, sound: Default::default() }, Range { t0: 7.0, t1: 9.0, cut: true, beep: 0.0, sound: Default::default() }, Range { t0: 12.0, t1: 13.0, cut: false, beep: 0.0, sound: Default::default() }, Range { t0: 18.0, t1: 40.0, cut: true, beep: 0.0, sound: Default::default() }];
         // пересекающиеся склеены, выходящий за отрезок обрезан по его концу
         assert_eq!(e.cuts(), vec![(5.0, 9.0), (18.0, 20.0)]);
         assert_eq!(e.mutes(), vec![(12.0, 13.0)]);

@@ -43,16 +43,63 @@ pub fn describe(login: &str, name: &str, game: &str, title: &str, key: &str) -> 
         let i = crc32fast::hash(format!("{login}{key}").as_bytes()) as usize % TITLES.len();
         title = TITLES[i].replace("{name}", name);
     }
-    let mut out: Vec<String> = vec![];
-    for t in [tag(login), tag(name), tag(game)]
-        .into_iter()
-        .chain([if yt { "#youtube" } else if kick { "#kick" } else { "#twitch" }, if yt { "#ютуб" } else if kick { "#кик" } else { "#твич" }, "#стрим", "#стример", "#нарезка", "#клипы", "#моменты", "#рекомендации"].map(String::from))
-    {
-        if !t.is_empty() && !out.contains(&t) {
-            out.push(t);
+    let platform = if yt { "#youtube" } else if kick { "#kick" } else { "#twitch" };
+    tagged_description(&title, [tag(login), tag(name), tag(game)].into_iter().chain(
+        [platform, "#стрим", "#клипы", "#моменты", "#нарезка"].map(String::from)
+    ))
+}
+
+/// Лимит относится ко всему сгенерированному описанию, включая название с площадки.
+/// Даже если в заголовке уже шесть тегов, сохраняем все слова.
+pub(crate) fn tagged_description(title: &str, candidates: impl IntoIterator<Item = String>) -> String {
+    use std::{collections::HashSet, sync::LazyLock};
+    const LIMIT: usize = 5;
+    static HASH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"#[\p{L}\p{M}\p{N}_]+").unwrap());
+    let mut seen = HashSet::new();
+    let mut text = String::new();
+    let mut prev = 0;
+    for m in HASH.find_iter(title) {
+        let left = &title[..m.start()];
+        // Оставляем нетронутыми якоря ссылок.
+        if left.split_whitespace().next_back().is_some_and(|s| s.contains("://"))
+            && !left.ends_with(char::is_whitespace) {continue;}
+        text.push_str(&title[prev..m.start()]);
+        let value = m.as_str();
+        if seen.len() < LIMIT && seen.insert(value.to_lowercase()) {
+            text.push_str(value);
+        } else {
+            text.push_str(&value[1..]);
         }
+        prev = m.end();
     }
-    format!("{title}\n\n{}", out.join(" "))
+    text.push_str(&title[prev..]);
+    let mut tags = vec![];
+    for candidate in candidates {
+        if seen.len() >= LIMIT {break;}
+        if !candidate.is_empty() && seen.insert(candidate.to_lowercase()) {tags.push(candidate);}
+    }
+    if !tags.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&tags.join(" "));
+    }
+    text
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+    #[test]
+    fn tags_include_title_and_ignore_duplicates() {
+        for (nick,platform) in [("orbita","#twitch"),("orbita@kick","#kick"),("yt:orbita","#youtube")] {
+            let v=describe(nick,"Орбита","ДБД","Успел! #Орбита #дбд","1");
+            assert!(v.contains(platform),"{v}");
+            assert_eq!(v.matches('#').count(),5);
+            assert_eq!(v.to_lowercase().matches("#дбд").count(),1);
+        }
+        let v=tagged_description("#а #б #в #г #д #е #А",["#фильм".into()]);
+        assert_eq!(v,"#а #б #в #г #д е А");
+        assert_eq!(tagged_description("https://example.org/a#part #ролик",["#Ролик".into()]),"https://example.org/a#part #ролик");
+    }
 }
 
 // ---------- скачиваемые инструменты ----------
