@@ -1,19 +1,12 @@
-<p align="center">
-  <img src="docs/img/logo.png" width="92" alt="Фастик">
-</p>
-<h1 align="center">FastClipper</h1>
-<p align="center">
-  Находит моменты в эфирах Twitch, Kick и YouTube, нарезает записи и собирает клипы в 9:16 и 16:9.<br>
-  Бесплатно для Windows. Без установки.
-</p>
+![FastClipper — клипы в пару кликов. Фастик и вертикальный клип lizok_ssk на экране телефона](docs/img/fastclipper-hero.gif)
+
+<p align="center">Клипы из эфиров и записей в 9:16 и 16:9. Бесплатно для Windows, без установки.</p>
 <p align="center">
   <b><a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe">Скачать FastClipper.exe</a></b>
   &nbsp;·&nbsp; <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.zip">ZIP</a>
   &nbsp;·&nbsp; <a href="#как-начать">Как начать</a>
   &nbsp;·&nbsp; <a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
-
-![FastClipper для Windows. Выбор момента, вебка, субтитры и монтаж с предпросмотром клипов на макете телефона](docs/img/fastclipper-overview.gif)
 
 ## Как начать
 
