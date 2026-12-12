@@ -110,12 +110,36 @@ fn cell_layout(width:f32) -> (usize, f32, f32) {
 /// Используем уже загруженную текстуру видео и координаты выбранной рамки.
 /// Никаких дополнительных декодеров и кадровых буферов у миниатюр нет.
 pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
-    tex:Option<TextureId>,region:crate::edit::Rect4,size:(u32,u32))->bool {
+    panel:&mut Option<String>,tex:Option<TextureId>,region:crate::edit::Rect4,size:(u32,u32))->bool {
+    let open = panel.as_deref() == Some(title);
+    let current = match *shape {
+        FrameShape::Rect => "Обычная",
+        FrameShape::Circle => "Круг",
+        FrameShape::Oval => "Овал",
+        FrameShape::Portrait => "Овал 4:5",
+        _ => "Скругление",
+    };
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), w::CTL_H), Sense::click());
+    let hot = response.hovered() || response.has_focus();
+    let color = if hot { p.text } else { p.muted };
+    let painter = ui.painter_at(row);
+    if hot { painter.rect_filled(row, 6., p.soft_hover); }
+    w::icon(ui, row.left_center() + vec2(10.,0.), if open { '\u{e136}' } else { '\u{e13a}' }, 14., color);
+    let label = painter.text(row.left_center()+vec2(23.,0.), egui::Align2::LEFT_CENTER, title, w::f(w::T_TEXT), color);
+    let value = painter.layout_no_wrap(current.into(), w::f(w::T_HINT), p.muted);
+    if row.right() - label.right() >= value.size().x + 14. {
+        painter.galley(row.right_center()-vec2(value.size().x+6.,value.size().y/2.),value,p.muted);
+    }
+    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),format!("{title} · {current}")));
+    if response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if open { "Свернуть выбор формы" } else { "Выбрать форму" }).clicked() {
+        *panel = (!open).then(|| title.to_owned());
+    }
+    if panel.as_deref() != Some(title) { return false; }
     let before=*shape;
     let [l,t,r,b]=region.map(|v|v.clamp(0.,1.) as f32);
     let uv=Rect::from_min_max(pos2(l,t),pos2(r,b));
     let aspect=((r-l).max(0.001)*size.0.max(1) as f32/((b-t).max(0.001)*size.1.max(1) as f32)).clamp(0.05,20.);
-    w::label(ui,p,title,w::T_TEXT,false);
     let width=ui.available_width();
     let (cols,cw,ch)=cell_layout(width);
     let (area,group)=ui.allocate_exact_size(vec2(width,if cols==4 {ch} else {2.*ch+6.}),Sense::hover());
@@ -348,6 +372,7 @@ mod tests {
             let p=w::palette("dark");
             let (cols,cw,ch)=cell_layout(width);
             let mut selected=Rect;
+            let mut panel=None;
             let mut pos=egui::Pos2::ZERO;
             let mut render=|slot:usize,pressed:Option<bool>| {
                 let mut input=egui::RawInput{
@@ -360,13 +385,17 @@ mod tests {
                 }
                 let mut frame=ctx.run_ui(input,|ui|{
                     let start=ui.next_widget_position();
-                    picker(ui,&p,&mut selected,"Форма камеры",None,[0.,0.,1.,1.],(1920,1080));
-                    pos=start+vec2(cw*0.5+(cw+6.)*(slot%cols) as f32,24.+ch*0.5+(ch+6.)*(slot/cols) as f32);
+                    picker(ui,&p,&mut selected,"Форма камеры",&mut panel,None,[0.,0.,1.,1.],(1920,1080));
+                    pos=if slot==4 { start+vec2(width/2.,w::CTL_H/2.) } else {
+                        start+vec2(cw*0.5+(cw+6.)*(slot%cols) as f32,w::CTL_H+ui.spacing().item_spacing.y+ch*0.5+(ch+6.)*(slot/cols) as f32)
+                    };
                 });
                 frame.textures_delta.clear();
                 selected
             };
-            for (slot,expected) in [(2,Circle),(3,Oval),(1,Rounded),(0,Rect)] {
+            // До раскрытия и после сворачивания скрытые миниатюры не реагируют.
+            for (slot,expected) in [(2,Rect),(4,Rect),(2,Circle),(3,Oval),(1,Rounded),(0,Rect),
+                                    (2,Circle),(4,Circle),(1,Circle),(4,Circle),(1,Rounded)] {
                 render(slot,None);
                 render(slot,Some(true));
                 assert_eq!(render(slot,Some(false)),expected,"width={width}, slot={slot}");
