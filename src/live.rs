@@ -13,13 +13,13 @@ pub struct Settings {
     pub pre:u32, pub post:u32,
     pub sensitivity:u32, pub min_score:u32,
     pub use_chat:bool, pub use_audio:bool,
-    pub command:bool, pub command_pre:u32, pub command_post:u32,
+    pub accurate:bool, pub command:bool, pub command_pre:u32, pub command_post:u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self { pre:10, post:10, sensitivity:3, min_score:45, use_chat:true, use_audio:true,
-            command:true, command_pre:40, command_post:10 }
+            accurate:false, command:true, command_pre:40, command_post:10 }
     }
 }
 

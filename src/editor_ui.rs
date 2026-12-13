@@ -6235,19 +6235,11 @@ fn frame_tag(pnt: &egui::Painter, p: &Pal, r: Rect, lim: Rect, text: &str, on: b
 fn custom_swatch(ui: &mut Ui, p: &Pal, key: &str, cur: &str) {
     let id = egui::Id::new(("custom_color", key));
     let is_hex = cur.starts_with('#');
-    let resp = if is_hex {
+    let custom = is_hex.then(|| {
         let c = paint::color(cur);
-        w::swatch(ui, p, Color32::from_rgb(c[0], c[1], c[2]), true, "Свой цвет: открыть палитру")
-    } else {
-        let resp = w::swatch(ui, p, p.soft, false, "Свой цвет: открыть палитру");
-        let c = resp.rect.center();
-        for k in 0..12 {
-            let a = k as f32 / 12.0 * std::f32::consts::TAU;
-            let col: Color32 = egui::epaint::Hsva::new(k as f32 / 12.0, 0.85, 1.0, 1.0).into();
-            ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 7.5, 2.6, col);
-        }
-        resp
-    };
+        Color32::from_rgb(c[0], c[1], c[2])
+    });
+    let resp = w::palette_swatch(ui, p, custom);
     if resp.clicked() {
         let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         ui.data_mut(|d| d.insert_temp(id, !open));

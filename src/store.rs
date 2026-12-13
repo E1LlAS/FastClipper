@@ -37,6 +37,8 @@ pub struct Streamer {
     pub watch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<crate::live::Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_to: Option<String>,
 }
 
 fn yes() -> bool {
@@ -159,9 +161,10 @@ impl Default for Config {
 impl Config {
     pub fn live_for(&self, login: &str) -> &crate::live::Settings {
         if !self.shared_live {
-            if let Some(settings) = self.streamers.iter()
-                .find(|s| s.login == login).and_then(|s| s.live.as_ref()) {
-                return settings;
+            if let Some(channel) = self.streamers.iter().find(|s| s.login == login) {
+                let profile = channel.linked_to.as_ref()
+                    .and_then(|key| self.streamers.iter().find(|s| &s.login == key)).unwrap_or(channel);
+                if let Some(settings) = &profile.live { return settings; }
             }
         }
         &self.live
@@ -275,6 +278,35 @@ pub struct Store {
 
 pub type Shared = Arc<Mutex<Store>>;
 
+// Если файл не прочитался, нельзя записывать поверх него пустую коллекцию при выходе.
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+fn protect_unread(path:&Path) {
+    let mut paths=UNREAD.lock().unwrap_or_else(|e|e.into_inner());
+    if !paths.iter().any(|p|p==path) { paths.push(path.to_owned()); }
+}
+
+pub(crate) fn read_user_json<T: for<'a> Deserialize<'a>>(path:&Path)->Option<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => Some(value),
+            Err(_) => { protect_unread(path); None }
+        },
+        Err(e) if e.kind()==io::ErrorKind::NotFound => None,
+        Err(_) => { protect_unread(path); None }
+    }
+}
+
+#[test]
+fn unread_user_data_survives_save() {
+    let path=std::env::temp_dir().join(format!("fc-corrupt-{}.json",rand::random::<u64>()));
+    let (tmp,mut file)=PendingFile::create(&path,"json").unwrap();
+    file.write_all(b"broken").unwrap();
+    drop(file);
+    assert!(read_user_json::<Config>(tmp.path()).is_none());
+    assert!(write_json(tmp.path(),&Config::default()).is_err());
+    assert_eq!(std::fs::read(tmp.path()).unwrap(),b"broken");
+}
+
 pub(crate) fn read_json<T: for<'a> Deserialize<'a>>(p: &Path) -> Option<T> {
     let text = std::fs::read_to_string(p).ok()?;
     serde_json::from_str(&text).ok()
@@ -313,6 +345,9 @@ impl Drop for PendingFile {
 }
 
 pub(crate) fn write_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
+    if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).iter().any(|path|path==p) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,"Исходный файл не прочитан и оставлен без изменений"));
+    }
     let text = serde_json::to_vec_pretty(v)?;
     let (tmp, mut file) = PendingFile::create(p, "tmp")?;
     file.write_all(&text)?;
@@ -337,6 +372,7 @@ pub(crate) fn disk_hint(err: &io::Error) -> String {
         _ => {}
     }
     match err.kind() {
+        io::ErrorKind::InvalidData => "Не удалось прочитать исходный файл. Он оставлен без изменений. Проверь файл и перезапусти приложение.".into(),
         io::ErrorKind::AlreadyExists => "Имя уже занято. Повтори сохранение с другим именем.".into(),
         io::ErrorKind::PermissionDenied => "Нет доступа на запись. Проверь права на папку.".into(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "Папка недоступна. Проверь путь и подключение диска.".into(),
@@ -363,10 +399,10 @@ impl Store {
         let _ = std::fs::create_dir_all(&dir);
         // У кого программа стояла до появления приветственного окна, тот папку давно выбрал: в его настройках
         // ещё нет самого ключа setup_done. Если ключ есть и он false, окно просто не прошли до конца: покажем снова.
-        let raw: Option<Value> = read_json(&dir.join("config.json"));
+        let raw: Option<Value> = read_user_json(&dir.join("config.json"));
         let old_cfg = raw.as_ref().is_some_and(|v| v.get("setup_done").is_none());
         let migrate_live = raw.as_ref().is_some_and(|v| !v.get("live").is_some_and(Value::is_object));
-        let mut cfg: Config = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let mut cfg: Config = raw.and_then(|v| serde_json::from_value(v).map_err(|_|protect_unread(&dir.join("config.json"))).ok()).unwrap_or_default();
         if old_cfg {
             cfg.setup_done = true;
         }
@@ -385,7 +421,7 @@ impl Store {
         if cfg.out_dir.trim().is_empty() {
             cfg.out_dir = Config::default().out_dir;
         }
-        let clips: Vec<Clip> = read_json(&dir.join("clips.json")).unwrap_or_default();
+        let clips: Vec<Clip> = read_user_json(&dir.join("clips.json")).unwrap_or_default();
         Self { cfg, clips }
     }
 

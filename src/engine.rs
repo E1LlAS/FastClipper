@@ -1152,7 +1152,15 @@ impl Engine {
                 let (dc, da, e, login) = (done_chat.clone(), done_audio.clone(), self.clone(), login.clone());
                 move || {
                     let (c, a) = (*dc.lock().unwrap(), *da.lock().unwrap());
-                    e.progress(format!("{login}: слушаю звук {:.0}%, читаю чат {:.0}%", a * 100.0, c * 100.0), (a + c) / 2.0);
+                    let text = if a >= 1.0 && c < 1.0 {
+                        let total=length.div_ceil(300);
+                        format!("{login}: читаю чат Twitch · готово {} из {total} частей", (c*total as f64).round() as usize)
+                    } else if c >= 1.0 {
+                        format!("{login}: анализ звука {:.0}%", a * 100.0)
+                    } else {
+                        format!("{login}: слушаю звук {:.0}%, читаю чат {:.0}%", a * 100.0, c * 100.0)
+                    };
+                    e.progress(text, ((a+c)/2.).min(0.99));
                 }
             };
             let counts = Arc::new(Mutex::new(None::<(Vec<u32>, Vec<u32>)>));
@@ -1173,26 +1181,31 @@ impl Engine {
                     chat_thread = Some(std::thread::spawn(move || {
                         let ranges: Vec<(u64, u64)> = (0..length as u64).step_by(300).map(|a| (a, (a + 300).min(length as u64))).collect();
                         let nr = ranges.len().max(1);
-                        let k = AtomicUsize::new(0);
-                        extra::par_map(&ranges, 8, |rg| {
-                            let msgs = twitch::vod_chat_range(&id2, rg.0, rg.1, &e.stop);
-                            {
-                                let mut g = counts2.lock().unwrap();
-                                if let Some((c, rx)) = g.as_mut() {
-                                    for (t, m) in msgs {
-                                        let t = t as usize;
-                                        if t <= length {
-                                            c[t] += 1;
-                                            if score::is_reaction(&m, &emotes) {
-                                                rx[t] += 1;
-                                            }
-                                        }
+                        let completed = Mutex::new(0usize);
+                        // Не держим в памяти авторов за много часов эфира.
+                        let mut filter=score::ChatFilter::default();
+                        for batch in ranges.chunks(16) {
+                            if e.stopped() { break; }
+                            let pages=extra::par_map(batch, 8.min(batch.len()), |rg| {
+                                let msgs = twitch::vod_chat_range(&id2, rg.0, rg.1, &e.stop);
+                                let events=msgs.into_iter().filter(|(_,_,m)| !score::contains_link(m))
+                                    .map(|(t,user,m)| (t,user,score::is_reaction(&m,&emotes))).collect::<Vec<_>>();
+                                let mut done=completed.lock().unwrap();
+                                *done+=1;
+                                *dc.lock().unwrap() = *done as f64 / nr as f64;
+                                show2();
+                                events
+                            });
+                            // par_map возвращает части в порядке записи. Спам на стыке двух частей тоже отсеиваем.
+                            if let Some((c,rx))=counts2.lock().unwrap().as_mut() {
+                                for (t,user,reaction) in pages.into_iter().flatten() {
+                                    if filter.accept(t as f64,&user) {
+                                        c[t as usize]+=1;
+                                        rx[t as usize]+=u32::from(reaction);
                                     }
                                 }
                             }
-                            *dc.lock().unwrap() = (k.fetch_add(1, Ordering::SeqCst) + 1) as f64 / nr as f64;
-                            show2();
-                        });
+                        }
                     }));
                 }
             } else {
@@ -1226,12 +1239,14 @@ impl Engine {
                 }
             }
             *done_audio.lock().unwrap() = 1.0;
+            show();
             if let Some(t) = chat_thread {
                 let _ = t.join();
             }
             if self.stopped() {
                 return Err("остановлено".into());
             }
+            self.progress(format!("{login}: оцениваю найденные моменты…"),0.99);
             let mut cr = counts.lock().unwrap().take();
             if cr.as_ref().is_some_and(|(c, _)| c.iter().sum::<u32>() < 20) {
                 cr = None;
@@ -1540,9 +1555,10 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                 if stop.load(Ordering::Acquire) { return; }
                 twitch::live_chat(user,stop,move |text| {
                     let at=now();
+                    let reaction = score::is_reaction(text, &emotes);
                     let mut events=c.lock().unwrap();
                     if events.len()>=100_000 { events.pop_front(); }
-                    events.push_back((at,score::is_reaction(text,&emotes)));
+                    events.push_back((at,reaction));
                 });
             });
         } else if !opts.use_chat {
@@ -1589,7 +1605,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
             e.log(format!("{login}: видео эфира пошло, слежу"));
         }
         let (log_engine,log_login)=(e.clone(),login.clone());
-        let heard=voice.tick(&segs,&dir,opts.command,end.is_some(),flag,
+        let heard=voice.tick(&segs,&dir,opts.command,opts.accurate,end.is_some(),flag,
             move |msg|log_engine.log(format!("{log_login}: {msg}")));
         pending.retain(|p| opts.accepts(p));
         for (at,word) in heard {
@@ -1662,15 +1678,51 @@ fn segment_args(buf:&Path)->Vec<String> {
 }
 /// Во сколько раз чат быстрее обычного в окне перед моментом at, и доля реакций.
 fn chat_ratio(snap: &[(f64, bool)], at: f64, window: f64) -> (f64, f64) {
-    let cur: Vec<bool> = snap.iter().filter(|(t, _)| at - window < *t && *t <= at).map(|x| x.1).collect();
-    let hist = snap.iter().filter(|(t, _)| at - 188.0 < *t && *t <= at - window).count();
-    if cur.len() < 5 {
+    let (mut cur, mut hist, mut reactions) = (0usize, 0usize, 0usize);
+    for &(t, reaction) in snap {
+        if t > at { continue; }
+        if t > at - window {
+            cur += 1;
+            reactions += usize::from(reaction);
+        } else if t > at - 188.0 {
+            hist += 1;
+        }
+    }
+    if cur < 5 {
         return (0.0, 0.0);
     }
     let first = snap.first().map(|x| x.0).unwrap_or(at);
     let span = (at - window - first).clamp(30.0, 180.0);
     let base = (hist as f64 / span * window).max(1.5);
-    (cur.len() as f64 / base, cur.iter().filter(|x| **x).count() as f64 / cur.len() as f64)
+    (cur as f64 / base, reactions as f64 / cur as f64)
+}
+
+#[test]
+fn dense_chat_thousand_authors() {
+    let names: Vec<_> = (0..1000).map(|i| format!("user{i}")).collect();
+    let mut filter = score::ChatFilter::default();
+    let mut events = Vec::new();
+    let emotes = HashSet::new();
+    let started = std::time::Instant::now();
+    for round in 0..100 {
+        let t = 200. + round as f64 * 0.05;
+        for user in &names {
+            for msg in ["клип https://clips.twitch.tv/Example", "ахахаха"] {
+                if !score::contains_link(msg) && filter.accept(t, user) {
+                    events.push((t, score::is_reaction(msg, &emotes)));
+                }
+            }
+        }
+        assert_eq!(events.len(), 1000);
+    }
+    eprintln!("200000 messages, 1000 authors, {:?}", started.elapsed());
+    let (ratio, reactions) = chat_ratio(&events, 205., 8.);
+    assert!(ratio > score::ratio_threshold(1));
+    assert_eq!(reactions, 1.);
+    assert_eq!(chat_ratio(&events[..1], 205., 8.), (0., 0.));
+    assert!(!filter.accept(214., &names[0]));
+    assert!(filter.accept(225., &names[0]));
+    assert!(filter.accept(260., &names[0]));
 }
 
 /// Время громкого всплеска в свежем куске или None.
@@ -1732,7 +1784,7 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     let speech=if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
         static NEVER:AtomicBool=AtomicBool::new(false);
         let at=(m.event-window.start-12.0).clamp(0.0,window.len);
-        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.len-at,"Быстро","auto",&NEVER).ok().and_then(|w|crate::subs::title_from(&w))
+        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&NEVER).ok().and_then(|w|crate::subs::title_from(&w))
     } else {None};
     let mut tw=None;
     if want_tw {
@@ -1826,7 +1878,7 @@ mod live_tests {
             let time = line.rsplit(',').next().unwrap().parse::<f64>().unwrap();
             let done = i+1 == lines.len();
             segs.update(buf,1000.0+time,done);
-            for (at, word) in voice.tick(&segs,&fixture,true,done,&stop,|s|println!("{s}")) {
+            for (at, word) in voice.tick(&segs,&fixture,true,std::env::var_os("FC_ACCURATE").is_some(),done,&stop,|s|println!("{s}")) {
                 println!("voice {:.3} {word}", at-1000.0);
                 live::enqueue_command(&mut pending,&mut last,at,word,&settings);
             }
@@ -1849,7 +1901,9 @@ mod live_tests {
         let shared = Arc::new(Mutex::new(store::Store{cfg,clips:vec![]}));
         let engine = Engine::new(shared.clone(),crossbeam_channel::unbounded().0);
         let info = UserInfo{login:"replay".into(),title:"Replay".into(),..Default::default()};
+        let save_started = std::time::Instant::now();
         finish(&engine,m,&[],&[],&info,&work,win,Some(1000),true).unwrap();
+        println!("save elapsed {:?}", save_started.elapsed());
         assert_eq!(shared.lock().unwrap().clips.len(), 1);
         let c = shared.lock().unwrap().clips[0].clone();
         println!("{} start={} length={} audio={}", c.moment_label().unwrap(), c.rest["source_offset"], c.duration, ff::probe(&c.src).2);

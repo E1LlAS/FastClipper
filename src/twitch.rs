@@ -51,25 +51,30 @@ pub fn get_text(url: &str) -> R<(u16, String)> {
 }
 
 pub fn gql(query: &str, vars: Value) -> R<Value> {
+    gql_limited(query, vars, 3, 30)
+}
+
+fn gql_limited(query: &str, vars: Value, attempts: u64, seconds: u64) -> R<Value> {
     let body = json!({"query": query, "variables": vars});
     let mut last = String::new();
-    for attempt in 0..3 {
-        let res = agent().post("https://gql.twitch.tv/gql").header("Client-ID", CLIENT_ID).send_json(&body);
+    for attempt in 0..attempts {
+        let res = agent().post("https://gql.twitch.tv/gql").header("Client-ID", CLIENT_ID)
+            .config().timeout_global(Some(Duration::from_secs(seconds))).build().send_json(&body);
         match res {
             Ok(mut r) => match r.body_mut().read_json::<Value>() {
-                Ok(d) => {
+                Ok(mut d) => {
                     if d.get("data").map_or(true, |x| x.is_null()) {
                         if let Some(e) = d.get("errors").and_then(|e| e.get(0)) {
                             return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or("ошибка Twitch").to_string());
                         }
                     }
-                    return Ok(d.get("data").cloned().unwrap_or(Value::Null));
+                    return Ok(d.get_mut("data").map(Value::take).unwrap_or(Value::Null));
                 }
                 Err(e) => last = e.to_string(),
             },
             Err(e) => last = e.to_string(),
         }
-        std::thread::sleep(Duration::from_secs(1 + attempt));
+        if attempt + 1 < attempts { std::thread::sleep(Duration::from_secs(1 + attempt)); }
     }
     Err(format!("Twitch не отвечает: {last}"))
 }
@@ -562,40 +567,104 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>) -
 
 // ---------- чат записи ----------
 
-pub fn vod_chat_page(id: &str, offset: u64) -> R<Option<Vec<(u64, String)>>> {
-    let q = "query($id:ID!,$off:Int!){video(id:$id){comments(contentOffsetSeconds:$off){edges{node{contentOffsetSeconds message{fragments{text}}}}}}}";
-    let d = gql(q, json!({"id": id, "off": offset}))?;
-    let v = &d["video"];
-    if v.is_null() || v["comments"].is_null() {
+type ChatMessage = (u64, String, String);
+
+struct ChatPage {
+    messages: Vec<ChatMessage>,
+    cursor: Option<String>,
+    done: bool,
+}
+
+fn chat_page(id: &str, offset: u64, cursor: Option<&str>) -> R<Option<ChatPage>> {
+    // Публичный доступ иногда разрешает только переход по времени.
+    let q = "query($id:ID!,$off:Int,$after:Cursor){video(id:$id){comments(contentOffsetSeconds:$off,after:$after){edges{cursor node{contentOffsetSeconds commenter{id login} message{fragments{text}}}} pageInfo{hasNextPage}}}}";
+    let vars = match cursor {
+        Some(after) => json!({"id": id, "after": after}),
+        None => json!({"id": id, "off": offset}),
+    };
+    let d = gql_limited(q, vars, 2, 8)?;
+    let comments = &d["video"]["comments"];
+    if comments.is_null() {
         return Ok(None);
     }
-    let mut out = vec![];
-    for e in v["comments"]["edges"].as_array().cloned().unwrap_or_default() {
+    let edges = comments["edges"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut messages = Vec::with_capacity(edges.len());
+    for e in edges {
         let x = &e["node"];
-        let text: String = x["message"]["fragments"].as_array().map(|f| f.iter().map(|p| s(p, "text")).collect()).unwrap_or_default();
-        out.push((n(x, "contentOffsetSeconds"), text));
+        let text: String = x["message"]["fragments"].as_array().into_iter().flatten()
+            .filter_map(|p| p["text"].as_str()).collect();
+        let user = &x["commenter"];
+        let author = user["id"].as_str().filter(|v| !v.is_empty()).or_else(|| user["login"].as_str()).unwrap_or_default();
+        messages.push((n(x, "contentOffsetSeconds"), author.to_owned(), text));
     }
-    Ok(Some(out))
+    let cursor = edges.last().and_then(|e| e["cursor"].as_str())
+        .filter(|s| !s.is_empty()).map(str::to_owned);
+    Ok(Some(ChatPage { messages, cursor, done: comments["pageInfo"]["hasNextPage"] == false }))
+}
+
+pub fn vod_chat_page(id: &str, offset: u64) -> R<Option<Vec<ChatMessage>>> {
+    Ok(chat_page(id, offset, None)?.map(|p| p.messages))
 }
 
 /// Сообщения чата записи на отрезке [start, end).
-pub fn vod_chat_range(id: &str, start: u64, end: u64, stop: &AtomicBool) -> Vec<(u64, String)> {
+pub fn vod_chat_range(id: &str, start: u64, end: u64, stop: &AtomicBool) -> Vec<ChatMessage> {
+    let mut offset_only = false;
+    read_chat_range(start, end, stop, |off, cursor| {
+        let result = chat_page(id, off, cursor);
+        if cursor.is_some() && !matches!(&result, Ok(Some(_))) {
+            offset_only = true;
+        }
+        result.map(|page| page.map(|mut p| {
+            if offset_only { p.cursor = None; }
+            p
+        }))
+    })
+}
+
+fn read_chat_range(start: u64, end: u64, stop: &AtomicBool,
+    mut fetch: impl FnMut(u64, Option<&str>) -> R<Option<ChatPage>>) -> Vec<ChatMessage> {
     let mut out = vec![];
     let mut off = start;
+    let mut cursor: Option<String> = None;
+    let mut tried = HashSet::new();
     while off < end && !stop.load(Ordering::Relaxed) {
-        let Ok(Some(page)) = vod_chat_page(id, off) else { break };
-        if page.is_empty() {
-            break;
+        let page = match fetch(off, cursor.as_deref()) {
+            Ok(Some(p)) if !p.messages.is_empty() => p,
+            _ if cursor.is_some() => {
+                off += 1;
+                cursor = None;
+                tried.clear();
+                continue;
+            }
+            _ => break,
+        };
+        let last = page.messages.iter().map(|x| x.0).max().unwrap();
+        out.extend(page.messages.into_iter().filter(|(t, _, _)| *t >= start && *t < end));
+        if page.done || last >= end { break; }
+        if last < off && cursor.is_none() { break; }
+        // В одной секунде может быть больше одной страницы. Если Twitch
+        // повторяет курсор или не даёт его использовать, движемся по времени.
+        if last == off && tried.len() < 128 {
+            if let Some(next) = page.cursor.filter(|c| tried.insert(c.clone())) {
+                cursor = Some(next);
+                continue;
+            }
         }
-        out.extend(page.iter().filter(|(t, _)| *t >= start && *t < end).cloned());
-        let last = page.last().unwrap().0;
-        off = if last <= off { last + 1 } else { last };
-        if last >= end {
-            break;
-        }
+        off = last.max(off + 1);
+        cursor = None;
+        tried.clear();
     }
+    // Соседние страницы перекрываются. Убираем дубликаты внутри секунды
+    // без копии всех текстов и с сохранением порядка реакций.
+    out.sort_by_key(|x| x.0);
+    let mut keep = Vec::with_capacity(out.len());
     let mut seen = HashSet::new();
-    out.retain(|x| seen.insert(x.clone()));
+    for group in out.chunk_by(|a, b| a.0 == b.0) {
+        seen.clear();
+        keep.extend(group.iter().map(|msg| seen.insert(msg)));
+    }
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next().unwrap());
     out
 }
 
@@ -630,6 +699,13 @@ pub fn seventv_emotes(user_id: &str) -> HashSet<String> {
 
 /// Анонимное чтение чата в отдельном потоке. on_message вызывается на каждое сообщение.
 pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
+    let start=Instant::now();
+    let filter=std::cell::RefCell::new(crate::score::ChatFilter::default());
+    let on_message=move |author:&str,text:&str| {
+        if !crate::score::contains_link(text) && filter.borrow_mut().accept(start.elapsed().as_secs_f64(),author) {
+            on_message(text);
+        }
+    };
     if crate::youtube_live::is(&login) {
         return crate::youtube_live::live_chat(login, stop, on_message);
     }
@@ -649,7 +725,7 @@ pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str)
     });
 }
 
-fn chat_loop(login: &str, stop: &AtomicBool, on_message: &impl Fn(&str)) -> std::io::Result<()> {
+fn chat_loop(login: &str, stop: &AtomicBool, on_message: &impl Fn(&str,&str)) -> std::io::Result<()> {
     let tcp = TcpStream::connect(("irc.chat.twitch.tv", 6697))?;
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
     let conn = native_tls::TlsConnector::new().map_err(std::io::Error::other)?;
@@ -668,9 +744,10 @@ fn chat_loop(login: &str, stop: &AtomicBool, on_message: &impl Fn(&str)) -> std:
                 line.clear();
                 if l.starts_with("PING") {
                     rd.get_mut().write_all(b"PONG :tmi.twitch.tv\r\n")?;
-                } else if let Some((_, rest)) = l.split_once(" PRIVMSG #") {
+                } else if let Some((prefix, rest)) = l.split_once(" PRIVMSG #") {
                     if let Some((_, text)) = rest.split_once(" :") {
-                        on_message(text);
+                        let nick=prefix.split_whitespace().last().unwrap_or("").trim_start_matches(':').split('!').next().unwrap_or("");
+                        on_message(nick,text);
                     }
                 }
             }
@@ -814,6 +891,63 @@ pub fn clip_exists(token: &str, client: &str, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_page(messages: Vec<ChatMessage>) -> ChatPage {
+        ChatPage { messages, cursor: None, done: false }
+    }
+
+    #[test]
+    fn chat_reads_a_thousand_reactions_in_one_second() {
+        let mut calls = 0;
+        let msgs = read_chat_range(0, 300, &AtomicBool::new(false), |off, cursor| {
+            assert_eq!(off, 0);
+            let first = cursor.unwrap_or("0").parse::<usize>().unwrap();
+            calls += 1;
+            let messages = (first..first+50).map(|i| (0, i.to_string(), "KEKW".into())).collect();
+            Ok(Some(ChatPage { messages, cursor: Some((first+50).to_string()), done: first == 950 }))
+        });
+        assert_eq!(calls, 20);
+        assert_eq!(msgs.len(), 1000);
+        assert_eq!(msgs[999].1, "999");
+    }
+
+    #[test]
+    fn chat_recovers_from_repeated_or_unavailable_cursor() {
+        for denied in [true, false] {
+            let mut calls = 0;
+            let msgs = read_chat_range(0, 2, &AtomicBool::new(false), |off, cursor| {
+                calls += 1;
+                assert!(calls <= 3);
+                if denied && cursor.is_some() { return Ok(None); }
+                let messages = vec![(off, "a".into(), "GG".into())];
+                Ok(Some(ChatPage { messages, cursor: Some("repeat".into()), done: off == 1 }))
+            });
+            assert_eq!(calls, 3);
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[1].0, 1);
+        }
+    }
+
+    #[test]
+    fn chat_stops_on_stale_page() {
+        let mut offsets=vec![];
+        let msgs=read_chat_range(600,900,&AtomicBool::new(false),|off, _| {
+            offsets.push(off);
+            assert!(offsets.len()<=3);
+            Ok(Some(test_page(vec![(605,"user".into(),"последнее".into())])))
+        });
+        assert_eq!(offsets,[600,605,606]);
+        assert_eq!(msgs,[(605,"user".into(),"последнее".to_owned())]);
+    }
+
+    #[test]
+    fn chat_keeps_boundary_messages_and_skips_next_range() {
+        let msgs=read_chat_range(0,300,&AtomicBool::new(false),|off, _| {
+            Ok(Some(test_page(if off==0 {vec![(5,"u".into(),"a".into())]} else {vec![(5,"u".into(),"a".into()),(5,"b".into(),"a".into()),(300,"u".into(),"next".into())]})))
+        });
+        assert_eq!(msgs.len(),2);
+        assert_eq!(msgs[1].1,"b");
+    }
 
     #[test]
     fn logins() {

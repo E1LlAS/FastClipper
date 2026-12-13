@@ -58,9 +58,15 @@ pub fn ensure_ffmpeg(step: &dyn Fn(String)) -> Result<PathBuf, String> {
     if let Some(f) = ffmpeg() {
         return Ok(f);
     }
+    // Несколько заданий могут одновременно запросить первую установку.
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = ffmpeg() {
+        return Ok(f);
+    }
     let dir = crate::store::tools_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zip_path = dir.join("ffmpeg_download.zip");
+    let zip_path = dir.join(format!("ffmpeg_download_{}.zip", std::process::id()));
     let urls = [
         "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
         "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
@@ -84,8 +90,18 @@ pub fn ensure_ffmpeg(step: &dyn Fn(String)) -> Result<PathBuf, String> {
                 let base = name.rsplit('/').next().unwrap_or("").to_lowercase();
                 if matches!(base.as_str(), "ffmpeg.exe" | "ffplay.exe" | "ffprobe.exe") && name.contains("/bin/") {
                     let out = dir.join(&base);
-                    let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut e, &mut w).map_err(|e| e.to_string())?;
+                    // Не отдаём другим потокам незавершённый или повреждённый exe.
+                    let tmp = out.with_extension(format!("{}.part", std::process::id()));
+                    let result = (|| -> std::io::Result<()> {
+                        let mut w = std::fs::File::create(&tmp)?;
+                        std::io::copy(&mut e, &mut w)?;
+                        drop(w);
+                        std::fs::rename(&tmp, &out)
+                    })();
+                    if let Err(err) = result {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(err.to_string());
+                    }
                     found |= base == "ffmpeg.exe";
                 }
             }
@@ -674,23 +690,61 @@ pub fn video_duration_stoppable(path: &str, stop: &AtomicBool) -> f64 {
 
 /// Читает строки ffmpeg с метаданными и собирает числа после `key=`.
 fn read_values(args: Vec<String>, key: &str, stop: Option<&AtomicBool>, mut each: impl FnMut(usize)) -> Vec<f64> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let cancelled = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    if cancelled() { return vec![]; }
     let Ok(mut child) = spawn(&args, true) else { return vec![] };
-    let mut out = vec![];
-    if let Some(so) = child.stdout.take() {
-        for line in BufReader::new(so).split(b'\n').map_while(Result::ok) {
-            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                break;
-            }
+    let stdout = child.stdout.take().unwrap();
+    // Статичный фильм может долго идти без единой склейки. Остальные фильтры
+    // выдают значения регулярно, поэтому для них ограничиваем именно простой.
+    let idle = Duration::from_secs(if key == "pts_time:" { 7200 } else { 120 });
+    let key = key.to_owned();
+    let (tx, rx) = sync_channel(256);
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line);
-            if let Some(v) = line.split_once(key).map(|(_, v)| v.trim()) {
-                out.push(v.parse::<f64>().unwrap_or(f64::NAN));
-                each(out.len());
+            if let Some((_, value)) = line.split_once(key.as_str()) {
+                if tx.send(value.trim().parse::<f64>().unwrap_or(f64::NAN)).is_err() {
+                    break;
+                }
             }
         }
+    });
+    let mut out = vec![];
+    let mut last = Instant::now();
+    while !cancelled() && last.elapsed() < idle {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(value) => {
+                last = Instant::now();
+                out.push(value);
+                each(out.len());
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
     }
+    // Прерываем и запись в заполненный канал, и чтение пустой трубы.
+    drop(rx);
     let _ = child.kill();
     let _ = child.wait();
+    let _ = reader.join();
     out
+}
+
+#[test]
+fn silent_ffmpeg_can_be_stopped_before_first_metadata_line() {
+    if ffmpeg().is_none() { return; }
+    let args = ["-re", "-f", "lavfi", "-i", "anullsrc", "-t", "5", "-f", "null", "-"].map(String::from);
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(read_values(args.to_vec(), "RMS_level=", Some(&stop), |_| {}).is_empty());
+    });
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 /// Громкость по секундам в дБ (0 — максимум, -90 — тишина).

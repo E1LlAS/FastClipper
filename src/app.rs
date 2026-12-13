@@ -1142,7 +1142,7 @@ impl App {
                 Event::Base => self.base = store::load_base(),
                 Event::LiveFound(rows) => {
                     let streamers = rows.into_iter().map(|r| Streamer {
-                        login: r.login, id: r.id, name: r.name, watch: true, live: None,
+                        login: r.login, id: r.id, name: r.name, watch: true, live: None, linked_to: None,
                     }).collect();
                     self.queue_streamers(streamers, true);
                 }
@@ -1185,7 +1185,7 @@ impl App {
                     }
                     Ok(u) => {
                         self.queue_streamers(vec![Streamer {
-                            login: u.login, id: u.id, name: u.name, watch: true, live: None,
+                            login: u.login, id: u.id, name: u.name, watch: true, live: None, linked_to: None,
                         }], false);
                     }
                 },
@@ -1473,14 +1473,14 @@ impl App {
                         match (all, on) {
                             (0, _) => "Добавь стримера слева, и приложение начнёт следить за эфиром.".to_string(),
                             (_, 0) => "Слежение выключено у всех стримеров. Включи его переключателем на карточке стримера.".to_string(),
-                            _ => format!("Слежу за эфиром, стримеров: {on}. Когда найдётся момент, клип сам появится на вкладке «Клипы»."),
+                            _ => format!("Каналов под наблюдением — {on}. Когда найдётся момент, клип сам появится на вкладке «Клипы»."),
                         }
                     };
                     ui.add(egui::Label::new(egui::RichText::new(if self.status.is_empty() { &idle } else { &self.status }).font(w::f(w::T_HINT)).color(p.muted)).truncate());
                 });
                 if t > 0.01 {
                     ui.multiply_opacity(t);
-                    ui.label(egui::RichText::new(format!("Всего · {:.0}%", self.progress * 100.0)).font(w::f(w::T_HINT)).color(p.muted));
+                    ui.label(egui::RichText::new(format!("Этап · {:.0}%", self.progress * 100.0)).font(w::f(w::T_HINT)).color(p.muted));
                     let (r, _) = ui.allocate_exact_size(vec2(140.0, 22.0), Sense::hover());
                     let bar = Rect::from_center_size(r.center(), vec2(140.0, 6.0));
                     ui.painter().rect_filled(bar, CornerRadius::same(3), p.soft);
@@ -1630,14 +1630,28 @@ impl App {
         // кто сейчас в эфире, стоит первым: не надо листать и искать. Внутри групп порядок прежний,
         // по зрителям не сортируем: число меняется, и карточки прыгали бы под мышкой
         let mut streamers = streamers.clone();
-        streamers.sort_by_key(|s| !status.get(&s.login).is_some_and(|x| x.live));
+        let mut linked = std::collections::HashMap::<String, Vec<Streamer>>::new();
+        let roots: HashSet<_> = streamers.iter().filter(|s| s.linked_to.is_none()).map(|s| s.login.clone()).collect();
+        streamers.retain(|s| {
+            if let Some(key) = s.linked_to.as_ref().filter(|k| roots.contains(*k)) {
+                linked.entry(key.clone()).or_default().push(s.clone());
+                return false;
+            }
+            true
+        });
+        let online = |s:&Streamer| status.get(&s.login).is_some_and(|x| x.live);
+        let any_live = |s:&Streamer| online(s) || linked.get(&s.login).is_some_and(|rows| rows.iter().any(online));
+        streamers.sort_by_key(|s| !any_live(s));
         for s in &streamers {
-            let st = status.get(&s.login);
             let fill = if p.side == p.card { p.field } else { p.card };
             egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin { left: 12, right: 10, top: 10, bottom: 10 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let others = linked.get(&s.login);
+                if others.is_some() {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                }
                 ui.horizontal(|ui| {
-                    let live = st.is_some_and(|x| x.live);
+                    let live = any_live(s);
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
                     // огонёк стоит по середине строчных букв имени, а не по середине строки: иначе он висит выше текста
                     let r = r.translate(vec2(0.0, 2.5));
@@ -1648,14 +1662,19 @@ impl App {
                     }
                     w::dot(ui, r.center(), 4.5, if live { p.live } else { p.idle });
                     let name = if s.name.is_empty() { crate::kick::slug(&s.login) } else { &s.name };
-                    let reserved = if self.remove_ask.as_ref().is_some_and(|(l,_)| l==&s.login) { 100.0 } else { 88.0 + w::CTL_H + 4.0 + ui.spacing().item_spacing.x };
+                    let reserved = if self.remove_ask.as_ref().is_some_and(|(l,_)| l==&s.login) { 100.0 }
+                        else if linked.contains_key(&s.login) { 28.0 + w::CTL_H + 4.0 + 2.0*ui.spacing().item_spacing.x }
+                        else { 88.0 + w::CTL_H + 4.0 + ui.spacing().item_spacing.x };
                     let max = (ui.available_width()-reserved).max(46.0);
-                    ui.add_sized(vec2(max,w::CTL_H),egui::Label::new(egui::RichText::new(name).font(w::fb(w::T_HEAD)).color(p.text)).truncate()).on_hover_text(name);
+                    ui.allocate_ui_with_layout(vec2(max, w::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(name).font(w::fb(w::T_HEAD)).color(p.text)).truncate()).on_hover_text(name);
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // ✕ живёт в шапке карточки рядом с переключателем: в нижнем ряду он наезжал на «Записи»
                         // крестик сразу не удаляет: первый клик превращает его в «Удалить?», второй убирает стримера
                         if self.remove_ask.as_ref().is_some_and(|(l, _)| *l == s.login) {
-                            if w::button(ui, p, "Удалить?", Kind::Danger).on_hover_text("Нажми ещё раз, чтобы убрать стримера из списка. Его клипы останутся").clicked() {
+                            let tip=if linked.contains_key(&s.login) { "Убрать основной канал. Остальные площадки останутся отдельными карточками. Клипы сохранятся." } else { "Убрать канал из списка. Клипы сохранятся." };
+                            if w::button(ui, p, "Удалить?", Kind::Danger).on_hover_text(tip).clicked() {
                                 remove = Some(s.login.clone());
                             }
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
@@ -1664,60 +1683,88 @@ impl App {
                                 ask = Some(s.login.clone());
                             }
                             let own = !shared_live && s.live.is_some();
-                            let tip = if own { "Настройки эфира · личные" } else { "Настройки эфира · общие" };
-                            if w::button_compact(ui, p, "Настройки", if own { Kind::Accent } else { Kind::Ghost }, true)
+                            let tip = if own { "Площадки и личные настройки эфира" } else { "Площадки и общие настройки эфира" };
+                            if w::button_compact(ui, p, "Настройки", if own { Kind::Accent } else { Kind::Soft }, true)
                                 .on_hover_text(tip).clicked() {
                                 self.edit_live(s.clone());
                             }
-                            let mut on = s.watch;
-                            if w::toggle(ui, p, &mut on).on_hover_text(if s.watch { "Следить за эфиром: включено. Клипы с эфира этого стримера появляются сами" } else { "Следить за эфиром: выключено. Включи, чтобы клипы с эфира появлялись сами" }).changed() {
-                                toggle = Some((s.login.clone(), on));
+                            if others.is_none() {
+                                let mut on = s.watch;
+                                if w::toggle(ui, p, &mut on).on_hover_text(if s.watch { "Следить за эфиром: включено. Клипы с эфира этого стримера появляются сами" } else { "Следить за эфиром: выключено. Включи, чтобы клипы с эфира появлялись сами" }).changed() {
+                                    toggle = Some((s.login.clone(), on));
+                                }
                             }
                         }
                     });
                 });
-                let sub = if !s.watch {
-                    match st {
-                        Some(x) if x.live => format!("в эфире · {} зрителей · не слежу", x.viewers),
-                        Some(_) => "не в эфире · не слежу".to_string(),
-                        None => "проверяю…".to_string(),
-                    }
-                } else if let Some(x) = st.filter(|x| x.live) {
-                    format!("{} · {} зрителей", if x.rec { "в эфире" } else { "подключаюсь" }, human(x.viewers))
-                } else if st.is_some() {
-                    "не в эфире, жду начала".into()
-                } else {
-                    "проверяю…".into()
-                };
-                ui.horizontal(|ui|{
-                    let (site,color)=if crate::kick::is(&s.login){("Kick",p.ok)}
-                        else if crate::youtube_live::is(&s.login){("YouTube",p.live)} else {("Twitch",p.accent)};
-                    ui.label(egui::RichText::new(site).font(w::fb(w::T_HINT)).color(color));
-                    ui.add(egui::Label::new(egui::RichText::new(&sub).font(w::f(w::T_HINT)).color(p.muted)).truncate()).on_hover_text(&sub);
-                });
-                ui.horizontal(|ui| {
-                    if crate::youtube_live::is(&s.login) {
-                        let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
-                        if w::button_exact(ui,p,"На YouTube",Kind::Soft,width).clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(crate::youtube_live::channel_url(&s.login)));
+                for s in std::iter::once(s).chain(others.into_iter().flatten()) {
+                    let st = status.get(&s.login);
+                    let sub = if !s.watch {
+                        match st {
+                            Some(x) if x.live => format!("в эфире · {} зрителей · не слежу", human(x.viewers)),
+                            Some(_) => "не в эфире · не слежу".to_string(),
+                            None => "не слежу".to_string(),
                         }
-                        if w::button_exact(ui,p,"Мои клипы",Kind::Soft,width).clicked() { yt_page=Some(s.login.clone()); }
-                        return;
+                    } else if let Some(x) = st.filter(|x| x.live) {
+                        format!("{} · {} зрителей", if x.rec { "в эфире" } else { "подключаюсь" }, human(x.viewers))
+                    } else if st.is_some() {
+                        "не в эфире, жду начала".into()
+                    } else {
+                        "проверяю…".into()
+                    };
+                    if others.is_some() {
+                        ui.separator();
                     }
-                    // две кнопки делят ширину карточки поровну и не вылезают за край при узкой панели
-                    // место делится по длине подписей: «Клипы зрителей» длиннее, ей и ширины больше
-                    let (a, b) = ("Клипы зрителей", "Записи");
-                    let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
-                    let extra = (ui.available_width() - ui.spacing().item_spacing.x - wa - wb) / 2.0;
-                    if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked() {
-                        collect = Some(s.login.clone());
-                    }
-                    let tip = "Показать записи прошедших стримов и найти в них моменты";
-                    if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text(tip).clicked() {
-                        self.vod_login = s.login.clone();
-                        self.go_tab(2, now);
-                    }
-                });
+                    ui.horizontal(|ui| {
+                        w::platform_icon(ui, &s.login);
+                        let status = |ui: &mut Ui| {
+                            let color = if others.is_some() && online(s) { p.live } else { p.muted };
+                            ui.add(egui::Label::new(egui::RichText::new(&sub).font(w::f(w::T_HINT)).color(color)).truncate())
+                                .on_hover_text(&sub);
+                        };
+                        if others.is_some() {
+                            let nick = crate::kick::slug(&s.login);
+                            let width = (ui.available_width() - 40.0 - ui.spacing().item_spacing.x).max(1.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let label = egui::RichText::new(nick).font(w::fb(w::T_TEXT)).color(p.text);
+                                ui.add(egui::Label::new(label).truncate())
+                                    .on_hover_text(format!("{} · {nick}", crate::kick::site(&s.login)));
+                                status(ui);
+                            });
+                            let mut on = s.watch;
+                            if w::toggle(ui, p, &mut on).on_hover_text("Следить на этой площадке").changed() {
+                                toggle = Some((s.login.clone(), on));
+                            }
+                        } else {
+                            status(ui);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if crate::youtube_live::is(&s.login) {
+                            let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
+                            if w::button_exact(ui,p,"Открыть",Kind::Soft,width).on_hover_text("Открыть на YouTube").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(crate::youtube_live::channel_url(&s.login)));
+                            }
+                            if w::button_exact(ui,p,"Мои клипы",Kind::Soft,width).clicked() { yt_page=Some(s.login.clone()); }
+                            return;
+                        }
+                        // две кнопки делят ширину карточки поровну и не вылезают за край при узкой панели
+                        // место делится по длине подписей: «Клипы зрителей» длиннее, ей и ширины больше
+                        let (a, b) = ("Клипы зрителей", "Записи");
+                        let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
+                        let extra = (ui.available_width() - ui.spacing().item_spacing.x - wa - wb) / 2.0;
+                        if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Скачать самые просматриваемые клипы зрителей и оставить лучшие").clicked() {
+                            collect = Some(s.login.clone());
+                        }
+                        let tip = "Показать записи прошедших стримов и найти в них моменты";
+                        if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text(tip).clicked() {
+                            self.vod_login = s.login.clone();
+                            self.go_tab(2, now);
+                        }
+                    });
+                }
             });
             ui.add_space(6.0);
         }
@@ -1734,7 +1781,12 @@ impl App {
         }
         if let Some(l) = remove {
             self.remove_ask = None;
-            self.set_cfg(|c| c.streamers.retain(|s| s.login != l));
+            self.set_cfg(|c| {
+                c.streamers.retain(|s| s.login != l);
+                for s in &mut c.streamers {
+                    if s.linked_to.as_ref()==Some(&l) { s.linked_to=None; }
+                }
+            });
             self.eng.sync_watchers();
             if self.vod_login == l {
                 self.vod_login = self.cfg(|c| c.streamers.iter().find(|s| !crate::youtube_live::is(&s.login)).map(|s| s.login.clone()).unwrap_or_default());
@@ -1756,7 +1808,7 @@ impl App {
             self.say_hint("Впиши ник Twitch или вставь ссылку на Twitch, Kick или YouTube.");
             return;
         };
-        if self.cfg(|c| c.streamers.iter().any(|s| s.login == login)) {
+        if self.cfg(|c| c.streamers.iter().any(|s| live_options::same_login(&s.login, &login))) {
             self.say_hint(format!("{login} уже в списке."));
             return;
         }
@@ -3405,7 +3457,7 @@ impl App {
                         w::apply_style(ui.ctx(), &self.pal);
                     }
                 });
-                // свой цвет акцента и лого: готовые кружки, а кнопка «Палитра» открывает большое окно с превью
+                // Последний кружок открывает большую палитру с предпросмотром.
                 for (title, logo_row) in [("Цвет акцента", false), ("Цвет Фастика", true)] {
                     ui.add_space(w::GAP_XS);
                     ui.horizontal(|ui| {
@@ -3422,8 +3474,8 @@ impl App {
                         // два одинаковых кружка путали.
                         let (base_col, base_tip) = if logo_row { (base.logo, if base.festive { "Как в теме" } else { "Как акцент" }) } else { (w::palette(&self.theme).accent, "Цвет темы") };
                         let base_hex = w::to_hex(base_col);
-                        let mut drawn = 1;
-                        if w::swatch(ui, p, base_col, cur.is_empty() || cur == base_hex, base_tip).clicked() {
+                        let mut preset = cur.is_empty() || cur == base_hex;
+                        if w::swatch(ui, p, base_col, preset, base_tip).clicked() {
                             pick = Some(String::new());
                         }
                         for (name, v) in w::ACCENTS.iter() {
@@ -3431,14 +3483,13 @@ impl App {
                             if hx == base_hex {
                                 continue;
                             }
-                            drawn += 1;
+                            preset |= cur == hx;
                             if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), cur == hx, name).clicked() {
                                 pick = Some(hx);
                             }
                         }
-                        // кружков в рядах бывает разное число: добираем место до самого длинного ряда, кнопки встают друг под другом
-                        ui.add_space(10.0 + (w::ACCENTS.len() + 1 - drawn) as f32 * 30.0);
-                        if w::button(ui, p, "Палитра", Kind::Soft).on_hover_text("Любой цвет: большая палитра и окно, где сразу видно результат").clicked() {
+                        let custom = if preset { None } else { w::parse_hex(&cur) };
+                        if w::palette_swatch(ui, p, custom).clicked() {
                             self.palette_open = Some(logo_row as usize);
                         }
                         if let Some(v) = pick {
