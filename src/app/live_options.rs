@@ -185,6 +185,7 @@ pub(super) struct Dialog {
     platforms: platforms::Links,
     channels: Vec<Streamer>,
     editing: bool,
+    original: String,
     confirm_only: bool,
     shared: bool,
     inherit: bool,
@@ -195,6 +196,7 @@ impl Dialog {
     fn new(channels: Vec<Streamer>, editing: bool, cfg: &store::Config) -> Self {
         let local = channels[0].live.as_ref();
         Self {
+            original: channels[0].login.clone(),
             confirm_only: false,
             platforms: platforms::Links::new(&channels[0], cfg),
             shared: cfg.shared_live,
@@ -207,6 +209,32 @@ impl Dialog {
 
     fn apply(mut self, cfg: &mut store::Config) -> usize {
         let owner = self.channels[0].login.clone();
+        if self.original != owner {
+            let mut staged = cfg.clone();
+            if self.editing {
+                let Some(old) = staged.streamers.iter().find(|r| r.login == self.original) else { return 0; };
+                if old.linked_to.is_some() { return 0; }
+                staged.shared_live = self.shared;
+                for r in &mut staged.streamers {
+                    if r.linked_to.as_ref() == Some(&self.original) { r.linked_to = None; }
+                }
+            }
+            if !platforms::Links::available(&owner, &owner, &staged.streamers) { return 0; }
+            if let Some(saved) = staged.streamers.iter().find(|r| r.login == owner) {
+                if !self.editing && self.inherit {
+                    self.inherit = saved.live.is_none();
+                    self.live = saved.live.clone().unwrap_or_else(|| staged.live.clone());
+                }
+                self.editing = true;
+            } else {
+                self.editing = false;
+            }
+            self.channels[0].linked_to = None;
+            self.original = owner;
+            let count = self.apply(&mut staged);
+            if count > 0 { *cfg = staged; }
+            return count;
+        }
         if self.channels.len() == 1 && !self.platforms.valid(&owner, cfg) {
             return 0;
         }
@@ -327,7 +355,7 @@ impl App {
         let Some(mut d) = self.live_dialogs.pop_front() else {
             return;
         };
-        let s = &d.channels[0];
+        let s = d.channels[0].clone();
         let title = if d.channels.len() > 1 {
             format!("Добавить стримеров · {}", d.channels.len())
         } else {
@@ -338,12 +366,12 @@ impl App {
                 } else {
                     "Добавить стримера"
                 },
-                if s.name.is_empty() { &s.login } else { &s.name }
+                if s.name.is_empty() { crate::kick::slug(&s.login) } else { &s.name }
             )
         };
         let common = self.cfg(|c| c.live.clone());
         let (mut apply, mut cancel) = (false, false);
-        let modal=egui::Modal::new(Id::unique(("live_profile",&s.login))).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(),|ui|{
+        let modal=egui::Modal::new(Id::unique(("live_profile",d.original.clone()))).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(),|ui|{
             let area=ui.ctx().content_rect().size();
             ui.set_width((area.x-64.).clamp(280.,560.));
             ui.add(egui::Label::new(egui::RichText::new(&title).font(w::fb(w::T_TITLE)).color(p.text)).truncate()).on_hover_text(&title);
@@ -351,7 +379,21 @@ impl App {
             egui::ScrollArea::vertical().max_height((area.y-174.).max(105.)).auto_shrink([false,true]).show(ui,|ui|{
                 ui.set_width((ui.available_width()-12.).max(240.));
                 if d.channels.len()==1 {
-                    d.platforms.show(ui,p,s,&self.cfg(|c|c.streamers.clone()));
+                    let mut all = self.cfg(|c|c.streamers.clone());
+                    if d.editing && d.original != s.login {
+                        for row in &mut all {
+                            if row.linked_to.as_ref() == Some(&d.original) { row.linked_to = None; }
+                        }
+                    }
+                    d.platforms.show(ui,p,&mut d.channels[0],&all);
+                    if !d.editing && s.login != d.channels[0].login {
+                        if let Some(saved) = all.iter().find(|r| r.login == d.channels[0].login) {
+                            d.inherit = saved.live.is_none();
+                            d.live = saved.live.clone().unwrap_or_else(|| common.clone());
+                            d.editing = true;
+                            d.original = saved.login.clone();
+                        }
+                    }
                     ui.separator();
                 }
                 if d.channels.len()>1 {

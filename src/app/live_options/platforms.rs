@@ -54,7 +54,7 @@ impl Links {
     pub(super) fn ready(&self) -> bool {
         self.pending.is_none() && self.input.trim().is_empty()
     }
-    fn available(owner: &str, login: &str, all: &[Streamer]) -> bool {
+    pub(super) fn available(owner: &str, login: &str, all: &[Streamer]) -> bool {
         !all.iter().any(|s| {
             (same_login(&s.login, login) && s.linked_to.as_deref().is_some_and(|k| k != owner))
                 || s.linked_to.as_deref() == Some(login)
@@ -106,7 +106,7 @@ impl Links {
         self.pending = None;
         self.site = None;
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, p: &Pal, owner: &Streamer, all: &[Streamer]) {
+    pub(super) fn show(&mut self, ui: &mut Ui, p: &Pal, owner: &mut Streamer, all: &[Streamer]) {
         if let Some(rx) = &self.pending {
             use crossbeam_channel::TryRecvError;
             match rx.try_recv() {
@@ -127,11 +127,27 @@ impl Links {
                     .request_repaint_after(std::time::Duration::from_millis(150)),
             }
         }
-        let site = kick::site(&owner.login);
+        let mut drop_first = false;
         ui.horizontal(|ui| {
             w::platform_icon(ui, &owner.login);
-            w::label(ui, p, format!("{site} · {}",kick::slug(&owner.login)), w::T_TEXT, false);
+            let name = format!("{} · {}", kick::site(&owner.login), kick::slug(&owner.login));
+            let existing = all.iter().any(|r| same_login(&r.login, &owner.login));
+            let action = if existing { "Отвязать" } else { "Убрать" };
+            let width = (ui.available_width() - w::button_width(ui, action) - 16.).max(60.);
+            ui.allocate_ui_with_layout(vec2(width, w::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
+            });
+            if !self.rows.is_empty() {
+                drop_first = w::button(ui,p,action,Kind::Soft)
+                    .on_hover_text(if existing { "Канал останется отдельной карточкой" } else { "Не добавлять этот канал" }).clicked();
+            }
         });
+        if drop_first {
+            *owner = self.rows.remove(0);
+            ui.ctx().request_repaint();
+            return;
+        }
+        let site = kick::site(&owner.login);
         if single_video(&owner.login) && self.rows.is_empty() {
             w::wrap(
                 ui,
@@ -238,11 +254,20 @@ impl Links {
         } else {
             let used: Vec<_> = SITES.iter().enumerate().filter_map(|(i,&s)|
                 (site == s || self.rows.iter().any(|r| kick::site(&r.login)==s)).then_some(i)).collect();
-            if let Some(i) = picker::buttons(ui, p, &used, &used, &self.errors) {
+            let mut fix = picker::buttons(ui, p, &used, &used, &self.errors);
+            for (i, error) in self.errors.iter().enumerate() {
+                if let Some(reason) = error {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{} · {reason}", SITES[i])).font(w::f(w::T_HINT)).color(p.danger));
+                        if w::button(ui,p,"Исправить ник",Kind::Soft).clicked() { fix = Some(i); }
+                    });
+                }
+            }
+            if let Some(i) = fix {
                 self.site = Some(SITES[i]);
                 self.input = if self.retry[i].is_empty(){kick::slug(&owner.login).to_owned()}else{self.retry[i].clone()};
             }
-            picker::errors(ui, p, &self.errors);
+
         }
     }
 }
@@ -291,7 +316,7 @@ mod tests {
             w::setup_fonts(&ctx);
             let p = w::palette(theme);
             w::apply_style(&ctx, &p);
-            let owner = channel("main");
+            let mut owner = channel("main");
             let mut links = Links::default();
             links.rows.push(channel("yt:@very_very_long_channel_name"));
             links.site = Some("Kick");
@@ -304,7 +329,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(input, |ui| {
-                    links.show(ui, &p, &owner, &[]);
+                    links.show(ui, &p, &mut owner, &[]);
                     assert!(
                         ui.min_rect().left() >= -1. && ui.min_rect().right() <= width + 1.,
                         "{width}: {:?}",
