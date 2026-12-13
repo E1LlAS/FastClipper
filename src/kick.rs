@@ -301,7 +301,7 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
 // ---------- живой чат ----------
 
 /// Чтение чата эфира в отдельном потоке. on_message вызывается на каждое сообщение.
-pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
+pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, on_message: impl Fn(&str, &str) + Send + 'static) {
     std::thread::spawn(move || {
         // (номер канала, номер комнаты чата)
         let mut ids = (0u64, 0u64);
@@ -413,8 +413,8 @@ fn ws_take(buf: &mut Vec<u8>) -> Option<(u8, bool, Vec<u8>)> {
     Some((op, fin, data))
 }
 
-/// Текст сообщения чата из одной строки сервера. Смайлики Kick «[emote:123:имя]» превращаются в «имя».
-pub fn chat_text(line: &str) -> Option<String> {
+/// Автор и текст сообщения чата из одной строки сервера. Смайлики Kick «[emote:123:имя]» превращаются в «имя».
+fn chat_message(line: &str) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(line).ok()?;
     let ev = &v["push"]["pub"]["data"];
     if !s(ev, "event").ends_with("ChatMessageEvent") {
@@ -423,10 +423,13 @@ pub fn chat_text(line: &str) -> Option<String> {
     let d: Value = serde_json::from_str(ev["data"].as_str()?).ok()?;
     let text = s(&d, "content");
     let text = regex::Regex::new(r"\[emote:\d+:([^\]]*)\]").unwrap().replace_all(&text, "$1 ").trim().to_string();
-    (!text.is_empty()).then_some(text)
+    let sender = &d["sender"];
+    let id = n(sender, "id");
+    let author = if id != 0 { id.to_string() } else { s(sender, "username") };
+    (!text.is_empty()).then_some((author, text))
 }
 
-fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn(&str)) -> std::io::Result<()> {
+fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn(&str, &str)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
     let (host, path, token) = chat_access(channel_id).map_err(|e| bad(&e))?;
     let tcp = TcpStream::connect((host.as_str(), 443))?;
@@ -479,8 +482,8 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn
                         for line in text.lines() {
                             if line.trim() == "{}" {
                                 ws_send(&mut tls, 1, b"{}")?;
-                            } else if let Some(m) = chat_text(line) {
-                                on_message(&m);
+                            } else if let Some((author, m)) = chat_message(line) {
+                                on_message(&author, &m);
                             }
                         }
                     }
@@ -561,9 +564,13 @@ mod tests {
     #[test]
     fn chat_message_text() {
         let line = r#"{"push":{"channel":"chatrooms.1.v2","pub":{"data":{"event":"App\\Events\\ChatMessageEvent","data":"{\"content\":\"gg [emote:37226:KEKW] wp\"}"}}}}"#;
-        assert_eq!(chat_text(line).as_deref(), Some("gg KEKW  wp"));
-        assert_eq!(chat_text("{}"), None);
-        assert_eq!(chat_text(r#"{"push":{"pub":{"data":{"event":"Other","data":"{}"}}}}"#), None);
+        assert_eq!(chat_message(line), Some((String::new(), "gg KEKW  wp".into())));
+        let named = line.replace(r#"\"content\""#, r#"\"sender\":{\"username\":\"abc\"},\"content\""#);
+        assert_eq!(chat_message(&named).unwrap().0, "abc");
+        let identified = named.replace(r#"\"username\""#, r#"\"id\":42,\"username\""#);
+        assert_eq!(chat_message(&identified).unwrap().0, "42");
+        assert_eq!(chat_message("{}"), None);
+        assert_eq!(chat_message(r#"{"push":{"pub":{"data":{"event":"Other","data":"{}"}}}}"#), None);
     }
 
     #[test]

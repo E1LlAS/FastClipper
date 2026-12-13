@@ -3,8 +3,23 @@ use crate::live::Settings;
 
 pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
     let label_width = (ui.available_width() * 0.39).min(w::FORM_LABEL);
+    let label_tip = |ui: &mut Ui, title: &str, tip: &str| {
+        ui.horizontal(|ui| {
+            let space = ui.spacing().item_spacing.x;
+            w::form_label(ui, p, title, label_width - 18. - space, false);
+            w::help(ui, p, tip);
+        });
+    };
     let row = |ui: &mut Ui, label: &str, pre: &mut u32, post: &mut u32| {
-        w::form_label(ui, p, label, label_width, false);
+        label_tip(
+            ui,
+            label,
+            if label == "По команде" {
+                "Сколько секунд оставить до и после произнесённой команды."
+            } else {
+                "Сколько секунд сохранить до и после всплеска в чате или звуке."
+            },
+        );
         ui.horizontal_wrapped(|ui| {
             w::label(ui, p, "До", w::T_TEXT, false);
             ui.add(egui::DragValue::new(pre).range(3..=120).suffix(" с"));
@@ -19,21 +34,21 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
         .spacing([w::GAP_L, w::GAP_S])
         .show(ui, |ui| {
             row(ui, "Обычный момент", &mut live.pre, &mut live.post);
-            w::form_label(ui, p, "Сигналы", label_width, false);
+            label_tip(ui,"Сигналы","Реакция чата — резкий рост числа сообщений. Громкость — скачок звука по сравнению с обычным уровнем эфира. Достаточно одного сигнала. Ссылки не учитываются. Серия сообщений одного зрителя считается один раз до паузы в 10 секунд.");
             ui.horizontal_wrapped(|ui| {
                 w::check(ui, p, &mut live.use_chat, "Реакция чата");
                 w::check(ui, p, &mut live.use_audio, "Громкость");
             });
             ui.end_row();
             if live.use_chat || live.use_audio {
-                w::form_label(ui, p, "Чувствительность", label_width, false);
+                label_tip(ui,"Чувствительность","Чем выше, тем чаще находятся моменты. На 1 нужен всплеск чата в 4 раза или звука на 16 дБ, на 5 — в 1,9 раза или на 8 дБ. На голосовые команды не влияет.");
                 w::slider_u32(ui, &mut live.sensitivity, 1, 5, "");
                 ui.end_row();
-                w::form_label(ui, p, "Сохранять с оценкой от", label_width, false);
+                label_tip(ui,"Минимальная оценка","После всплеска Фастик оценивает реакцию чата и громкость. При пороге 45 момент с 44 баллами пропускается. 0 отключает фильтр. Голосовые команды проходят при любой оценке.");
                 w::slider_u32(ui, &mut live.min_score, 0, 90, "");
                 ui.end_row();
             }
-            w::form_label(ui, p, "Голосовая команда", label_width, false);
+            label_tip(ui,"Голосовая команда","Распознаёт слова в звуке эфира, включая голоса гостей. Сообщения в чате команду не запускают.");
             w::check(ui, p, &mut live.command, "Сохранять по голосу в эфире");
             ui.end_row();
             if live.command {
@@ -43,20 +58,44 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
                     &mut live.command_pre,
                     &mut live.command_post,
                 );
+                label_tip(ui,"Модель речи","Быстро — Parakeet. Точнее — Whisper large-v3-turbo для русской речи. При нескольких эфирах возможна задержка.");
+                let mut model = live.accurate as usize;
+                w::seg(ui, p, "voice_model", &["Быстро", "Точнее"], &mut model);
+                live.accurate = model == 1;
+                ui.end_row();
             }
         });
     if live.command {
+        let (name, _, mb, _) = crate::subs::MODELS[live.accurate as usize];
+        let download = if crate::subs::have_model(name) {
+            "уже скачана".into()
+        } else {
+            format!("скачается один раз (≈ {mb} МБ)")
+        };
         w::wrap(
             ui,
             p,
-            "«Клип», «делайте клип», «клипаните» и «сохрани момент» сработают даже при низкой оценке. Время считается от команды. Повторы за 20 секунд дают один клип.",
+            if live.accurate {
+                "На слабом или загруженном процессоре «Точнее» может распознать команду слишком поздно. Фастик не успеет сохранить клип. Для нескольких эфиров лучше выбрать «Быстро»."
+            } else {
+                "На слабом процессоре даже «Быстро» может не успеть распознать команду и сохранить клип. Если есть задержка, сократи число одновременных эфиров."
+            },
+            w::T_HINT,
+            false,
+        );
+        w::wrap(
+            ui,
+            p,
+            format!(
+                "Модель «{name}» {download}. Речь обрабатывается на компьютере, включая голоса гостей."
+            ),
             w::T_HINT,
             true,
         );
         w::wrap(
             ui,
             p,
-            "Речь из трансляции распознаётся на компьютере. Слышны и голоса гостей. Модель «Быстро» (≈ 670 МБ) скачается один раз.",
+            "«Клип», «делайте клип», «клипаните» и «сохрани момент» сработают даже при низкой оценке. Повторы за 20 секунд дают один клип.",
             w::T_HINT,
             true,
         );
@@ -79,7 +118,22 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
     );
 }
 
+mod platforms;
+
+// Регистр @ника YouTube не различает, но ID видео и канала регистрозависимы.
+fn login_key(login: &str) -> String {
+    if login.starts_with("yt:@") {
+        login.to_lowercase()
+    } else {
+        login.to_owned()
+    }
+}
+
+pub(super) fn same_login(a: &str, b: &str) -> bool {
+    a == b || (a.starts_with("yt:@") && b.starts_with("yt:@") && login_key(a) == login_key(b))
+}
 pub(super) struct Dialog {
+    platforms: platforms::Links,
     channels: Vec<Streamer>,
     editing: bool,
     shared: bool,
@@ -91,6 +145,7 @@ impl Dialog {
     fn new(channels: Vec<Streamer>, editing: bool, cfg: &store::Config) -> Self {
         let local = channels[0].live.as_ref();
         Self {
+            platforms: platforms::Links::new(&channels[0], cfg),
             shared: cfg.shared_live,
             inherit: local.is_none(),
             live: local.unwrap_or(&cfg.live).clone(),
@@ -100,6 +155,10 @@ impl Dialog {
     }
 
     fn apply(mut self, cfg: &mut store::Config) -> usize {
+        let owner = self.channels[0].login.clone();
+        if self.channels.len() == 1 && !self.platforms.valid(&owner, cfg) {
+            return 0;
+        }
         self.live.normalize();
         let local = (!self.inherit).then_some(self.live);
         if self.editing {
@@ -113,35 +172,58 @@ impl Dialog {
             if !self.shared {
                 s.live = local;
             }
+            self.platforms.save(&owner, cfg);
             cfg.shared_live = self.shared;
             return 1;
         }
+        let single = self.channels.len() == 1;
         let count = cfg.streamers.len();
         for mut s in self.channels {
             if cfg
                 .streamers
                 .iter()
-                .any(|existing| existing.login == s.login)
+                .any(|existing| same_login(&existing.login, &s.login))
             {
                 continue;
             }
             s.live = local.clone();
             cfg.streamers.push(s);
         }
-        cfg.streamers.len() - count
+        let added = cfg.streamers.len() - count;
+        if single && added == 1 {
+            self.platforms.save(&owner, cfg);
+        }
+        added
     }
+}
+
+fn recording_channel(owner: &str, channels: &[Streamer]) -> String {
+    channels
+        .iter()
+        .filter(|s| !crate::youtube_live::is(&s.login))
+        .min_by_key(|s| {
+            if s.login == owner {
+                0
+            } else if s.linked_to.as_deref() == Some(owner) {
+                1
+            } else {
+                2
+            }
+        })
+        .map(|s| s.login.clone())
+        .unwrap_or_default()
 }
 
 impl App {
     pub(super) fn queue_streamers(&mut self, mut channels: Vec<Streamer>, batch: bool) {
         let mut have: HashSet<_> =
-            self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
+            self.cfg(|c| c.streamers.iter().map(|s| login_key(&s.login)).collect());
         have.extend(
             self.live_dialogs
                 .iter()
-                .flat_map(|d| d.channels.iter().map(|s| s.login.clone())),
+                .flat_map(|d| d.channels.iter().map(|s| login_key(&s.login))),
         );
-        channels.retain(|s| have.insert(s.login.clone()));
+        channels.retain(|s| have.insert(login_key(&s.login)));
         if channels.is_empty() {
             self.say_hint(if batch {
                 "Нет новых стримеров в эфире."
@@ -172,22 +254,15 @@ impl App {
             self.say_hint("Список стримеров уже изменился.");
             return;
         }
+        self.eng.sync_watchers();
+        if self.vod_login.is_empty() {
+            self.vod_login = self.cfg(|c| recording_channel(&name, &c.streamers));
+        }
+        let name = crate::kick::show(&name);
         if editing {
             self.say_ok(format!("Настройки эфира для {name} сохранены."));
         } else {
             self.add_text.clear();
-            self.eng.sync_watchers();
-            if self.vod_login.is_empty() {
-                self.vod_login = self.cfg(|c| {
-                    c.streamers
-                        .iter()
-                        .rev()
-                        .take(count)
-                        .find(|s| !crate::youtube_live::is(&s.login))
-                        .map(|s| s.login.clone())
-                        .unwrap_or_default()
-                });
-            }
             if count == 1 {
                 self.say_ok(format!("{name} добавлен. Слежу за эфиром."));
             } else {
@@ -223,6 +298,10 @@ impl App {
             ui.add_space(w::GAP_S);
             egui::ScrollArea::vertical().max_height((area.y-174.).max(105.)).auto_shrink([false,true]).show(ui,|ui|{
                 ui.set_width((ui.available_width()-12.).max(240.));
+                if d.channels.len()==1 {
+                    d.platforms.show(ui,p,s,&self.cfg(|c|c.streamers.clone()));
+                    ui.separator();
+                }
                 if d.channels.len()>1 {
                     w::wrap(ui,p,"Один набор для выбранных каналов. Позже каждый можно изменить отдельно.",w::T_HINT,true);
                 }
@@ -246,7 +325,7 @@ impl App {
             });
             ui.add_space(w::GAP_S);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                apply=w::button(ui,p,if d.editing {"Сохранить"} else {"Добавить"},Kind::Accent).clicked();
+                ui.add_enabled_ui(d.channels.len()>1 || d.platforms.ready(),|ui| { apply=w::button(ui,p,if d.editing {"Сохранить"} else {"Добавить"},Kind::Accent).clicked(); });
                 cancel=w::button(ui,p,"Отмена",Kind::Soft).clicked();
             });
         });
@@ -289,7 +368,11 @@ mod tests {
                 };
                 let mut out = ctx.run_ui(input, |ui| {
                     controls(ui, &palette, &mut opts);
-                    assert!(ui.min_rect().right() <= width + 1., "{width}: {:?}", ui.min_rect());
+                    assert!(
+                        ui.min_rect().right() <= width + 1.,
+                        "{width}: {:?}",
+                        ui.min_rect()
+                    );
                 });
                 out.textures_delta.clear();
             }

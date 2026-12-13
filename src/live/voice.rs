@@ -2,7 +2,7 @@
 use super::{Segments, SessionDir, Window, commands};
 use crate::{ff, subs};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
@@ -15,7 +15,7 @@ const MAX_BATCH: f64 = 24.0;
 
 struct Task {
     cancel: Arc<AtomicBool>,
-    started: Instant,
+    started: Arc<OnceLock<Instant>>,
     until: f64,
     handle: JoinHandle<Result<Hits, String>>,
 }
@@ -23,6 +23,7 @@ struct Task {
 #[derive(Default)]
 pub struct Scanner {
     // Координаты файла. Не привязываем распознавание к часам окончания работы модели.
+    accurate: bool,
     cursor: f64,
     from: f64,
     retry: Option<Instant>,
@@ -36,11 +37,26 @@ impl Drop for Scanner {
     }
 }
 
+// В конце окна Whisper иногда дописывает отдельное «клип» во время тишины.
+// Два интервала по 20 мс отсекают одиночный щелчок. Допуск по времени
+// оставляет место для неточной разметки начала короткой команды.
+fn audible(levels: &[f64]) -> bool {
+    levels.windows(2).any(|pair| pair[0] > -72.0 && pair[1] > -72.0)
+}
+
+fn audible_near(levels: &[f64], offset: f64) -> bool {
+    let lo = ((offset - 0.30) * 50.0).floor() as usize;
+    let hi = (((offset + 0.55) * 50.0).ceil() as usize).min(levels.len());
+    levels.get(lo..hi).is_some_and(audible)
+}
+
 fn recognize(
     dir: &SessionDir,
     win: Window,
     start: f64,
+    accurate: bool,
     stop: &AtomicBool,
+    started: &OnceLock<Instant>,
     report: impl Fn(String),
 ) -> Result<Hits, String> {
     let list = dir.0.join("parts.ffconcat");
@@ -74,13 +90,35 @@ fn recognize(
             ff::err_text(&r)
         ));
     }
-    let words = subs::stream_words(&wav, start, stop, report)?;
+    let levels = subs::envelope(&wav);
+    if levels.is_empty() {
+        return Err("в отрезке отсутствуют звуковые данные".into());
+    }
+    if !audible(&levels) {
+        return Ok(Vec::new());
+    }
+    let words = subs::stream_words(&wav, &levels, start, start + win.len, accurate, stop, || {
+        let _ = started.set(Instant::now());
+    }, report)?;
     #[cfg(test)]
     if std::env::var_os("FC_TRACE_WORDS").is_some() {
         println!("heard {:.2} {}", start, words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "));
     }
-    Ok(commands::detect(&words))
+    // Сначала проверяем всю фразу, чтобы не потерять отрицание или «дайте».
+    let mut hits = commands::detect(&words);
+    hits.retain(|(at, _)| audible_near(&levels, at - start));
+    Ok(hits)
 }
+// На эфире ограничиваем только время самой модели, без очереди и скачивания.
+// При завершении у всех оставшихся отрезков один общий бюджет ожидания.
+fn timed_out(running: Option<Duration>, draining: Option<Duration>) -> bool {
+    if let Some(t) = draining {
+        t >= Duration::from_secs(40)
+    } else {
+        running.is_some_and(|t| t >= Duration::from_secs(120))
+    }
+}
+
 impl Scanner {
     #[cfg(test)]
     pub(crate) fn drained_through(&self, end: f64) -> bool {
@@ -92,11 +130,20 @@ impl Scanner {
         segs: &Segments,
         dir: &Arc<SessionDir>,
         enabled: bool,
+        accurate: bool,
         drain: bool,
         stop: &AtomicBool,
         report: impl Fn(String) + Clone + Send + 'static,
     ) -> Hits {
+        if self.accurate != accurate {
+            self.accurate = accurate;
+            self.retry = None;
+            if let Some(task) = self.job.take() {
+                task.cancel.store(true, Ordering::Release);
+            }
+        }
         let mut found = Vec::new();
+        let drain_started = drain.then(Instant::now);
         let Some((_, last)) = segs.closed.last_key_value() else {
             return found;
         };
@@ -112,14 +159,15 @@ impl Scanner {
             }
             if let Some(job) = &self.job {
                 if !job.handle.is_finished() {
-                    if job.started.elapsed() > Duration::from_secs(if drain { 40 } else { 120 }) {
+                    if timed_out(job.started.get().map(Instant::elapsed), drain_started.map(|t| t.elapsed())) {
                         job.cancel.store(true, Ordering::Release);
                         self.job = None;
                         self.retry = Some(Instant::now() + Duration::from_secs(10));
-                        report(
-                            "Распознавание голоса не успевает за эфиром. Повторю через 10 секунд."
-                                .into(),
-                        );
+                        report(if drain {
+                            "Эфир завершён. Не успел распознать последние команды.".into()
+                        } else {
+                            "Распознавание голоса не успевает за эфиром. Повторю через 10 секунд.".into()
+                        });
                         return found;
                     }
                     if !drain {
@@ -181,8 +229,10 @@ impl Scanner {
             };
             let cancel = Arc::new(AtomicBool::new(false));
             let (flag, log, keep) = (cancel.clone(), report.clone(), dir.clone());
+            let started = Arc::new(OnceLock::new());
+            let timer = started.clone();
             let handle = std::thread::spawn(move || {
-                let result = recognize(&pinned, win, start, &flag, log);
+                let result = recognize(&pinned, win, start, accurate, &flag, &timer, log);
                 drop(pinned);
                 drop(keep);
                 result
@@ -190,7 +240,7 @@ impl Scanner {
             self.job = Some(Task {
                 cancel,
                 handle,
-                started: Instant::now(),
+                started,
                 until,
             });
             if !drain {
@@ -204,6 +254,32 @@ impl Scanner {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn rejects_silent_repetitions_but_accepts_short_quiet_commands() {
+        let mut levels = vec![-100.0; 350];
+        assert!(!audible(&levels));
+        levels[80..86].fill(-63.0);
+        levels[280] = -12.0;
+        assert!(audible_near(&levels, 1.55));
+        assert!(audible_near(&levels, 1.85));
+        assert!(!audible_near(&levels, 5.60));
+        assert!(!audible_near(&levels, 12.0));
+        levels[0..4].fill(-38.0);
+        levels[348..].fill(-50.0);
+        assert!(audible_near(&levels, 0.0));
+        assert!(audible_near(&levels, 6.99));
+    }
+
+    #[test]
+    fn download_has_no_live_timeout_but_drain_is_bounded() {
+        let old = Duration::from_secs(125);
+        assert!(!timed_out(None, None));
+        assert!(!timed_out(Some(Duration::ZERO), None));
+        assert!(timed_out(Some(old), None));
+        assert!(timed_out(None, Some(Duration::from_secs(41))));
+        assert!(!timed_out(Some(old), Some(Duration::ZERO)));
+    }
 
     #[test]
     #[ignore = "Uses a local speech fixture, FFmpeg and installed Parakeet"]
@@ -262,10 +338,10 @@ mod tests {
         closed.update(&dir.0, 108., false);
         let mut scanner = Scanner::default();
         let flag = AtomicBool::new(false);
-        let mut hits = scanner.tick(&closed, &dir, true, false, &flag, |s| println!("{s}"));
+        let mut hits = scanner.tick(&closed, &dir, true, false, false, &flag, |s| println!("{s}"));
         std::fs::write(dir.0.join("segments.csv"), full).unwrap();
         closed.update(&dir.0, 114., true);
-        hits.extend(scanner.tick(&closed, &dir, true, true, &flag, |s| println!("{s}")));
+        hits.extend(scanner.tick(&closed, &dir, true, false, true, &flag, |s| println!("{s}")));
         println!("Speech: {hits:?}");
         if expected == "<none>" {
             assert!(hits.is_empty());
@@ -297,7 +373,7 @@ mod tests {
         let mut disabled = Scanner::default();
         assert!(
             disabled
-                .tick(&closed, &dir, false, true, &flag, |_| {})
+                .tick(&closed, &dir, false, false, true, &flag, |_| {})
                 .is_empty()
         );
         assert!(disabled.job.is_none());

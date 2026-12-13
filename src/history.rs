@@ -51,7 +51,7 @@ pub struct History {
 
 impl History {
     pub fn load() -> Self {
-        Self { entries: store::read_json(&store::app_dir().join("history.json")).unwrap_or_default(), ..Default::default() }
+        Self { entries: store::read_user_json(&store::app_dir().join("history.json")).unwrap_or_default(), ..Default::default() }
     }
 
     fn save(&self) -> std::io::Result<()> {

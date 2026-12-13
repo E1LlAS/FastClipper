@@ -672,6 +672,66 @@ pub fn swatch(ui: &mut Ui, p: &Pal, col: Color32, on: bool, hint: &str) -> Respo
     resp.on_hover_text(hint)
 }
 
+pub fn palette_swatch(ui: &mut Ui, p: &Pal, custom: Option<Color32>) -> Response {
+    let hint = "Свой цвет — открыть палитру";
+    if let Some(col) = custom {
+        swatch(ui, p, col, true, hint)
+    } else {
+        let resp = swatch(ui, p, p.soft, false, hint);
+        let c = resp.rect.center();
+        for k in 0..12 {
+            let a = k as f32 / 12.0 * std::f32::consts::TAU;
+            let col: Color32 = egui::epaint::Hsva::new(k as f32 / 12.0, 0.85, 1.0, 1.0).into();
+            ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 7.5, 2.6, col);
+        }
+        resp
+    }
+}
+
+/// Значки площадок в карточке. Геометрия в точках egui масштабируется вместе с интерфейсом.
+pub fn platform_icon(ui: &mut Ui, login: &str) -> Response {
+    let site = crate::kick::site(login);
+    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    if ui.is_rect_visible(r) {
+        let painter = ui.painter();
+        let point = |x, y| r.min + vec2(x, y);
+        let rect = |x, y, w, h| Rect::from_min_size(point(x, y), vec2(w, h));
+        let poly = |points: &[(f32, f32)], color| {
+            let vertices = points.iter().map(|&(x, y)| point(x, y)).collect();
+            painter.add(egui::Shape::convex_polygon(vertices, color, Stroke::NONE));
+        };
+        match site {
+            "Kick" => {
+                painter.rect_filled(r, 5, hex(0x53fc18));
+                // Ступенчатая K.
+                for (x, y, w, h) in [
+                    (4., 4., 4., 12.), (8., 8., 4., 4.),
+                    (10., 6., 4., 2.), (12., 4., 4., 2.),
+                    (10., 12., 4., 2.), (12., 14., 4., 2.),
+                ] {
+                    painter.rect_filled(rect(x, y, w, h), 0, hex(0x0b0e0f));
+                }
+            }
+            "YouTube" => {
+                painter.rect_filled(rect(0., 3., 20., 14.), 4, hex(0xff0033));
+                poly(&[(8., 6.5), (14., 10.), (8., 13.5)], Color32::WHITE);
+            }
+            _ => {
+                painter.rect_filled(r, 5, hex(0x9146ff));
+                poly(&[(3., 6.), (6., 3.), (17., 3.), (17., 11.),
+                       (12., 16.), (3., 16.)], hex(0x180d27));
+                poly(&[(6., 15.), (10., 15.), (6., 19.)], hex(0x180d27));
+                poly(&[(6., 4.), (16., 4.), (16., 10.), (13., 13.), (6., 13.)], Color32::WHITE);
+                poly(&[(8.5, 12.), (12., 12.), (8.5, 15.5)], Color32::WHITE);
+                for x in [9., 12.5] {
+                    painter.rect_filled(rect(x, 6., 1.5, 4.), 0, hex(0x180d27));
+                }
+            }
+        }
+    }
+    resp.on_hover_text(site)
+}
+
 pub fn grade_color(p: &Pal, g: &str) -> Color32 {
     match (g, p.dark) {
         ("Огонь", true) => hex(0xff7a45),

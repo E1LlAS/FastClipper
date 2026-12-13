@@ -3,6 +3,51 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+/// Один зритель не может в одиночку создать всплеск в окне 7–8 секунд.
+#[derive(Default)]
+pub struct ChatFilter {
+    recent: std::collections::HashMap<String,f64>,
+    last_cleanup: f64,
+}
+
+pub fn contains_link(text:&str)->bool {
+    static LINKS: OnceLock<Regex> = OnceLock::new();
+    LINKS.get_or_init(|| Regex::new(
+        r"(?i)(?:[a-z][a-z0-9+.-]*://|www\.|(?:[\p{L}\d_-]+\.)+(?:[a-z]{2,63}|рф|рус|онлайн|xn--[a-z0-9-]+)\b|(?:\d{1,3}\.){3}\d{1,3}(?:[:/]|$))"
+    ).unwrap()).is_match(text)
+}
+
+impl ChatFilter {
+    pub fn accept(&mut self, at:f64, author:&str)->bool {
+        const WINDOW:f64=10.;
+        if at-self.last_cleanup>=30. {
+            self.recent.retain(|_,t|at-*t<WINDOW);
+            self.last_cleanup=at;
+        }
+        // Даже при отсутствии идентификатора целая серия даёт максимум один голос.
+        if let Some(last) = self.recent.get_mut(author) {
+            let accepted = at - *last >= WINDOW;
+            *last = at;
+            return accepted;
+        }
+        self.recent.insert(author.to_owned(), at);
+        true
+    }
+}
+
+#[test]
+fn ignore_links_and_limit_bursts_per_author() {
+    for s in ["КЛИП https://clips.twitch.tv/ABC","KEKW t.me/test","WWW.EXAMPLE.ORG","youtube.com/abc","пример.рф","discord.gg/test"] {
+        assert!(contains_link(s),"{s}");
+    }
+    for s in ["ахаха", "GG!", "1.25", "это... клип"] { assert!(!contains_link(s)); }
+    let mut filter=ChatFilter::default();
+    assert!(filter.accept(299.,"one"));
+    for i in 300..320 { assert!(!filter.accept(i as f64,"one")); }
+    assert!(filter.accept(319.,"two"));
+    assert!(filter.accept(329.,"one"));
+}
+
 fn react_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {

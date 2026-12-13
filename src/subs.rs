@@ -264,6 +264,21 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         tidy(&mut words, b);
         return Ok(words);
     }
+    let result = whisper_words(&cli, &model, &wav, &out, a, b, quality, code, preset, threads, None, stop, step);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn poll_speech(child: &mut std::process::Child) -> R<Option<std::process::ExitStatus>> {
+    child.try_wait().map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        format!("не удалось проверить процесс распознавания ({error})")
+    })
+}
+
+fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, quality:&str,
+    code:&str, preset:&str, threads:usize, live_levels:Option<&[f64]>, stop:&AtomicBool, step:&dyn Fn(String))->R<Vec<Word>> {
     let help = cli_help(&cli);
     // точная привязка слов ко времени есть только в свежих сборках whisper.cpp и не работает вместе с flash attention
     let dtw = help.contains("--dtw") && help.contains("--no-flash-attn") && help.contains("--output-json-full");
@@ -271,6 +286,12 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         .iter()
         .map(|x| x.to_string())
         .collect();
+    if live_levels.is_some() && help.contains("--audio-ctx") {
+        // Whisper кодирует 50 позиций в секунду. Не обрабатываем 30 секунд тишины для коротких фрагментов.
+        let context=(((b-a)*50.).ceil() as usize + 64).clamp(256,1500);
+        args.extend(["-ac".to_owned(),context.to_string()]);
+        args.extend(["-bs","1","-bo","1","-nf"].map(String::from));
+    }
     if dtw {
         args.extend(["-ojf", "-nfa", "-dtw", preset].map(String::from));
     } else {
@@ -280,7 +301,10 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     ff::hide(&mut c);
     c.current_dir(cli.parent().unwrap_or(Path::new(".")));
     c.args(&args);
-    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // У каждого задания собственная папка. Даже длинная диагностика не блокирует процесс.
+    let log = wav.with_extension("log");
+    let stderr = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
     let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
     let (t0, mut shown) = (std::time::Instant::now(), 0u64);
     let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт дольше самого отрезка." } else { "" };
@@ -292,16 +316,13 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         }
         if stop.load(Ordering::Relaxed) {
             let _ = child.kill();
-            let _ = std::fs::remove_dir_all(&work);
+            let _ = child.wait();
             return Err("остановлено".into());
         }
-        if let Ok(Some(st)) = child.try_wait() {
+        if let Some(st) = poll_speech(&mut child)? {
             if !st.success() {
-                let mut e = String::new();
-                if let Some(mut er) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut er, &mut e);
-                }
-                let _ = std::fs::remove_dir_all(&work);
+                let bytes = std::fs::read(&log).unwrap_or_default();
+                let e = String::from_utf8_lossy(&bytes);
                 let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
                 return Err(format!("распознавание не получилось ({last})"));
             }
@@ -310,8 +331,14 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     let text = std::fs::read(out.with_extension("json")).map_err(|e| format!("распознавание ничего не вернуло ({e})"))?;
-    let env = envelope(&wav);
-    let _ = std::fs::remove_dir_all(&work);
+    let offline_levels;
+    let env = match live_levels {
+        Some(levels) => levels,
+        None => {
+            offline_levels = envelope(wav);
+            &offline_levels
+        }
+    };
     // внутри слов модель режет текст на куски не по буквам: у отдельных кусков бывает битая кодировка, у целых слов — нет
     let d: Value = serde_json::from_str(&String::from_utf8_lossy(&text)).map_err(|e| e.to_string())?;
     let mut words = vec![];
@@ -348,35 +375,41 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         words.push(Word { t0: ((a + f) * 100.0).round() / 100.0, t1: ((a + to) * 100.0).round() / 100.0, text: t });
     }
     drop_ghosts(&mut words, b);
-    snap_onsets(&mut words, &env, a);
+    snap_onsets(&mut words, env, a);
     tidy(&mut words, b);
     Ok(words)
 }
 
 /// Распознавание звука эфира идёт отдельно от субтитров. Для всех эфиров
 /// одновременно запускаем не больше одного процесса с моделью.
-pub(crate) fn stream_words(wav:&Path, start:f64, stop:&AtomicBool, report:impl Fn(String))->R<Vec<Word>> {
+pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurate:bool, stop:&AtomicBool, started:impl FnOnce(), report:impl Fn(String))->R<Vec<Word>> {
     static LIVE: Mutex<()> = Mutex::new(());
-    let _slot=LIVE.lock().unwrap_or_else(|e|e.into_inner());
     if stop.load(Ordering::Acquire){return Err("остановлено".into())}
-    let (cli,model)=if ready("Быстро") {
-        (find_cli(&whisper_dir(),"parakeet-cli.exe").ok_or("не найден Parakeet")?,model_path("Быстро"))
+    let (quality,_,mb,preset)=MODELS[accurate as usize];
+    let binary=if accurate {"whisper-cli.exe"} else {"parakeet-cli.exe"};
+    let (cli,model)=if ready(quality) {
+        (find_cli(&whisper_dir(),binary).ok_or("не найден модуль распознавания")?,model_path(quality))
     }else{
-        // Общие каталоги с редактором блокируем только при установке.
         let _setup=LOCK.lock().unwrap_or_else(|e|e.into_inner());
         if stop.load(Ordering::Acquire){return Err("остановлено".into())}
-        let cli=ensure_cli("parakeet-cli.exe",&report)?;
-        if !have_model("Быстро"){report("Готовлю модель для голосовых команд (около 670 МБ)…".into())}
-        let model=ensure_model("Быстро",stop,&|_|{})?;
-        report("Голосовые команды готовы.".into());
+        let cli=ensure_cli(binary,&report)?;
+        if !have_model(quality){report(format!("Готовлю модель «{quality}» для голосовых команд (около {mb} МБ)…"))}
+        let model=ensure_model(quality,stop,&|_|{})?;
+        report(format!("Голосовые команды готовы · {quality}."));
         (cli,model)
     };
     if stop.load(Ordering::Acquire){return Err("остановлено".into())}
-    let threads=std::thread::available_parallelism().map(|n|n.get()/2).unwrap_or(2).clamp(1,3);
+    // Подготовка модели не должна задерживать эфиры с уже установленной моделью.
+    let _slot=LIVE.lock().unwrap_or_else(|e|e.into_inner());
+    if stop.load(Ordering::Acquire){return Err("остановлено".into())}
+    started();
+    let threads=std::thread::available_parallelism().map(|n|n.get()/2).unwrap_or(2).clamp(1,if accurate {8} else {3});
+    if accurate {
+        return whisper_words(&cli,&model,wav,&wav.with_file_name("words"),start,end,quality,"ru",preset,threads,Some(levels),stop,&|_|{})
+    }
     parakeet(&cli,&model,wav,start,threads,stop,&|_|{})
 }
 
-/// Модель Parakeet: быстрая, язык определяет сама, время каждого куска слова отдаёт сразу.
 fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
     let log = wav.with_extension("log");
     let f = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -399,7 +432,7 @@ fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: 
             let _ = child.wait();
             return Err("остановлено".into());
         }
-        if let Ok(Some(st)) = child.try_wait() {
+        if let Some(st) = poll_speech(&mut child)? {
             break st;
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -495,7 +528,7 @@ fn tidy(words: &mut Vec<Word>, end: f64) {
 }
 
 /// Громкость звука каждые 20 мс в дБ (wav 16 кГц, моно, 16 бит), слегка сглаженная.
-fn envelope(wav: &Path) -> Vec<f64> {
+pub(crate) fn envelope(wav: &Path) -> Vec<f64> {
     let Ok(bytes) = std::fs::read(wav) else { return vec![] };
     // данные начинаются после блока «data» и его длины
     let start = bytes.windows(4).position(|w| w == b"data").map(|p| p + 8).unwrap_or(44);
