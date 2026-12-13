@@ -21,10 +21,14 @@ pub fn open(engine: &Engine, source: RecordingSource, cfg: Config) {
 }
 
 pub fn retrieve(engine: &Engine, source: RecordingSource, cfg: Config) -> Result<Clip, String> {
+    retrieve_at(engine, source, cfg, 0.02)
+}
+
+pub(crate) fn retrieve_at(engine: &Engine, source: RecordingSource, cfg: Config, start:f64) -> Result<Clip, String> {
     let source = normalize(source);
     check_stop(&engine.stop)?;
-    engine.progress("Открываю полную запись…", 0.02);
-    let say = |label| engine.progress(label, 0.02);
+    engine.progress("Открываю видео…", start);
+    let say = |label| engine.progress(label, start);
     let (path, info, id) = if let RecordingSource::FileOrUrl(file) = &source
         && !is_url(file)
     {
@@ -79,7 +83,7 @@ pub fn retrieve(engine: &Engine, source: RecordingSource, cfg: Config) -> Result
         ]),
         ..Default::default()
     };
-    engine.progress("Полная запись готова", 1.0);
+    engine.progress("Видео готово к монтажу", 1.0);
     Ok(clip)
 }
 
@@ -300,7 +304,7 @@ fn finished_hls_duration(url: &str, stop: &AtomicBool) -> Result<f64, String> {
     closed_hls_duration(&text)
 }
 
-fn closed_hls_duration(text: &str) -> Result<f64, String> {
+pub(crate) fn closed_hls_duration(text: &str) -> Result<f64, String> {
     if !text.trim_start().starts_with("#EXTM3U") {
         return Err("Сервис не вернул плейлист записи.".into());
     }

@@ -274,7 +274,7 @@ fn select_height(streams: Vec<Stream>, max_h: u32) -> Option<Stream> {
     })
 }
 
-fn attributes(mut line: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn attributes(mut line: &str) -> impl Iterator<Item = (&str, &str)> {
     std::iter::from_fn(move || {
         let (key, value) = line.split_once('=')?;
         let (value, rest) = if let Some(quoted) = value.strip_prefix('"') {

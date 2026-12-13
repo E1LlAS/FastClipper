@@ -194,18 +194,24 @@ pub fn ready(quality: &str) -> bool {
 /// Для эфира: клип на Twitch ждать нельзя.
 pub fn transcribe_now(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool) -> R<Vec<Word>> {
     let g = LOCK.try_lock().map_err(|_| "распознавание занято")?;
-    transcribe_locked(g, path, a, b, quality, lang, stop, &|_| {})
+    transcribe_locked(g, path, a, b, quality, lang, stop, &|_| {}, None)
 }
 
 pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
     let g = LOCK.lock().unwrap();
-    transcribe_locked(g, path, a, b, quality, lang, stop, step)
+    transcribe_locked(g, path, a, b, quality, lang, stop, step, None)
 }
 
 /// Читаем длинные записи порциями. На стыке сохраняем слово в той части,
 /// в которой оказалась его середина. Все метки остаются на шкале исходника.
 pub fn transcribe_range(path: &str, start: f64, end: f64, quality: &str, lang: &str, stop: &AtomicBool,
     report: &dyn Fn(String, f64)) -> R<Vec<Word>> {
+    transcribe_track(path, start, end, quality, lang, stop, report, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &str, stop: &AtomicBool,
+    report: &dyn Fn(String, f64), track: Option<usize>) -> R<Vec<Word>> {
     let span = end - start;
     if span <= 0.0 || !span.is_finite() { return Err("Не задан отрезок для распознавания.".into()); }
     let mut words = Vec::new();
@@ -223,7 +229,7 @@ pub fn transcribe_range(path: &str, start: f64, end: f64, quality: &str, lang: &
             report(msg,progress);
         };
         step("Распознаю речь…".into());
-        let text=transcribe(path,from,to,quality,lang,stop,&step)?;
+        let text=transcribe_locked(LOCK.lock().unwrap(),path,from,to,quality,lang,stop,&step,track)?;
         words.extend(text.into_iter().filter(|w| {
             let middle=(w.t0+w.t1)*0.5;
             middle>=base && (middle<edge || (i+1==parts && middle<=edge))
@@ -235,7 +241,7 @@ pub fn transcribe_range(path: &str, start: f64, end: f64, quality: &str, lang: &
 }
 
 #[allow(clippy::too_many_arguments)]
-fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
+fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String), track: Option<usize>) -> R<Vec<Word>> {
     let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
     let cli = ensure_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }, step)?;
     let model = ensure_model(quality, stop, step)?;
@@ -246,7 +252,11 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     let work = std::env::temp_dir().join(format!("fc_subs_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&work);
     let wav = work.join("speech.wav");
-    let r = ff::run(&["-ss", &format!("{a:.2}"), "-t", &format!("{:.2}", (b - a).max(0.5)), "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", &wav.to_string_lossy()]);
+    let mut args = vec!["-ss".into(), format!("{a:.2}"), "-t".into(), format!("{:.2}", (b - a).max(0.5)), "-i".into(), path.to_owned()];
+    if let Some(n) = track { args.extend(["-map".into(), format!("0:a:{n}")]); }
+    args.extend(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"].map(String::from));
+    args.push(wav.to_string_lossy().into_owned());
+    let r = ff::run(&args);
     if !ff::ok(&r) || std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 2000 {
         let _ = std::fs::remove_dir_all(&work);
         return Err("в этом клипе нет звука".into());

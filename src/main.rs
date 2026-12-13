@@ -5,6 +5,7 @@ mod audio;
 mod blur_preview;
 mod camfind;
 mod censor;
+mod cinema;
 mod user_words;
 mod compilation;
 mod library;

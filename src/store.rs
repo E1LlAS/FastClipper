@@ -50,6 +50,10 @@ fn yes() -> bool {
 pub struct Config {
     pub streamers: Vec<Streamer>,
     pub streamer_sort: u8,
+    #[serde(default,skip_serializing_if="crate::app::desktop::Desktop::empty")]
+    pub desktop:crate::app::desktop::Desktop,
+    #[serde(default, skip_serializing_if="std::collections::BTreeSet::is_empty")]
+    pub folded_cards: std::collections::BTreeSet<String>,
     pub live_first: bool,
     pub out_dir: String,
     pub edited_dir: String,
@@ -105,6 +109,8 @@ pub struct Config {
     pub direct_update: bool,
     /// Когда программу запускали в прошлый раз, секунды Unix. 0 – ещё ни разу.
     pub last_seen: i64,
+    #[serde(skip)]
+    pub incompatible: Map<String, Value>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -116,6 +122,8 @@ impl Default for Config {
         Self {
             streamers: vec![],
             streamer_sort: 0,
+            desktop:Default::default(),
+            folded_cards: Default::default(),
             live_first: true,
             out_dir: out.to_string_lossy().into(),
             edited_dir: String::new(),
@@ -157,12 +165,54 @@ impl Default for Config {
             logo_calm: false,
             direct_update: false,
             last_seen: 0,
+            incompatible: Map::new(),
             rest: Map::new(),
         }
     }
 }
 
 impl Config {
+    // При смене схемы одно несовместимое поле не должно сбрасывать авторизацию.
+    fn decode(raw: Value, path: &Path) -> Self {
+        if let Ok(cfg) = serde_json::from_value(raw.clone()) { return cfg; }
+        let Value::Object(mut fields) = raw else {
+            protect_unread(path);
+            return Self::default();
+        };
+        let mut incompatible = Map::new();
+        fields.retain(|key, value| {
+            let one = Value::Object(Map::from_iter([(key.clone(), value.clone())]));
+            if serde_json::from_value::<Self>(one).is_ok() { return true; }
+            incompatible.insert(key.clone(),value.clone());
+            false
+        });
+        let Ok(mut cfg) = serde_json::from_value::<Self>(Value::Object(fields)) else {
+            protect_unread(path);
+            return Self::default();
+        };
+        cfg.incompatible = incompatible;
+        cfg
+    }
+
+    fn save_config(&self, path: &Path) -> io::Result<()> {
+        if self.incompatible.is_empty() { return write_json(path,self); }
+        // Сохраняем неизвестный формат до явной замены значения пользователем.
+        let mut data = serde_json::to_value(self)?;
+        let defaults = serde_json::to_value(Self::default())?;
+        for (key,value) in &self.incompatible {
+            if data.get(key)==defaults.get(key) && !matches!(key.as_str(),"token"|"token_login"|"token_client") {
+                data[key]=value.clone();
+            }
+        }
+        write_json(path,&data)
+    }
+
+    pub fn disconnect_twitch(&mut self) {
+        self.token.clear();
+        self.token_login.clear();
+        self.token_client.clear();
+    }
+
     pub fn live_for(&self, login: &str) -> &crate::live::Settings {
         if !self.shared_live {
             if let Some(channel) = self.streamers.iter().find(|s| s.login == login) {
@@ -256,11 +306,11 @@ impl Clip {
     pub fn edited(&self) -> bool {
         self.source == "Редактор"
     }
-    /// Клип из фильма, сериала или мультика (и его правки): живёт во вкладке «Фильмы».
+    /// Клип из файла или видео по ссылке, включая монтаж.
     pub fn is_movie(&self) -> bool {
         self.source == "Фильм" || self.rest.get("movie").and_then(|v| v.as_bool()).unwrap_or(false)
     }
-    /// Вкладка, где живёт клип и его правки: «Фильмы», «YouTube» или «Клипы» (стримы).
+    /// Категория на диске. «Фильмы» и «YouTube» объединены в интерфейсе.
     pub fn home(&self) -> &'static str {
         if self.is_movie() {
             "Фильмы"
@@ -406,7 +456,7 @@ impl Store {
         let raw: Option<Value> = read_user_json(&dir.join("config.json"));
         let old_cfg = raw.as_ref().is_some_and(|v| v.get("setup_done").is_none());
         let migrate_live = raw.as_ref().is_some_and(|v| !v.get("live").is_some_and(Value::is_object));
-        let mut cfg: Config = raw.and_then(|v| serde_json::from_value(v).map_err(|_|protect_unread(&dir.join("config.json"))).ok()).unwrap_or_default();
+        let mut cfg: Config = raw.map(|v| Config::decode(v,&dir.join("config.json"))).unwrap_or_default();
         if old_cfg {
             cfg.setup_done = true;
         }
@@ -437,7 +487,7 @@ impl Store {
         let dir = app_dir();
         let failed = match std::fs::create_dir_all(&dir) {
             Err(err) => Some(("Папка настроек недоступна.", err)),
-            Ok(()) => match (write_json(&dir.join("config.json"), &self.cfg), write_json(&dir.join("clips.json"), &self.clips)) {
+            Ok(()) => match (self.cfg.save_config(&dir.join("config.json")), write_json(&dir.join("clips.json"), &self.clips)) {
                 (Err(err), Err(_)) => Some(("Настройки и список клипов не сохранились.", err)),
                 (Err(err), _) => Some(("Настройки не сохранились.", err)),
                 (_, Err(err)) => Some(("Список клипов не сохранился.", err)),
@@ -659,4 +709,29 @@ mod save_tests {
         assert_eq!(fs::read_dir(second.parent().unwrap()).unwrap().count(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn update_keeps_twitch_until_explicit_disconnect() {
+    let (tmp,file)=PendingFile::create(&std::env::temp_dir().join("config.json"),"json").unwrap();
+    drop(file);
+    let path=tmp.path();
+    let raw=serde_json::json!({"token":"fake-test","token_client":"example","token_login":"tester",
+        "streamer_sort":"legacy","theme":"light","twitch_clips":false});
+    write_json(path,&raw).unwrap();
+    let load=||Config::decode(read_user_json(path).unwrap(),path);
+    let mut cfg=load();
+    cfg.last_seen=123;
+    cfg.save_config(path).unwrap();
+    let mut restored=load();
+    assert_eq!(restored.token,"fake-test");
+    assert_eq!(restored.token_login,"tester");
+    assert_eq!(restored.token_client,"example");
+    assert!(!restored.twitch_clips);
+    assert_eq!(restored.theme,"light");
+    assert_eq!(restored.incompatible["streamer_sort"],"legacy");
+    restored.disconnect_twitch();
+    restored.save_config(path).unwrap();
+    let cfg=load();
+    assert!(cfg.token.is_empty() && cfg.token_login.is_empty() && cfg.token_client.is_empty());
 }

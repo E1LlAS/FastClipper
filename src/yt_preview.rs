@@ -194,15 +194,15 @@ impl Preview {
                 w::wrap(ui, p, e.clone(), w::T_HINT, true);
             }
             let mut found: Vec<_> = store.lock().unwrap().clips.iter().filter(|c| {
-                (c.home() == "YouTube" || crate::youtube_live::is(&c.login)) && !c.edited() && video_id(&c.url) == Some(video.id.as_str())
+                (matches!(c.home(), "YouTube" | "Фильмы") || crate::youtube_live::is(&c.login)) && !c.edited() && video_id(&c.url) == Some(video.id.as_str())
             }).cloned().collect();
             found.sort_by(|a, b| offset(a).unwrap_or(f64::INFINITY).total_cmp(&offset(b).unwrap_or(f64::INFINITY)));
             ui.add_space(4.0);
             if found.is_empty() {
                 if video.live {
-                    w::wrap(ui,p,"Нажми «Следить», чтобы сохранять моменты эфира на компьютере. Они появятся во вкладке «Клипы».", w::T_HINT,true);
+                    w::wrap(ui,p,"Нажми «Следить за эфиром». Моменты появятся в разделе «Клипы».", w::T_HINT,true);
                 } else if !self.loading && self.error.is_none() {
-                    w::label(ui, p, "Клипов из этого ролика пока нет. Нажми «Разобрать…», чтобы выбрать способ нарезки.", w::T_HINT, true);
+                    w::label(ui, p, "Открой видео, чтобы найти моменты, фразу или нарезать его на части.", w::T_HINT, true);
                 }
             } else {
                 ui.horizontal(|ui| {

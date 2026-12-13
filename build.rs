@@ -2,8 +2,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut r = winresource::WindowsResource::new();
         r.set_icon("assets/icon.ico");
-        let version = concat!(env!("CARGO_PKG_VERSION"), ".1");
-        let parts = version.split('.').fold(0u64, |n, s| (n << 16) | u64::from(s.parse::<u16>().unwrap()));
+        let version = env!("CARGO_PKG_VERSION");
+        let parts = version.split('.').chain(std::iter::repeat("0")).take(4)
+            .fold(0u64, |n, s| (n << 16) | u64::from(s.parse::<u16>().unwrap()));
         r.set("ProductVersion", version).set("FileVersion", version);
         r.set_version_info(winresource::VersionInfo::FILEVERSION, parts);
         r.set_version_info(winresource::VersionInfo::PRODUCTVERSION, parts);

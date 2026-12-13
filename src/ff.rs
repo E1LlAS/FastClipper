@@ -520,11 +520,20 @@ pub fn slice_exact(src: &str, range: (f64, f64), out: &Path, vertical: Option<(&
 
 /// Длительность, размер кадра и есть ли звук.
 pub fn probe(path: &str) -> (f64, (u32, u32), bool) {
+    probe_info(&probe_log(path),(1280,720))
+}
+
+fn probe_log(path: &str) -> String {
     let mut c = Command::new(ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
     hide(&mut c);
     let out = c.args(["-hide_banner", "-i", path]).stdin(Stdio::null()).output();
-    let err = out.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();
-    probe_info(&err,(1280,720))
+    out.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default()
+}
+
+pub fn editor_info(path: &str) -> (f64, (u32, u32), Vec<crate::cinema::Voice>) {
+    let log = probe_log(path);
+    let (len, size, _) = probe_info(&log, (1280, 720));
+    (len, size, crate::cinema::voices(&log))
 }
 
 pub fn export_probe(path:&str, stop:&AtomicBool) -> (f64,(u32,u32),bool) {

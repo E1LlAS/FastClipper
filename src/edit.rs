@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod text_layout;
+mod scenes;
+use scenes::FrameScene;
 
 pub const SDVG_H: u32 = 640;
 pub const SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.5..=5.0;
@@ -592,6 +594,8 @@ pub struct Preset {
     pub mode: String,
     pub shape: FrameShape,
     pub rects: Vec<FrameRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<FrameScene>,
     pub crop: Option<Rect4>,
     pub fill_x: f64,
     pub sdvg: bool,
@@ -693,6 +697,9 @@ pub struct Edit {
     pub dur: f64,
     pub size: (u32, u32),
     pub has_audio: bool,
+    /// Номер среди звуковых дорожек файла, в терминах FFmpeg 0:a:N.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub audio_track: Option<usize>,
     pub a: f64,
     pub b: f64,
     pub mode: String,
@@ -700,6 +707,10 @@ pub struct Edit {
     pub crop: Option<Rect4>,
     pub fill_x: f64,
     pub rects: Vec<FrameRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<FrameScene>,
+    #[serde(default)]
+    pub scene: usize,
     pub active: usize,
     pub texts: Vec<Text>,
     pub blurs: Vec<BlurRegion>,
@@ -735,13 +746,14 @@ impl Default for Edit {
             dur: 0.0,
             size: (1280, 720),
             has_audio: true,
+            audio_track: None,
             a: 0.0,
             b: 0.0,
             mode: "fill".into(),
             shape: FrameShape::Rect,
             crop: None,
             fill_x: 0.5,
-            rects: vec![],
+            rects: vec![], scenes: vec![], scene: 0,
             active: 0,
             texts: vec![],
             blurs: vec![],
@@ -792,11 +804,16 @@ impl Edit {
     }
 
     pub fn open(path: &str) -> Self {
-        let (dur, size, has_audio) = ff::probe(path);
-        let mut e = Self { path: path.into(), dur, size, has_audio, a: 0.0, b: dur, ..Default::default() };
+        Self::open_with_voices(path).0
+    }
+
+    pub fn open_with_voices(path: &str) -> (Self, Vec<crate::cinema::Voice>) {
+        let (dur, size, voices) = ff::editor_info(path);
+        let audio_track = (voices.len()>1).then(||voices.iter().position(|v|v.default).unwrap_or(0));
+        let mut e = Self { path: path.into(), dur, size, has_audio: !voices.is_empty(), audio_track, a: 0.0, b: dur, ..Default::default() };
         e.mode = if size.1 > size.0 { "frame".into() } else { "fill".into() };
         e.default_rects();
-        e
+        (e, voices)
     }
 
     pub fn span(&self) -> f64 {
@@ -828,9 +845,10 @@ impl Edit {
         }
     }
 
-    pub fn heights(&self, total: u32) -> Vec<u32> {
-        let sum: f64 = self.rects.iter().map(|r| r.weight).sum::<f64>().max(1e-9);
-        let mut hs: Vec<u32> = self.rects.iter().map(|r| even(total as f64 * r.weight / sum)).collect();
+    pub fn heights(&self, total: u32) -> Vec<u32> {Self::rect_heights(&self.rects,total)}
+    fn rect_heights(rects:&[FrameRect],total:u32)->Vec<u32>{
+        let sum: f64 = rects.iter().map(|r| r.weight).sum::<f64>().max(1e-9);
+        let mut hs: Vec<u32> = rects.iter().map(|r| even(total as f64 * r.weight / sum)).collect();
         let head: u32 = hs[..hs.len() - 1].iter().sum();
         *hs.last_mut().unwrap() = total.saturating_sub(head).max(2);
         hs
@@ -844,7 +862,7 @@ impl Edit {
     /// Выбранная рамка занимает pct процентов высоты, остальные делят остаток в прежней пропорции.
     pub fn set_share(&mut self, i: usize, pct: f64) {
         let n = self.rects.len();
-        if i >= n {
+        if n < 2 || i >= n {
             return;
         }
         let pct = pct.round().max(10.0).min((100.0 - 10.0 * (n as f64 - 1.0)).max(10.0));
@@ -965,8 +983,8 @@ impl Edit {
                 // Высота совпадает с реальным округлением при экспорте.
                 let game_h = (mh - even(mh*share) as f64).max(2.);
                 let game = crate::camfind::game_region(*cam, 1080.0*h/(game_h*w), self.size);
-                let shape_cam = self.frame_shape(0);
-                let shape_game = if self.mode == "split" { self.frame_shape(self.rects.len().saturating_sub(1)) }
+                let shape_cam = if self.mode=="split" {self.rects.iter().find(|r|r.name!="Игра").map(|r|r.shape).unwrap_or_default()} else {self.shape};
+                let shape_game = if self.mode == "split" { self.rects.iter().find(|r|r.name=="Игра").map(|r|r.shape).unwrap_or_default() }
                     else { FrameShape::Rect };
                 self.rects = vec![
                     FrameRect { name: "Камера".into(), rect: cam_r, weight: share * 100.0, free, shape: shape_cam },
@@ -978,39 +996,37 @@ impl Edit {
         }
     }
 
-    pub fn rename(&mut self) {
-        let n = self.rects.len();
-        let cams = n - 1;
-        for i in 0..cams {
-            self.rects[i].name = if cams == 1 { "Камера".into() } else { format!("Камера {}", i + 1) };
-            self.rects[i].weight = if n >= 3 { 100.0 / (n as f64 + 1.0) } else { 50.0 };
+    fn name_cameras(&mut self) {
+        let cams=self.rects.iter().filter(|r|r.name!="Игра").count();
+        for (i,r) in self.rects.iter_mut().filter(|r|r.name!="Игра").enumerate() {
+            r.name=if cams==1 {"Камера".into()} else {format!("Камера {}",i+1)};
         }
-        let used: f64 = self.rects[..cams].iter().map(|r| r.weight).sum();
-        self.rects[cams].weight = 100.0 - used;
     }
 
     pub fn add_rect(&mut self) -> bool {
-        if self.rects.len() >= 4 {
-            return false;
-        }
-        let n = self.rects.len() - 1;
-        let y = 0.2 * (n as f64 - 1.0);
-        self.rects.insert(n, FrameRect { name: String::new(), rect: [0.64, y, 1.0, y + 0.36], weight: 25.0, free: false, shape: FrameShape::Rect });
-        self.rename();
-        self.refit();
-        self.active = n;
-        self.mode = "split".into();
+        let n=self.rects.len();
+        if n>=4 {return false;}
+        let game=self.rects.iter().position(|r|r.name=="Игра");
+        let index=game.unwrap_or(n);
+        let y=0.2*index.saturating_sub(1) as f64;
+        let (name,rect)=if game.is_some(){("Камера",[0.64,y,1.,y+0.36])}else{("Игра",[0.,0.,1.,1.])};
+        let weight=if n<2 {50.}else{100./(n as f64+2.)};
+        self.rects.insert(index,FrameRect{name:name.into(),rect,weight,free:false,shape:FrameShape::Rect});
+        self.name_cameras();
+        self.active=index;
+        self.mode="split".into();
+        self.set_share(index,weight);
         true
     }
 
     pub fn remove_rect(&mut self) -> bool {
-        if self.rects.len() <= 2 || self.active == self.rects.len() - 1 {
-            return false;
-        }
+        if self.rects.len()<=1 || self.active>=self.rects.len(){return false;}
         self.rects.remove(self.active);
-        self.rename();
+        self.active=self.active.min(self.rects.len()-1);
+        self.name_cameras();
+        let shares=self.shares();
+        for (r,share) in self.rects.iter_mut().zip(shares) {r.weight=share;}
         self.refit();
-        self.active = 0;
         true
     }
 
@@ -1098,7 +1114,7 @@ impl Edit {
             name: name.trim().to_string(),
             mode: self.mode.clone(),
             shape: self.shape,
-            rects: self.rects.clone(),
+            rects: self.rects.clone(), scenes:self.preset_scenes(),
             crop: self.crop,
             fill_x: self.fill_x,
             sdvg: self.sdvg,
@@ -1123,7 +1139,9 @@ impl Edit {
         if !(vertical && p.mode != "frame") || p.mode == "fill" {
             self.mode = p.mode.clone();
         }
-        if p.rects.len() >= 2 {
+        self.scenes.clear();
+        self.scene=0;
+        if (1..=4).contains(&p.rects.len()) {
             self.rects = p.rects.clone();
             self.active = 0;
         }
@@ -1143,6 +1161,7 @@ impl Edit {
         }
         // без файла фоновое видео не включается: иначе размер клипа и цепочка для сохранения расходятся
         self.sdvg = p.sdvg && self.stock.is_some();
+        self.load_scenes(&p.scenes);
         let fonts = paint::available();
         if let Some(sub) = &p.sub {
             self.sub = sub.clone();
@@ -1239,7 +1258,7 @@ impl Edit {
                         out.push(([0.0, y, w, y + part], Src::Mirror(f(r.rect))));
                         // область прижата к соседней части (камера сверху – вниз, к игре; нижняя – вверх),
                         // размытое заполнение остаётся только с дальней стороны
-                        let y0 = if idx < last { y + part - fh } else { y };
+                        let y0 = if last==0 {y+(part-fh)*0.5} else if idx < last { y + part - fh } else { y };
                         let x0 = (w - fw) / 2.0;
                         out.push(([x0, y0, x0 + fw, y0 + fh], Src::Frame(f(r.rect))));
                     } else {
@@ -1634,36 +1653,7 @@ impl Edit {
                     (mode == "fit").then(|| self.crop_size(crop)), mode != "fit", "(H-h)/2")
             }
             "fill" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
-            "split" => {
-                let n = self.rects.len();
-                let cam = self.rects.iter().position(|r| r.name.to_lowercase().contains("камер")).unwrap_or(0);
-                let skin = |k: usize| if k == cam { self.look.skin_filter().map(|f| f + ",").unwrap_or_default() } else { String::new() };
-                let mut parts = vec![format!("[0:v]split={n}{}", (0..n).map(|k| format!("[i{k}]")).collect::<String>())];
-                let last = self.rects.len() - 1;
-                for (k, (r, h)) in self.rects.iter().zip(self.heights(mh)).enumerate() {
-                    if r.shape != FrameShape::Rect {
-                        let input = format!("[i{k}]{},{}", self.px(r.rect), skin(k));
-                        let fit = r.free.then(|| self.crop_size(r.rect));
-                        parts.push(r.shape.shaped_graph(&input, &format!("p{k}"), (1080,h), fit, true,
-                            if !r.free { "(H-h)/2" } else if k < last { "H-h" } else { "0" }));
-                    } else if r.free {
-                        // прижата к соседней части: камера сверху – вниз, нижняя – вверх
-                        let oy = if k < last { "H-h" } else { "0" };
-                        // область целиком по центру, фон — она же: увеличена до краёв, отзеркалена и сильно размыта
-                        // boxblur не берёт радиус больше половины меньшей стороны, поэтому фон не ниже 32 точек
-                        let q = even(h as f64 / 4.0).max(32);
-                        parts.push(format!(
-                            "[i{k}]{},{}split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale=1080:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:{oy},setsar=1[p{k}]",
-                            self.px(r.rect),
-                            skin(k)
-                        ));
-                    } else {
-                        parts.push(format!("[i{k}]{},{}scale=1080:{h}:flags=lanczos,setsar=1[p{k}]", self.px(r.rect), skin(k)));
-                    }
-                }
-                parts.push(format!("{}vstack=inputs={n}[m]", (0..n).map(|k| format!("[p{k}]")).collect::<String>()));
-                parts.join(";")
-            }
+            "split" => self.scene_graph(mh),
             "fit" => {
                 let pre = self.crop.map(|c| format!("{},", self.px(c))).unwrap_or_default();
                 format!(
@@ -1947,6 +1937,12 @@ impl Edit {
             }
         }
         chain += &format!(";[{cur}]fps=30,format=yuv420p[v]");
+        // Здесь уже собраны все ветки, включая музыку, ускорение и цензуру.
+        // Выбор относится только к исходному файлу, индекс 0.
+        if let Some(track) = self.audio_track.filter(|_| self.has_audio) {
+            chain = chain.replace("[0:a]", &format!("[0:a:{track}]"));
+            if amap == "0:a?" { amap = format!("0:a:{track}"); }
+        }
         (chain, inputs, amap)
     }
 
@@ -2544,6 +2540,29 @@ mod range_tests {
     }
 
     #[test]
+    #[ignore = "FFmpeg"]
+    fn scene_export_boundary() {
+        let dir = std::env::temp_dir().join(format!("fc_scene_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input=dir.join("input.mp4");
+        let out=dir.join("out.mp4");
+        assert!(ff::ok(&ff::run(&["-f","lavfi","-i","color=red:s=320x180:r=30:d=2,drawbox=x=160:y=0:w=160:h=180:c=blue:t=fill","-c:v","libx264",&input.to_string_lossy()])));
+        let mut e=Edit::open(&input.to_string_lossy());
+        e.mode="split".into();
+        e.default_rects();
+        e.active=1;
+        assert!(e.remove_rect());
+        e.rects[0].rect=[0.,0.,0.5,1.];
+        assert!(e.split_scene(1.));
+        e.rects[0].rect=[0.5,0.,1.,1.];
+        e.export(&out).unwrap();
+        let raw=ff::run(&["-i",&out.to_string_lossy(),"-vf","scale=2:2","-pix_fmt","rgb24","-f","rawvideo","-"]);
+        assert_eq!(raw.stdout.len(),60*12);
+        assert!(raw.stdout[29*12]>200 && raw.stdout[30*12+2]>200);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "Проверка пикселей и длительности сохранённого видео через FFmpeg"]
     fn frame_shapes_export_matches_preview() {
         let dir = std::env::temp_dir().join(format!("fc_shapes_{:016x}", rand::random::<u64>()));
@@ -2609,6 +2628,41 @@ mod range_tests {
             }).product::<f64>();
             assert!((product - speed).abs() < 1e-8);
         }
+    }
+
+    // У дорожек заведомо разная частота. Проверяем сам экспорт, включая
+    // фильтры, а не только строку аргументов FFmpeg.
+    #[test]
+    #[ignore = "Требуется локальный ffmpeg"]
+    fn cinema_exports_selected_voice() {
+        let dir = std::env::temp_dir().join(format!("fc_voice_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("voices.mkv");
+        let create = ff::run(&["-f","lavfi","-i","testsrc2=s=180x320:r=30:d=2",
+            "-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2",
+            "-f","lavfi","-i","sine=frequency=880:sample_rate=48000:duration=2",
+            "-map","0:v","-map","1:a","-map","2:a","-metadata:s:a:0","language=eng",
+            "-metadata:s:a:1","language=rus","-metadata:s:a:1","title=Дубляж",
+            "-disposition:a:0","default","-disposition:a:1","0","-c:v","libx264","-c:a","aac",&input.to_string_lossy()]);
+        assert!(ff::ok(&create),"{}",ff::err_text(&create));
+        let (mut ed,voices)=Edit::open_with_voices(&input.to_string_lossy());
+        assert_eq!(ed.audio_track, Some(0));
+        assert_eq!(voices[1].label(1),"Русский · Дубляж");
+        ed.audio_track=Some(1);
+        for (i,speed) in [1.0,1.35].into_iter().enumerate() {
+            let out=dir.join(format!("result{i}.mp4"));
+            ed.speed=speed;
+            ed.export(&out).unwrap();
+            let path=out.to_string_lossy();
+            assert_eq!(ff::editor_info(&path).2.len(),1);
+            let audio=ff::run(&["-ss","0.25","-i",&path,"-t","1","-vn","-ac","1","-ar","48000","-f","f32le","-"]);
+            assert!(ff::ok(&audio));
+            let samples:Vec<_>=audio.stdout.chunks_exact(4).map(|p|f32::from_le_bytes(p.try_into().unwrap())).collect();
+            let hz=samples.windows(2).filter(|s|s[0]<0. && s[1]>=0.).count();
+            println!("{speed}x: {hz} Hz");
+            assert!((865..=895).contains(&hz),"{hz} Hz");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

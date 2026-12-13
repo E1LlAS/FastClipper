@@ -21,7 +21,13 @@ fn remove(rows: &mut Vec<Streamer>, owner: &str, selected: &[String]) -> Option<
 impl App {
     pub(in crate::app) fn remove_channels(&mut self, owner: &str, selected: &[String]) {
         let mut next = None;
-        self.set_cfg(|cfg| next = remove(&mut cfg.streamers, owner, selected));
+        self.set_cfg(|cfg| {
+            next = remove(&mut cfg.streamers, owner, selected);
+            cfg.desktop.replace_channel(owner,next.as_deref());
+            if cfg.folded_cards.remove(owner) {
+                if let Some(key)=&next { cfg.folded_cards.insert(key.clone()); }
+            }
+        });
         self.eng.sync_watchers();
         if selected.contains(&self.vod_login) {
             self.vod_login = self.cfg(|c| recording_channel(next.as_deref().unwrap_or(""), &c.streamers));
