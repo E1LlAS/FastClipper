@@ -15,7 +15,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
             ui,
             label,
             if label == "По команде" {
-                "Сколько секунд оставить до и после произнесённой команды."
+                "Отсчёт идёт от начала распознанной команды. Например, при 40 с до и 10 с после команды на 02:00 в клип попадёт отрезок с 01:20 до 02:10."
             } else {
                 "Сколько секунд сохранить до и после всплеска в чате или звуке."
             },
@@ -48,7 +48,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
                 w::slider_u32(ui, &mut live.min_score, 0, 90, "");
                 ui.end_row();
             }
-            label_tip(ui,"Голосовая команда","Распознаёт слова в звуке эфира, включая голоса гостей. Сообщения в чате команду не запускают.");
+            label_tip(ui,"Голосовая команда","Если стример или гость скажет «Клип!» или «Клипаните!», Фастик сохранит момент даже без всплеска громкости и реакции чата. Просьбу «Дайте клип» он пропустит. Команда работает только в звуке трансляции. Сообщения в чате её не запускают.");
             w::check(ui, p, &mut live.command, "Сохранять по голосу в эфире");
             ui.end_row();
             if live.command {
@@ -87,7 +87,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
             ui,
             p,
             format!(
-                "Модель «{name}» {download}. Речь обрабатывается на компьютере, включая голоса гостей."
+                "Модель «{name}» {download}. Фастик распознаёт речь на этом компьютере."
             ),
             w::T_HINT,
             true,
@@ -95,7 +95,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
         w::wrap(
             ui,
             p,
-            "«Клип», «делайте клип», «клипаните» и «сохрани момент» сработают даже при низкой оценке. Повторы за 20 секунд дают один клип.",
+            "Фастик слушает эфир и реагирует на «Клип!», «Клипаните!» и «Сохрани момент». Минимальная оценка не учитывается. Следующие 20 секунд Фастик пропускает голосовые команды на этом канале.",
             w::T_HINT,
             true,
         );
@@ -119,6 +119,66 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
 }
 
 mod platforms;
+
+const SITES: [&str; 3] = ["Twitch", "Kick", "YouTube"];
+
+pub(super) fn explicit_site(text: &str) -> bool {
+    let text = text.trim();
+    text.contains('/') || text.starts_with("yt:") || text.ends_with("@kick")
+}
+
+pub(super) fn choose_site(ui: &mut Ui, p: &Pal, id: &str, text: &str, selected: &mut usize) {
+    if text.trim().is_empty() || explicit_site(text) {
+        *selected = SITES.len();
+        return;
+    }
+    let width = ui.available_width().min(300.);
+    let (area, _) = ui.allocate_exact_size(vec2(width, w::CTL_H), Sense::hover());
+    let step = (width + 4.) / 3.;
+    for (i, site) in SITES.iter().enumerate() {
+        let r = Rect::from_min_size(area.min + vec2(step * i as f32, 0.), vec2(step - 4., w::CTL_H));
+        let resp = ui.interact(r, ui.id().with((id, i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() { *selected = i; }
+        let active = *selected == i;
+        let fill = if active { p.accent } else if resp.hovered() { p.soft_hover } else { p.field };
+        let color = if active { p.on_accent } else { p.text };
+        let painter = ui.painter();
+        painter.rect_filled(r, 9, fill);
+        let label = painter.layout_no_wrap(site.to_string(), w::fb(12.), color);
+        let x = r.center().x - (25. + label.size().x) / 2.;
+        w::paint_platform(ui, Rect::from_min_size(pos2(x, r.center().y - 10.), vec2(20.,20.)), site);
+        painter.galley(pos2(x + 25., r.center().y - label.size().y / 2.), label, color);
+    }
+}
+
+pub(super) fn channel(text: &str, selected: usize) -> Result<String, &'static str> {
+    if explicit_site(text) {
+        return twitch::parse_login(text).ok_or("Проверь ссылку на канал или эфир.");
+    }
+    if text.trim().is_empty() {
+        return Err("Введи ник или вставь ссылку на канал.");
+    }
+    let site = SITES.get(selected).ok_or("Выбери площадку под ником.")?;
+    platforms::parse(site, text).ok_or("Проверь ник на выбранной площадке.")
+}
+
+#[test]
+fn nick_needs_a_site() {
+    assert!(channel("prostomaluy", 3).is_err());
+    assert_eq!(channel("prostomaluy", 0).unwrap(), "prostomaluy");
+    assert_eq!(channel("prostomaluy", 1).unwrap(), "prostomaluy@kick");
+    assert_eq!(channel("@Prostomaluy", 2).unwrap(), "yt:@Prostomaluy");
+    assert!(channel("x-y", 0).is_err());
+}
+
+#[test]
+fn links_override_selection() {
+    assert_eq!(channel("https://kick.com/abc", 0).unwrap(), "abc@kick");
+    assert_eq!(channel("twitch.tv/abc", 1).unwrap(), "abc");
+    assert_eq!(channel("youtube.com/@Example", 3).unwrap(), "yt:@Example");
+    assert_eq!(channel("youtu.be/abcdefghijk", 0).unwrap(), "yt:abcdefghijk");
+}
 
 // Регистр @ника YouTube не различает, но ID видео и канала регистрозависимы.
 fn login_key(login: &str) -> String {
@@ -263,6 +323,7 @@ impl App {
             self.say_ok(format!("Настройки эфира для {name} сохранены."));
         } else {
             self.add_text.clear();
+            self.add_site = SITES.len();
             if count == 1 {
                 self.say_ok(format!("{name} добавлен. Слежу за эфиром."));
             } else {
@@ -460,3 +521,5 @@ mod tests {
         assert_eq!(cfg.streamers.len(), 1);
     }
 }
+
+mod removal;

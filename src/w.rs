@@ -692,6 +692,11 @@ pub fn palette_swatch(ui: &mut Ui, p: &Pal, custom: Option<Color32>) -> Response
 pub fn platform_icon(ui: &mut Ui, login: &str) -> Response {
     let site = crate::kick::site(login);
     let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    paint_platform(ui, r, site);
+    resp.on_hover_text(site)
+}
+
+pub fn paint_platform(ui: &Ui, r: Rect, site: &str) {
     if ui.is_rect_visible(r) {
         let painter = ui.painter();
         let point = |x, y| r.min + vec2(x, y);
@@ -729,7 +734,6 @@ pub fn platform_icon(ui: &mut Ui, login: &str) -> Response {
             }
         }
     }
-    resp.on_hover_text(site)
 }
 
 pub fn grade_color(p: &Pal, g: &str) -> Color32 {

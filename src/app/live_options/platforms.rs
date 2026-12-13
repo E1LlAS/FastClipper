@@ -7,7 +7,7 @@ fn single_video(login: &str) -> bool {
         .is_some_and(|id| !id.starts_with('@') && id.len() == 11)
 }
 
-fn parse(site: &str, text: &str) -> Option<String> {
+pub(super) fn parse(site: &str, text: &str) -> Option<String> {
     let value = text.trim();
     let login = if value.contains('/') {
         twitch::parse_login(value)?
