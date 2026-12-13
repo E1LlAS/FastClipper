@@ -876,7 +876,7 @@ impl App {
                         let hint = if cfg.min_score == 0 { threshold.to_string() } else { format!("{threshold} и выше") };
                         w::label(ui, p, hint, w::T_HINT, true);
                     });
-                    w::slider_u32(ui, &mut cfg.min_score, 0, 90, "");
+                    ui.horizontal(|ui| { w::slider_u32(ui, &mut cfg.min_score, 0, 90, ""); w::help(ui,p,"При пороге 45 пропускаются моменты с оценкой ниже 45. Ноль отключает фильтр."); });
                         w::label(ui, p, "Чувствительность", w::T_TEXT, false);
                         w::slider_u32(ui, &mut cfg.sensitivity, 1, 5, "");
                         ui.horizontal_wrapped(|ui| {
@@ -3437,25 +3437,7 @@ impl App {
             let mut cfg = self.cfg(|c| c.clone());
             let before = serde_json::to_string(&cfg).unwrap_or_default();
             let mut open_log = false;
-            // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
-            for sec in ["clips", "live", "find", "folder", "look", "twitch", "update"] {
-            match sec {
-            "look" => section(ui, p, "Оформление", |ui| {
-                ui.horizontal(|ui| {
-                    w::form_label(ui, p, "Тема", 140.0, false);
-                    let th = w::themes();
-                    let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
-                    let mut i = keys.iter().position(|k| *k == self.theme).unwrap_or(1);
-                    if w::seg(ui, p, "theme", &names, &mut i) {
-                        self.theme = keys[i].into();
-                        cfg.theme = self.theme.clone();
-                        self.pal = w::palette_with(&self.theme, &cfg.accent, &cfg.logo_color);
-                        w::apply_style(ui.ctx(), &self.pal);
-                    }
-                });
-                // Последний кружок открывает большую палитру с предпросмотром.
-                for (title, logo_row) in [("Цвет акцента", false), ("Цвет Фастика", true)] {
-                    ui.add_space(w::GAP_XS);
+            let color_row = |ui: &mut Ui, app: &mut App, cfg: &mut store::Config, title: &str, logo_row: bool| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         // кружок стоит в ячейке 28 px с полем 5 px: подпись на 5 px уже, и кружки встают под сегменты темы
@@ -3464,11 +3446,11 @@ impl App {
                         let mut pick: Option<String> = None;
                         // первый кружок – «как задумано темой»: у лого в праздничной теме это его родной цвет, иначе цвет акцента
                         // тема берётся та, что сейчас на экране: кружки должны совпадать с тем, что видит человек
-                        let base = w::palette_with(&self.theme, &cfg.accent, "");
+                        let base = w::palette_with(&app.theme, &cfg.accent, "");
                         // первый кружок ряда – цвет по умолчанию: у акцента это цвет темы, у лого – его родной цвет
                         // (в праздничной теме) или цвет акцента. Дальше все готовые цвета, кроме совпавшего с первым:
                         // два одинаковых кружка путали.
-                        let (base_col, base_tip) = if logo_row { (base.logo, if base.festive { "Как в теме" } else { "Как акцент" }) } else { (w::palette(&self.theme).accent, "Цвет темы") };
+                        let (base_col, base_tip) = if logo_row { (base.logo, if base.festive { "Как в теме" } else { "Как акцент" }) } else { (w::palette(&app.theme).accent, "Цвет темы") };
                         let base_hex = w::to_hex(base_col);
                         let mut preset = cur.is_empty() || cur == base_hex;
                         if w::swatch(ui, p, base_col, preset, base_tip).clicked() {
@@ -3486,21 +3468,50 @@ impl App {
                         }
                         let custom = if preset { None } else { w::parse_hex(&cur) };
                         if w::palette_swatch(ui, p, custom).clicked() {
-                            self.palette_open = Some(logo_row as usize);
+                            app.palette_open = Some(logo_row as usize);
                         }
                         if let Some(v) = pick {
                             if logo_row { cfg.logo_color = v } else { cfg.accent = v }
-                            self.pal = w::palette_with(&self.theme, &cfg.accent, &cfg.logo_color);
-                            w::apply_style(ui.ctx(), &self.pal);
+                            app.pal = w::palette_with(&app.theme, &cfg.accent, &cfg.logo_color);
+                            w::apply_style(ui.ctx(), &app.pal);
                         }
                     });
-                }
+            };
+            // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
+            for sec in ["clips", "folder", "live", "find", "look", "fastik", "twitch", "update"] {
+            match sec {
+            "look" => section(ui, p, "Оформление", |ui| {
+                ui.horizontal(|ui| {
+                    w::form_label(ui, p, "Тема", 140.0, false);
+                    let th = w::themes();
+                    let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
+                    let mut i = keys.iter().position(|k| *k == self.theme).unwrap_or(1);
+                    if w::seg(ui, p, "theme", &names, &mut i) {
+                        self.theme = keys[i].into();
+                        cfg.theme = self.theme.clone();
+                        self.pal = w::palette_with(&self.theme, &cfg.accent, &cfg.logo_color);
+                        w::apply_style(ui.ctx(), &self.pal);
+                    }
+                });
+                color_row(ui, self, &mut cfg, "Цвет акцента", false);
+            }),
+            "fastik" => section(ui, p, "Фастик", |ui| {
+                ui.horizontal(|ui| {
+                    crate::logo::preview(ui, p);
+                    ui.vertical(|ui| {
+                        w::wrap(ui,p,"Фастик — живой логотип в левом верхнем углу. Он следит за курсором и реагирует на нажатия.",w::T_TEXT,false);
+                        color_row(ui, self, &mut cfg, "Цвет Фастика", true);
+                    });
+                });
                 ui.add_space(w::GAP_XS);
-                w::check(ui, p, &mut cfg.logo_nudge, "Фастик может подталкивать курсор самолётиком").on_hover_text("Когда курсор долго стоит на месте, Фастик (лого программы) иногда складывает бумажный самолётик и запускает в него. При попадании курсор сдвигается на несколько пикселей. Выключите – самолётик будет прилетать, но курсор останется на месте.");
+                w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим");
+                w::wrap(ui,p,"В спокойном режиме Фастик только моргает и следит за курсором.",w::T_HINT,true);
+                ui.add_enabled_ui(!cfg.logo_calm, |ui| {
+                    w::check(ui,p,&mut cfg.logo_nudge,"Разрешить самолётику сдвигать курсор")
+                        .on_hover_text("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей. Сними галочку, чтобы курсор оставался на месте.");
+                });
                 crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
-                w::check(ui, p, &mut cfg.logo_calm, "Спокойный Фастик").on_hover_text("Фастик, лого программы, следит глазами и моргает, но не кидает самолётик, не танцует и не показывает сердечко");
                 crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
-                crate::ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
             }),
             "update" => section(ui, p, "Обновления", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -3521,7 +3532,7 @@ impl App {
                 ui.add_space(w::GAP_S);
                 w::check(ui, p, &mut cfg.direct_update, "Обновляться прямо из программы, без браузера").on_hover_text("Программа сама скачает новую версию с GitHub, сверит контрольную сумму и поставит на место старой. Антивирус может принять такую замену за подозрительную и удалить программу, поэтому по умолчанию выключено");
             }),
-            "folder" => section(ui, p, "Папка FastClipper", |ui| {
+            "folder" => section(ui, p, "Куда сохранять клипы и записи", |ui| {
                 w::wrap(ui, p, "Здесь лежат клипы, записи, ролики YouTube, фильмы и результаты монтажа. Программа сама создаёт папки.", w::T_HINT, true);
                 {
                     let v = cfg.out_dir.clone();
@@ -3583,33 +3594,34 @@ impl App {
                         cfg.quality = q[i];
                     }
                     ui.end_row();
-                    w::form_label(ui, p, "Название по речи", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Называть клипы по речи", w::FORM_LABEL, false);
                     ui.horizontal(|ui| {
                         w::toggle(ui, p, &mut cfg.speech_title);
                         let (fast, acc) = (crate::subs::have_model("Быстро"), crate::subs::have_model("Точнее"));
                         let note = if fast && acc {
-                            "из того, что сказано в клипе: сразу быстрое, через минуту точное"
+                            "Сначала появится черновое название, затем точная модель уточнит его."
                         } else if acc {
-                            "из того, что сказано в клипе · точная модель, около минуты"
+                            "Название подберёт точная модель."
                         } else if fast {
                             "из того, что сказано в клипе · быстрая модель"
                         } else {
-                            "заработает, когда скачается модель для субтитров"
+                            "Для загрузки модели открой клип в редакторе и выбери «Субтитры» → «Распознать речь»."
                         };
                         w::wrap(ui, p, note, w::T_HINT, true);
                     });
                     ui.end_row();
-                    w::form_label(ui, p, "Сохранять на видеокарте", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Ускорять обработку на видеокарте", w::FORM_LABEL, false);
                     ui.horizontal(|ui| {
                         w::toggle(ui, p, &mut cfg.gpu_encode);
-                        let note = match crate::ff::gpu_known() {
-                            Some(Some(e)) => format!("{}: сохраняет в 2–5 раз быстрее", crate::ff::gpu_name(e)),
+                        crate::ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
+                        let note = if !cfg.gpu_encode { "Обработка на процессоре".to_string() } else { match crate::ff::gpu_known() {
+                            Some(Some(e)) => format!("Доступно ускорение · {}", crate::ff::gpu_name(e)),
                             Some(None) => {
                                 let why = crate::ff::gpu_why();
                                 if why.is_empty() { "подходящей видеокарты нет, сохраняю на процессоре".to_string() } else { format!("{why}, пока сохраняю на процессоре") }
                             }
                             None => "проверяю видеокарту…".to_string(),
-                        };
+                        }};
                         w::wrap(ui, p, &note, w::T_HINT, true);
                     });
                     ui.end_row();
@@ -3618,9 +3630,9 @@ impl App {
             "live" => section(ui, p, "Клипы во время эфира", |ui| {
                 w::check(ui,p,&mut cfg.shared_live,"Общие настройки эфира для всех стримеров");
                 w::wrap(ui,p,if cfg.shared_live {
-                    "Новые стримеры добавляются сразу. Личные настройки сохранены и снова заработают, если снять галочку."
+                    "У всех стримеров одни настройки. Сними галочку, чтобы вернуть личные настройки."
                 } else {
-                    "При добавлении откроется настройка эфира. Изменить её можно шестерёнкой на карточке стримера слева."
+                    "Эти параметры действуют по умолчанию. Изменить их для одного стримера можно при добавлении или через шестерёнку на его карточке."
                 },w::T_HINT,true);
                 ui.add_space(w::GAP_S);
                 live_options::controls(ui,p,&mut cfg.live);
@@ -3636,20 +3648,20 @@ impl App {
                     w::form_label(ui, p, "Учитывать контекст", w::FORM_LABEL, false);
                     w::check(ui, p, &mut cfg.context, "От начала фразы до конца реакции").on_hover_text("Работает в записях стримов, YouTube и фильмах. Начало сдвигается назад до паузы в речи, конец — вперёд до тишины, каждое не больше чем на 8 секунд.");
                     ui.end_row();
-                    w::form_label(ui, p, "Сколько моментов ловить", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Чувствительность поиска", w::FORM_LABEL, false);
                     ui.horizontal(|ui| {
                         w::label(ui, p, "меньше", w::T_HINT, true);
                         ui.add(egui::Slider::new(&mut cfg.sensitivity, 1..=5).show_value(false)).on_hover_text("Меньше: только самые явные моменты. Больше: ловить и слабые, клипов будет больше");
                         w::label(ui, p, "больше", w::T_HINT, true);
                     });
                     ui.end_row();
-                    w::form_label(ui, p, "Сохранять с оценкой от", w::FORM_LABEL, false);
-                    w::slider_u32(ui, &mut cfg.min_score, 0, 90, "");
+                    w::form_label(ui, p, "Минимальная оценка", w::FORM_LABEL, false);
+                    ui.horizontal(|ui| { w::slider_u32(ui, &mut cfg.min_score, 0, 90, ""); w::help(ui,p,"При пороге 45 пропускаются моменты с оценкой ниже 45. Ноль отключает фильтр."); });
                     ui.end_row();
-                    w::form_label(ui, p, "Клипов из одной записи, не больше", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Максимум клипов из записи", w::FORM_LABEL, false);
                     w::slider_u32(ui, &mut cfg.vod_top, 3, 100, "");
                     ui.end_row();
-                    w::form_label(ui, p, "Учитывать чат и 7TV", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Учитывать чат и эмоции 7TV", w::FORM_LABEL, false);
                     w::toggle(ui, p, &mut cfg.use_chat);
                     ui.end_row();
                     w::form_label(ui, p, "Учитывать громкость", w::FORM_LABEL, false);
@@ -3658,7 +3670,7 @@ impl App {
                 });
             }),
             "twitch" => section(ui, p, "Клипы на Twitch от моего имени (необязательно)", |ui| {
-                w::label(ui, p, "Без этого всё остальное работает.", w::T_HINT, true);
+                w::label(ui, p, "Для сохранения клипов на компьютере подключать Twitch не нужно.", w::T_HINT, true);
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for line in [
@@ -3680,7 +3692,7 @@ impl App {
                 {
                     let (mut paste, mut on, mut off) = (false, false, false);
                     w::secret_row(ui, p, &mut self.token_input, "вставь токен с правом clips:edit", |ui| {
-                        off = w::button(ui, p, "Отключить", Kind::Soft).clicked();
+                        if !cfg.token.is_empty() { off = w::button(ui, p, "Отключить", Kind::Soft).clicked(); }
                         on = w::button(ui, p, "Подключить", Kind::Accent).clicked();
                         paste = w::button(ui, p, "Вставить", Kind::Soft).on_hover_text("Вставить токен из буфера обмена").clicked();
                     });
@@ -3710,10 +3722,12 @@ impl App {
                     }
                 }
                 ui.label(egui::RichText::new(&self.token_state.0).font(w::f(w::T_HINT)).color(if self.token_state.1 { p.ok } else { p.muted }));
-                ui.horizontal(|ui| {
-                    w::form_label(ui, p, "Создавать клип на Twitch с моего аккаунта", 300.0, false);
-                    w::toggle(ui, p, &mut cfg.twitch_clips);
-                });
+                if !cfg.token.is_empty() {
+                    ui.horizontal(|ui| {
+                        w::form_label(ui, p, "Создавать клип на Twitch с моего аккаунта", 300.0, false);
+                        w::toggle(ui, p, &mut cfg.twitch_clips);
+                    });
+                }
             }),
             _ => {}
             }

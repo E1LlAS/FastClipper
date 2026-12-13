@@ -404,6 +404,12 @@ pub fn logo(ui: &mut Ui, p: &Pal, size: f32, now: f64) {
     }
 }
 
+/// Статичный предпросмотр без второго обработчика курсора и самолётиков.
+pub fn preview(ui: &mut Ui, p: &Pal) {
+    let (r, _) = ui.allocate_exact_size(vec2(64.,64.), Sense::hover());
+    State::default().paint(ui.painter(), r, 64., p.logo, p.festive);
+}
+
 impl State {
     /// xorshift32: своя последовательность на экземпляр, без глобального состояния.
     fn rnd(&mut self) -> f32 {
