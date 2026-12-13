@@ -33,14 +33,152 @@ fn shot(ctx: &egui::Context, dir: &std::path::Path, name: &str) {
 enum S {
     Wait(f64),
     Shot(&'static str),
+    Type(&'static str),
     Do(fn(&mut App, &egui::Context, &mut Vec<String>)),
     WaitExport,
     Pointer(f32,f32,Option<bool>),
     WaitCam,
+    WaitCinema,
 }
 
 // Реальный путь открытия и применения фонового результата. Фиксированная
 // пауза пропускает медленные машины и не гарантирует, что рамки уже видны.
+const START_PLAN: &[S] = &[
+    S::Wait(0.7), S::Shot("start"),
+    S::Pointer(445.,410.,Some(true)), S::Pointer(445.,410.,Some(false)),
+    S::Wait(0.5), S::Shot("add-channel"),
+    S::Type("Example"), S::Wait(0.45), S::Shot("nickname"), S::Wait(0.4)
+];
+const LINK_PLAN: &[S] = &[
+    S::Wait(0.7), S::Pointer(685.,523.,Some(true)), S::Pointer(685.,523.,Some(false)),
+    S::Wait(0.5), S::Shot("add-link"),
+    S::Type("example.org"), S::Wait(0.4), S::Shot("link-text"), S::Wait(0.4)
+];
+const SETUP_PLAN: &[S] = &[
+    S::Wait(0.8), S::Shot("welcome"),
+    S::Do(|a,ctx,_| { a.test_onboarding(true); ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.))); }),
+    S::Wait(0.9), S::Shot("welcome-more"), S::Wait(0.4)
+];
+const COPY_PLAN: &[S] = &[
+    S::Wait(0.7), S::Do(|a,_,_|a.test_preferences(1)), S::Wait(0.6), S::Shot("live"),
+    S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.6), S::Shot("appearance"),
+    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.6), S::Shot("program"),
+    S::Do(|a,_,_| {a.go_tab(0,a.now());a.test_kind(1);}), S::Wait(0.65), S::Shot("drafts-empty"),
+    S::Do(|a,_,_|a.test_kind(2)), S::Wait(0.4), S::Shot("ready-empty"),
+    S::Do(|a,_,_| {a.test_kind(0);a.test_ready(true);}), S::Wait(0.5), S::Shot("viewer-clips"),
+    S::Do(|a,_,_| {a.test_ready(false);a.test_recording(0,false,true);}), S::Wait(0.6), S::Shot("find"),
+    S::Do(|a,_,_| {a.test_close_recording(); a.go_tab(0,a.now());a.test_live_profile();}),
+    S::Wait(0.7),S::Shot("streamer-profile"),S::Wait(0.4)
+];
+
+const CINEMA_ONLINE: &[S] = &[
+    S::Wait(0.65),
+    S::Do(|a,c,l|a.test_cinema(c,0,l)), S::Wait(0.5),
+    S::Do(|a,c,l|a.test_cinema(c,11,l)), S::WaitCinema, S::Wait(0.5), S::Shot("movie"),
+    S::Do(|a,c,l|a.test_cinema(c,12,l)), S::Wait(0.2), S::WaitCinema, S::Wait(0.4), S::Shot("range"),
+    S::Do(|a,c,l|a.test_cinema(c,13,l)), S::WaitCinema, S::Wait(1.0),
+    S::Do(|a,c,l|a.test_cinema(c,14,l)), S::WaitCinema, S::Wait(0.45),
+    S::Do(|a,c,l|a.test_cinema(c,15,l)), S::WaitCinema, S::Wait(0.35),
+    S::Do(|a,c,l|a.test_cinema(c,12,l)), S::Wait(0.2), S::WaitCinema, S::Wait(0.4), S::Shot("episode"),
+    S::Do(|a,c,l|a.test_cinema(c,13,l)), S::WaitCinema, S::Wait(1.0),
+    S::Do(|a,c,l|a.test_cinema(c,16,l)), S::WaitCinema, S::Wait(0.65), S::Shot("switch"),
+    S::Do(|a,c,l|a.test_cinema(c,12,l)), S::Wait(0.3),
+    S::Do(|a,c,l|a.test_cinema(c,13,l)), S::WaitCinema, S::Wait(1.0),
+    S::Do(|a,c,l|a.test_cinema(c,10,l)), S::Wait(0.85), S::Shot("shelf"), S::Wait(0.5),
+];
+
+const CINEMA_PLAN: &[S] = &[
+    S::Wait(0.65),
+    S::Do(|a,c,l|a.test_cinema(c,0,l)), S::Wait(0.6), S::Shot("cinema"),
+    S::Do(|a,c,l|a.test_cinema(c,1,l)), S::WaitCinema, S::Wait(0.5), S::Shot("results"),
+    S::Do(|a,c,l|a.test_cinema(c,2,l)), S::WaitCinema, S::Wait(0.4), S::Shot("movie"),
+    S::Do(|a,c,l|a.test_cinema(c,3,l)), S::WaitCinema, S::Wait(0.4), S::Shot("anime"),
+    S::Do(|a,c,l|a.test_cinema(c,4,l)), S::WaitCinema, S::Wait(0.3), S::Shot("folder"),
+    S::Do(|a,c,l|a.test_cinema(c,5,l)), S::WaitCinema, S::Wait(0.65), S::Shot("episode-one"),
+    S::Do(|a,c,l|a.test_cinema(c,6,l)), S::Wait(0.7), S::Shot("dubbing"),
+    S::Do(|a,c,l|a.test_cinema(c,7,l)), S::WaitCinema, S::Wait(0.7), S::Shot("episode-two"),
+    S::Do(|a,c,l|a.test_cinema(c,8,l)), S::WaitCinema, S::Wait(0.7), S::Shot("resume"),
+    S::Do(|a,c,l|a.test_cinema(c,9,l)), S::WaitCinema, S::Wait(0.6), S::Shot("select"),
+    S::Do(|a,c,l|a.test_cinema(c,10,l)), S::Wait(0.8), S::Shot("shelf"), S::Wait(0.8),
+];
+
+const VIDEO_PLAN: &[S] = &[
+    S::Wait(0.6),
+    S::Do(|a,_,log|{a.go_tab(crate::app::VIDEO_TAB,a.now());a.test_video_library(0,log);}),
+    S::Wait(0.7), S::Shot("all"),
+    S::Do(|a,_,log|a.test_video_library(1,log)), S::Wait(0.45), S::Shot("youtube"),
+    S::Do(|a,_,log|a.test_video_library(3,log)), S::Wait(0.45), S::Shot("web"),
+    S::Do(|a,_,log|a.test_video_library(2,log)), S::Wait(0.7), S::Shot("file"),
+    S::Do(|a,ctx,_|a.test_yt_preview(ctx,"offline")), S::Wait(0.7), S::Shot("preview"),
+    S::Do(|a,ctx,_|a.test_video_input("лучшие моменты матча",false,ctx)), S::Wait(0.5), S::Shot("query"),
+    S::Do(|a,ctx,_|a.test_video_input("https://rutube.ru/video/example/",false,ctx)), S::Wait(0.45), S::Shot("url"),
+    S::Do(|a,ctx,_|a.test_video_input("X:/Видео/Нет такого ролика.mp4",true,ctx)), S::Wait(0.45), S::Shot("missing"),
+    S::Do(|a,ctx,_|a.test_video_file(ctx)), S::Wait(0.7), S::Shot("import"),
+    S::Do(|a,ctx,_|{a.test_close_recording(); a.test_video_input("",false,ctx); a.test_edit_video();}),
+    S::Wait(1.7), S::Shot("editor"),
+    S::Do(|a,_,_|a.editor.want_clips=true), S::Wait(0.7),S::Shot("return"),
+    S::Do(|a,ctx,log|{
+        log.push(a.test_history(9));
+        a.test_video_library(0,log);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
+        a.test_theme(ctx,"light");
+    }), S::Wait(0.8), S::Shot("small"),
+    S::Do(|a,_,_|a.go_tab(0,a.now())), S::Wait(0.6), S::Shot("separate"), S::Wait(0.6),
+];
+
+const DRAG_PLAN:&[S]=&[
+    S::Wait(0.5),S::Do(|a,_,_|a.go_tab(crate::app::DESKTOP_TAB,0.)),S::Wait(1.),
+    S::Pointer(752.,198.,Some(true)),S::Pointer(720.,225.,None),S::Pointer(428.,352.,None),S::Wait(0.3),
+    S::Shot("drag"),S::Pointer(428.,352.,Some(false)),S::Wait(0.45),S::Shot("moved"),
+    S::Pointer(428.,352.,Some(true)),S::Pointer(400.,320.,None),S::Pointer(270.,191.,None),S::Wait(0.25),
+    S::Pointer(270.,191.,Some(false)),S::Wait(0.5),S::Shot("dropped"),
+    S::Pointer(270.,191.,Some(true)),S::Pointer(270.,191.,Some(false)),S::Wait(0.6),S::Shot("inside"),
+    S::Pointer(1270.,90.,Some(true)),S::Pointer(1270.,90.,Some(false)),S::Wait(0.5),S::Shot("picker"),S::Wait(0.4)
+];
+
+const DESK_PLAN: &[S] = &[
+    S::Wait(0.9), S::Shot("home"),
+    S::Do(|a,_,_|a.test_select_first()),S::Wait(0.5),S::Shot("selected"),
+    S::Do(|a,_,_|a.go_tab(crate::app::DESKTOP_TAB,0.)), S::Wait(1.3), S::Shot("desktop"),
+    S::Do(|a,_,_|a.go_tab(5,0.)), S::Wait(0.7), S::Shot("preferences"),
+    S::Do(|a,_,_|a.go_tab(2,0.)), S::Wait(0.6), S::Shot("recordings"),
+    S::Do(|a,_,_|a.go_tab(crate::app::VIDEO_TAB,0.)), S::Wait(0.6), S::Shot("video"),
+    S::Do(|a,_,_|a.go_tab(6,0.)), S::Wait(0.6), S::Shot("history"),
+    S::Wait(0.4)
+];
+
+const FOLD_PLAN: &[S] = &[
+    S::Wait(0.7), S::Shot("cards"),
+    S::Do(|a,_,_|{let mut s=a.store.lock().unwrap();s.cfg.folded_cards.clear();}),S::Wait(0.2),
+    S::Pointer(85.,216.,Some(true)), S::Pointer(85.,216.,Some(false)),
+    S::Wait(0.35), S::Shot("group_folded"),
+    S::Pointer(82.,285.,Some(true)), S::Pointer(82.,285.,Some(false)),
+    S::Pointer(430.,470.,None), S::Wait(0.5), S::Shot("both_folded"), S::Wait(0.5),
+];
+
+const FRAME_SCENES: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,ctx,log|{
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.,800.)));
+        log.push(a.test_cam_open());
+    }),
+    S::WaitCam,
+    S::Do(|a,_,_|{
+        let e=&mut a.editor.e;
+        e.mode="split".into();
+        e.default_rects();
+        e.split_scene(e.dur/2.);
+        e.active=1;
+        e.remove_rect();
+        e.select_scene(0.);
+        e.add_rect();
+        a.editor.tool_top_test(0);
+    }),
+    S::Wait(0.8),S::Shot("frames"),
+    S::Do(|a,_,_|{a.editor.preview_test_scene(2);a.editor.tool_top_test(2);a.editor.preview_test_scene(3);}),
+    S::Wait(1.),S::Shot("times"),S::Wait(0.8),
+];
+
 const CAMERA_PLAN: &[S] = &[
     S::Wait(0.5),
     S::Do(|a, ctx, log| {
@@ -131,7 +269,7 @@ const OVERLAY_PLAN: &[S] = &[
     S::Do(|a,_,_| a.go_tab(0,a.now())), S::Wait(0.6), S::Shot("clips"),
     S::Do(|a,_,_| a.go_tab(2,a.now())), S::Wait(0.6), S::Shot("recordings"),
     S::Do(|a,_,_| a.go_tab(3,a.now())), S::Wait(0.6), S::Shot("youtube"),
-    S::Do(|a,_,_| a.go_tab(4,a.now())), S::Wait(0.6), S::Shot("files"),
+    S::Do(|a,_,_| a.go_tab(crate::app::VIDEO_TAB,a.now())), S::Wait(0.6), S::Shot("files"),
     S::Do(|a,_,_| a.go_tab(6,a.now())), S::Wait(0.6), S::Shot("history"), S::Wait(0.6),
 ];
 
@@ -200,7 +338,7 @@ const PLAN: &[S] = &[
     S::Wait(0.7),
     S::Shot("03y_youtube_clips"),
     S::Wait(0.2),
-    S::Do(|a, _, _| a.go_tab(4, a.now())),
+    S::Do(|a, _, _| a.go_tab(crate::app::VIDEO_TAB, a.now())),
     S::Wait(0.7),
     S::Shot("03m_movies"),
     S::Wait(0.2),
@@ -680,7 +818,18 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let plan = if std::env::var_os("FC_TEST_CENSOR").is_some() { CENSOR_PLAN }
+    let plan = if std::env::var_os("FC_TEST_START").is_some() { START_PLAN }
+        else if std::env::var_os("FC_TEST_CINEMA").is_some() && std::env::var_os("FC_TEST_CINEMA_REMOTE").is_some() { CINEMA_ONLINE }
+        else if std::env::var_os("FC_TEST_CINEMA").is_some() { CINEMA_PLAN }
+        else if std::env::var_os("FC_TEST_VIDEO").is_some() { VIDEO_PLAN }
+        else if std::env::var_os("FC_TEST_LINK").is_some() { LINK_PLAN }
+        else if std::env::var_os("FC_TEST_WELCOME").is_some() { SETUP_PLAN }
+        else if std::env::var_os("FC_TEST_COPY").is_some() { COPY_PLAN }
+        else if std::env::var_os("FC_TEST_DRAG").is_some(){DRAG_PLAN}
+        else if std::env::var_os("FC_TEST_DESK").is_some() { DESK_PLAN }
+        else if std::env::var_os("FC_TEST_FOLD").is_some() { FOLD_PLAN }
+        else if std::env::var_os("FC_TEST_SCENES").is_some() { FRAME_SCENES }
+        else if std::env::var_os("FC_TEST_CENSOR").is_some() { CENSOR_PLAN }
         else if std::env::var_os("FC_TEST_FEATURES").is_some() { FEATURES }
         else if std::env::var_os("FC_TEST_TEXTFIT").is_some() { TEXTFIT_PLAN }
         else if std::env::var_os("FC_TEST_OVERLAYS").is_some() { OVERLAY_PLAN }
@@ -700,6 +849,7 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     match s {
         S::Wait(sec) => t.wait_until = now + sec,
         S::Shot(name) => shot(ctx, &t.dir, name),
+        S::Type(text) => t.input.push(egui::Event::Text((*text).to_owned())),
         S::Do(f) => f(app, ctx, &mut t.log),
         S::Pointer(x,y,button) => {
             let pos = egui::pos2(*x,*y);
@@ -716,6 +866,12 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
             t.log.push("Автопоиск не завершился за отведённое время".into());
         }
         S::WaitCam => {}
+        S::WaitCinema => {
+            if app.test_cinema_waiting() && now<120. {
+                t.wait_until=now+0.12;
+                return false;
+            }
+        }
         S::WaitExport => {
             if app.editor.is_exporting() {
                 t.wait_until = now + 0.3;

@@ -124,6 +124,9 @@ pub(super) fn errors(ui: &mut Ui, p: &Pal, errors: &Errors) {
 }
 
 impl Picker {
+    pub(in crate::app) fn cancel_lookup(&mut self) {
+        self.pending = None;
+    }
     fn toggle(&mut self, i: usize) {
         if self.sites.contains(&i) {
             self.sites.retain(|&j| j != i);
@@ -147,11 +150,11 @@ impl Picker {
             })
             .collect()
     }
-    fn show(&mut self, ui: &mut Ui, p: &Pal, text: &mut String) -> bool {
+    fn show(&mut self, ui: &mut Ui, p: &Pal, text: &mut String, onboarding: bool) -> bool {
         let busy = self.pending.is_some();
         let ready = !text.trim().is_empty() && (!self.sites.is_empty() || explicit_site(text));
         let mut submit = false;
-        let r = w::input_row(ui, p, text, "ник или ссылка", |ui| {
+        let r = w::input_row(ui, p, text, "Ник или ссылка", |ui| {
             let b = w::button_dim(
                 ui,
                 p,
@@ -186,8 +189,9 @@ impl Picker {
                 }
             }
         }
+        if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("focus_first_login"))).unwrap_or(false){r.request_focus();}
         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if !explicit_site(text) && !text.trim().is_empty() {
+        if !explicit_site(text) && (onboarding || !text.trim().is_empty()) {
             if let Some(i) = buttons(ui, p, &self.sites, &[], &self.errors) {
                 self.pending = None;
                 self.toggle(i);
@@ -215,7 +219,7 @@ impl Picker {
             }
         }
         errors(ui, p, &self.errors);
-        submit && !busy
+        submit && !busy && !text.trim().is_empty()
     }
 }
 
@@ -264,8 +268,8 @@ fn grouped(results: Found, cfg: &store::Config, errors: &mut Errors) -> Option<D
 }
 
 impl App {
-    pub(in crate::app) fn pick_channels(&mut self, ui: &mut Ui, p: &Pal) {
-        if self.picker.show(ui, p, &mut self.add_text) {
+    pub(in crate::app) fn pick_channels(&mut self, ui: &mut Ui, p: &Pal, onboarding: bool) {
+        if self.picker.show(ui, p, &mut self.add_text, onboarding) {
             if explicit_site(&self.add_text) {
                 match twitch::parse_login(&self.add_text) {
                     Some(login) => self.add_streamer(login),

@@ -254,7 +254,7 @@ fn preview_returns_to_same_zoom_and_preserves_a_paused_banner() {
 }
 
 #[test]
-fn selected_subtitle_shows_all_timing_fields_in_a_short_panel() {
+fn selected_subtitle_has_inline_times_in_a_short_panel() {
     let mut ed = editor();
     let p = w::palette("dark");
     ed.timeline_test_scene();
@@ -285,7 +285,11 @@ fn selected_subtitle_shows_all_timing_fields_in_a_short_panel() {
                 }
             }
         }
-        for label in ["Начало ", "Конец ", "Длина "] {
+        let ph=&ed.e.subs[ed.sub_sel.unwrap()];
+        assert!(!visible.iter().any(|x|x.starts_with("Длина ")));
+        for time in [ph.t0,ph.t1] {
+            let time=w::time_label(time,2);
+            let label=time.trim_end_matches(" с");
             assert!(visible.iter().any(|x| x.starts_with(label)), "step {step}, {label}: {visible:?}");
         }
     }
@@ -429,4 +433,81 @@ fn export_button_stops_the_job_and_keeps_edits() {
     frame(&mut ed,vec![button(pos,false)],draw);
     assert!(job.cancelled());
     assert_eq!(ed.e.texts[0].text,"Важный момент");
+}
+
+#[test]
+fn keyboard_delete_only_changes_current_layout() {
+    for active in [0,1] {
+        let mut ed=editor();
+        ed.e.mode="split".into();
+        ed.e.default_rects();
+        ed.e.layer=None;
+        ed.time_sel=None;
+        ed.tool=0;
+        assert!(ed.e.split_scene(5.));
+        ed.e.active=active;
+        let keep=ed.e.rects[1-active].name.clone();
+        let del=Event::Key{key:Key::Delete,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()};
+        frame(&mut ed,vec![del],|_,_|{});
+        assert_eq!(ed.e.rects.len(),1);
+        assert_eq!(ed.e.rects[0].name,keep);
+        assert!(!ed.e.remove_rect());
+        ed.sync_scene(4.);
+        assert_eq!(ed.e.rects.len(),2);
+        ed.sync_scene(5.);
+        assert_eq!(ed.e.rects.len(),1);
+    }
+}
+
+#[test]
+fn drag_left_subtitle_time() {
+    let mut ed=editor();
+    ed.e.subs=vec![subs::Phrase{t0:2.,t1:4.,text:"тест".into()}];
+    drag(&mut ed,|ed,ui|{ui.horizontal(|ui|{ed.subtitle_times(ui,&w::palette("dark"),0);});},
+         pos2(15.,12.),pos2(45.,12.));
+    assert!(ed.e.subs[0].t0>2.);
+    assert_eq!(ed.e.subs[0].t1,4.);
+}
+
+#[test]
+fn move_scene_boundary_on_timeline() {
+    let mut ed=editor();
+    ed.e.mode="split".into();
+    ed.e.default_rects();
+    assert!(ed.e.split_scene(5.));
+    let y=ed.line_h()-16.;
+    drag(&mut ed,|ed,ui|ed.timeline(ui,&w::palette("dark"),516.),pos2(258.,y),pos2(308.,y));
+    assert!((ed.e.scenes[1].at-6.).abs()<0.02,"{}",ed.e.scenes[1].at);
+    assert!(ed.scene_drag.is_none());
+}
+
+#[test]
+fn click_scene_then_remove_game_and_merge() {
+    let mut ed=editor();
+    ed.e.mode="split".into();
+    ed.e.default_rects();
+    ed.player.pos=5.;
+    let mut draw=|events:Vec<Event>| {
+        let input=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(342.,500.))),events,..Default::default()};
+        let mut output=ed.ctx.clone().run_ui(input,|ui|ed.frame_controls(ui,&w::palette("dark")));
+        output.textures_delta.clear();
+        output.shapes.into_iter().filter_map(|s|match s.shape{
+            egui::Shape::Text(t)=>Some((t.galley.text().to_owned(),t.visual_bounding_rect().center())),
+            _=>None,
+        }).collect::<Vec<_>>()
+    };
+    let mut click=|label:&str|{
+        let text=draw(vec![]);
+        let pos=text.iter().find(|(t,_)|t==label).unwrap_or_else(||panic!("{label} {text:?}")).1;
+        draw(vec![Event::PointerMoved(pos),button(pos,true)]);
+        draw(vec![button(pos,false)]);
+    };
+    click("Новая сцена");
+    click("Игра");
+    click(&w::icon_for("Убрать рамку").unwrap().to_string());
+    assert_eq!(ed.e.scenes.len(),2);
+    assert_eq!(ed.e.rects.len(),1);
+    assert_eq!(ed.e.rects[0].name,"Камера");
+    ed.e.merge_scene();
+    assert_eq!(ed.e.rects.len(),2);
 }

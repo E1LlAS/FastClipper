@@ -24,6 +24,7 @@ pub enum Event {
     Log(String),
     Progress(String, f32),
     Busy(bool),
+    ClipAdded,
     Clips,
     Status,
     Base,
@@ -40,6 +41,7 @@ pub enum Event {
     Edited(Result<Clip, String>),
     EditorOpened(Clip),
     OpenEditor(Clip),
+    CinemaReady(Result<(Clip,Box<crate::cinema::Title>,crate::cinema::Number,String),String>),
     NeedRestore(Clip),
     Restored(Result<Clip, String>),
     /// Проверка обновлений: Some — вышла версия новее этой.
@@ -229,7 +231,7 @@ impl Engine {
 
     pub fn add_clip(&self, c: Clip) {
         let c = self.store.lock().unwrap().add_clip(c);
-        self.emit(Event::Clips);
+        self.emit(Event::ClipAdded);
         // название по речи: для клипов, которые режет сама программа; у клипов зрителей название дали люди.
         // Модель не качаем ради этого: если её ещё нет, остаётся прежнее название
         if self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {

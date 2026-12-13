@@ -776,7 +776,8 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Выбрать из базы" => return Some('\u{e1de}'),
         "Журнал работы" => return Some('\u{e34e}'),
         "Показать клипы" => return Some('\u{eae0}'),
-        "Назад к настройкам" => return Some('\u{e058}'),
+        "Скачать клип" => return Some('\u{e20c}'),
+        "Назад" | "К моим клипам" | "Назад к настройкам" => return Some('\u{e058}'),
         "Дополнительно" => return Some('\u{e136}'),
         "Свернуть" => return Some('\u{e13c}'),
         _ => {}
@@ -796,7 +797,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Редактор" => '\u{e3b4}',
         "Записи" | "Показать записи" => '\u{e792}',
         "YouTube" => '\u{e4fc}',
-        "Фильмы" => '\u{e8c2}',
+        "Видео" | "Фильмы" => '\u{e8c2}',
         "Настройки" => '\u{e270}',
         "База стримеров" => '\u{e1de}',
         "Журнал" => '\u{e34e}',
@@ -812,12 +813,12 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Отменить" => '\u{e08a}',
         "Вернуть" => '\u{e08c}',
         "К списку клипов" => '\u{eae0}',
-        "Обычные" => '\u{e792}',
+        "Исходные" | "Обычные" => '\u{e792}',
         "В работе" => '\u{e19a}',
         "История" => '\u{e19a}',
-        "Отредактированные" | "Продолжить" => '\u{e3b4}',
+        "Готовые" | "Отредактированные" | "Продолжить" => '\u{e3b4}',
         "Все вместе" => '\u{e464}',
-        "Найти ролик" => '\u{e30c}',
+        "Найти ролик" | "Найти на YouTube" => '\u{e30c}',
         "Клипы зрителей" => '\u{e4d6}',
         // действия
         "Стоп" | "Остановить" => '\u{e46c}',
@@ -843,8 +844,8 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Показать в папке сохранённый клип" | "Показать в папке" => '\u{e256}',
         "Добавить стримеров в онлайне" => '\u{e0f2}',
         "Пауза" => '\u{e39e}',
-        "В папке" | "Открыть папку" => '\u{e256}',
-        "Папка" | "Папка шрифтов" => '\u{e24a}',
+        "В проводнике" | "В папке" | "Открыть папку" => '\u{e256}',
+        "Рабочий стол" | "На стол" | "Новая папка" | "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
         "Описание" => '\u{e1ca}',
         "Удалить" | "Убрать рамку" | "Удалить выбранное" | "Удалить FastClipper" => '\u{e4a6}',
@@ -856,7 +857,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Разобрать по ссылке" => '\u{e2e2}',
         "Найти" => '\u{e30c}',
         "Показать, где чат" => '\u{e178}',
-        "Файл" | "Свой файл" => '\u{e236}',
+        "Выбрать файл" | "Файл" | "Свой файл" => '\u{e236}',
         "Найти моменты" => '\u{e6a2}',
         "Вставить" => '\u{e196}',
         "Подключить" => '\u{e946}',
@@ -1070,6 +1071,9 @@ pub fn button_sized(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, min_w: f32) ->
 
 /// Ширина кнопки с такой подписью: по ней считают место для поля рядом.
 pub fn button_width(ui: &Ui, text: &str) -> f32 {
+    if matches!(text, "‹" | "›") {
+        return CTL_H;
+    }
     let (_, label) = icon_parts(text);
     if label.is_empty() {
         return CTL_H;
@@ -1105,8 +1109,31 @@ pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, k
     let fill = lerp(bg, bg_h, h);
     ui.painter().rect_filled(r, CornerRadius::same(9), if enabled { fill } else { fill.gamma_multiply(0.5) });
     let fg = if enabled { fg } else { fg.gamma_multiply(0.5) };
-    match text.chars().next().filter(|c| text.chars().count() == 1 && ('\u{e000}'..='\u{f8ff}').contains(c)) {
+    let glyph = if text == "✕" {
+        icon_parts(text).0
+    } else {
+        text.chars().next().filter(|c| text.len() == c.len_utf8() && ('\u{e000}'..='\u{f8ff}').contains(c))
+    };
+    match glyph {
+        // Центрируем рисунок шестерёнки и крестика по видимым границам глифа.
+        Some(c) if Some(c) == icon_for("Настройки") || Some(c) == icon_parts("✕").0 => {
+            let g = ui.painter().layout_no_wrap(c.to_string(), f(ICON + 1.0), fg);
+            ui.painter().galley(r.center() - g.mesh_bounds.center().to_vec2(), g, fg);
+        }
         Some(c) => icon(ui, r.center(), c, ICON + 1.0, fg),
+        None if matches!(text, "‹" | "›") => {
+            // Геометрия стрелки не зависит от высоты кавычек в шрифте.
+            let center = r.center();
+            let dx = if text == "‹" { -3.5 } else { 3.5 };
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + vec2(-dx, -7.0),
+                    center + vec2(dx, 0.0),
+                    center + vec2(-dx, 7.0),
+                ],
+                Stroke::new(2.0, fg),
+            ));
+        }
         None => paint_content(ui, r.center(), text, fb(T_TEXT), fg),
     }
     if resp.hovered() && enabled {
@@ -1267,6 +1294,56 @@ pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
     resp
 }
 
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    fn type_after_change(initial: &str, event: egui::Event, shift: bool, expected: &str) {
+        let ctx = egui::Context::default();
+        let p = palette("dark");
+        let mut text = initial.to_owned();
+        for (frame, events) in [vec![], vec![event], vec![], vec![egui::Event::Text("н".into())]].into_iter().enumerate() {
+            let mut events = events;
+            events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers {
+                shift: shift && frame == 1, ..Default::default()
+            }));
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let clear = !text.is_empty();
+                let r = input_row(ui, &p, &mut text, "", |ui| {
+                    let _ = button(ui, &p, "Найти", Kind::Accent);
+                    if clear {
+                        let _ = button(ui, &p, "✕", Kind::Soft);
+                    }
+                });
+                if frame == 0 {
+                    r.request_focus();
+                } else {
+                    assert!(r.has_focus(), "focus lost on frame {frame}");
+                }
+            }).textures_delta.clear();
+        }
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn focus_after_first_letter() {
+        type_after_change("", egui::Event::Text("И".into()), true, "Ин");
+        type_after_change("", egui::Event::Text("и".into()), false, "ин");
+    }
+
+    #[test]
+    fn focus_after_last_backspace() {
+        type_after_change("И", egui::Event::Key {
+            key: egui::Key::Backspace, physical_key: None, pressed: true,
+            repeat: false, modifiers: Default::default(),
+        }, false, "н");
+    }
+}
+
 /// Поле ввода высотой как кнопка. width — полная ширина поля вместе с полями внутри.
 pub fn input(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32) -> Response {
     input_ex(ui, p, text, hint, width, false, true)
@@ -1291,7 +1368,8 @@ pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32,
 /// Кнопки в замыкании добавляются справа налево.
 pub fn input_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: impl FnOnce(&mut Ui)) -> Response {
     ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        buttons(ui);
+        // Переменное число кнопок (например, очистка) не должно менять ID поля.
+        ui.scope(buttons);
         let w = ui.available_width();
         input(ui, p, text, hint, w)
     })
@@ -1301,7 +1379,7 @@ pub fn input_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: i
 /// Ряд «поле и кнопки» для пароля или токена: текст в поле скрыт точками.
 pub fn secret_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: impl FnOnce(&mut Ui)) -> Response {
     ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        buttons(ui);
+        ui.scope(buttons);
         let w = ui.available_width();
         input_ex(ui, p, text, hint, w, true, true)
     })
@@ -1661,4 +1739,30 @@ pub fn toast(ctx: &egui::Context, p: &Pal, anchor: egui::Pos2, max_w: f32, text:
         }
     });
     (act, close)
+}
+
+#[test]
+fn streamer_controls_center_visible_icons() {
+    let ctx = egui::Context::default();
+    setup_fonts(&ctx);
+    let p = palette("dark");
+    for kind in [Kind::Soft, Kind::Accent] {
+        let mut centers = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            centers.clear();
+            ui.horizontal(|ui| {
+                centers.push(button_compact(ui, &p, "Настройки", kind, true).rect.center());
+                centers.push(button_sized(ui, &p, "✕", Kind::Ghost, 28.0).rect.center());
+            });
+        });
+        out.textures_delta.clear();
+        let icons: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(t) => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).collect();
+        assert_eq!(icons.len(), 2);
+        for (center, icon) in centers.iter().zip(icons) {
+            assert!(center.distance(icon) <= 0.75, "{center:?} {icon:?}");
+        }
+    }
 }

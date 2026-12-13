@@ -4,8 +4,8 @@
 //! `animate` доводит взгляд и позу до цели, `paint` рисует. Режим – фоновое поведение
 //! (следит, отвёл взгляд, стесняется, дремлет), эмоция – короткая реакция поверх режима.
 //!
-//! Правило характера: это рабочий инструмент. Вдали от курсора двигаются только глаза,
-//! тело дёргается лишь от прямого контакта (наведение, клик) – иначе рябит на краю зрения.
+//! Занятия в паузах и реакции на обработку остаются в пределах значка.
+mod activities;
 use crate::w::Pal;
 use egui::{pos2, vec2, Color32, CornerRadius, LayerId, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -199,6 +199,7 @@ impl Default for Pose {
 /// поэтому лого в сайдбаре и в диалоге живут независимо.
 #[derive(Clone, Copy, Default)]
 struct State {
+    activity: activities::Routine,
     init: bool,
     rng: u32,
     last_now: f64,
@@ -355,6 +356,14 @@ impl Inp {
 
 /// Лого: глаза следят за курсором, отводят взгляд, моргают и реагируют на клики.
 pub fn logo(ui: &mut Ui, p: &Pal, size: f32, now: f64) {
+    draw(ui, p, size, now, None);
+}
+
+pub fn active_logo(ui: &mut Ui, p: &Pal, size: f32, now: f64, busy: bool, clip: Option<f64>) {
+    draw(ui, p, size, now, Some((busy, clip)));
+}
+
+fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64>)>) {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let id = resp.id;
     let frame = ui.ctx().cumulative_frame_nr();
@@ -381,6 +390,14 @@ pub fn logo(ui: &mut Ui, p: &Pal, size: f32, now: f64) {
             ppp: ui.ctx().pixels_per_point(),
         };
         s.think(&inp, frame, demo_on());
+        if let Some((busy, clip)) = job {
+            let free = (inp.focused || s.mode == Mode::Asleep) && !inp.hovered && !inp.down && !CALM.load(Ordering::Relaxed)
+                && !demo_on() && !s.pl && !s.dn && !s.ht && !s.wk && !s.burst && s.hands < 0.01
+                && s.rage == 0 && s.emo == Emo::None && s.mode != Mode::Drowsy;
+            s.activity.step(now, busy, clip, free, !inp.busy, s.still_t, inp.seed, s.mode == Mode::Asleep);
+            s.activity.notice_cursor(now,inp.near());
+            if s.activity.playing() { s.wake = s.wake.min(FRAME); }
+        }
     }
     // ui.painter() сам умножает цвета на прозрачность ui, поэтому затухание работает.
     s.paint(ui.painter(), r, size, p.logo, p.festive);
@@ -404,10 +421,21 @@ pub fn logo(ui: &mut Ui, p: &Pal, size: f32, now: f64) {
     }
 }
 
-/// Статичный предпросмотр без второго обработчика курсора и самолётиков.
+/// По клику переключаем сценки независимо от поведения в боковой панели.
 pub fn preview(ui: &mut Ui, p: &Pal) {
-    let (r, _) = ui.allocate_exact_size(vec2(64.,64.), Sense::hover());
-    State::default().paint(ui.painter(), r, 64., p.logo, p.festive);
+    let (r, response) = ui.allocate_exact_size(vec2(64.,64.), Sense::click());
+    let now = ui.input(|i| i.time);
+    let mut st = State::default();
+    st.activity = ui.ctx().data_mut(|d| {
+        let a = d.get_temp_mut_or_default::<activities::Routine>(response.id);
+        a.preview(now, response.clicked());
+        *a
+    });
+    response.on_hover_text("Нажми, чтобы посмотреть следующую сценку");
+    if st.activity.sleeping() { st.pose.shut = 1.; }
+    if st.activity.playing() { ui.ctx().request_repaint_after(Duration::from_secs_f32(FRAME)); }
+    let size = 51.;
+    st.paint(ui.painter(), r, size, p.logo, p.festive);
 }
 
 impl State {
@@ -949,7 +977,7 @@ impl State {
         // --- что-то произошло: «поймали» на том, что отвернулся, или разбудили ---
         if active && self.emo == Emo::None {
             match self.mode {
-                Mode::Away if moved => {
+                Mode::Away if moved && !self.activity.playing() => {
                     self.set_emo(Emo::Caught, 0.4);
                     // вздрагивает телом, только если курсор рядом; издалека – одними глазами
                     if i.near() {
@@ -1079,11 +1107,13 @@ impl State {
 
         // --- фоновый режим. Пороги не дребезжат: still_t и hover_t только растут до сброса ---
         self.hover_t = if i.hovered && !i.down { self.hover_t + el } else { 0.0 };
-        let mode = if self.still_t > ASLEEP_AT {
+        let mode = if self.activity.playing() && !i.hovered {
+            Mode::Watch
+        } else if self.still_t > ASLEEP_AT && !self.activity.playing() {
             Mode::Asleep
-        } else if self.still_t > DROWSY_AT {
+        } else if self.still_t > DROWSY_AT && !self.activity.playing() {
             Mode::Drowsy
-        } else if self.still_t > SAD_AT {
+        } else if self.still_t > SAD_AT && !self.activity.playing() {
             Mode::Sad
         } else if i.ptr.is_none() {
             Mode::Idle
@@ -1102,7 +1132,7 @@ impl State {
         let ok = !CALM.load(Ordering::Relaxed) && i.focused && !i.busy && !i.hovered && i.ptr.is_some_and(|pp| i.win.shrink(8.0).contains(pp) && (pp - i.c).length() > i.size * 1.5);
         if ok && (self.emo == Emo::None || self.revenge > 0.0 && self.emo != Emo::Sorry) && self.rage == 0 && self.peer_left <= 0.0 {
             let last = f64::from_bits(PLANE_LAST.load(Ordering::Relaxed));
-            let due = self.mode == Mode::Away && self.still_t > self.pl_at && i.now - last > PL_GAP;
+            let due = !self.activity.playing() && self.mode == Mode::Away && self.still_t > self.pl_at && i.now - last > PL_GAP;
             // месть не ждёт, пока курсор встанет
             let rev = self.revenge > 0.0;
             if due || rev {
@@ -1308,7 +1338,7 @@ impl State {
         if self.dn_in > 0.0 || CALM.load(Ordering::Relaxed) {
             return;
         }
-        let ok = !self.pl && !self.burst && i.focused && !i.busy && !i.hovered && self.emo == Emo::None && self.rage == 0 && matches!(self.mode, Mode::Watch | Mode::Away | Mode::Idle);
+        let ok = !self.activity.playing() && !self.pl && !self.burst && i.focused && !i.busy && !i.hovered && self.emo == Emo::None && self.rage == 0 && matches!(self.mode, Mode::Watch | Mode::Away | Mode::Idle);
         if ok {
             // таймер у танца и сердечка общий, поэтому подряд они не идут. Номера чередуются, но не строго:
             // после танца чаще сердечко, после сердечка чаще танец
@@ -2143,15 +2173,16 @@ impl State {
         let shake = (self.shake_t * 34.0).sin() * self.shake_a * (-5.0 * self.shake_t).exp();
         let wobble = self.spin_ph.sin() * 0.025 * p.spin;
         // низ остаётся на месте: квадрат «приседает», а не сжимается к центру
-        let off = (vec2(kick.x + shake + wobble, kick.y + (1.0 - sy) * 0.5 - 0.035 * lb) + tremble + doff) * size + vec2(0.0, yoff);
+        let off = self.activity.pose_offset() * size + (vec2(kick.x + shake + wobble, kick.y + (1.0 - sy) * 0.5 - 0.035 * lb) + tremble + doff) * size + vec2(0.0, yoff);
         let body = Rect::from_center_size(r.center() + off, vec2(size * sx * turn.abs().max(0.06), size * sy));
+        let silhouette = (body, (size * 0.28) as u8);
         // руки: пока сбоку – рисуются до тела и выезжают из-под его края; перед лицом – после глаз
         let show_hands = self.hands > 0.01 && !self.burst;
         if show_hands {
             for s in [-1.0_f32, 1.0] {
                 let (hp, on_top) = self.hand(s);
                 if !on_top {
-                    paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), false);
+                    paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), None);
                 }
             }
             // сердечко уже уносят за спину: оно позади тела
@@ -2159,7 +2190,9 @@ impl State {
                 paint_heart_paper(pnt, body.center() + c * size, size, stage, sc, sq);
             }
         }
-        pnt.rect_filled(body, CornerRadius::same((size * 0.28) as u8), bg);
+        self.activity.paint_layer(pnt, r, size, base, None);
+        pnt.rect_filled(body, CornerRadius::same(silhouette.1), bg);
+        self.activity.screen_light(pnt,body,bg);
         if hat {
             // новогодняя тема: гирлянда обвивает тело, сверху колпак, всё двигается вместе с лого
             paint_garland(pnt, body, size, self.last_now, sw, if self.dn { self.dn_t } else { -1.0 });
@@ -2180,8 +2213,9 @@ impl State {
             1.0
         }
         .min(1.0 - p.shut)
-            * (1.0 - 0.25 * sigh); // на вздохе веки чуть прикрываются
-        let ha = p.happy;
+            * self.activity.lid_open() * (1.0 - 0.25 * sigh); // на вздохе веки чуть прикрываются
+        let (gaze, smile) = self.activity.expression(self.gaze);
+        let ha = p.happy.max(smile);
         // закрытый глаз – горизонтальная чёрточка 5.8 x 2.3 px, а не точка: так сон и моргание читаются в 32 px
         let w = lerp(ew0 * p.w * (1.0 + 0.4 * (1.0 - open)), size * 0.24, ha);
         let hmin = ew0 * 0.55;
@@ -2219,8 +2253,8 @@ impl State {
             let a = self.spin_ph + k as f32 * std::f32::consts::PI;
             let sp = vec2(a.cos(), a.sin()) * (p.spin * 0.06 * size);
             let c = pos2(
-                body.center().x + ((fx - 0.5 + side * p.spread) * sx + self.gaze.x * GAZE_X) * turn * size + sp.x,
-                body.center().y + (self.gaze.y * GAZE_Y + p.low) * size + dy + sp.y,
+                body.center().x + ((fx - 0.5 + side * p.spread) * sx + gaze.x * GAZE_X) * turn * size + sp.x,
+                body.center().y - self.activity.lift() * size + (gaze.y * GAZE_Y + p.low) * size + dy + sp.y,
             );
             let eye = Rect::from_center_size(c, vec2(w, h));
             eyes_at[k] = eye;
@@ -2340,10 +2374,11 @@ impl State {
             for s in [-1.0_f32, 1.0] {
                 let (hp, on_top) = self.hand(s);
                 if on_top {
-                    paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), true);
+                    paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), Some(silhouette));
                 }
             }
         }
+        self.activity.paint_layer(pnt, r, size0, base, Some(silhouette));
     }
 
     /// Ноты вокруг танцующего лого и «z z z» над спящим.
@@ -2730,17 +2765,60 @@ fn trick_dur(trick: u8, dist: f32) -> f32 {
 
 /// Рука: скруглённый прямоугольник цвета тела, чуть светлее, с тёмным ободком – без пальцев, как само лого.
 /// `ax` – насколько рука отведена от центра (доли размера): сбоку она крупнее (0.2 x 0.3), перед лицом меньше.
-fn paint_hand(pnt: &Painter, c: Pos2, size: f32, bg: Color32, ax: f32, on_top: bool) {
+type Silhouette = (Rect, u8);
+
+// Горизонтальный срез скруглённого прямоугольника. Радиус ограничен узкой стороной.
+fn rounded_span((rect, radius): Silhouette, y: f32) -> (f32, f32) {
+    let r = (radius as f32).min(rect.width().min(rect.height()) * 0.5);
+    let dy = (r - (y - rect.top()).min(rect.bottom() - y)).max(0.);
+    let inset = r - (r*r - dy*dy).max(0.).sqrt();
+    (rect.left() + inset, rect.right() - inset)
+}
+
+// Кайма остаётся внутри фактического силуэта даже в прыжке и у скруглённых углов.
+fn hand_overlap(hand: Silhouette, body: Silhouette, width: f32) -> Vec<Pos2> {
+    // Сравниваем расстояние между внутренними прямоугольниками со суммой радиусов.
+    let core = |(r, radius): Silhouette| {
+        let d = (radius as f32).min(r.width().min(r.height()) * 0.5);
+        (r.shrink(d), d)
+    };
+    let (a, ra) = core(hand);
+    let (b, rb) = core(body);
+    let gap = ((a.center() - b.center()).abs() - (a.size() + b.size()) * 0.5).max(Vec2::ZERO);
+    if !hand.0.intersect(body.0).is_positive() || (ra + rb > 0. && gap.length_sq() >= (ra + rb).powi(2)) {
+        return Vec::new();
+    }
+    let outer = (hand.0.expand(width), hand.1.saturating_add(width.round() as u8));
+    let area = outer.0.intersect(body.0);
+    let mut points = Vec::with_capacity(26);
+    for (i,step) in (0..=12).chain((0..=12).rev()).enumerate() {
+        let y = area.top() + area.height() * step as f32 / 12.;
+        let (a,b) = rounded_span(outer,y);
+        let (c,d) = rounded_span(body,y);
+        let (left,right) = (a.max(c), b.min(d));
+        if left <= right { points.push(pos2(if i < 13 {right} else {left}, y)); }
+    }
+    points
+}
+
+fn hand_fill(pnt: &Painter, rect: Rect, radius: u8, bg: Color32, body: Option<Silhouette>, size: f32) {
+    if let Some(body) = body {
+        let points = hand_overlap((rect, radius), body, (size * 0.013).clamp(0.55, 1.15));
+        if points.len() >= 3 {
+            pnt.add(Shape::convex_polygon(points, mix(bg, Color32::BLACK, 0.42), Stroke::NONE));
+        }
+    }
+    let fill = if body.is_some() { mix(bg, Color32::WHITE, 0.18) } else { bg };
+    pnt.rect_filled(rect, CornerRadius::same(radius), fill);
+}
+
+fn paint_hand(pnt: &Painter, c: Pos2, size: f32, bg: Color32, ax: f32, body: Option<Silhouette>) {
     let k = smooth((ax - 0.25) / 0.35);
     let r = Rect::from_center_size(c, vec2(lerp(0.15, 0.2, k), lerp(0.19, 0.3, k)) * size);
     // по целым пикселям: иначе края размыты, а тёмная кайма выглядела как свечение
     let r = Rect::from_min_max(pos2(r.min.x.round(), r.min.y.round()), pos2(r.max.x.round(), r.max.y.round()));
     let cr = CornerRadius::same((size * lerp(0.045, 0.07, k)).round().max(2.0) as u8);
-    if on_top {
-        // поверх тела рука того же цвета, что и лого: отделяем её тонкой чёткой каймой
-        pnt.rect_filled(r.expand(1.0), cr, mix(bg, Color32::BLACK, 0.3));
-    }
-    pnt.rect_filled(r, cr, bg);
+    hand_fill(pnt, r, cr.nw, bg, body, size);
 }
 
 const PAPER: Color32 = Color32::from_rgb(0xea, 0xee, 0xf9);

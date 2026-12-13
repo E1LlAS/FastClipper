@@ -59,7 +59,7 @@ impl EditorUi {
             self.e.banners.is_empty() as usize + self.e.texts.is_empty() as usize
         } else { 0 };
         84. + 28. * (self.e.texts.len()+self.e.blurs.len()+self.e.banners.len()
-            +self.e.music.is_some() as usize + empty) as f32
+            +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize) as f32
     }
 
     pub(super) fn timeline_panel(&mut self,ui:&mut Ui,p:&Pal,width:f32) {

@@ -39,6 +39,7 @@ pub struct Player {
     pub playing: bool,
     pub pos: f64,
     speed: f64,
+    pub audio_track: Option<usize>,
     sound_edits: Vec<crate::edit::Range>,
     range_start: f64,
     generation: Arc<AtomicU64>,
@@ -143,6 +144,7 @@ impl Default for Player {
             playing: false,
             pos: 0.0,
             speed: 1.0,
+            audio_track: None,
             sound_edits: vec![],
             range_start: 0.0,
             generation: Arc::new(AtomicU64::new(0)),
@@ -244,6 +246,7 @@ impl Player {
 
     pub fn open(&mut self, path: &str, size: (u32, u32)) {
         self.stop();
+        self.audio_track = None;
         self.path = path.into();
         self.size = size;
         self.seek(0.0);
@@ -284,7 +287,7 @@ impl Player {
         self.end = to;
         // звук готовится сразу, но пойдёт только вместе с первым кадром картинки
         let filter = crate::censor::filter(&self.sound_edits, from - self.range_start, to - from);
-        self.audio = Some(Audio::edited(&self.path, from, (to - from).max(0.1), self.volume.clone(), self.speed, filter));
+        self.audio = Some(Audio::edited(&self.path, from, (to - from).max(0.1), self.volume.clone(), self.speed, filter, self.audio_track));
         self.clock = Clock::Pending(Instant::now());
     }
 
@@ -294,6 +297,7 @@ impl Player {
         let vol = (f32::from_bits(self.volume.load(Ordering::Relaxed)) * 100.0).round().clamp(0.0, 100.0);
         let mut c = std::process::Command::new(fp);
         ff::hide(&mut c);
+        if let Some(n) = self.audio_track { c.args(["-ast", &format!("a:{n}")]); }
         c.args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", &format!("{vol:.0}"), "-ss", &format!("{:.6}", self.start), "-t", &format!("{:.6}", (self.end - self.start).max(0.1))]);
         let mut af: Vec<_> = crate::censor::filter(&self.sound_edits, 0.0, self.end - self.range_start).into_iter().collect();
         if !af.is_empty() { af.insert(0, format!("asetpts=PTS-{:.6}/TB", self.range_start)); }
