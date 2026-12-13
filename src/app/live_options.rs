@@ -119,6 +119,8 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
 }
 
 mod platforms;
+mod picker;
+pub(super) use picker::Picker;
 
 const SITES: [&str; 3] = ["Twitch", "Kick", "YouTube"];
 
@@ -132,24 +134,11 @@ pub(super) fn choose_site(ui: &mut Ui, p: &Pal, id: &str, text: &str, selected: 
         *selected = SITES.len();
         return;
     }
-    let width = ui.available_width().min(300.);
-    let (area, _) = ui.allocate_exact_size(vec2(width, w::CTL_H), Sense::hover());
-    let step = (width + 4.) / 3.;
-    for (i, site) in SITES.iter().enumerate() {
-        let r = Rect::from_min_size(area.min + vec2(step * i as f32, 0.), vec2(step - 4., w::CTL_H));
-        let resp = ui.interact(r, ui.id().with((id, i)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.clicked() { *selected = i; }
-        let active = *selected == i;
-        let fill = if active { p.accent } else if resp.hovered() { p.soft_hover } else { p.field };
-        let color = if active { p.on_accent } else { p.text };
-        let painter = ui.painter();
-        painter.rect_filled(r, 9, fill);
-        let label = painter.layout_no_wrap(site.to_string(), w::fb(12.), color);
-        let x = r.center().x - (25. + label.size().x) / 2.;
-        w::paint_platform(ui, Rect::from_min_size(pos2(x, r.center().y - 10.), vec2(20.,20.)), site);
-        painter.galley(pos2(x + 25., r.center().y - label.size().y / 2.), label, color);
-    }
+    ui.push_id(id, |ui| {
+        if let Some(i) = picker::buttons(ui, p, &[*selected], &[], &[None;3]) {
+            *selected = i;
+        }
+    });
 }
 
 pub(super) fn channel(text: &str, selected: usize) -> Result<String, &'static str> {
@@ -196,6 +185,7 @@ pub(super) struct Dialog {
     platforms: platforms::Links,
     channels: Vec<Streamer>,
     editing: bool,
+    confirm_only: bool,
     shared: bool,
     inherit: bool,
     live: Settings,
@@ -205,6 +195,7 @@ impl Dialog {
     fn new(channels: Vec<Streamer>, editing: bool, cfg: &store::Config) -> Self {
         let local = channels[0].live.as_ref();
         Self {
+            confirm_only: false,
             platforms: platforms::Links::new(&channels[0], cfg),
             shared: cfg.shared_live,
             inherit: local.is_none(),
@@ -323,7 +314,7 @@ impl App {
             self.say_ok(format!("Настройки эфира для {name} сохранены."));
         } else {
             self.add_text.clear();
-            self.add_site = SITES.len();
+            self.picker = Default::default();
             if count == 1 {
                 self.say_ok(format!("{name} добавлен. Слежу за эфиром."));
             } else {
@@ -366,6 +357,7 @@ impl App {
                 if d.channels.len()>1 {
                     w::wrap(ui,p,"Один набор для выбранных каналов. Позже каждый можно изменить отдельно.",w::T_HINT,true);
                 }
+                if d.confirm_only { return; }
                 if self.cfg(|c|c.shared_live) {
                     w::check(ui,p,&mut d.shared,"Общие настройки эфира для всех стримеров");
                     w::wrap(ui,p,"Сними галочку, чтобы вернуть личные настройки всех каналов и настроить этот эфир.",w::T_HINT,true);
@@ -386,7 +378,10 @@ impl App {
             });
             ui.add_space(w::GAP_S);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                ui.add_enabled_ui(d.channels.len()>1 || d.platforms.ready(),|ui| { apply=w::button(ui,p,if d.editing {"Сохранить"} else {"Добавить"},Kind::Accent).clicked(); });
+                let action = if d.editing { "Сохранить".to_string() }
+                    else if d.platforms.errors.iter().any(Option::is_some) { format!("Добавить найденные ({})", 1+d.platforms.rows.len()) }
+                    else { "Добавить".to_string() };
+                ui.add_enabled_ui(d.channels.len()>1 || d.platforms.ready(),|ui| { apply=w::button(ui,p,&action,Kind::Accent).clicked(); });
                 cancel=w::button(ui,p,"Отмена",Kind::Soft).clicked();
             });
         });

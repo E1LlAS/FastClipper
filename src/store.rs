@@ -49,6 +49,8 @@ fn yes() -> bool {
 #[serde(default)]
 pub struct Config {
     pub streamers: Vec<Streamer>,
+    pub streamer_sort: u8,
+    pub live_first: bool,
     pub out_dir: String,
     pub edited_dir: String,
     pub format: String,
@@ -113,6 +115,8 @@ impl Default for Config {
         let out = if videos.join("TwitchClipper").is_dir() { videos.join("TwitchClipper") } else { videos.join("FastClipper") };
         Self {
             streamers: vec![],
+            streamer_sort: 0,
+            live_first: true,
             out_dir: out.to_string_lossy().into(),
             edited_dir: String::new(),
             format: "vertical".into(),

@@ -1,0 +1,542 @@
+use super::*;
+use crate::engine::LiveStatus;
+use std::collections::HashMap;
+
+type Errors = [Option<&'static str>; 3];
+type Found = Vec<(usize, Result<Streamer, &'static str>)>;
+
+#[derive(Default)]
+pub(in crate::app) struct Picker {
+    sites: Vec<usize>,
+    nicks: [String; 3],
+    separate: bool,
+    errors: Errors,
+    pending: Option<Receiver<Found>>,
+}
+
+pub(super) fn buttons(
+    ui: &mut Ui,
+    p: &Pal,
+    on: &[usize],
+    locked: &[usize],
+    errors: &Errors,
+) -> Option<usize> {
+    let width = ui.available_width().min(330.);
+    let (area, _) = ui.allocate_exact_size(vec2(width, w::CTL_H), Sense::hover());
+    let step = (width + 4.) / 3.;
+    let mut click = None;
+    for (i, &site) in SITES.iter().enumerate() {
+        let r = Rect::from_min_size(
+            area.min + vec2(step * i as f32, 0.),
+            vec2(step - 4., w::CTL_H),
+        );
+        let active = on.contains(&i);
+        let lock = locked.contains(&i);
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with(("channel-site", i)),
+            if lock { Sense::hover() } else { Sense::click() },
+        );
+        let hovered = resp.hovered();
+        if !lock && resp.clicked() {
+            click = Some(i);
+        }
+        if !lock && hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp.on_hover_text(if lock {
+            "Уже в карточке"
+        } else if active {
+            "Снять выбор"
+        } else {
+            "Выбрать площадку"
+        });
+        let brand = [
+            Color32::from_rgb(125, 54, 224),
+            Color32::from_rgb(83, 252, 24),
+            Color32::from_rgb(208, 0, 30),
+        ][i];
+        let painter = ui.painter();
+        let fill = if active {
+            brand
+        } else {
+            w::lerp(p.field, brand, if hovered { 0.29 } else { 0.13 })
+        };
+        let color = if !active {
+            p.text
+        } else if i == 1 {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        painter.rect_filled(r, 9, fill);
+        if errors[i].is_some() {
+            painter.rect_stroke(r, 9, Stroke::new(2., p.danger), StrokeKind::Inside);
+            painter.circle_filled(r.right_top() + vec2(-4., 4.), 7., p.danger);
+            painter.text(
+                r.right_top() + vec2(-4., 4.),
+                Align2::CENTER_CENTER,
+                "!",
+                w::fb(11.),
+                Color32::WHITE,
+            );
+        }
+        let label = painter.layout_no_wrap(site.to_string(), w::fb(12.), color);
+        let x = r.center().x - (25. + label.size().x) / 2.;
+        let icon = Rect::from_min_size(pos2(x, r.center().y - 10.), vec2(20., 20.));
+        if active && i == 2 {
+            painter.rect_filled(
+                icon.expand2(vec2(1., -2.)),
+                5,
+                Color32::from_rgb(146, 0, 20),
+            );
+        }
+        w::paint_platform(ui, icon, site);
+        painter.galley(
+            pos2(x + 25., r.center().y - label.size().y / 2.),
+            label,
+            color,
+        );
+        if active && errors[i].is_none() {
+            let c = r.right_top() + vec2(-5., 5.);
+            painter.circle_filled(c, 6., color);
+            for (a, b) in [((-3., 0.), (-1., 2.)), ((-1., 2.), (3., -2.))] {
+                painter.line_segment(
+                    [c + vec2(a.0, a.1), c + vec2(b.0, b.1)],
+                    Stroke::new(1.5, brand),
+                );
+            }
+        }
+    }
+    click
+}
+
+pub(super) fn errors(ui: &mut Ui, p: &Pal, errors: &Errors) {
+    for (i, e) in errors.iter().enumerate() {
+        if let Some(reason) = e {
+            ui.label(
+                egui::RichText::new(format!("{} · {reason}", SITES[i]))
+                    .font(w::f(w::T_HINT))
+                    .color(p.danger),
+            );
+        }
+    }
+}
+
+impl Picker {
+    fn toggle(&mut self, i: usize) {
+        if self.sites.contains(&i) {
+            self.sites.retain(|&j| j != i);
+        } else {
+            self.sites.push(i);
+        }
+        self.errors[i] = None;
+        self.nicks[i].clear();
+    }
+    fn requests(&self, base: &str) -> Vec<(usize, Option<String>)> {
+        self.sites
+            .iter()
+            .map(|&i| {
+                let other = self.nicks[i].trim();
+                let text = if self.separate && !other.is_empty() {
+                    other
+                } else {
+                    base
+                };
+                (i, platforms::parse(SITES[i], text))
+            })
+            .collect()
+    }
+    fn show(&mut self, ui: &mut Ui, p: &Pal, text: &mut String) -> bool {
+        let busy = self.pending.is_some();
+        let ready = !text.trim().is_empty() && (!self.sites.is_empty() || explicit_site(text));
+        let mut submit = false;
+        let r = w::input_row(ui, p, text, "ник или ссылка", |ui| {
+            let b = w::button_dim(
+                ui,
+                p,
+                if busy {
+                    "Проверяю…"
+                } else {
+                    "Добавить"
+                },
+                Kind::Accent,
+                ready && !busy,
+                false,
+            );
+            submit = ready && !busy && b.clicked();
+            b.on_hover_text("Выбери одну или несколько площадок для этого ника");
+        });
+        if r.changed() {
+            self.pending = None;
+            self.errors = [None; 3];
+            if text.trim().is_empty() || explicit_site(text) {
+                *self = Default::default();
+            }
+        }
+        submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if !explicit_site(text) && !text.trim().is_empty() {
+            if let Some(i) = buttons(ui, p, &self.sites, &[], &self.errors) {
+                self.pending = None;
+                self.toggle(i);
+            }
+            if self.sites.len() > 1 || self.separate {
+                if w::check(ui, p, &mut self.separate, "Разные ники").changed() {
+                    self.pending = None;
+                    self.errors = [None; 3];
+                }
+                if self.separate {
+                    for &i in &self.sites {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(20., 20.), Sense::hover());
+                            w::paint_platform(ui, r, SITES[i]);
+                            let input =
+                                w::input(ui, p, &mut self.nicks[i], text, ui.available_width());
+                            if input.changed() {
+                                self.pending = None;
+                                self.errors[i] = None;
+                            }
+                            submit |= input.lost_focus() && ui.input(|k| k.key_pressed(Key::Enter));
+                        });
+                    }
+                }
+            }
+        }
+        errors(ui, p, &self.errors);
+        submit && !busy
+    }
+}
+
+fn lookup(i: usize, login: Option<String>) -> Result<Streamer, &'static str> {
+    let login = login.ok_or("проверь ник")?;
+    let u = twitch::user_info(&login)
+        .map_err(|_| "не удалось проверить")?
+        .ok_or("канал не найден")?;
+    if crate::kick::site(&u.login) != SITES[i] || !same_login(&login, &u.login) {
+        return Err("проверь адрес канала");
+    }
+    Ok(Streamer {
+        login: u.login,
+        id: u.id,
+        name: u.name,
+        watch: true,
+        ..Default::default()
+    })
+}
+
+fn grouped(results: Found, cfg: &store::Config, errors: &mut Errors) -> Option<Dialog> {
+    let mut found = Vec::new();
+    for (i, result) in results {
+        match result {
+            Ok(row)
+                if cfg
+                    .streamers
+                    .iter()
+                    .any(|r| same_login(&r.login, &row.login)) =>
+            {
+                errors[i] = Some("уже в списке")
+            }
+            Ok(row) => found.push(row),
+            Err(reason) => errors[i] = Some(reason),
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let rest = found.split_off(1);
+    let mut d = Dialog::new(found, false, cfg);
+    d.platforms.rows = rest;
+    d.platforms.errors = *errors;
+    d.confirm_only = d.shared;
+    Some(d)
+}
+
+impl App {
+    pub(in crate::app) fn pick_channels(&mut self, ui: &mut Ui, p: &Pal) {
+        if self.picker.show(ui, p, &mut self.add_text) {
+            if explicit_site(&self.add_text) {
+                match twitch::parse_login(&self.add_text) {
+                    Some(login) => self.add_streamer(login),
+                    None => self.say_hint("Проверь ссылку на канал или эфир."),
+                }
+                return;
+            }
+            let jobs = self.picker.requests(&self.add_text);
+            if jobs.is_empty() {
+                self.say_hint("Выбери площадку под ником.");
+                return;
+            }
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            self.picker.pending = Some(rx);
+            self.picker.errors = [None; 3];
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|(i, l)| (i, std::thread::spawn(move || lookup(i, l))))
+                    .collect();
+                let rows = handles
+                    .into_iter()
+                    .map(|(i, h)| (i, h.join().unwrap_or(Err("ошибка проверки"))))
+                    .collect();
+                let _ = tx.send(rows);
+                ctx.request_repaint();
+            });
+        }
+        if let Some(rx) = &self.picker.pending {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.picker.pending = None;
+                    let mut errors = [None; 3];
+                    let dialog = self.cfg(|c| grouped(results, c, &mut errors));
+                    self.picker.errors = errors;
+                    if let Some(mut d) = dialog {
+                        for (i, nick) in self.picker.nicks.iter().enumerate() {
+                            d.platforms.retry[i] =
+                                if self.picker.separate && !nick.trim().is_empty() {
+                                    nick.clone()
+                                } else {
+                                    self.add_text.clone()
+                                };
+                        }
+                        if d.shared && self.picker.sites.len() == 1 {
+                            self.save_live(d);
+                        } else {
+                            self.live_dialogs.push_back(d);
+                        }
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.picker.pending = None;
+                    self.say_hint("Повтори проверку каналов.");
+                }
+                Err(_) => ui
+                    .ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(150)),
+            }
+        }
+    }
+
+    pub(in crate::app) fn streamer_header(&self, ui: &mut Ui, p: &Pal) {
+        let names = [
+            "По добавлению",
+            "Сначала новые",
+            "Имя А–Я",
+            "Имя Я–А",
+            "По зрителям",
+            "Сначала слежу",
+        ];
+        let (old, first) = self.cfg(|c| (c.streamer_sort, c.live_first));
+        let (mut mode, mut live) = (old.min(5), first);
+        ui.horizontal(|ui|{
+            w::label(ui,p,"Стримеры",w::T_TEXT,true);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                egui::ComboBox::from_id_salt("sort_streamers").width(166.).height(320.).selected_text(names[mode as usize]).show_ui(ui,|ui|{
+                    for (i,label) in names.iter().enumerate(){ui.selectable_value(&mut mode,i as u8,*label);}
+                    ui.separator();
+                    w::check(ui,p,&mut live,"В эфире первыми");
+                }).response.on_hover_text("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир.");
+            });
+        });
+        if (mode, live) != (old, first) {
+            self.set_cfg(|c| {
+                c.streamer_sort = mode;
+                c.live_first = live;
+            });
+        }
+    }
+
+    pub(in crate::app) fn sort_cards(
+        &self,
+        rows: &mut [Streamer],
+        linked: &HashMap<String, Vec<Streamer>>,
+        status: &HashMap<String, LiveStatus>,
+    ) {
+        let (mode, live) = self.cfg(|c| (c.streamer_sort, c.live_first));
+        sort(rows, linked, status, mode, live);
+    }
+}
+
+fn sort(
+    rows: &mut [Streamer],
+    linked: &HashMap<String, Vec<Streamer>>,
+    status: &HashMap<String, LiveStatus>,
+    mode: u8,
+    live: bool,
+) {
+    use std::cmp::Reverse;
+    let group = |r: &Streamer| {
+        std::iter::once(r)
+            .chain(linked.get(&r.login).into_iter().flatten())
+            .fold((false, 0u64, false), |(active, n, watch), s| {
+                let st = status.get(&s.login).filter(|x| x.live);
+                (
+                    active || st.is_some(),
+                    n.max(st.map_or(0, |x| x.viewers)),
+                    watch || s.watch,
+                )
+            })
+    };
+    let name = |s: &Streamer| {
+        if s.name.is_empty() {
+            crate::kick::slug(&s.login).to_lowercase()
+        } else {
+            s.name.to_lowercase()
+        }
+    };
+    match mode {
+        1 => rows.reverse(),
+        2 => rows.sort_by_cached_key(name),
+        3 => rows.sort_by_cached_key(|s| Reverse(name(s))),
+        4 => rows.sort_by_key(|s| Reverse(group(s).1)),
+        5 => rows.sort_by_key(|s| !group(s).2),
+        _ => {}
+    }
+    if live {
+        rows.sort_by_key(|s| !group(s).0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(id: &str) -> Streamer {
+        Streamer {
+            login: id.into(),
+            watch: true,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn nick_on_three_sites_and_per_site_override() {
+        let mut picker = Picker::default();
+        for i in [2, 0, 1] {
+            picker.toggle(i);
+        }
+        let names = |p: &Picker| {
+            p.requests("Alex")
+                .into_iter()
+                .map(|(_, x)| x.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&picker), ["yt:@Alex", "alex", "alex@kick"]);
+        picker.separate = true;
+        picker.nicks[1] = "someone-else".into();
+        assert_eq!(names(&picker), ["yt:@Alex", "alex", "someone-else@kick"]);
+        picker.toggle(0);
+        assert_eq!(names(&picker), ["yt:@Alex", "someone-else@kick"]);
+        picker.nicks[2] = "https://youtu.be/abcdefghijk".into();
+        assert!(picker.requests("Alex")[0].1.is_none());
+    }
+    #[test]
+    fn all_partial_successes_keep_one_card() {
+        for mask in 0..8 {
+            let mut cfg = store::Config::default();
+            let ids = ["abc", "abc@kick", "yt:@abc"];
+            let results = [1, 2, 0]
+                .into_iter()
+                .map(|i| {
+                    (
+                        i,
+                        if mask & (1 << i) != 0 {
+                            Ok(row(ids[i]))
+                        } else {
+                            Err("канал не найден")
+                        },
+                    )
+                })
+                .collect();
+            let mut errors = [None; 3];
+            let d = grouped(results, &cfg, &mut errors);
+            assert_eq!(d.is_none(), mask == 0);
+            if let Some(d) = d {
+                assert_eq!(d.apply(&mut cfg), 1);
+            }
+            for i in 0..3 {
+                assert_eq!(errors[i].is_some(), mask & (1 << i) == 0);
+                assert_eq!(
+                    cfg.streamers.iter().any(|r| r.login == ids[i]),
+                    mask & (1 << i) != 0
+                );
+            }
+            if mask != 0 {
+                let owner = &cfg.streamers[0].login;
+                assert_eq!(
+                    owner,
+                    ids[if mask & 2 != 0 {
+                        1
+                    } else if mask & 4 != 0 {
+                        2
+                    } else {
+                        0
+                    }]
+                );
+                assert!(cfg
+                    .streamers
+                    .iter()
+                    .skip(1)
+                    .all(|s| s.linked_to.as_ref() == Some(owner)));
+            }
+        }
+    }
+    #[test]
+    fn existing_card_not_absorbed() {
+        let mut cfg = store::Config::default();
+        cfg.shared_live = true;
+        cfg.streamers.push(row("abc"));
+        let mut errors = [None; 3];
+        let d = grouped(
+            vec![(0, Ok(row("abc"))), (1, Ok(row("abc@kick")))],
+            &cfg,
+            &mut errors,
+        )
+        .unwrap();
+        assert!(d.confirm_only && errors[0].is_some());
+        assert_eq!(d.apply(&mut cfg), 1);
+        assert!(cfg.streamers.iter().all(|s| s.linked_to.is_none()));
+    }
+    #[test]
+    fn stable_card_sort_and_persistence() {
+        let mut cfg: store::Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.live_first);
+        cfg.streamer_sort = 4;
+        cfg.live_first = false;
+        let copy: store::Config =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!((copy.streamer_sort, copy.live_first), (4, false));
+        let linked = HashMap::from([("beta".into(), vec![row("other@kick")])]);
+        let status = HashMap::from([
+            (
+                "other@kick".into(),
+                LiveStatus {
+                    live: true,
+                    viewers: 120,
+                    ..Default::default()
+                },
+            ),
+            (
+                "abc".into(),
+                LiveStatus {
+                    live: true,
+                    viewers: 45,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        for (mode, first, expected) in [
+            (0, true, ["abc", "beta", "zzz"]),
+            (0, false, ["zzz", "abc", "beta"]),
+            (1, false, ["beta", "abc", "zzz"]),
+            (2, false, ["abc", "beta", "zzz"]),
+            (3, false, ["zzz", "beta", "abc"]),
+            (4, true, ["beta", "abc", "zzz"]),
+            (5, false, ["abc", "beta", "zzz"]),
+        ] {
+            let mut rows = [row("zzz"), row("abc"), row("beta")];
+            rows[0].watch = false;
+            rows[2].watch = false;
+            sort(&mut rows, &linked, &status, mode, first);
+            assert_eq!(rows.map(|s| s.login), expected);
+        }
+    }
+}
