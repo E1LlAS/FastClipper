@@ -346,6 +346,8 @@ pub struct App {
     busy: bool,
     logs: Vec<String>,
     add_text: String,
+    add_site: usize,
+    setup_site: usize,
     kind: usize,
     search: String,
     sort: Option<(Col, bool)>,
@@ -400,6 +402,7 @@ pub struct App {
     setup_nick: String,
     collect_after: Option<String>,
     /// Стример, у которого нажали крестик, и когда: второй клик за три секунды убирает его из списка.
+    remove_group: Option<(String, Vec<String>)>,
     remove_ask: Option<(String, f64)>,
     /// Поставить курсор в поле ссылки на клип.
     focus_clip_link: bool,
@@ -511,6 +514,8 @@ impl App {
             logs: vec![],
             live_dialogs: Default::default(),
             add_text: String::new(),
+            add_site: 3,
+            setup_site: 3,
             kind: 0,
             search: String::new(),
             sort: None,
@@ -552,6 +557,7 @@ impl App {
             card_x: (0.0, 0.0),
             setup_nick: String::new(),
             collect_after: None,
+            remove_group: None,
             remove_ask: None,
             focus_clip_link: false,
             vods_for: String::new(),
@@ -1571,9 +1577,13 @@ impl App {
             }
             ui.label(egui::RichText::new("Стримеры").font(w::fb(w::T_TEXT)).color(p.muted));
             let mut add = false;
+            let ready = !self.add_text.trim().is_empty() && (self.add_site < 3 || live_options::explicit_site(&self.add_text));
             let r = w::input_row(ui, p, &mut self.add_text, "ник или ссылка", |ui| {
-                add = w::button(ui, p, "Добавить", Kind::Accent).on_hover_text("Ник Twitch, ссылка на канал Kick, канал или эфир YouTube").clicked();
+                let button = w::button_dim(ui, p, "Добавить", Kind::Accent, ready, false)
+                    .on_hover_text(if ready { "Добавить канал" } else { "Введи ник и выбери площадку или вставь ссылку на канал или эфир" });
+                add = ready && button.clicked();
             });
+            live_options::choose_site(ui, p, "add_site", &self.add_text, &mut self.add_site);
             if add || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                 self.add_streamer(None);
             }
@@ -1673,14 +1683,18 @@ impl App {
                         // ✕ живёт в шапке карточки рядом с переключателем: в нижнем ряду он наезжал на «Записи»
                         // крестик сразу не удаляет: первый клик превращает его в «Удалить?», второй убирает стримера
                         if self.remove_ask.as_ref().is_some_and(|(l, _)| *l == s.login) {
-                            let tip=if linked.contains_key(&s.login) { "Убрать основной канал. Остальные площадки останутся отдельными карточками. Клипы сохранятся." } else { "Убрать канал из списка. Клипы сохранятся." };
+                            let tip = "Убрать канал из списка. Клипы сохранятся.";
                             if w::button(ui, p, "Удалить?", Kind::Danger).on_hover_text(tip).clicked() {
                                 remove = Some(s.login.clone());
                             }
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                         } else {
-                            if w::button_sized(ui, p, "✕", Kind::Ghost, 28.0).on_hover_text("Убрать из списка").clicked() {
-                                ask = Some(s.login.clone());
+                            if w::button_sized(ui, p, "✕", Kind::Ghost, 28.0).on_hover_text(if others.is_some() { "Выбрать площадки для удаления" } else { "Убрать канал из списка" }).clicked() {
+                                if others.is_some() {
+                                    self.remove_group = Some((s.login.clone(), Vec::new()));
+                                } else {
+                                    ask = Some(s.login.clone());
+                                }
                             }
                             let own = !shared_live && s.live.is_some();
                             let tip = if own { "Площадки и личные настройки эфира" } else { "Площадки и общие настройки эфира" };
@@ -1719,7 +1733,8 @@ impl App {
                         w::platform_icon(ui, &s.login);
                         let status = |ui: &mut Ui| {
                             let color = if others.is_some() && online(s) { p.live } else { p.muted };
-                            ui.add(egui::Label::new(egui::RichText::new(&sub).font(w::f(w::T_HINT)).color(color)).truncate())
+                            let short = if !s.watch && online(s) { "в эфире · не слежу" } else { sub.as_str() };
+                            ui.add(egui::Label::new(egui::RichText::new(short).font(w::f(w::T_HINT)).color(color)).truncate())
                                 .on_hover_text(&sub);
                         };
                         if others.is_some() {
@@ -1781,17 +1796,8 @@ impl App {
         }
         if let Some(l) = remove {
             self.remove_ask = None;
-            self.set_cfg(|c| {
-                c.streamers.retain(|s| s.login != l);
-                for s in &mut c.streamers {
-                    if s.linked_to.as_ref()==Some(&l) { s.linked_to=None; }
-                }
-            });
-            self.eng.sync_watchers();
-            if self.vod_login == l {
-                self.vod_login = self.cfg(|c| c.streamers.iter().find(|s| !crate::youtube_live::is(&s.login)).map(|s| s.login.clone()).unwrap_or_default());
-            }
-            self.say_ok(format!("{l} убран из списка. Его клипы остались."));
+            self.remove_channels(&l, &[l.clone()]);
+
         }
         if let Some(l) = collect {
             self.ask_ready(Some(l));
@@ -1804,9 +1810,9 @@ impl App {
     }
 
     fn add_streamer(&mut self, login: Option<String>) {
-        let Some(login) = login.or_else(|| twitch::parse_login(&self.add_text)) else {
-            self.say_hint("Впиши ник Twitch или вставь ссылку на Twitch, Kick или YouTube.");
-            return;
+        let login = match login.map(Ok).unwrap_or_else(|| live_options::channel(&self.add_text, self.add_site)) {
+            Ok(login) => login,
+            Err(hint) => { self.say_hint(hint); return; }
         };
         if self.cfg(|c| c.streamers.iter().any(|s| live_options::same_login(&s.login, &login))) {
             self.say_hint(format!("{login} уже в списке."));
@@ -2730,6 +2736,10 @@ impl App {
     }
 
     fn modals(&mut self, ui: &mut Ui, p: &Pal) {
+        if self.remove_group.is_some() {
+            self.remove_dialog(ui, p);
+            return;
+        }
         if !self.live_dialogs.is_empty() {
             self.live_dialog(ui,p);
             return;
@@ -2884,11 +2894,13 @@ impl App {
                 }
                 ui.add_space(w::GAP_M);
                 w::title(ui, p, "Ник стримера, с которого начнём", w::T_TEXT);
-                w::label(ui, p, "Необязательно. Программа добавит его и сразу соберёт лучшие клипы его зрителей.", w::T_HINT, true);
-                let nick = w::input(ui, p, &mut self.setup_nick, "ник на Twitch или ссылка: twitch.tv/ник, kick.com/ник", ui.available_width());
-                let bad_nick = !self.setup_nick.trim().is_empty() && twitch::parse_login(&self.setup_nick).is_none();
-                if bad_nick {
-                    w::label(ui, p, "Ник пишется латиницей, без пробелов.", w::T_HINT, false);
+                w::label(ui, p, "Необязательно. Введи ник и выбери площадку или вставь ссылку на канал.", w::T_HINT, true);
+                let nick = w::input(ui, p, &mut self.setup_nick, "ник или ссылка", ui.available_width());
+                live_options::choose_site(ui, p, "setup_site", &self.setup_nick, &mut self.setup_site);
+                let error = live_options::channel(&self.setup_nick, self.setup_site).err().filter(|_| !self.setup_nick.trim().is_empty());
+                let bad_nick = error.is_some();
+                if let Some(hint) = error {
+                    w::label(ui, p, hint, w::T_HINT, false);
                 }
                 ui.add_space(w::GAP_L);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2923,9 +2935,9 @@ impl App {
                     self.say(format!("Клипы и записи будут лежать в папке {}", self.cfg(|c| c.out_dir.clone())));
                     // ник из приветственного окна: добавляем стримера тем же путём, что и поле слева,
                     // а когда он появится в списке, сразу собираем клипы его зрителей (см. collect_after в events)
-                    if let Some(login) = twitch::parse_login(&self.setup_nick) {
+                    if let Ok(login) = live_options::channel(&self.setup_nick, self.setup_site) {
                         self.setup_nick.clear();
-                        self.collect_after = Some(login.clone());
+                        self.collect_after = (!crate::youtube_live::is(&login)).then(|| login.clone());
                         self.add_streamer(Some(login));
                     }
                 }
@@ -4457,6 +4469,7 @@ impl App {
     pub fn test_setup(&mut self, nick: &str) {
         if self.setup_dir.is_some() {
             self.setup_nick = nick.into();
+            self.setup_site = 0;
             self.test_setup_go = true;
         }
     }
