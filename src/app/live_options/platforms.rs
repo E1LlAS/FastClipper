@@ -30,7 +30,9 @@ pub(super) fn parse(site: &str, text: &str) -> Option<String> {
 
 #[derive(Default)]
 pub(super) struct Links {
-    rows: Vec<Streamer>,
+    pub(super) rows: Vec<Streamer>,
+    pub(super) errors: [Option<&'static str>; 3],
+    pub(super) retry: [String;3],
     site: Option<&'static str>,
     input: String,
     message: String,
@@ -94,6 +96,7 @@ impl Links {
             self.message = "Проверь площадку и ссылку.".into();
             return;
         }
+        if let Some(i) = SITES.iter().position(|&s| s == kick::site(&row.login)) { self.errors[i] = None; }
         self.rows.push(row);
         self.reset();
     }
@@ -125,7 +128,10 @@ impl Links {
             }
         }
         let site = kick::site(&owner.login);
-        w::label(ui, p, format!("Площадки · {site}"), w::T_TEXT, false);
+        ui.horizontal(|ui| {
+            w::platform_icon(ui, &owner.login);
+            w::label(ui, p, format!("{site} · {}",kick::slug(&owner.login)), w::T_TEXT, false);
+        });
         if single_video(&owner.login) && self.rows.is_empty() {
             w::wrap(
                 ui,
@@ -147,11 +153,12 @@ impl Links {
                 };
                 w::platform_icon(ui, &s.login);
                 let width = (ui.available_width() - w::button_width(ui, action) - 16.).max(60.);
-                let name = kick::slug(&s.login);
-                ui.add_sized(vec2(width, w::CTL_H), egui::Label::new(name).truncate())
-                    .on_hover_text(format!("{} · {name}", kick::site(&s.login)));
+                let name = format!("{} · {}",kick::site(&s.login),kick::slug(&s.login));
+                ui.allocate_ui_with_layout(vec2(width, w::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
+                });
                 if w::button(ui, p, action, Kind::Soft)
-                    .on_hover_text("Сохранённый канал останется отдельной карточкой")
+                    .on_hover_text(if existing { "Канал останется отдельной карточкой" } else { "Не добавлять этот канал" })
                     .clicked()
                 {
                     remove = Some(i);
@@ -165,7 +172,7 @@ impl Links {
             w::wrap(
                 ui,
                 p,
-                "Одна карточка и настройки эфира для всех площадок. Слежение включается отдельно. При отвязке сохранённый канал вернётся в список со своими настройками.",
+                "У площадок общие настройки эфира. Слежение можно включать отдельно.",
                 w::T_HINT,
                 true,
             );
@@ -228,17 +235,14 @@ impl Links {
             if !self.message.is_empty() {
                 w::wrap(ui, p, &self.message, w::T_HINT, true);
             }
-        } else if self.rows.len() < 2 {
-            ui.horizontal_wrapped(|ui| {
-                for other in ["Twitch", "Kick", "YouTube"] {
-                    if other != site
-                        && !self.rows.iter().any(|s| kick::site(&s.login) == other)
-                        && w::button(ui, p, &format!("+ {other}"), Kind::Soft).clicked()
-                    {
-                        self.site = Some(other);
-                    }
-                }
-            });
+        } else {
+            let used: Vec<_> = SITES.iter().enumerate().filter_map(|(i,&s)|
+                (site == s || self.rows.iter().any(|r| kick::site(&r.login)==s)).then_some(i)).collect();
+            if let Some(i) = picker::buttons(ui, p, &used, &used, &self.errors) {
+                self.site = Some(SITES[i]);
+                self.input = if self.retry[i].is_empty(){kick::slug(&owner.login).to_owned()}else{self.retry[i].clone()};
+            }
+            picker::errors(ui, p, &self.errors);
         }
     }
 }

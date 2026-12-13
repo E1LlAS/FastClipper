@@ -346,7 +346,7 @@ pub struct App {
     busy: bool,
     logs: Vec<String>,
     add_text: String,
-    add_site: usize,
+    picker: live_options::Picker,
     setup_site: usize,
     kind: usize,
     search: String,
@@ -514,7 +514,7 @@ impl App {
             logs: vec![],
             live_dialogs: Default::default(),
             add_text: String::new(),
-            add_site: 3,
+            picker: Default::default(),
             setup_site: 3,
             kind: 0,
             search: String::new(),
@@ -1575,18 +1575,8 @@ impl App {
                 }
                 ui.add_space(6.0);
             }
-            ui.label(egui::RichText::new("Стримеры").font(w::fb(w::T_TEXT)).color(p.muted));
-            let mut add = false;
-            let ready = !self.add_text.trim().is_empty() && (self.add_site < 3 || live_options::explicit_site(&self.add_text));
-            let r = w::input_row(ui, p, &mut self.add_text, "ник или ссылка", |ui| {
-                let button = w::button_dim(ui, p, "Добавить", Kind::Accent, ready, false)
-                    .on_hover_text(if ready { "Добавить канал" } else { "Введи ник и выбери площадку или вставь ссылку на канал или эфир" });
-                add = ready && button.clicked();
-            });
-            live_options::choose_site(ui, p, "add_site", &self.add_text, &mut self.add_site);
-            if add || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
-                self.add_streamer(None);
-            }
+            self.streamer_header(ui, p);
+            self.pick_channels(ui, p);
             if w::button_sized(ui, p, "Выбрать из базы", Kind::Soft, ui.available_width()).on_hover_text("Открыть базу популярных стримеров и добавить оттуда").clicked() {
                 self.go_tab(SETTINGS_TAB, now);
                 if self.page != 1 {
@@ -1637,8 +1627,6 @@ impl App {
         let mut remove = None;
         let mut toggle = None;
         let shared_live = self.cfg(|c| c.shared_live);
-        // кто сейчас в эфире, стоит первым: не надо листать и искать. Внутри групп порядок прежний,
-        // по зрителям не сортируем: число меняется, и карточки прыгали бы под мышкой
         let mut streamers = streamers.clone();
         let mut linked = std::collections::HashMap::<String, Vec<Streamer>>::new();
         let roots: HashSet<_> = streamers.iter().filter(|s| s.linked_to.is_none()).map(|s| s.login.clone()).collect();
@@ -1651,7 +1639,7 @@ impl App {
         });
         let online = |s:&Streamer| status.get(&s.login).is_some_and(|x| x.live);
         let any_live = |s:&Streamer| online(s) || linked.get(&s.login).is_some_and(|rows| rows.iter().any(online));
-        streamers.sort_by_key(|s| !any_live(s));
+        self.sort_cards(&mut streamers, &linked, &status);
         for s in &streamers {
             let fill = if p.side == p.card { p.field } else { p.card };
             egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin { left: 12, right: 10, top: 10, bottom: 10 }).show(ui, |ui| {
@@ -1809,11 +1797,7 @@ impl App {
         }
     }
 
-    fn add_streamer(&mut self, login: Option<String>) {
-        let login = match login.map(Ok).unwrap_or_else(|| live_options::channel(&self.add_text, self.add_site)) {
-            Ok(login) => login,
-            Err(hint) => { self.say_hint(hint); return; }
-        };
+    fn add_streamer(&mut self, login: String) {
         if self.cfg(|c| c.streamers.iter().any(|s| live_options::same_login(&s.login, &login))) {
             self.say_hint(format!("{login} уже в списке."));
             return;
@@ -2938,7 +2922,7 @@ impl App {
                     if let Ok(login) = live_options::channel(&self.setup_nick, self.setup_site) {
                         self.setup_nick.clear();
                         self.collect_after = (!crate::youtube_live::is(&login)).then(|| login.clone());
-                        self.add_streamer(Some(login));
+                        self.add_streamer(login);
                     }
                 }
             } else {
@@ -3217,7 +3201,7 @@ impl App {
 
     fn start_youtube(&mut self, url: String) {
         if self.youtube.selected().is_some_and(|v| v.url == url && v.live) {
-            if let Some(login)=crate::youtube_live::parse_login(&url) { self.add_streamer(Some(login)); }
+            if let Some(login)=crate::youtube_live::parse_login(&url) { self.add_streamer(login); }
             else { self.say_hint("Вставь ссылку на эфир в поле «Стримеры»."); }
             return;
         }
@@ -3776,7 +3760,7 @@ impl App {
             }
             if w::button(ui, p, "Добавить в слежение", Kind::Soft).clicked() {
                 match self.base_sel.clone() {
-                    Some(l) => self.add_streamer(Some(l)),
+                    Some(l) => self.add_streamer(l),
                     None => self.say_hint("Сначала выбери стримера в таблице."),
                 }
             }
