@@ -170,8 +170,20 @@ impl Picker {
         if r.changed() {
             self.pending = None;
             self.errors = [None; 3];
-            if text.trim().is_empty() || explicit_site(text) {
+            if text.trim().is_empty() {
                 *self = Default::default();
+            } else if explicit_site(text) && self.sites.len() > 1 {
+                if let Some(login) = twitch::parse_login(text) {
+                    let site = crate::kick::site(&login);
+                    let handle = crate::kick::slug(&login);
+                    if site != "YouTube" || login.starts_with("yt:@") {
+                        if let Some(i) = SITES.iter().position(|&s|s==site) {
+                            if !self.sites.contains(&i) {self.sites.push(i);}
+                            self.nicks[i].clear();
+                            *text = handle.trim_start_matches('@').to_string();
+                        }
+                    }
+                }
             }
         }
         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -323,16 +335,25 @@ impl App {
             "Сначала новые",
             "Имя А–Я",
             "Имя Я–А",
-            "По зрителям",
+            "Больше зрителей",
             "Сначала слежу",
+            "Меньше зрителей",
+            "Сначала Twitch",
+            "Сначала Kick",
+            "Сначала YouTube",
         ];
         let (old, first) = self.cfg(|c| (c.streamer_sort, c.live_first));
-        let (mut mode, mut live) = (old.min(5), first);
+        let (mut mode, mut live) = (old.min(9), first);
         ui.horizontal(|ui|{
             w::label(ui,p,"Стримеры",w::T_TEXT,true);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                egui::ComboBox::from_id_salt("sort_streamers").width(166.).height(320.).selected_text(names[mode as usize]).show_ui(ui,|ui|{
-                    for (i,label) in names.iter().enumerate(){ui.selectable_value(&mut mode,i as u8,*label);}
+                egui::ComboBox::from_id_salt("sort_streamers").width(166.).height(480.).selected_text(names[mode as usize]).show_ui(ui,|ui|{
+                    ui.spacing_mut().interact_size.y = 27.;
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    for i in [0,1,2,3,4,6,5,7,8,9] {
+                        if i==4 || i==7 {ui.separator();}
+                        ui.selectable_value(&mut mode,i as u8,names[i]);
+                    }
                     ui.separator();
                     w::check(ui,p,&mut live,"В эфире первыми");
                 }).response.on_hover_text("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир.");
@@ -390,6 +411,11 @@ fn sort(
         3 => rows.sort_by_cached_key(|s| Reverse(name(s))),
         4 => rows.sort_by_key(|s| Reverse(group(s).1)),
         5 => rows.sort_by_key(|s| !group(s).2),
+        6 => rows.sort_by_key(|s| group(s).1),
+        7..=9 => {
+            let site = SITES[(mode-7) as usize];
+            rows.sort_by_key(|s| !std::iter::once(s).chain(linked.get(&s.login).into_iter().flatten()).any(|r| crate::kick::site(&r.login)==site));
+        }
         _ => {}
     }
     if live {
@@ -480,6 +506,51 @@ mod tests {
         }
     }
     #[test]
+    fn removing_first_keeps_remaining_channels() {
+        let mut cfg = store::Config::default();
+        let mut d = Dialog::new(vec![row("alex")], false, &cfg);
+        d.platforms.rows = vec![row("yt:@alex"),row("alex@kick")];
+        d.channels[0] = d.platforms.rows.remove(0);
+        assert_eq!(d.apply(&mut cfg), 1);
+        assert_eq!(cfg.streamers.len(),2);
+        assert_eq!(cfg.streamers[0].login,"yt:@alex");
+        assert_eq!(cfg.streamers[1].linked_to.as_deref(),Some("yt:@alex"));
+        let mut d = Dialog::new(vec![cfg.streamers[0].clone()],true,&cfg);
+        d.channels[0] = d.platforms.rows.remove(0);
+        assert_eq!(d.apply(&mut cfg),1);
+        assert_eq!(cfg.streamers.len(),2);
+        assert!(cfg.streamers.iter().all(|r| r.linked_to.is_none()));
+    }
+    #[test]
+    fn switching_primary_preserves_settings() {
+        let mut cfg = store::Config::default();
+        let mut kick = row("abc@kick");
+        kick.live = Some(Settings::default());
+        cfg.streamers.push(kick.clone());
+        let mut d = Dialog::new(vec![row("abc")], false, &cfg);
+        d.channels[0] = kick.clone();
+        assert_eq!(d.apply(&mut cfg),1);
+        assert!(cfg.streamers[0].live.is_some());
+        cfg.shared_live = true;
+        let mut d = Dialog::new(vec![kick], true, &cfg);
+        d.shared = false;
+        d.inherit = false;
+        d.channels[0] = row("yt:@abc");
+        assert_eq!(d.apply(&mut cfg),1);
+        assert!(!cfg.shared_live);
+        assert_eq!(cfg.streamers.len(),2);
+        assert!(cfg.streamers.iter().all(|r| r.live.is_some()));
+    }
+    #[test]
+    fn platform_priority_respects_linked_channels() {
+        let linked = HashMap::from([("abc".into(),vec![row("other@kick")])]);
+        for (mode, first) in [(7,"abc"), (8,"abc"), (9,"yt:@alex")] {
+            let mut rows = [row("yt:@alex"),row("abc")];
+            sort(&mut rows,&linked,&HashMap::new(),mode,false);
+            assert_eq!(rows[0].login,first);
+        }
+    }
+    #[test]
     fn existing_card_not_absorbed() {
         let mut cfg = store::Config::default();
         cfg.shared_live = true;
@@ -531,6 +602,9 @@ mod tests {
             (3, false, ["zzz", "beta", "abc"]),
             (4, true, ["beta", "abc", "zzz"]),
             (5, false, ["abc", "beta", "zzz"]),
+            (6, true, ["abc", "beta", "zzz"]),
+            (6, false, ["zzz", "abc", "beta"]),
+            (8, false, ["beta", "zzz", "abc"]),
         ] {
             let mut rows = [row("zzz"), row("abc"), row("beta")];
             rows[0].watch = false;
