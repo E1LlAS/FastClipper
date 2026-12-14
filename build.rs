@@ -1,8 +1,9 @@
 fn main() {
+    let version = concat!(env!("CARGO_PKG_VERSION"), ".1");
+    println!("cargo:rustc-env=FASTCLIPPER_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut r = winresource::WindowsResource::new();
         r.set_icon("assets/icon.ico");
-        let version = env!("CARGO_PKG_VERSION");
         let parts = version.split('.').chain(std::iter::repeat("0")).take(4)
             .fold(0u64, |n, s| (n << 16) | u64::from(s.parse::<u16>().unwrap()));
         r.set("ProductVersion", version).set("FileVersion", version);

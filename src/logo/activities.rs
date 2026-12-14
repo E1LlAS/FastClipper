@@ -269,18 +269,58 @@ impl Routine {
         }
     }
 
+    // Как при клике: короткий замах, затем тот же пружинящий возврат.
+    // Считаем по времени сцены, чтобы пропуск кадра не терял удар.
+    pub(super) fn stretch(&self) -> f32 {
+        let Some(act) = self.act else { return 0. };
+        let u = self.local_t();
+        let t = self.action_time();
+        let spring = |dt: f32| {
+            if dt < 0. {
+                -0.44 * Self::beat(dt, -0.16, -0.055, 0.)
+            } else {
+                rebound(dt)
+            }
+        };
+        let accent = match act {
+            Act::Blanket => return 0.,
+            Act::Phone => {
+                0.072 * (spring(t - 0.76) + spring(t - 1.89))
+                    - 0.061 * (spring(t - 2.93) + spring(t - 3.14))
+                    + self.share() * (0.12 * spring(u - 7.7) + 0.083 * spring(u - 8.01))
+            }
+            Act::Movie => 0.17 * spring(t - 2.08) - 0.09 * spring(t - 2.5),
+            Act::Type => -0.12 * spring(t - 3.06) + 0.053 * spring(t - 3.49),
+            Act::Ball => -0.108 * (spring(t - 1.16) + spring(t - 2.41) + spring(t - 3.24)),
+            Act::Clap => -0.16 * spring(t - 0.63),
+            Act::Read => 0.078 * spring(u - 12.02) + 0.04 * spring(t - 1.81),
+            Act::Tea => -0.056 * spring(t - 1.02) + 0.065 * spring(t - 3.41),
+            Act::Peek => 0.117 * spring(t - 5.34),
+            Act::Sweep => 0.086 * spring(t - 1.12) - 0.12 * spring(t - 5.7),
+        };
+        let reach = match act {
+            Act::Peek | Act::Sweep => 0.,
+            _ => 0.085 * spring(self.t - 0.43 * act.reach()),
+        };
+        (accent + reach) * self.amount(act) * (1. - self.hide)
+    }
+
     pub(super) fn lid_open(&self) -> f32 {
         let t = self.local_t();
         let beat = Self::beat;
-        match self.act {
-            Some(Act::Type) => {
-                1. - 0.58 * beat(t, 1.58, 2.1, 3.54) - 0.37 * beat(t, 7.61, 8.52, 9.77)
-            }
-            Some(Act::Read) => 1. - 0.9 * beat(t, 10.96, 11.86, 12.12),
-            Some(Act::Phone) => 1. - 0.5 * beat(t, 14.4, 15.92, 16.79),
-            Some(Act::Movie) => 1. - 0.36 * beat(t, 9.34, 11.8, 12.1),
-            _ => 1.,
-        }
+        let blink = match self.act {
+            Some(Act::Clap) => beat(t, 0.59, 0.67, 0.8),
+            Some(Act::Movie) => beat(self.action_time(), 2.38, 2.45, 2.57),
+            Some(Act::Phone) => beat(t, 4.08, 4.15, 4.25) + beat(t, 10.1, 10.16, 10.27),
+            Some(Act::Type) => beat(t, 6.05, 6.12, 6.23),
+            Some(Act::Tea) => beat(t, 2.1, 2.25, 2.7),
+            Some(Act::Peek) => beat(t, 3.03, 3.09, 3.2),
+            Some(Act::Sweep) => beat(t, 5.62, 5.72, 5.84),
+            Some(Act::Ball) => beat(t, 3.2, 3.27, 3.4),
+            Some(Act::Read) => beat(t, 5.26, 5.32, 5.44) + beat(t, 11.77, 11.86, 12.),
+            _ => 0.,
+        };
+        1. - blink
     }
     // Короткое приготовление, захват за корпусом, перенос через край и укладка.
     // При уборке тот же захват идёт обратно, чуть быстрее.
@@ -376,10 +416,7 @@ impl Routine {
             }
             let u = (self.local_t() - start) / flight;
             if u < 1. {
-                return (
-                    side * (1. - 2. * smooth((u - 0.125) / 0.75)),
-                    4. * u * (1. - u) * height,
-                );
+                return (side * (1. - 2. * u), 4. * u * (1. - u) * height);
             }
         }
         (1., 0.)
@@ -420,10 +457,10 @@ impl Routine {
                 0.055 * beat(t, 1.48, 2., 2.52) + 0.064 * beat(t, 3., 3.12, 3.33)
                     - 0.048 * beat(t, 3.33, 3.55, 3.98),
             ),
-            Act::Clap => (0., 0.081 * beat(t, 0.59, 0.69, 0.94)),
+            Act::Clap => (0., 0.032 * beat(t, 0.59, 0.69, 0.94)),
             Act::Ball => (
                 self.toss().0 * 0.054,
-                0.08 * self.catch() - 0.055 * self.toss().1,
+                0.032 * self.catch() - 0.055 * self.toss().1,
             ),
             Act::Read => (
                 0.04 * beat(t, 1.25, 1.6, 2.14),
@@ -558,10 +595,10 @@ impl Routine {
                 Self::beat(t, 2.94, 3.24, 4.11),
             ),
             Act::Phone => (
-                0.69 - 1.6 * Self::beat(self.local_t(), 2.75, 3.41, 4.14)
-                    - 1.65 * Self::beat(self.local_t(), 12.65, 12.91, 13.43),
-                0.37 + 0.28 * (self.local_t() * 2.4).sin()
-                    - 0.95 * Self::swipe(t)
+                0.69 - 0.29 * self.share(),
+                0.49 - 0.78 * Self::swipe(t + 0.075)
+                    - 0.44 * Self::beat(self.local_t(), 6.46, 6.66, 7.12)
+                    + 0.28 * Self::beat(self.local_t(), 8.13, 8.34, 8.92)
                     - 0.9 * Self::beat(t, 3.26, 3.67, 4.29),
                 Self::beat(t, 3.42, 3.8, 4.48),
             ),
@@ -598,7 +635,11 @@ impl Routine {
         };
         if act == Act::Phone && self.watching_together() {
             let u = self.local_t();
-            let glance = Self::beat(u, 5.63, 5.96, 6.42) + Self::beat(u, 8.96, 9.23, 9.64);
+            let left = |start: f32| smooth((u - start) / 0.1) * smooth((start + 0.54 - u) / 0.14);
+            let noticed = left(2.22) + left(12.59);
+            x = lerp(x, -0.98, noticed);
+            y = lerp(y, -0.41, noticed);
+            let glance = left(5.69) + left(9.03);
             x = lerp(x, 0.98, glance);
             y = lerp(y + 0.12 * self.share(), -0.54, glance);
             smile += Self::beat(u, 7.55, 7.88, 8.45);
@@ -938,13 +979,13 @@ impl Routine {
                 hand(x + touch.x, y + touch.y);
                 // Тонкая рамка и две крупные линзы различимы даже на значке 32 px.
                 let shell = |w: f32, h: f32, radius: f32, col| {
-                    let mut points = Vec::with_capacity(16);
+                    let mut points = Vec::with_capacity(32);
                     for (i, (a, b)) in [(1., 1.), (-1., 1.), (-1., -1.), (1., -1.)]
                         .into_iter()
                         .enumerate()
                     {
-                        for k in 0..4 {
-                            let theta = (i as f32 + k as f32 / 3.) * std::f32::consts::FRAC_PI_2;
+                        for k in 0..8 {
+                            let theta = (i as f32 + k as f32 / 7.) * std::f32::consts::FRAC_PI_2;
                             points.push(at(
                                 a * (w * 0.5 - radius) + radius * theta.cos(),
                                 b * (h * 0.5 - radius) + radius * theta.sin(),
@@ -953,19 +994,31 @@ impl Routine {
                     }
                     p.add(Shape::convex_polygon(points, col, Stroke::NONE));
                 };
-                shell(0.309, 0.586, 0.071, ink);
-                shell(0.276, 0.553, 0.054, Color32::from_rgb(221, 232, 248));
-                shell(0.248, 0.523, 0.046, Color32::from_rgb(151, 181, 214));
-                for dy in [-0.193, -0.087] {
-                    p.circle_filled(at(-0.063, dy), s * 0.054, silver);
-                    p.circle_filled(at(-0.063, dy), s * 0.043, ink);
-                    p.circle_filled(
-                        at(-0.076, dy - 0.012),
-                        s * 0.014,
-                        Color32::from_rgb(124, 155, 229),
-                    );
+                shell(0.309, 0.586, 0.074, ink);
+                shell(0.275, 0.552, 0.057, Color32::from_rgb(224, 236, 250));
+                shell(0.254, 0.531, 0.047, Color32::from_rgb(156, 189, 225));
+                // Контуры линз остаются круглыми и при экспорте без атласа egui.
+                let disc = |cx: f32, cy: f32, radius: f32, color| {
+                    let points = (0..24)
+                        .map(|i| {
+                            let (dy, dx) = (std::f32::consts::TAU * i as f32 / 24.).sin_cos();
+                            at(cx + radius * dx, cy + radius * dy)
+                        })
+                        .collect();
+                    p.add(Shape::convex_polygon(points, color, Stroke::NONE));
+                };
+                let detailed = s * p.pixels_per_point() >= 60.;
+                for dy in [-0.194, -0.086] {
+                    if detailed {
+                        disc(-0.06, dy, 0.052, Color32::from_rgb(206, 225, 247));
+                    }
+                    disc(-0.06, dy, 0.043, ink);
+                    if detailed {
+                        disc(-0.06, dy, 0.026, Color32::from_rgb(48, 62, 99));
+                        disc(-0.071, dy - 0.011, 0.009, Color32::from_rgb(176, 202, 255));
+                    }
                 }
-                p.circle_filled(at(0.044, -0.159), s * 0.022, milk);
+                disc(0.036, -0.14, 0.019, milk);
                 let hold = rotate(0.126, 0.145);
                 hand(x + hold.x, y + hold.y);
                 let heart = beat(t, 3.18, 3.41, 4.27);
@@ -1189,6 +1242,98 @@ impl Routine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distant_cursor_does_not_interrupt_activities() {
+        let input = Inp {
+            ptr: Some(pos2(850., 500.)),
+            c: pos2(32., 32.),
+            size: 38.,
+            win: Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.)),
+            hovered: false,
+            down: false,
+            clicked: false,
+            focused: true,
+            busy: false,
+            seed: 1,
+            now: 0.,
+            ppp: 1.,
+        };
+        let dt = 1. / 60.;
+        let mut st = State {
+            mode: Mode::Watch,
+            ..State::default()
+        };
+        st.animate(&input, dt, dt);
+        assert!(st.peer_left > 0.);
+        for act in [
+            Act::Phone,
+            Act::Movie,
+            Act::Type,
+            Act::Read,
+            Act::Ball,
+            Act::Clap,
+            Act::Tea,
+            Act::Peek,
+            Act::Sweep,
+        ] {
+            st.activity.begin(act, 0.);
+            st.peer_in = 0.;
+            let mut closed = 0;
+            for frame in 0..(act.duration() * 60.) as usize {
+                st.activity.t = frame as f32 * dt;
+                st.animate(&input, dt, dt);
+                assert_eq!(st.peer_left, 0.);
+                if frame > 15 {
+                    assert!(st.pose.squint < 0.01 && st.pose.h > 0.99);
+                }
+                closed = if st.activity.lid_open() < 0.95 {
+                    closed + 1
+                } else {
+                    0
+                };
+                assert!(closed <= 36, "{act:?}");
+            }
+        }
+        st.activity.act = None;
+        st.animate(&input, dt, dt);
+        assert!(st.peer_left > 0.);
+    }
+    #[test]
+    fn reactions_settle_and_respect_the_held_pose() {
+        let mut r = Routine::default();
+        for act in [
+            Act::Phone,
+            Act::Movie,
+            Act::Type,
+            Act::Tea,
+            Act::Clap,
+            Act::Peek,
+            Act::Sweep,
+            Act::Read,
+            Act::Ball,
+            Act::Blanket,
+        ] {
+            r.begin(act, 0.);
+            let mut range = (0_f32, 0_f32);
+            for frame in 0..=(act.duration().min(22.) * 60.) as usize {
+                r.t = frame as f32 / 60.;
+                let b = r.stretch();
+                assert!(
+                    b.abs() <= 0.15 && (0.0..=1.0).contains(&r.lid_open()),
+                    "{act:?} {}",
+                    r.t
+                );
+                range = (range.0.min(b), range.1.max(b));
+            }
+            if act == Act::Blanket {
+                assert_eq!(range, (0., 0.));
+            } else {
+                assert!(range.0 < -0.01 && range.1 > 0.01, "{act:?}");
+                r.t = r.length;
+                assert_eq!(r.stretch(), 0.);
+            }
+        }
+    }
     #[test]
     fn assistant_activities_are_reachable_and_finish() {
         let mut r = Routine::default();

@@ -455,7 +455,7 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     let agent = agent_long();
     let mut request = agent.get(url);
     if url.starts_with("https://upload.wikimedia.org/") {
-        request = request.header("User-Agent", concat!("FastClipper/", env!("CARGO_PKG_VERSION"), " (https://github.com/E1LlAS/FastClipper)"));
+        request = request.header("User-Agent", concat!("FastClipper/", env!("FASTCLIPPER_VERSION"), " (https://github.com/E1LlAS/FastClipper)"));
     }
     let r = match request.call() {
         Ok(r) => r,

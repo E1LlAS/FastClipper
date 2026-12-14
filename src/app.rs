@@ -20,7 +20,7 @@ const SETTINGS_TAB: usize = 5;
 const HISTORY_TAB: usize = 6;
 const VIDEO_LIST: usize = 2;
 pub const TABS: &[&str] = &["Клипы", "Редактор", "Записи", "Видео", "Рабочий стол", "Настройки", "История"];
-const TAB_ORDER: &[usize] = &[0, DESKTOP_TAB, 2, VIDEO_TAB, 1, HISTORY_TAB];
+const TAB_ORDER: &[usize] = &[0, 2, DESKTOP_TAB, VIDEO_TAB, 1, HISTORY_TAB];
 
 pub(crate) fn library_tab(home: &str) -> usize {
     if matches!(home, "YouTube" | "Фильмы") { VIDEO_TAB } else { 0 }
