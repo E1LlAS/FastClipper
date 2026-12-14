@@ -65,19 +65,18 @@ pub(super) struct Routine {
 }
 
 // Та же геометрия, что у большого Фастика, включая небольшую асимметрию глаз.
-fn helper(p: &Painter, c: Pos2, size: f32, look: f32, blink: f32) {
-    let yellow = Color32::from_rgb(255, 211, 77);
+pub(super) fn helper(p: &Painter, c: Pos2, size: f32, look: f32, blink: f32, style: super::HelperStyle) {
     p.rect_filled(
         Rect::from_center_size(c, Vec2::splat(size)),
         CornerRadius::same((size * 0.28).round() as u8),
-        yellow,
+        style.body,
     );
     for x in [-0.12, 0.14] {
         let dim = vec2(0.13 + 0.07 * blink, 0.36 - 0.27 * blink) * size;
         p.rect_filled(
             Rect::from_center_size(c + vec2(x + 0.1 * look, 0.) * size, dim),
             CornerRadius::same((dim.x * 0.5).ceil() as u8),
-            Color32::BLACK,
+            style.eyes,
         );
     }
 }
@@ -688,7 +687,9 @@ impl Routine {
         s: f32,
         bg: Color32,
         body: Option<Silhouette>,
+        style: super::HelperStyle,
     ) {
+        let helper = |p: &Painter, c, size, look, blink| helper(p, c, size, look, blink, style);
         let behind = body.is_none();
         let Some(act) = self.act else {
             return;
@@ -755,7 +756,7 @@ impl Routine {
                     p.rect_filled(
                         Rect::from_center_size(grip.lerp(bristle, 0.39), vec2(0.073, 0.092) * s),
                         2,
-                        Color32::from_rgb(255, 211, 77),
+                        style.body,
                     );
                 }
             }
@@ -960,7 +961,7 @@ impl Routine {
                 if peek > 0.02 {
                     let x = -0.43 + 0.06 * tuck;
                     for d in [-0.1, 0.1] {
-                        block(x + d, top, 0.083 * peek, 0.103 * peek, gold);
+                        block(x + d, top, 0.083 * peek, 0.103 * peek, style.body);
                     }
                     let y = top - 0.15 * peek - 0.046 * beat(t, 1.18, 1.33, 1.62);
                     helper(

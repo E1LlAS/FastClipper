@@ -464,7 +464,7 @@ impl App {
             });
         }
         w::setup_fonts(&cc.egui_ctx);
-        let pal = { let c = &store.lock().unwrap().cfg; w::palette_with(&theme, &c.accent, &c.logo_color) };
+        let pal = { let c = &store.lock().unwrap().cfg; w::configured(&theme, c) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
         crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
         // видеокарту проверяем заранее в фоне, чтобы первое сохранение и настройки не ждали
@@ -589,8 +589,7 @@ impl App {
 
     /// Пересобирает цвета из темы и своих цветов акцента и лого.
     fn repal(&mut self, ctx: &egui::Context) {
-        let (a, l) = self.cfg(|c| (c.accent.clone(), c.logo_color.clone()));
-        self.pal = w::palette_with(&self.theme, &a, &l);
+        self.pal = self.cfg(|c| w::configured(&self.theme, c));
         w::apply_style(ctx, &self.pal);
     }
 
@@ -2861,11 +2860,12 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(380.0);
-                        w::seg(ui, p, "palette_target", &["Цвет акцента", "Цвет Фастика"], &mut target);
+                        w::seg(ui, p, "palette_target", &["Акцент", "Фастик", "Помощник"], &mut target);
                         ui.add_space(8.0);
-                        let logo_row = target == 1;
-                        let cur = self.cfg(|c| if logo_row { c.logo_color.clone() } else { c.accent.clone() });
-                        let mut c = w::parse_hex(&cur).unwrap_or(if logo_row { p.logo } else { p.accent });
+                        let cur = self.cfg(|c| c.color(target).clone());
+                        let mut c = w::parse_hex(&cur).unwrap_or(match target {
+                            1 => p.logo, 2 => p.helper.body, _ => p.accent,
+                        });
                         let mut pick: Option<String> = None;
                         if w::color_picker(ui, p, &mut c, 380.0, 250.0) {
                             pick = Some(w::to_hex(c));
@@ -2885,7 +2885,7 @@ impl App {
                         if let Some(v) = pick.filter(|v| *v != cur) {
                             {
                                 let mut st = self.store.lock().unwrap();
-                                if logo_row { st.cfg.logo_color = v } else { st.cfg.accent = v }
+                                st.cfg.set_color(target, v);
                             }
                             self.repal(ui.ctx());
                         }
@@ -2894,9 +2894,9 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_space(w::CTL_H + w::GAP_S + ui.spacing().item_spacing.y - 22.0);
                         w::label(ui, p, "Как это будет выглядеть", w::T_HINT, true);
-                        w::theme_preview(ui, &self.pal);
+                        if target == 2 { crate::logo::helper_preview(ui, self.pal.helper, 64.); } else { w::theme_preview(ui, &self.pal); }
                         ui.add_space(10.0);
-                        w::wrap(ui, p, "Цвет меняется сразу во всей программе. Фастика можно покрасить отдельно или оставить как акцент.".to_string(), w::T_HINT, true);
+                        w::wrap(ui, p, "Цвет меняется сразу. Для Фастика и помощника можно выбрать разные цвета.".to_string(), w::T_HINT, true);
                     });
                 });
                 ui.add_space(w::GAP_L);
@@ -2905,6 +2905,8 @@ impl App {
                         self.set_cfg(|c| {
                             c.accent = String::new();
                             c.logo_color = String::new();
+                            c.helper_color.clear();
+                            c.helper_eyes = 0;
                         });
                         self.repal(ui.ctx());
                     }
@@ -3482,17 +3484,11 @@ impl App {
             let mut cfg = self.cfg(|c| c.clone());
             let before = serde_json::to_string(&cfg).unwrap_or_default();
             let mut open_log = false;
-            let color_row = |ui: &mut Ui, app: &mut App, cfg: &mut store::Config, title: &str, logo_row: bool| {
+            let color_row = |ui: &mut Ui, app: &mut App, cfg: &mut store::Config, title: &str, target: usize| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if logo_row {
-                            w::label(ui, p, title, w::T_TEXT, false);
-                            ui.add_space(5.0);
-                        } else {
-                            // Выравниваем палитру акцента с переключателем темы.
-                            w::form_label(ui, p, title, 141.0, false);
-                        }
-                        let cur = if logo_row { cfg.logo_color.clone() } else { cfg.accent.clone() };
+                        w::form_label(ui, p, title, 141.0, false);
+                        let cur = cfg.color(target).clone();
                         let mut pick: Option<String> = None;
                         // первый кружок – «как задумано темой»: у лого в праздничной теме это его родной цвет, иначе цвет акцента
                         // тема берётся та, что сейчас на экране: кружки должны совпадать с тем, что видит человек
@@ -3500,7 +3496,7 @@ impl App {
                         // первый кружок ряда – цвет по умолчанию: у акцента это цвет темы, у лого – его родной цвет
                         // (в праздничной теме) или цвет акцента. Дальше все готовые цвета, кроме совпавшего с первым:
                         // два одинаковых кружка путали.
-                        let (base_col, base_tip) = if logo_row { (base.logo, if base.festive { "Как в теме" } else { "Как акцент" }) } else { (w::palette(&app.theme).accent, "Цвет темы") };
+                        let (base_col, base_tip) = if target == 2 { (crate::logo::HELPER_YELLOW, "Родной жёлтый") } else if target == 1 { (base.logo, if base.festive { "Как в теме" } else { "Как акцент" }) } else { (w::palette(&app.theme).accent, "Цвет темы") };
                         let base_hex = w::to_hex(base_col);
                         let mut preset = cur.is_empty() || cur == base_hex;
                         if w::swatch(ui, p, base_col, preset, base_tip).clicked() {
@@ -3518,11 +3514,11 @@ impl App {
                         }
                         let custom = if preset { None } else { w::parse_hex(&cur) };
                         if w::palette_swatch(ui, p, custom).clicked() {
-                            app.palette_open = Some(logo_row as usize);
+                            app.palette_open = Some(target);
                         }
                         if let Some(v) = pick {
-                            if logo_row { cfg.logo_color = v } else { cfg.accent = v }
-                            app.pal = w::palette_with(&app.theme, &cfg.accent, &cfg.logo_color);
+                            cfg.set_color(target, v);
+                            app.pal = w::configured(&app.theme, cfg);
                             w::apply_style(ui.ctx(), &app.pal);
                         }
                     });
@@ -3540,19 +3536,27 @@ impl App {
                     if w::seg(ui, p, "theme", &names, &mut i) {
                         self.theme = keys[i].into();
                         cfg.theme = self.theme.clone();
-                        self.pal = w::palette_with(&self.theme, &cfg.accent, &cfg.logo_color);
+                        self.pal = w::configured(&self.theme, &cfg);
                         w::apply_style(ui.ctx(), &self.pal);
                     }
                 });
-                color_row(ui, self, &mut cfg, "Цвет акцента", false);
+                color_row(ui, self, &mut cfg, "Цвет акцента", 0);
             }),
             "fastik" => section(ui, p, "Фастик", |ui| {
                 ui.horizontal(|ui| {
                     crate::logo::preview(ui, p);
-                    ui.vertical(|ui| {
-                        w::wrap(ui,p,"Фастик — живой логотип в левом верхнем углу. Он следит за курсором и реагирует на нажатия.",w::T_TEXT,false);
-                        color_row(ui, self, &mut cfg, "Цвет Фастика", true);
-                    });
+                    crate::logo::helper_preview(ui, p.helper, 26.);
+                    ui.add_space(6.);
+                    w::wrap(ui,p,"Фастик живёт в левом верхнем углу. Нажми на него здесь, чтобы посмотреть сценки с помощником.",w::T_TEXT,false);
+                });
+                color_row(ui, self, &mut cfg, "Цвет Фастика", 1);
+                color_row(ui, self, &mut cfg, "Цвет помощника", 2);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    w::form_label(ui, p, "Глаза помощника", 141., false);
+                    if w::seg(ui, p, "helper_eyes", &["Авто", "Чёрные", "Белые"], &mut cfg.helper_eyes) {
+                        self.pal = w::configured(&self.theme, &cfg);
+                    }
                 });
                 ui.add_space(w::GAP_XS);
                 w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим");

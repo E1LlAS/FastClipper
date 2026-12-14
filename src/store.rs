@@ -101,6 +101,8 @@ pub struct Config {
     /// Свой цвет акцента и лого, шесть знаков hex. Пусто — родной фиолетовый; пустой цвет лого — как акцент.
     pub accent: String,
     pub logo_color: String,
+    pub helper_color: String,
+    pub helper_eyes: usize,
     /// Лого изредка запускает в стоящий курсор бумажный самолётик; при попадании курсор сдвигается на несколько пикселей.
     pub logo_nudge: bool,
     /// спокойное лого: без самолётика, танца и сердечка
@@ -161,6 +163,8 @@ impl Default for Config {
             setup_done: false,
             accent: String::new(),
             logo_color: String::new(),
+            helper_color: String::new(),
+            helper_eyes: 0,
             logo_nudge: true,
             logo_calm: false,
             direct_update: false,
@@ -734,4 +738,22 @@ fn update_keeps_twitch_until_explicit_disconnect() {
     restored.save_config(path).unwrap();
     let cfg=load();
     assert!(cfg.token.is_empty() && cfg.token_login.is_empty() && cfg.token_client.is_empty());
+}
+
+impl Config {
+    pub fn color(&self, target: usize) -> &String {
+        match target {
+            1 => &self.logo_color,
+            2 => &self.helper_color,
+            _ => &self.accent,
+        }
+    }
+
+    pub fn set_color(&mut self, target: usize, value: String) {
+        match target {
+            1 => self.logo_color = value,
+            2 => self.helper_color = value,
+            _ => self.accent = value,
+        }
+    }
 }
