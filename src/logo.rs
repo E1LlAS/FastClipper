@@ -401,7 +401,7 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
         }
     }
     // ui.painter() сам умножает цвета на прозрачность ui, поэтому затухание работает.
-    s.paint(ui.painter(), r, size, p.logo, p.festive);
+    s.paint(ui.painter(), r, size, p.logo, p.festive, p.helper);
     if s.pl && s.pl_t >= T_THROW || s.dn || s.mode == Mode::Asleep {
         // самолётик, ноты и «z z z» летят поверх всего интерфейса; слой только рисует и ввод не перехватывает
         let fx = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id.with("fx")));
@@ -423,8 +423,36 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
 }
 
 /// По клику переключаем сценки независимо от поведения в боковой панели.
+pub const HELPER_YELLOW: Color32 = Color32::from_rgb(255, 211, 77);
+
+#[derive(Clone, Copy, Debug)]
+pub struct HelperStyle {
+    pub body: Color32,
+    pub eyes: Color32,
+}
+
+impl HelperStyle {
+    pub fn new(hex: &str, mode: usize) -> Self {
+        let body = crate::w::parse_hex(hex).unwrap_or(HELPER_YELLOW);
+        let rgb = egui::Rgba::from(body);
+        let luminance = 0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b();
+        let eyes = match mode {
+            1 => Color32::BLACK,
+            2 => Color32::WHITE,
+            _ if luminance > 0.179 => Color32::BLACK,
+            _ => Color32::WHITE,
+        };
+        Self { body, eyes }
+    }
+}
+
+pub fn helper_preview(ui: &mut Ui, style: HelperStyle, size: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    activities::helper(ui.painter(), r.center(), size, -0.5, 0., style);
+}
+
 pub fn preview(ui: &mut Ui, p: &Pal) {
-    let (r, response) = ui.allocate_exact_size(vec2(64.,64.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(vec2(51.,64.), Sense::click());
     let now = ui.input(|i| i.time);
     let mut st = State::default();
     st.activity = ui.ctx().data_mut(|d| {
@@ -436,7 +464,7 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
     if st.activity.sleeping() { st.pose.shut = 1.; }
     if st.activity.playing() { ui.ctx().request_repaint_after(Duration::from_secs_f32(FRAME)); }
     let size = 51.;
-    st.paint(ui.painter(), r, size, p.logo, p.festive);
+    st.paint(ui.painter(), r, size, p.logo, p.festive, p.helper);
 }
 
 impl State {
@@ -2100,7 +2128,7 @@ impl State {
         next + 0.01
     }
 
-    fn paint(&self, pnt: &Painter, r: Rect, size: f32, bg: Color32, hat: bool) {
+    fn paint(&self, pnt: &Painter, r: Rect, size: f32, bg: Color32, hat: bool, style: HelperStyle) {
         let p = &self.pose;
         // ярость: краснеет и раздувается, как шарик перед тем как лопнуть. Цвет идёт впереди размера:
         // уже на второй ступени тело почти красное
@@ -2195,7 +2223,7 @@ impl State {
                 paint_heart_paper(pnt, body.center() + c * size, size, stage, sc, sq);
             }
         }
-        self.activity.paint_layer(pnt, r, size, base, None);
+        self.activity.paint_layer(pnt, r, size, base, None, style);
         pnt.rect_filled(body, CornerRadius::same(silhouette.1), bg);
         self.activity.screen_light(pnt,body,bg);
         if hat {
@@ -2383,7 +2411,7 @@ impl State {
                 }
             }
         }
-        self.activity.paint_layer(pnt, r, size0, base, Some(silhouette));
+        self.activity.paint_layer(pnt, r, size0, base, Some(silhouette), style);
     }
 
     /// Ноты вокруг танцующего лого и «z z z» над спящим.
@@ -3273,7 +3301,7 @@ pub fn emoji_frame(pnt: &Painter, cell: Rect, p: &Pal, k: usize, t: f32) {
         }
     }
     let pnt = pnt.with_clip_rect(cell);
-    s.paint(&pnt, r, S, p.logo, e.festive);
+    s.paint(&pnt, r, S, p.logo, e.festive, p.helper);
     if s.pl && s.pl_t >= T_THROW {
         s.paint_flight(&pnt, S);
     }
@@ -3481,5 +3509,37 @@ impl State {
         if hold {
             self.still_t = 0.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_keep_yellow_helper_and_auto_contrast() {
+        let cfg: crate::store::Config = serde_json::from_str("{}").unwrap();
+        let style = crate::w::configured("OLED", &cfg).helper;
+        assert_eq!(style.body, HELPER_YELLOW);
+        assert_eq!(style.eyes, Color32::BLACK);
+        assert_eq!(HelperStyle::new("120030", 0).eyes, Color32::WHITE);
+        assert_eq!(HelperStyle::new("bad", 0).body, HELPER_YELLOW);
+    }
+
+    #[test]
+    fn custom_helper_survives_reload_independently_of_theme() {
+        let mut cfg = crate::store::Config::default();
+        cfg.set_color(2, "2368a1".into());
+        cfg.helper_eyes = 1;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let cfg: crate::store::Config = serde_json::from_str(&saved).unwrap();
+        assert_eq!(cfg.color(2), "2368a1");
+        assert!(cfg.logo_color.is_empty() && cfg.accent.is_empty());
+        for theme in ["OLED", "light", "dark"] {
+            let style = crate::w::configured(theme, &cfg).helper;
+            assert_eq!(style.body, Color32::from_rgb(35, 104, 161));
+            assert_eq!(style.eyes, Color32::BLACK);
+        }
+        assert_eq!(HelperStyle::new("", 2).eyes, Color32::WHITE);
     }
 }

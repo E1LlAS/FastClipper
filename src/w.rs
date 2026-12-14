@@ -52,6 +52,7 @@ pub struct Pal {
     pub stripe: Color32,
     /// Цвет квадрата лого: свой или тот же, что акцент.
     pub logo: Color32,
+    pub helper: crate::logo::HelperStyle,
     /// Новогодняя тема: колпак на лого, гирлянда и снег.
     pub festive: bool,
 }
@@ -84,6 +85,7 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0xb5b5c0),
             stripe: hex(0xf6f6f9),
             logo: hex(0x9146ff),
+            helper: crate::logo::HelperStyle::new("", 0),
             festive: false,
         },
         // временная: видна в списке тем только с 1 декабря по 14 января
@@ -112,6 +114,7 @@ pub fn palette(theme: &str) -> Pal {
             stripe: hex(0xd6ebff),
             // лого и в новогодней теме остаётся родным фиолетовым
             logo: hex(0x9146ff),
+            helper: crate::logo::HelperStyle::new("", 0),
             festive: true,
         },
         "ny_dark" => Pal {
@@ -137,6 +140,7 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x3b5373),
             stripe: hex(0x10203a),
             logo: hex(0x9146ff),
+            helper: crate::logo::HelperStyle::new("", 0),
             festive: true,
         },
         "oled" => Pal {
@@ -161,6 +165,7 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x44444c),
             stripe: hex(0x0d0d10),
             logo: hex(0x9146ff),
+            helper: crate::logo::HelperStyle::new("", 0),
             festive: false,
         },
         _ => Pal {
@@ -185,6 +190,7 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x5c5c66),
             stripe: hex(0x27272e),
             logo: hex(0x9146ff),
+            helper: crate::logo::HelperStyle::new("", 0),
             festive: false,
         },
     }
@@ -580,6 +586,12 @@ fn luma(c: Color32) -> f32 {
 }
 
 /// Тема со своим цветом акцента и лого. Пустая строка — родной цвет; пустой цвет лого — как акцент.
+pub fn configured(theme: &str, cfg: &crate::store::Config) -> Pal {
+    let mut p = palette_with(theme, &cfg.accent, &cfg.logo_color);
+    p.helper = crate::logo::HelperStyle::new(&cfg.helper_color, cfg.helper_eyes);
+    p
+}
+
 pub fn palette_with(theme: &str, accent: &str, logo: &str) -> Pal {
     let mut p = palette(theme);
     if let Some(a) = parse_hex(accent) {
