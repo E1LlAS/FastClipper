@@ -188,3 +188,28 @@ fn online_excerpt_with_audio() {
         assert_eq!(cached.src, clip.src);
     }
 }
+
+#[test]
+fn directory_retries_invalid_responses_and_stops_on_success() {
+    let stop = AtomicBool::new(false);
+    let list = lookup(vec!["html".into(), "valid".into(), "unused".into()], &stop, |url| {
+        match url {
+            "html" => Ok("<html>".into()),
+            "valid" => Ok(r#"{"data":[{"type":"COLLAPS","iframeUrl":"https://api.datavex.ws/embed/movie/180"}]}"#.into()),
+            _ => panic!("unnecessary request"),
+        }
+    }).unwrap();
+    assert_eq!(list.len(), 1);
+    let error = |raw: &str| {
+        lookup(vec!["one".into()], &stop, |_| Ok(raw.into()))
+            .err()
+            .unwrap()
+    };
+    assert!(error("[]").contains("нет записи"));
+    assert!(error(r#"{"success":false,"data":[]}"#).contains("не вернул"));
+    let cancelled = lookup(vec!["one".into()], &stop, |_| {
+        stop.store(true, Ordering::Release);
+        Err("network".into())
+    });
+    assert_eq!(cancelled.err().unwrap(), "Остановлено.");
+}
