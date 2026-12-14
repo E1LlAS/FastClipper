@@ -330,6 +330,8 @@ struct ClipList {
 
 mod live_options;
 pub(crate) mod desktop;
+mod update_ui;
+use update_ui::UpdateState;
 mod video;
 mod cinema_ui;
 
@@ -377,11 +379,7 @@ pub struct App {
     clip_slug: Option<String>,
     /// Новая версия из GitHub, если она вышла.
     update: Option<crate::update::Release>,
-    /// Проверку обновлений запустил сам пользователь: тогда о результате пишем в любом случае.
-    update_asked: bool,
-    /// обновление прямо из программы: 0 – не начато, 1 – скачивается, 2 – поставлено, ждёт перезапуска
-    update_state: u8,
-    update_failed: bool,
+    update_state: UpdateState,
     /// Открыто окно палитры: что красим, 0 — акцент, 1 — лого.
     palette_open: Option<usize>,
     /// Папка, которую пользователь выбирает при первом запуске; None — уже выбрана.
@@ -543,9 +541,7 @@ impl App {
             clip_link: String::new(),
             clip_slug: None,
             update: None,
-            update_asked: false,
-            update_state: 0,
-            update_failed: false,
+            update_state: UpdateState::Idle,
             palette_open: std::env::var("FC_PALETTE").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| 0),
             setup_dir,
             card_y: (0.0, 0.0),
@@ -579,10 +575,7 @@ impl App {
         app.token_state.0 = app.token_text();
         // обновления проверяются один раз при запуске, в фоне; в режиме самопроверки сеть не трогаем
         if std::env::var("FC_TEST").is_err() {
-            let tx = app.eng.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Event::Update(crate::update::check()));
-            });
+            app.check_for_update(false);
         }
         app
     }
@@ -1239,10 +1232,11 @@ impl App {
                     Err(e) => self.say(format!("Кадр не получился: {e}")),
                 },
                 Event::Update(r) => {
-                    let asked = std::mem::take(&mut self.update_asked);
+                    let asked = self.update_state == UpdateState::ManualCheck;
+                    self.update_state = UpdateState::Idle;
                     match r {
                         Ok(Some(rel)) => {
-                            self.say_ok(format!("Вышла версия {}. Обновить можно на вкладке «Клипы» в панели стримеров.", rel.version));
+                            self.say_ok(format!("Доступна версия {}. Обновить можно в настройках на вкладке «Программа».", rel.version));
                             self.update = Some(rel);
                         }
                         Ok(None) if asked => self.say_ok(format!("Обновлений нет: стоит последняя версия {}.", crate::update::VERSION)),
@@ -1252,13 +1246,12 @@ impl App {
                 }
                 Event::Updated(r) => match r {
                     Ok(()) => {
-                        self.update_state = 2;
+                        self.update_state = UpdateState::Installed;
                         self.say_ok("Новая версия поставлена. Нажми «Перезапустить», чтобы открыть её.");
                     }
                     Err(e) => {
-                        self.update_state = 0;
-                        self.update_failed = true;
-                        self.say_err(format!("Обновление не поставилось: {e}. Кнопка «Обновить» теперь откроет страницу скачивания."));
+                        self.update_state = UpdateState::Failed;
+                        self.say_err(format!("Обновление не поставилось: {e}. Скачай новую версию с GitHub."));
                     }
                 },
                 Event::Token(r) => {
@@ -1580,40 +1573,8 @@ impl App {
             let gap = card_top - ui.cursor().top();
             ui.add_space(if card_top > 0.0 { gap.max(8.0) } else { 8.0 });
             // обновление из GitHub: кнопка появляется, только когда вышла версия новее
-            if let Some(rel) = self.update.clone() {
-                // после неудачной попытки кнопка ведёт в браузер, а не повторяет ту же ошибку
-                let direct = self.cfg(|c| c.direct_update) && !rel.url.is_empty() && !self.update_failed;
-                if direct && self.update_state == 0 {
-                    if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Новая версия скачается с GitHub и встанет на место этой. Настройки и клипы останутся.", crate::update::VERSION)).clicked() {
-                        self.update_state = 1;
-                        self.say(format!("Скачиваю версию {}…", rel.version));
-                        let tx = self.eng.tx.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(Event::Updated(crate::update::install(&rel, |_| {})));
-                        });
-                    }
-                } else if self.update_state == 1 {
-                    ui.label(egui::RichText::new(format!("Скачиваю версию {}…", rel.version)).font(w::f(w::T_HINT)).color(p.muted));
-                } else if self.update_state == 2 {
-                    if w::button_sized(ui, p, "Перезапустить", Kind::Accent, 268.0).on_hover_text("Закрыть программу и открыть новую версию").clicked() {
-                        // как при обычном выходе: остановить слежение и запись, сохранить настройки
-                        self.eng.stop_all();
-                        self.editor.leave();
-                        self.store.lock().unwrap().save();
-                        std::thread::sleep(std::time::Duration::from_millis(1500));
-                        crate::update::restart();
-                    }
-                } else {
-                    // Новую версию человек скачивает сам, через браузер. Когда программа качала exe и подменяла
-                    // им себя, Защитник Windows принимал её за загрузчик вирусов и удалял.
-                    if w::button_sized(ui, p, &format!("Обновить до {}", rel.version), Kind::Accent, 268.0).on_hover_text(format!("Сейчас стоит {}. Откроется страница скачивания и папка с программой: скачай новый файл и положи вместо старого. Настройки и клипы останутся.", crate::update::VERSION)).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{}/releases/latest", crate::update::REPO)));
-                        if let Ok(me) = std::env::current_exe() {
-                            reveal(&me.to_string_lossy());
-                        }
-                        self.say_hint(format!("Скачай версию {} со страницы в браузере, закрой программу и положи новый файл вместо старого. Настройки и клипы останутся.", rel.version));
-                    }
-                }
+            if self.update.is_some() {
+                self.update_action(ui, p, 268.0);
                 ui.add_space(6.0);
             }
             let count=self.cfg(|c|c.streamers.len());
@@ -3545,43 +3506,88 @@ impl App {
             "fastik" => section(ui, p, "Фастик", |ui| {
                 ui.horizontal(|ui| {
                     crate::logo::preview(ui, p);
-                    crate::logo::helper_preview(ui, p.helper, 26.);
+                    if cfg.scenes.helper {
+                        crate::logo::helper_preview(ui, p.helper, 26.);
+                    }
                     ui.add_space(6.);
-                    w::wrap(ui,p,"Фастик живёт в левом верхнем углу. Нажми на него здесь, чтобы посмотреть сценки с помощником.",w::T_TEXT,false);
+                    w::wrap(ui,p,"Нажми на Фастика, чтобы посмотреть следующую сценку.",w::T_TEXT,false);
                 });
                 color_row(ui, self, &mut cfg, "Цвет Фастика", 1);
-                color_row(ui, self, &mut cfg, "Цвет помощника", 2);
-                ui.horizontal(|ui| {
+                let row = |ui: &mut Ui, title: &str| {
                     ui.spacing_mut().item_spacing.x = 2.;
-                    w::form_label(ui, p, "Глаза помощника", 141., false);
-                    if w::seg(ui, p, "helper_eyes", &["Авто", "Чёрные", "Белые"], &mut cfg.helper_eyes) {
-                        self.pal = w::configured(&self.theme, &cfg);
-                    }
+                    w::form_label(ui, p, title, 141., false);
+                    ui.spacing_mut().item_spacing.x = 16.;
+                };
+                ui.horizontal_wrapped(|ui| {
+                    row(ui, "Поведение");
+                    w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим")
+                        .on_hover_text("Отключить автоматические сценки и полёты самолётика");
+                    ui.add_enabled_ui(!cfg.logo_calm, |ui| {
+                        w::check(ui,p,&mut cfg.logo_nudge,"Самолётик двигает курсор")
+                            .on_hover_text("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей.");
+                    });
                 });
-                ui.add_space(w::GAP_XS);
-                w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим");
-                w::wrap(ui,p,"В спокойном режиме Фастик только моргает и следит за курсором.",w::T_HINT,true);
-                ui.add_enabled_ui(!cfg.logo_calm, |ui| {
-                    w::check(ui,p,&mut cfg.logo_nudge,"Разрешить самолётику сдвигать курсор")
-                        .on_hover_text("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей. Сними галочку, чтобы курсор оставался на месте.");
+                if cfg.logo_calm {
+                    w::label(ui, p, "Автоматические сценки на паузе. Предпросмотр доступен.", w::T_HINT, true);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    row(ui, "В свободное время");
+                    let s = &mut cfg.scenes;
+                    w::check(ui,p,&mut s.phone,"Телефон");
+                    w::check(ui,p,&mut s.movie,"Кино");
+                    w::check(ui,p,&mut s.book,"Книга");
+                    w::check(ui,p,&mut s.tea,"Чай");
+                    w::check(ui,p,&mut s.ball,"Мяч");
                 });
+                ui.horizontal_wrapped(|ui| {
+                    row(ui, "Во время работы");
+                    w::check(ui,p,&mut cfg.scenes.code,"Кодить при обработке");
+                    w::check(ui,p,&mut cfg.scenes.clap,"Хлопушка при новом клипе");
+                });
+                if cfg.scenes.phone || cfg.scenes.movie {
+                    ui.horizontal_wrapped(|ui| {
+                        row(ui, "Телефон и кино");
+                        let mut duration = usize::from(cfg.scenes.short);
+                        if w::seg(ui,p,"scene_duration",&["Надолго","Коротко"], &mut duration) {
+                            cfg.scenes.short = duration == 1;
+                        }
+                        w::label(ui,p,if cfg.scenes.short { "18–21 с" } else { "Телефон до 5 мин, кино до 10 мин" }, w::T_HINT,true);
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    row(ui, "Помощник");
+                    w::toggle(ui,p,&mut cfg.scenes.helper).on_hover_text("Показывать помощника в сценках");
+                });
+                if cfg.scenes.helper {
+                    color_row(ui, self, &mut cfg, "Цвет помощника", 2);
+                    ui.horizontal(|ui| {
+                        row(ui, "Глаза помощника");
+                        if w::seg(ui, p, "helper_eyes", &["Авто", "Чёрные", "Белые"], &mut cfg.helper_eyes) {
+                            self.pal = w::configured(&self.theme, &cfg);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        row(ui, "Занятия");
+                        let s = &mut cfg.scenes;
+                        if s.phone { w::check(ui,p,&mut s.share,"Смотреть вместе"); }
+                        w::check(ui,p,&mut s.tuck,"Укрывать одеялом");
+                        w::check(ui,p,&mut s.peek,"Выглядывать");
+                        w::check(ui,p,&mut s.sweep,"Подметать");
+                    });
+                }
+                self.pal.scenes = cfg.scenes;
                 crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
                 crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
             }),
             "update" => section(ui, p, "Обновления", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     w::form_label(ui, p, &format!("Версия {}", crate::update::VERSION), 140.0, false);
-                    let note = if ui.available_width() < 500.0 { "Проверка при запуске." } else { "Обновления проверяются при каждом запуске." };
-                    w::label(ui, p, note, w::T_HINT, true);
+                    if self.update.is_none() && ui.available_width() >= 540.0 {
+                        w::label(ui, p, "Проверяем обновления при запуске.", w::T_HINT, true);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if w::button(ui, p, "Проверить обновления", Kind::Soft).clicked() && !self.update_asked {
-                            self.update_asked = true;
-                            self.say("Проверяю обновления…");
-                            let tx = self.eng.tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(Event::Update(crate::update::check()));
-                            });
-                        }
+                        self.update_action(ui, p, 0.0);
                     });
                 });
                 ui.add_space(w::GAP_S);

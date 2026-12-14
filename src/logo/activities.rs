@@ -47,6 +47,7 @@ impl Act {
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Routine {
+    prefs: crate::store::ScenePrefs,
     act: Option<Act>,
     start: f64,
     t: f32,
@@ -82,6 +83,49 @@ pub(super) fn helper(p: &Painter, c: Pos2, size: f32, look: f32, blink: f32, sty
 }
 
 impl Routine {
+    fn enabled(&self, act: Act) -> bool {
+        let p = self.prefs;
+        match act {
+            Act::Phone => p.phone,
+            Act::Movie => p.movie,
+            Act::Read => p.book,
+            Act::Tea => p.tea,
+            Act::Ball => p.ball,
+            Act::Type => p.code,
+            Act::Clap => p.clap,
+            Act::Peek => p.helper && p.peek,
+            Act::Sweep => p.helper && p.sweep,
+            Act::Blanket => true,
+        }
+    }
+
+    pub(super) fn configure(&mut self, prefs: crate::store::ScenePrefs) {
+        if self.prefs == prefs {
+            return;
+        }
+        let shorten = prefs.short && !self.prefs.short;
+        self.prefs = prefs;
+        if !prefs.clap {
+            self.pending_clap = false;
+        }
+        if self.act.is_some_and(|a| !self.enabled(a)
+            || (shorten && matches!(a, Act::Phone | Act::Movie))) {
+            self.act = None;
+            self.next = 0.;
+        }
+    }
+
+    fn choose(&mut self, list: &[Act]) -> Option<Act> {
+        for _ in list {
+            let act = list[self.turn % list.len()];
+            self.turn = self.turn.wrapping_add(1);
+            if self.enabled(act) {
+                return Some(act);
+            }
+        }
+        None
+    }
+
     pub(super) fn notice_cursor(&mut self, now: f64, near: bool) {
         if near
             && !self.near
@@ -117,8 +161,9 @@ impl Routine {
                 Act::Peek,
                 Act::Sweep,
             ];
-            self.begin(acts[self.turn % acts.len()], now);
-            self.turn = self.turn.wrapping_add(1);
+            if let Some(act) = self.choose(&acts) {
+                self.begin(act, now);
+            }
         }
         self.t = (now - self.start) as f32;
         if self.act.is_some_and(|a| self.t >= a.duration()) {
@@ -184,12 +229,12 @@ impl Routine {
                 self.act = None;
             }
         }
-        if fresh && now >= self.next_clip {
+        if self.prefs.clap && fresh && now >= self.next_clip {
             self.pending_clap = true;
             self.next_clip = now + 8.;
             self.next = now + 9.;
         }
-        let typing = busy && now >= self.job_at;
+        let typing = self.prefs.code && busy && now >= self.job_at;
         if let Some(act) = self.act {
             // Сначала убрать текущий предмет, даже если его только начали доставать.
             if act != Act::Clap && (self.pending_clap || (typing && act != Act::Type)
@@ -223,17 +268,15 @@ impl Routine {
                 Act::Peek,
                 Act::Sweep,
             ];
-            let index = self.turn % list.len();
-            let act = list[index];
+            let Some(act) = self.choose(&list) else { return };
             self.begin(act, now);
-            self.variation = seed ^ self.turn as u32 ^ (now * 1000.) as u32;
+            self.variation = seed ^ self.turn.wrapping_sub(1) as u32 ^ (now * 1000.) as u32;
             let roll = h01(self.variation, 13);
             self.length = match act {
-                Act::Phone => 60. + 240. * roll,
-                Act::Movie => 180. + 420. * roll,
+                Act::Phone if !self.prefs.short => 60. + 240. * roll,
+                Act::Movie if !self.prefs.short => 180. + 420. * roll,
                 _ => act.duration(),
             };
-            self.turn = self.turn.wrapping_add(1);
             self.next = now
                 + 11_f64.max(self.length as f64 + 4.)
                 + ((seed as usize ^ self.turn) % 4) as f64;
@@ -391,6 +434,7 @@ impl Routine {
     }
 
     fn watching_together(&self) -> bool {
+        if !self.prefs.helper || !self.prefs.share { return false; }
         let cycle = (self.elapsed() / 24.) as u32;
         cycle == 0 || h01(self.variation, cycle + 71) > 0.42
     }
@@ -958,7 +1002,7 @@ impl Routine {
                 }
                 block(0., top, 1.07, 0.11, sky);
                 let peek = smooth((phase - 0.42) / 0.28) * smooth((2. - t) / 0.36);
-                if peek > 0.02 {
+                if self.prefs.helper && self.prefs.tuck && peek > 0.02 {
                     let x = -0.43 + 0.06 * tuck;
                     for d in [-0.1, 0.1] {
                         block(x + d, top, 0.083 * peek, 0.103 * peek, style.body);
@@ -1257,6 +1301,58 @@ impl Routine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabled_scenes_are_skipped_in_preview_and_header() {
+        let mut r = Routine::default();
+        let mut prefs = crate::store::ScenePrefs::default();
+        prefs.phone = false;
+        prefs.movie = false;
+        prefs.helper = false;
+        r.configure(prefs);
+        r.preview(0., true);
+        assert_eq!(r.act, Some(Act::Type));
+        assert!(!r.watching_together());
+        assert!(!r.enabled(Act::Sweep) && !r.enabled(Act::Peek));
+        prefs.code = false;
+        prefs.clap = false;
+        prefs.book = false;
+        prefs.tea = false;
+        prefs.ball = false;
+        r.configure(prefs);
+        assert_eq!(r.act, None);
+        r.step(1., false, Some(1.), true, true, 4., 1, false);
+        r.step(2., true, None, true, false, 4., 1, false);
+        r.step(3., true, None, true, false, 4., 1, false);
+        assert_eq!(r.act, None);
+        prefs.helper = true;
+        prefs.peek = false;
+        r.configure(prefs);
+        r.step(5., false, None, true, true, 4., 1, false);
+        assert_eq!(r.act, Some(Act::Sweep));
+    }
+
+    #[test]
+    fn scene_preferences_survive_reload_with_missing_fields_enabled() {
+        let cfg: crate::store::Config = serde_json::from_str(
+            r#"{"scenes":{"short":true,"share":false,"tuck":false}}"#
+        ).unwrap();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let loaded: crate::store::Config = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.scenes, cfg.scenes);
+        assert!(loaded.scenes.helper && loaded.scenes.movie);
+        let mut r = Routine::default();
+        r.configure(loaded.scenes);
+        r.step(0., false, None, true, true, 4., 1, false);
+        assert_eq!(r.act, Some(Act::Phone));
+        assert_eq!(r.length, Act::Phone.duration());
+        assert!(!r.watching_together());
+        r.step(1., false, None, false, true, 4., 1, false);
+        r.turn = 2;
+        r.step(25., false, None, true, true, 4., 1, false);
+        assert_eq!(r.act, Some(Act::Movie));
+        assert_eq!(r.length, Act::Movie.duration());
+    }
+
     #[test]
     fn distant_cursor_does_not_interrupt_activities() {
         let input = Inp {

@@ -103,6 +103,7 @@ pub struct Config {
     pub logo_color: String,
     pub helper_color: String,
     pub helper_eyes: usize,
+    pub scenes: ScenePrefs,
     /// Лого изредка запускает в стоящий курсор бумажный самолётик; при попадании курсор сдвигается на несколько пикселей.
     pub logo_nudge: bool,
     /// спокойное лого: без самолётика, танца и сердечка
@@ -165,6 +166,7 @@ impl Default for Config {
             logo_color: String::new(),
             helper_color: String::new(),
             helper_eyes: 0,
+            scenes: ScenePrefs::default(),
             logo_nudge: true,
             logo_calm: false,
             direct_update: false,
@@ -754,6 +756,34 @@ impl Config {
             1 => self.logo_color = value,
             2 => self.helper_color = value,
             _ => self.accent = value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScenePrefs {
+    pub phone: bool,
+    pub movie: bool,
+    pub book: bool,
+    pub tea: bool,
+    pub ball: bool,
+    pub code: bool,
+    pub clap: bool,
+    pub helper: bool,
+    pub share: bool,
+    pub tuck: bool,
+    pub peek: bool,
+    pub sweep: bool,
+    pub short: bool,
+}
+
+impl Default for ScenePrefs {
+    fn default() -> Self {
+        Self {
+            phone: true, movie: true, book: true, tea: true, ball: true,
+            code: true, clap: true, helper: true, share: true, tuck: true,
+            peek: true, sweep: true, short: false,
         }
     }
 }
