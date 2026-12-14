@@ -1874,7 +1874,9 @@ impl State {
         }
         // --- всматривается: изредка щурится на далёкий курсор, вблизи глаза обычные ---
         let pdist = i.ptr.map_or(0.0, |pp| (pp - i.c).length() / i.size);
-        let can_peer = self.emo == Emo::None && self.mode == Mode::Watch && i.ptr.is_some() && !i.hovered && !i.down && pdist > 1.5;
+        // Занятия тоже используют Watch, но взгляд уже занят предметом.
+        let can_peer = self.emo == Emo::None && self.mode == Mode::Watch && !self.activity.playing()
+            && i.ptr.is_some() && !i.hovered && !i.down && pdist > 1.5;
         if can_peer {
             if self.peer_left > 0.0 {
                 self.peer_left -= el;
@@ -2159,7 +2161,7 @@ impl State {
         }
         // --- тело: нажатие приседает (замах), отпускание вытягивает вверх и гасится ---
         // При 32 px: присед 2.2 px, пик прыжка 2.4–3.1 px. До края окна 10 px, обрезки нет.
-        let b = self.bounce_a * (-6.5 * self.bounce_t).exp() * (21.0 * self.bounce_t).sin();
+        let b = self.bounce_a * rebound(self.bounce_t) + self.activity.stretch();
         // вздох: верх оседает на 1.5 px при 32 px и возвращается
         let sigh = if self.sigh_t < SIGH { (std::f32::consts::PI * (self.sigh_t / SIGH).powf(0.7)).sin().powi(2) } else { 0.0 };
         // смех: тело мелко подпрыгивает и чуть вытягивается на каждом «ха» (2 px при 38 px)
@@ -2213,7 +2215,7 @@ impl State {
             1.0
         }
         .min(1.0 - p.shut)
-            * self.activity.lid_open() * (1.0 - 0.25 * sigh); // на вздохе веки чуть прикрываются
+            .min(self.activity.lid_open()) * (1.0 - 0.25 * sigh); // моргания не усиливают друг друга
         let (gaze, smile) = self.activity.expression(self.gaze);
         let ha = p.happy.max(smile);
         // закрытый глаз – горизонтальная чёрточка 5.8 x 2.3 px, а не точка: так сон и моргание читаются в 32 px
@@ -3165,6 +3167,10 @@ fn paint_hat(pnt: &Painter, o: Pos2, w: f32, size: f32, ang: f32, alpha: f32, ti
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+fn rebound(t: f32) -> f32 {
+    (-6.5 * t).exp() * (21.0 * t).sin()
 }
 
 fn smooth(u: f32) -> f32 {
