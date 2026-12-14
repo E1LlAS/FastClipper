@@ -8,7 +8,7 @@ use crate::store::{self, BaseRow, Clip, Shared, Store, Streamer};
 use crate::twitch::{self, Vod};
 use crate::w::{self, Kind, Pal};
 use crossbeam_channel::Receiver;
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind, Ui};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1316,7 +1316,10 @@ impl App {
         if let Some(error) = store::take_save_error() { self.say_err(error); }
         let p = self.pal;
         let minimal=self.first_home()||matches!(self.tab,DESKTOP_TAB|VIDEO_TAB|SETTINGS_TAB|HISTORY_TAB);
-        self.sidebar(ui, &p, now);
+        let hide = minimal || TABS[self.tab] == "Редактор";
+        let compactness = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), hide, 0.3));
+        let origin = ui.available_rect_before_wrap().min;
+        self.sidebar(ui, &p, now, compactness);
         self.statusbar(ui, &p, minimal || self.tab==1);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 6 })).show(ui, |ui| {
             // Сохраняем полные названия вкладок и при увеличенном масштабе окна.
@@ -1329,11 +1332,11 @@ impl App {
                 let tw = w::seg_width(ui, row);
                 // боковая панель спрятана (редактор): лого и канал переезжают сюда, чтобы быть на виду всегда
                 let left0 = ui.cursor().left();
-                let k = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), minimal || TABS[self.tab] == "Редактор", 0.3));
+                let k = compactness;
                 if k > 0.01 {
                     ui.scope(|ui| {
                         ui.multiply_opacity(k);
-                        crate::logo::active_logo(ui, &p, 32.0, now, self.busy, self.last_clip_at);
+                        ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
                         ui.add_space(10.0); // место для рук, телефона и помощника
                         if w::tg_button(ui, &p, 32.0).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
@@ -1428,6 +1431,13 @@ impl App {
                 ui.ctx().request_repaint();
             }
         });
+        // Один неподвижный центр взаимодействия для обоих вариантов шапки.
+        let size = 38. - 6. * compactness;
+        let y = 12. + if p.festive { 6. * (1. - compactness) } else { 0. };
+        let rect = Rect::from_min_size(origin + vec2(16., y), Vec2::splat(size));
+        let mut mascot = ui.new_child(egui::UiBuilder::new().id_salt("main_mascot")
+            .max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        crate::logo::active_logo(&mut mascot, &p, size, now, self.busy, self.last_clip_at);
         self.modals(ui, &p);
         self.desktop_dialog(ui,&p);
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
@@ -1538,9 +1548,7 @@ impl App {
 
     // ---------- левая панель ----------
 
-    fn sidebar(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
-        let hide = matches!(self.tab,DESKTOP_TAB|VIDEO_TAB|SETTINGS_TAB|HISTORY_TAB) || self.first_home() || TABS[self.tab] == "Редактор";
-        let k = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), hide, 0.3));
+    fn sidebar(&mut self, ui: &mut Ui, p: &Pal, now: f64, k: f32) {
         let width = 300.0 * (1.0 - k);
         if width < 1.0 {
             return;
@@ -1556,7 +1564,10 @@ impl App {
             ui.set_clip_rect(full);
             let ui = &mut ui;
             ui.horizontal(|ui| {
-                crate::logo::active_logo(ui, p, 38.0, now, self.busy, self.last_clip_at);
+                ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
+                let mut clip = ui.clip_rect();
+                clip.min.x = (full.left() + 66.).min(clip.max.x);
+                ui.set_clip_rect(clip);
                 ui.add_space(12.0); // место для рук, телефона и помощника
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;

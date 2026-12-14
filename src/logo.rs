@@ -17,7 +17,7 @@ const AWAY_MIN: f32 = 0.9; // курсор замер – через столь�
 const AWAY_RND: f32 = 0.5; // плюс случайная добавка, чтобы не было механично
 const SAD_AT: f32 = 13.0; // про лого забыли: грустит
 const DROWSY_AT: f32 = 26.0; // ничего не происходит так долго – веки тяжелеют
-const ASLEEP_AT: f32 = 38.0; // и наконец засыпает (после этого кадры не запрашиваются вовсе)
+const ASLEEP_AT: f32 = 38.0; // и наконец засыпает
 const SIGH: f32 = 1.6; // длительность вздоха
 const SHY_AT: f32 = 1.6; // столько курсор лежит на лого – начинает стесняться
 const COMBO_GAP: f64 = 0.55; // клики чаще этого считаются серией
@@ -413,11 +413,9 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     }
     // гирлянда мерцает медленно: ей хватает кадра раз в 120 мс; во сне огоньки замирают
     let wake = if p.festive && s.mode != Mode::Asleep { s.wake.min(0.12) } else { s.wake };
-    // спит – летят «z»: им хватает кадра раз в 110 мс, и только пока окно в фокусе
-    let wake = if s.mode == Mode::Asleep && ui.ctx().input(|i| i.focused) { wake.min(0.11) } else { wake };
+    // Во сне буквы движутся с тем же шагом, что и остальные жесты.
+    let wake = if s.mode == Mode::Asleep && ui.ctx().input(|i| i.focused) { FRAME } else { wake };
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
-    // В покое кадр просим только к ближайшему событию (моргнуть, отвести взгляд), во сне – никогда:
-    // движение курсора и так будит egui.
     if wake.is_finite() {
         ui.ctx().request_repaint_after(Duration::from_secs_f32(wake.clamp(FRAME, 3600.0)));
     }
@@ -503,13 +501,13 @@ impl State {
     }
 
     fn think(&mut self, inp: &Inp, frame: u64, demo: bool) {
-        // Первый кадр или лого пропустило кадры (диалог закрывали, панель прятали): с чистого листа,
-        // иначе доигрывалась бы эмоция из прошлого показа. Считаем по номеру кадра, а не по времени:
-        // в покое между кадрами законно проходят секунды.
-        if !self.init || frame > self.frame + 1 || inp.now < self.last_now {
+        // Пропуск кадра при смене панели не прерывает жест. После долгой
+        // паузы не воспроизводим запоздалый бросок или движение курсора.
+        let stale = frame > self.frame + 1 && inp.now - self.last_now > 1.0;
+        if !self.init || stale || inp.now < self.last_now {
             let seed = if self.rng != 0 { self.rng } else { (inp.seed ^ (inp.now * 1000.0) as u32) | 1 };
             // При возврате на вкладку сохраняем часы занятия, но не старые жесты мыши.
-            let activity = if self.init && inp.now >= self.last_now { self.activity } else { Default::default() };
+            let activity = if inp.now >= self.last_now { self.activity } else { Default::default() };
             *self = State { init: true, rng: seed, last_now: inp.now, activity, ..Default::default() };
             self.blink_in = 1.2 + self.rnd() * 2.5;
             self.glance_in = 1.0 + self.rnd();
@@ -1140,13 +1138,15 @@ impl State {
 
         // --- фоновый режим. Пороги не дребезжат: still_t и hover_t только растут до сброса ---
         self.hover_t = if i.hovered && !i.down { self.hover_t + el } else { 0.0 };
-        let mode = if self.activity.playing() && !i.hovered {
+        // Подтягивание одеяла требует перерисовки, но не будит Фастика.
+        let occupied = self.activity.playing() && !self.activity.sleeping();
+        let mode = if occupied && !i.hovered {
             Mode::Watch
-        } else if self.still_t > ASLEEP_AT && !self.activity.playing() {
+        } else if self.still_t > ASLEEP_AT && !occupied {
             Mode::Asleep
-        } else if self.still_t > DROWSY_AT && !self.activity.playing() {
+        } else if self.still_t > DROWSY_AT && !occupied {
             Mode::Drowsy
-        } else if self.still_t > SAD_AT && !self.activity.playing() {
+        } else if self.still_t > SAD_AT && !occupied {
             Mode::Sad
         } else if i.ptr.is_none() {
             Mode::Idle
@@ -3543,5 +3543,69 @@ mod helper_tests {
             assert_eq!(style.eyes, Color32::BLACK);
         }
         assert_eq!(HelperStyle::new("", 2).eyes, Color32::WHITE);
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+
+    fn input(now: f64, size: f32) -> Inp {
+        Inp {
+            now, size, c: pos2(16. + size / 2., 12. + size / 2.),
+            ptr: Some(pos2(550., 30.)), hovered: false, clicked: false, down: false,
+            focused: true, busy: true, ppp: 1., seed: 33,
+            win: Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.)),
+        }
+    }
+
+    fn initial() -> State {
+        let i = input(1., 38.);
+        State {
+            init: true, frame: 1, last_now: i.now, prev_ptr: i.ptr,
+            anchor: i.ptr.unwrap(), rng: 33, mode: Mode::Watch,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn header_change_keeps_independent_gestures() {
+        let mut dance = initial();
+        let mut heart = initial();
+        let mut plane = initial();
+        dance.dn = true;
+        heart.heart_start(&input(1., 38.));
+        plane.plane_start(&input(1., 38.), false);
+        for (frame, time, size) in [(6, 1.2, 32.), (10, 1.4, 38.)] {
+            let i = input(time, size);
+            dance.think(&i, frame, false);
+            heart.think(&i, frame, false);
+            plane.think(&i, frame, false);
+            assert!(dance.dn && dance.dn_t >= 0.19);
+            assert!(heart.ht && !heart.ht_caught && heart.ht_t >= 0.19);
+            assert!(plane.pl && plane.pl_t >= 0.19);
+        }
+        let mut touch = input(1.45, 38.);
+        touch.hovered = true;
+        dance.think(&touch, 11, false);
+        heart.think(&touch, 11, false);
+        assert!(!dance.dn && heart.ht_caught);
+    }
+
+    #[test]
+    fn blanket_settles_without_waking_or_restarting() {
+        let mut s = initial();
+        s.still_t = ASLEEP_AT + 1.;
+        for n in 1..=150 {
+            let i = input(1. + n as f64 / 30., if n < 34 { 38. } else { 32. });
+            s.think(&i, n + 1, false);
+            s.activity.step(i.now, false, None, true, true, s.still_t, 33, s.mode == Mode::Asleep);
+            assert!(s.mode == Mode::Asleep && s.activity.sleeping(), "frame {n}");
+        }
+        assert!(!s.activity.playing());
+        let mut i = input(6.1, 32.);
+        i.ptr = Some(pos2(650., 300.));
+        s.think(&i, 152, false);
+        assert!(s.mode != Mode::Asleep);
     }
 }
