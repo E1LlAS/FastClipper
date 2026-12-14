@@ -390,6 +390,7 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
                 || ui.ctx().input(|i| i.pointer.any_down()),
             ppp: ui.ctx().pixels_per_point(),
         };
+        s.activity.configure(p.scenes);
         s.think(&inp, frame, demo_on());
         if let Some((busy, clip)) = job {
             let free = (inp.focused || s.mode == Mode::Asleep) && !inp.hovered && !inp.down && !CALM.load(Ordering::Relaxed)
@@ -457,6 +458,7 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
     let mut st = State::default();
     st.activity = ui.ctx().data_mut(|d| {
         let a = d.get_temp_mut_or_default::<activities::Routine>(response.id);
+        a.configure(p.scenes);
         a.preview(now, response.clicked());
         *a
     });
