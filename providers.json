@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "queries": [
+    "https://gimobrimo.lol/kinobox/index.php?imdb={imdb}",
+    "https://gimobrimo.lol/kinobox/index.php?kinopoisk={kp}",
+    "https://api.kinobox.tv/api/players?imdb={imdb}"
+  ]
+}

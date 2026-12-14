@@ -365,7 +365,8 @@ pub fn active_logo(ui: &mut Ui, p: &Pal, size: f32, now: f64, busy: bool, clip: 
 
 fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64>)>) {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-    let id = resp.id;
+    // Компактная шапка и боковая панель показывают одного и того же Фастика.
+    let id = if job.is_some() { egui::Id::new("fastik_main_state") } else { resp.id };
     let frame = ui.ctx().cumulative_frame_nr();
     let mut s = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_default();
     // Повторный проход того же кадра: только рисуем, иначе клик посчитался бы дважды.
@@ -477,7 +478,9 @@ impl State {
         // в покое между кадрами законно проходят секунды.
         if !self.init || frame > self.frame + 1 || inp.now < self.last_now {
             let seed = if self.rng != 0 { self.rng } else { (inp.seed ^ (inp.now * 1000.0) as u32) | 1 };
-            *self = State { init: true, rng: seed, last_now: inp.now, ..Default::default() };
+            // При возврате на вкладку сохраняем часы занятия, но не старые жесты мыши.
+            let activity = if self.init && inp.now >= self.last_now { self.activity } else { Default::default() };
+            *self = State { init: true, rng: seed, last_now: inp.now, activity, ..Default::default() };
             self.blink_in = 1.2 + self.rnd() * 2.5;
             self.glance_in = 1.0 + self.rnd();
             self.away_at = AWAY_MIN + self.rnd() * AWAY_RND;

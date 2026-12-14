@@ -52,6 +52,7 @@ pub(super) struct Routine {
     t: f32,
     next: f64,
     next_clip: f64,
+    pending_clap: bool,
     seen: Option<f64>,
     working: bool,
     job_at: f64,
@@ -160,6 +161,7 @@ impl Routine {
         let fresh = clip != self.seen && clip.is_some_and(|at| (0.0..1.0).contains(&(now - at)));
         self.seen = clip;
         if !free {
+            self.pending_clap = false;
             // После прерывания отсчитываем паузу от действия пользователя.
             if self.act.is_some() {
                 self.next = self.next.min(now + 4.);
@@ -177,22 +179,34 @@ impl Routine {
         if self.act == Some(Act::Blanket) {
             self.act = None;
         }
-        if let Some(act) = self.act {
+        if self.act.is_some() {
             self.t = (now - self.start) as f32;
-            // После окончания задачи остаётся только движение закрытия крышки.
-            if act == Act::Type && !busy && self.length.is_infinite() {
-                self.length = self.t + act.put_away() * self.reach_phase(act);
-            }
             if self.t >= self.length || self.t < 0. {
                 self.act = None;
             }
         }
-        // При пачке клипов достаточно одной хлопушки. Смена названия сюда не попадает.
         if fresh && now >= self.next_clip {
-            self.begin(Act::Clap, now);
+            self.pending_clap = true;
             self.next_clip = now + 8.;
             self.next = now + 9.;
-        } else if busy && now >= self.job_at && !matches!(self.act, Some(Act::Clap | Act::Type)) {
+        }
+        let typing = busy && now >= self.job_at;
+        if let Some(act) = self.act {
+            // Сначала убрать текущий предмет, даже если его только начали доставать.
+            if act != Act::Clap && (self.pending_clap || (typing && act != Act::Type)
+                || (act == Act::Type && !busy && self.length.is_infinite())) {
+                if self.hide_at.is_none() {
+                    let end = self.t + act.put_away() * self.reach_phase(act);
+                    self.length = self.length.min(end);
+                }
+                self.next = self.next.min(now + 4.);
+            }
+            return;
+        }
+        if self.pending_clap {
+            self.pending_clap = false;
+            self.begin(Act::Clap, now);
+        } else if typing {
             self.begin(Act::Type, now);
             self.length = f32::INFINITY;
         } else if self.act.is_none()
@@ -1446,6 +1460,18 @@ mod tests {
         assert!(!r.playing());
     }
     #[test]
+    fn phone_is_put_away_before_typing() {
+        let mut r = Routine::default();
+        for t in [4., 7., 7.7, 8.] {
+            r.step(t, t >= 7., None, true, true, 4., 77, false);
+            assert_eq!(r.act, Some(Act::Phone));
+        }
+        assert!((0.4..0.6).contains(&r.reach_phase(Act::Phone)));
+        r.step(8.4, true, None, true, true, 4., 77, false);
+        assert_eq!(r.act, Some(Act::Type));
+        assert_eq!(r.t, 0.);
+    }
+    #[test]
     fn job_keeps_laptop_open_until_finished() {
         let mut r = Routine::default();
         for t in [0., 1., 25., 130., 601.] {
@@ -1515,8 +1541,12 @@ mod tests {
         r.step(1., true, None, true, false, 0., 0, false);
         assert_eq!(r.act, Some(Act::Type));
         r.step(2., false, Some(2.), true, false, 0., 0, false);
+        assert_eq!(r.act, Some(Act::Type));
+        r.step(2.4, false, Some(2.), true, false, 0., 0, false);
+        assert!((0.2..0.5).contains(&r.reach_phase(Act::Type)));
+        r.step(3., false, Some(2.), true, false, 0., 0, false);
         assert_eq!(r.act, Some(Act::Clap));
-        r.step(4., false, Some(4.), true, false, 0., 0, false);
+        r.step(5., false, Some(5.), true, false, 0., 0, false);
         assert_eq!(r.act, None);
         r.step(14., false, Some(14.), false, true, 0., 0, false);
         r.step(14.1, false, Some(14.), true, true, 0., 0, false);

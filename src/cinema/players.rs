@@ -11,6 +11,7 @@ use url::Url;
 
 mod hls;
 mod preview;
+mod providers;
 mod transfer;
 pub use preview::Thumbnail;
 pub use transfer::retrieve;
@@ -152,23 +153,32 @@ fn directory(id: &str, kp: &str, stop: &AtomicBool) -> R<Vec<Embed>> {
     {
         return Err("У этого названия нет IMDb ID.".into());
     }
-    let mut queries = vec![
-        format!("https://api.kinobox.tv/api/players?imdb={id}"),
-        format!("https://gimobrimo.cfd/kinobox/index.php?imdb={id}"),
-    ];
-    if (1..=12).contains(&kp.len()) && kp.bytes().all(|b| b.is_ascii_digit()) {
-        queries.push(format!(
-            "https://gimobrimo.cfd/kinobox/index.php?kinopoisk={kp}"
-        ));
-    }
+    providers::search(id, kp, stop)
+}
+
+fn lookup(
+    queries: Vec<String>,
+    stop: &AtomicBool,
+    mut fetch: impl FnMut(&str) -> R<String>,
+) -> R<Vec<Embed>> {
     let mut answered = false;
-    for (i, url) in queries.into_iter().enumerate() {
+    let mut failure = None;
+    for url in queries {
         check(stop)?;
-        let Ok(raw) = get(&url, None, if i == 0 { 4 } else { 8 }, 1024 * 1024, stop) else {
-            continue;
-        };
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
-            continue;
+        let result = fetch(&url);
+        check(stop)?;
+        let data = match result.and_then(|raw| {
+            serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+                .ok()
+                .filter(|v| v.is_array() || v["data"].is_array())
+                .filter(|v| v["success"] != false)
+                .ok_or_else(|| "Сервис не вернул список плееров.".to_owned())
+        }) {
+            Ok(data) => data,
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
         };
         answered = true;
         let found = candidates(&data);
@@ -176,12 +186,14 @@ fn directory(id: &str, kp: &str, stop: &AtomicBool) -> R<Vec<Embed>> {
             return Ok(found);
         }
     }
-    Err(if answered {
-        "Для этого названия нет записи в Collaps или Turbo."
+    if answered {
+        Err("Для этого названия нет записи в Collaps или Turbo.".into())
     } else {
-        "KinoBox не ответил. Повтори запрос или выбери файл."
+        let reason = failure.unwrap_or_default();
+        Err(format!(
+            "Не удалось получить плееры KinoBox. {reason} Повтори поиск или выбери файл."
+        ))
     }
-    .into())
 }
 
 fn number(v: &Value) -> Option<u16> {
