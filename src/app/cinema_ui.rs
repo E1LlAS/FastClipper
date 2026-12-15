@@ -130,6 +130,9 @@ pub(super) struct State {
     offer: Option<Offer>,
     offer_job: Option<Job<Offer>>,
     selection: Selection,
+    parts: usize,
+    minutes: u32,
+    seconds: u32,
     preview: preview::Preview,
     quality: u32,
     list_open: bool,
@@ -182,6 +185,9 @@ impl State {
     }
     fn select(&mut self, ctx: &egui::Context, title: Title, number: Number) {
         self.reset_source();
+        self.parts = 0;
+        self.minutes = 1;
+        self.seconds = 30;
         self.search_job = None;
         self.details_job = None;
         self.error.clear();
@@ -605,16 +611,59 @@ impl State {
             ui.add_space(w::GAP_S);
         }
         let busy = eng.is_busy();
+        ui.horizontal_wrapped(|ui| {
+            w::seg(
+                ui,
+                p,
+                "film_action",
+                &["Монтаж", "По 1 мин", "По 2 мин", "По 3 мин", "Своё время"],
+                &mut self.parts,
+            );
+            if self.parts == 4 {
+                ui.add(
+                    egui::DragValue::new(&mut self.minutes)
+                        .range(0..=999)
+                        .suffix(" мин"),
+                );
+                let min = if self.minutes == 0 { 1 } else { 0 };
+                ui.add(
+                    egui::DragValue::new(&mut self.seconds)
+                        .range(min..=59)
+                        .suffix(" с"),
+                );
+            }
+            if busy {
+                w::label(
+                    ui,
+                    p,
+                    "Дождись завершения обработки или нажми «Стоп».",
+                    w::T_HINT,
+                    true,
+                );
+            } else if self.parts > 0 {
+                w::label(
+                    ui,
+                    p,
+                    "Части появятся в «Видео → Исходные».",
+                    w::T_HINT,
+                    true,
+                );
+            }
+        });
+        ui.add_space(w::GAP_S);
+        let seconds = part_seconds(self.parts, self.minutes, self.seconds);
         let connected = t.get(self.number).filter(|e| e.connected());
         if let Some(ep) = connected {
-            let action = if ep.position >= 1. {
-                format!("Продолжить с {}", fmt_len(ep.position))
+            let action = if seconds.is_some() {
+                "Нарезать".into()
+            } else if ep.position >= 1. {
+                format!("В редактор с {}", fmt_len(ep.position))
             } else {
                 "В редактор".to_owned()
             };
             ui.horizontal_wrapped(|ui| {
                 if w::button_dim(ui, p, &action, Kind::Accent, !busy, false).clicked() {
-                    open_source(eng, t, self.number, ep.source.clone());
+                    open_source(eng, t, self.number, ep.source.clone(), seconds);
                 }
                 if w::button(
                     ui,
@@ -663,16 +712,33 @@ impl State {
             {
                 self.lookup(ui.ctx(), t);
             }
-            if w::button_dim(ui, p, "Файл", Kind::Soft, !busy, false)
-                .on_hover_text("Открыть файл без копирования")
-                .clicked()
+            if w::button_dim(
+                ui,
+                p,
+                if seconds.is_some() {
+                    "Нарезать файл"
+                } else {
+                    "Файл"
+                },
+                Kind::Soft,
+                !busy,
+                false,
+            )
+            .on_hover_text("Открыть файл без копирования")
+            .clicked()
                 && !busy
                 && let Some(file) = rfd::FileDialog::new()
                     .set_title(t.label(self.number))
                     .add_filter("Видео", import::EXTENSIONS)
                     .pick_file()
             {
-                open_source(eng, t, self.number, file.to_string_lossy().into_owned());
+                open_source(
+                    eng,
+                    t,
+                    self.number,
+                    file.to_string_lossy().into_owned(),
+                    seconds,
+                );
             }
             if t.series
                 && w::button_dim(ui, p, "Папка с сериями", Kind::Soft, !busy, false).clicked()
@@ -690,7 +756,8 @@ impl State {
             let response =
                 w::input_row(ui, p, &mut self.link, "Ссылка на видео", |ui| {
                     submit =
-                        w::button_dim(ui, p, "В редактор", Kind::Accent, !busy, false).clicked();
+                        w::button_dim(ui, p, action_label(seconds), Kind::Accent, !busy, false)
+                            .clicked();
                 });
             if response.changed() {
                 self.source_error.clear();
@@ -698,7 +765,7 @@ impl State {
             if !busy && (submit || response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
             {
                 match video_link(&self.link) {
-                    Ok(url) => open_source(eng, t, self.number, url),
+                    Ok(url) => open_source(eng, t, self.number, url, seconds),
                     Err(msg) => self.source_error = msg.to_owned(),
                 }
             }
@@ -726,9 +793,10 @@ impl State {
                 offer,
                 &mut self.selection,
                 &mut self.preview,
+                seconds,
                 busy,
             ) {
-                open_online(eng, t, self.number, offer.clone(), self.selection);
+                open_online(eng, t, self.number, offer.clone(), self.selection, seconds);
             }
         } else if self.source_error.is_empty() {
             self.lookup(ui.ctx(), t);
@@ -879,7 +947,7 @@ impl State {
                             || Path::new(&e.source).is_file())
                 })
             {
-                open_source(eng, t, n, e.source.clone());
+                open_source(eng, t, n, e.source.clone(), None);
             } else {
                 let t = t.clone();
                 ed.pause_for_source();
@@ -936,6 +1004,24 @@ impl State {
     }
 }
 
+fn part_seconds(index: usize, minutes: u32, seconds: u32) -> Option<u32> {
+    if index == 4 {
+        return Some((minutes.min(999) * 60 + seconds.min(59)).max(1));
+    }
+    [None, Some(60), Some(120), Some(180)]
+        .get(index)
+        .copied()
+        .flatten()
+}
+
+fn action_label(parts: Option<u32>) -> &'static str {
+    if parts.is_some() {
+        "Нарезать"
+    } else {
+        "В редактор"
+    }
+}
+
 fn online_controls(
     ui: &mut Ui,
     p: &Pal,
@@ -943,6 +1029,7 @@ fn online_controls(
     offer: &Offer,
     selection: &mut Selection,
     preview: &mut preview::Preview,
+    parts: Option<u32>,
     busy: bool,
 ) -> bool {
     let mut go = false;
@@ -1049,9 +1136,20 @@ fn online_controls(
                 ui.horizontal_wrapped(|ui| {
                     let seconds = selection.range.map_or(offer.duration, |(a, b)| b - a);
                     let valid = seconds >= 0.5 && seconds.is_finite();
-                    go = w::button_dim(ui, p, "В редактор", Kind::Accent, !busy && valid, false)
-                        .on_hover_text("Скачать выбранное видео с озвучкой и открыть в редакторе")
-                        .clicked()
+                    go = w::button_dim(
+                        ui,
+                        p,
+                        action_label(parts),
+                        Kind::Accent,
+                        !busy && valid,
+                        false,
+                    )
+                    .on_hover_text(if parts.is_some() {
+                        "Скачать и разделить выбранное видео на клипы"
+                    } else {
+                        "Скачать выбранное видео с озвучкой и открыть в редакторе"
+                    })
+                    .clicked()
                         && valid
                         && !busy;
                     let mut amount = if selection.range.is_some() {
@@ -1059,6 +1157,12 @@ fn online_controls(
                     } else {
                         "Загрузится вся запись".into()
                     };
+                    if let Some(len) = parts {
+                        amount.push_str(&format!(
+                            " · Частей: {}",
+                            crate::engine::slice_count(seconds, len)
+                        ));
+                    }
                     if offer.bandwidth > 0 {
                         let mb = seconds * offer.bandwidth as f64 / 8_000_000.;
                         let size = if mb > 1000. {
@@ -1089,7 +1193,14 @@ fn online_controls(
     go
 }
 
-fn open_online(eng: &Engine, t: &Title, n: Number, offer: Offer, selection: Selection) {
+fn open_online(
+    eng: &Engine,
+    t: &Title,
+    n: Number,
+    offer: Offer,
+    selection: Selection,
+    parts: Option<u32>,
+) {
     if eng.is_busy() {
         return;
     }
@@ -1105,9 +1216,23 @@ fn open_online(eng: &Engine, t: &Title, n: Number, offer: Offer, selection: Sele
             (c, Box::new(title), n, source)
         });
         if !engine.stopped() {
-            engine.emit(Event::CinemaReady(result));
+            finish_source(&engine, result, parts);
         }
     });
+}
+
+fn finish_source(
+    engine: &Engine,
+    result: Result<(Clip, Box<Title>, Number, String), String>,
+    parts: Option<u32>,
+) {
+    if let (Ok((clip, _, _, _)), Some(seconds)) = (&result, parts) {
+        let path = clip.src.clone();
+        engine.emit(Event::CinemaParts(result));
+        engine.slice_recording(RecordingSource::FileOrUrl(path), &engine.cfg(), seconds);
+    } else {
+        engine.emit(Event::CinemaReady(result));
+    }
 }
 
 fn video_link(input: &str) -> Result<String, &'static str> {
@@ -1126,7 +1251,7 @@ fn video_link(input: &str) -> Result<String, &'static str> {
     Ok(u.to_string())
 }
 
-fn open_source(eng: &Engine, t: &Title, n: Number, source: String) {
+fn open_source(eng: &Engine, t: &Title, n: Number, source: String, parts: Option<u32>) {
     if eng.is_busy() {
         return;
     }
@@ -1147,7 +1272,7 @@ fn open_source(eng: &Engine, t: &Title, n: Number, source: String) {
             (c, Box::new(title), n, source)
         });
         if !engine.stopped() {
-            engine.emit(Event::CinemaReady(result));
+            finish_source(&engine, result, parts);
         }
     });
 }
@@ -1155,6 +1280,73 @@ fn open_source(eng: &Engine, t: &Title, n: Number, source: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cinema_actions_keep_editor_and_preserve_last_part() {
+        assert_eq!(action_label(part_seconds(0, 0, 0)), "В редактор");
+        assert_eq!(part_seconds(4, 1, 25), Some(85));
+        assert_eq!(part_seconds(4, 0, 0), Some(1));
+        assert_eq!(crate::engine::slice_count(172., 85), 3);
+        for (index, seconds) in [(1, 60), (2, 120), (3, 180)] {
+            assert_eq!(part_seconds(index, 0, 0), Some(seconds));
+            assert_eq!(
+                crate::engine::slice_count(361., seconds),
+                360 / seconds as usize + 1
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated APPDATA and 172s synthetic film.mp4"]
+    fn film_file_smoke() {
+        use crate::store::{Config, Store};
+        let root = std::path::PathBuf::from(std::env::var_os("FC_FILM_TEST").unwrap());
+        assert_eq!(crate::store::app_dir(), root.join("profile/FastClipper"));
+        let mut cfg = Config::default();
+        cfg.out_dir = root.join("out").display().to_string();
+        cfg.format = "horizontal".into();
+        cfg.gpu_encode = false;
+        let store = std::sync::Arc::new(std::sync::Mutex::new(Store { cfg, clips: vec![] }));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let engine = Engine::new(store.clone(), tx);
+        let title = Title {
+            id: "local-test".into(),
+            name: "Тест".into(),
+            ..Default::default()
+        };
+        for parts in [None, part_seconds(4, 1, 25)] {
+            open_source(
+                &engine,
+                &title,
+                Number::FILM,
+                root.join("film.mp4").display().to_string(),
+                parts,
+            );
+            let mut ok = false;
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap() {
+                    Event::Busy(false) => break,
+                    Event::CinemaReady(Ok((c, _, _, _))) => {
+                        assert!(parts.is_none());
+                        assert!((c.duration - 172.).abs() < 0.1);
+                        ok = true;
+                    }
+                    Event::CinemaReady(Err(e)) => panic!("{e}"),
+                    Event::SliceFinished(r) => {
+                        assert_eq!(r.unwrap(), (3, 3));
+                        ok = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(ok);
+        }
+        let lock = store.lock().unwrap();
+        assert_eq!(lock.clips.len(), 3);
+        for (c, d) in lock.clips.iter().zip([85., 85., 2.]) {
+            assert!((c.duration - d).abs() < 0.1, "{}", c.duration);
+        }
+    }
+
     #[test]
     fn distinguishes_source_from_catalog() {
         for value in [

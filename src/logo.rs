@@ -396,7 +396,10 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
             let free = (inp.focused || s.mode == Mode::Asleep) && !inp.hovered && !inp.down && !CALM.load(Ordering::Relaxed)
                 && !demo_on() && !s.pl && !s.dn && !s.ht && !s.wk && !s.burst && s.hands < 0.01
                 && s.rage == 0 && s.emo == Emo::None && s.mode != Mode::Drowsy;
-            s.activity.step(now, busy, clip, free, !inp.busy, s.still_t, inp.seed, s.mode == Mode::Asleep);
+            // В фоне разрешён только сон. Запуск ноутбука здесь переключал
+            // Asleep → Watch → Asleep, потому что Watch уже требует фокуса.
+            let show_work = busy && inp.focused;
+            s.activity.step(now, show_work, clip, free, !inp.busy, s.still_t, inp.seed, s.mode == Mode::Asleep);
             s.activity.notice_cursor(now,inp.near());
             if s.activity.playing() { s.wake = s.wake.min(FRAME); }
         }
@@ -413,11 +416,19 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     }
     // гирлянда мерцает медленно: ей хватает кадра раз в 120 мс; во сне огоньки замирают
     let wake = if p.festive && s.mode != Mode::Asleep { s.wake.min(0.12) } else { s.wake };
-    // Во сне буквы движутся с тем же шагом, что и остальные жесты.
-    let wake = if s.mode == Mode::Asleep && ui.ctx().input(|i| i.focused) { FRAME } else { wake };
+    let asleep = s.mode == Mode::Asleep;
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
-    if wake.is_finite() {
+    if asleep {
+        sleep_repaint(ui);
+    } else if wake.is_finite() {
         ui.ctx().request_repaint_after(Duration::from_secs_f32(wake.clamp(FRAME, 3600.0)));
+    }
+}
+
+fn sleep_repaint(ui: &Ui) {
+    // При переключении в другое окно видимая часть приложения продолжает двигаться.
+    if ui.input(|i| i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true)) {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(1. / 60.));
     }
 }
 
@@ -451,18 +462,33 @@ pub fn helper_preview(ui: &mut Ui, style: HelperStyle, size: f32) {
 }
 
 pub fn preview(ui: &mut Ui, p: &Pal) {
-    let (r, response) = ui.allocate_exact_size(vec2(51.,64.), Sense::click());
+    let row = ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(51.,64.), Sense::hover());
+        if p.scenes.helper {
+            helper_preview(ui, p.helper, 26.);
+        }
+        ui.add_space(6.);
+        ui.add(egui::Label::new(egui::RichText::new("Нажми на Фастика, чтобы посмотреть следующую сценку.")
+            .font(crate::w::f(crate::w::T_TEXT)).color(p.text)).selectable(false).wrap());
+        r
+    });
+    let r = row.inner;
+    let id = ui.scope_id().with("fastik_settings_preview");
+    let response = ui.interact(row.response.rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // clicked() reads Context input. Never call it while holding data_mut.
+    let clicked = response.clicked();
     let now = ui.input(|i| i.time);
     let mut st = State::default();
     st.activity = ui.ctx().data_mut(|d| {
         let a = d.get_temp_mut_or_default::<activities::Routine>(response.id);
         a.configure(p.scenes);
-        a.preview(now, response.clicked());
+        a.preview(now, clicked);
         *a
     });
     response.on_hover_text("Нажми, чтобы посмотреть следующую сценку");
-    if st.activity.sleeping() { st.pose.shut = 1.; }
-    if st.activity.playing() { ui.ctx().request_repaint_after(Duration::from_secs_f32(FRAME)); }
+    if st.activity.sleeping() { st.pose.shut = 1.; sleep_repaint(ui); }
+    else if st.activity.playing() { ui.ctx().request_repaint_after(Duration::from_secs_f32(FRAME)); }
     let size = 51.;
     st.paint(ui.painter(), r, size, p.logo, p.festive, p.helper);
 }
@@ -3590,6 +3616,38 @@ mod continuity_tests {
         dance.think(&touch, 11, false);
         heart.think(&touch, 11, false);
         assert!(!dance.dn && heart.ht_caught);
+    }
+
+    #[test]
+    fn sleeping_logo_keeps_moving_after_focus_loss() {
+        let ctx = egui::Context::default();
+        let p = crate::w::palette("OLED");
+        let mut s = initial();
+        s.still_t = ASLEEP_AT + 1.;
+        s.mode = Mode::Asleep;
+        s.prev_ptr = None;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("fastik_main_state"),s));
+        let mut heights = Vec::new();
+        for n in 0..510 {
+            let time = 1. + n as f64 / 60.;
+            let input = egui::RawInput { time:Some(time), focused:n<180, ..Default::default() };
+            let mut out = ctx.run_ui(input,|ui| active_logo(ui,&p,32.,time,(200..450).contains(&n),None));
+            out.textures_delta.clear();
+            if n<190 {continue;}
+            let state=ctx.data_mut(|d| d.get_temp::<State>(egui::Id::new("fastik_main_state"))).unwrap();
+            assert!(state.mode==Mode::Asleep && state.activity.sleeping() && state.pose.shut>0.95,"sleep lost on frame {n}");
+            assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay<=Duration::from_millis(17));
+            let y = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill==Color32::from_rgb(118,190,255) => {
+                    assert_eq!(r.round_to_pixels,Some(false));
+                    Some(r.rect.center().y)
+                }
+                _=>None,
+            }).expect("missing blanket");
+            heights.push(y);
+        }
+        assert!(heights.windows(2).all(|pair| (pair[1]-pair[0]).abs()<0.05));
+        assert!(heights.windows(2).filter(|pair| pair[0]!=pair[1]).count()>300);
     }
 
     #[test]

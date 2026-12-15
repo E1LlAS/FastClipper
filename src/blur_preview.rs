@@ -69,6 +69,7 @@ struct Layer {
 #[derive(Clone, Copy, PartialEq)]
 struct Patch {
     op_index: usize,
+    feather: Option<(Rect,f32)>,
     dst: Rect,
     size: [usize; 2],
     radius: usize,
@@ -100,7 +101,7 @@ impl Plan {
         for (op_index,op) in ops.iter().enumerate() {
             // Сохраняем исходную нумерацию и при пустой области между слоями.
             steps.push(Step::Skip);
-            let (dst,radius) = match op {
+            let (dst,radius,feather) = match op {
                 Op::Image{rect,rgba,alpha} => {
                     if !rect.is_finite() || !rect.is_positive() || !rect.intersects(screen)
                         || rgba.width()==0 || rgba.height()==0 || !alpha.is_finite() || *alpha<=0. {
@@ -115,14 +116,15 @@ impl Plan {
                 }
                 Op::Region(idx) => {
                     let Some(blur) = edit.blurs.get(*idx) else { continue };
-                    let Some(bounds) = blur.pixel_rect(w,h) else { continue };
-                    (rect(bounds.map(|v| v as f32)),blur.radius(w,h) as usize)
+                    let Some((bounds,pad)) = blur.patch(w,h) else { continue };
+                    let feather = (pad>0).then(|| (rect(blur.pixel_rect(w,h).unwrap().map(|v|v as f32)),pad as f32));
+                    (rect(bounds.map(|v| v as f32)),blur.radius(w,h) as usize,feather)
                 }
-                Op::Full => (canvas,26),
+                Op::Full => (canvas,26,None),
             };
             area += dst.area();
             steps[op_index]=Step::Blur(patches.len());
-            patches.push(Patch {op_index,dst,size:[0,0],radius});
+            patches.push(Patch {op_index,feather,dst,size:[0,0],radius});
         }
         // Единый масштаб у пересекающихся областей. Бюджет даже для 4K
         // зависит от размера окна, а не от разрешения сохранённого файла.
@@ -305,10 +307,23 @@ fn composite(plan: &Plan, frame: &Frame, stock: Option<&Frame>) -> Vec<Vec<Pixel
                 Step::Skip => {}
             }
         }
+        let original = p.feather.map(|_|pixels.clone());
         temp.resize(w*h,[0;3]);
         for (length,stride) in [(w,1),(h,w)] {
             pass(&pixels,&mut temp,length,stride,p.radius);
             pass(&temp,&mut pixels,length,stride,p.radius);
+        }
+        if let (Some((core,pad)),Some(original))=(p.feather,original) {
+            let step=p.dst.size()/vec2(w as f32,h as f32);
+            for (i,(dst,src)) in pixels.iter_mut().zip(original).enumerate() {
+                let pos=p.dst.min+vec2((i%w) as f32+0.5,(i/w) as f32+0.5)*step;
+                if core.contains(pos) {continue}
+                let f=(core.distance_to_pos(pos)/pad).min(1.);
+                let alpha=0.5+0.5*(std::f32::consts::PI*f).cos();
+                for c in 0..3 {
+                    dst[c]=(src[c] as f32+(dst[c] as f32-src[c] as f32)*alpha).round() as u8;
+                }
+            }
         }
         images.push(pixels);
     }
@@ -365,7 +380,7 @@ mod tests {
     use crate::edit::BlurRegion;
 
     fn blur(rect:[f64;4]) -> BlurRegion {
-        BlurRegion{rect,strength:1.,at:0.,length:None}
+        BlurRegion{auto:false,review:false,feather:false,rect,strength:1.,at:0.,length:None}
     }
 
     fn image_op(dst: Rect, color: [u8;4], alpha: f32) -> Op {
@@ -424,6 +439,23 @@ mod tests {
         let ops=[Op::Image{rect:rect([0.,8.,32.,16.]),rgba:Arc::new(img),alpha:1.},Op::Region(0)];
         let plan=Plan::ordered(&edit,&frame,screen,&ops,1.);
         assert!(composite(&plan,&frame,None)[0].iter().all(|px|*px==[0,100,0]));
+    }
+
+    #[test]
+    fn feather_preserves_core_and_fades_only_outside() {
+        let frame = (96,96,[0u8,0,0,255,255,255].repeat(96*48));
+        let mut b = blur([0.25,0.25,0.75,0.75]);
+        b.feather = true;
+        b.strength = 100.;
+        assert_eq!(b.patch(96,96),Some(([8,8,88,88],16)));
+        let edit = Edit {size:(96,96),mode:"frame".into(),blurs:vec![b],..Edit::default()};
+        let plan = Plan::new(&edit,&frame,&[0],1.);
+        let image = composite(&plan,&frame,None);
+        let sample = |x:usize|image[0][40*80+x][0];
+        assert!(sample(0)<5);
+        assert!((45..85).contains(&sample(8)));
+        assert!((115..140).contains(&sample(16)));
+        assert_eq!(sample(16),sample(40));
     }
 
     #[test]

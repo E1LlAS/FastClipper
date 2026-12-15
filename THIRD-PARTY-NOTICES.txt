@@ -5,6 +5,11 @@ the FastClipper Source-Available License does not apply to them.
 
 1. Fonts and models
 
+Optional NudeNet 3.4.2 (320n.onnx from PyPI, 640m.onnx from GitHub release v3.4-weights), downloaded on demand.
+https://github.com/notAI-tech/NudeNet | https://pypi.org/project/nudenet/3.4.2/
+Model metadata: AGPL-3.0 https://www.gnu.org/licenses/agpl-3.0.html
+Local adaptation for Windows ML: ONNX IR header changed from 10 to 9.
+
 - Phosphor Icons (assets/Phosphor.ttf): MIT, see assets/Phosphor-LICENSE.txt
 - SeetaFace face detection model (assets/seeta_fd_frontal_v1.0.bin, used through the rustface crate):
   BSD-2-Clause, (c) 2016 VIPL group, ICT, Chinese Academy of Sciences; see assets/SeetaFace-LICENSE.txt

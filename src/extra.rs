@@ -373,15 +373,24 @@ pub fn yt_cut(url: &str, start: u64, dur: u64, out: &Path, max_h: u32, stop: &At
 pub fn cut_url(url: &str, start: f64, dur: f64, out: &Path, max_h: u32, stop: &AtomicBool, exact: bool) -> R<PathBuf> {
     let stem = out.with_extension("");
     let mut args = vec![
-            "-f".into(), format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b"),
+            "-f".into(), format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b[height<=?{max_h}]"),
             "--merge-output-format".into(), "mp4".into(),
             "--remux-video".into(), "mp4".into(),
             "--download-sections".into(), format!("*{start:.3}-{:.3}", start + dur),
             "-o".into(), format!("{}.%(ext)s", stem.to_string_lossy()),
     ];
-    if exact { args.push("--force-keyframes-at-cuts".into()); }
+    if exact {
+        args.extend([
+            "--force-keyframes-at-cuts".into(),
+            "--downloader-args".into(), "ffmpeg_i:-threads 2 -filter_threads 2".into(),
+            "--downloader-args".into(), "ffmpeg_o:-c:v libx264 -preset veryfast -crf 18 -threads:v 4 -pix_fmt yuv420p -c:a aac -b:a 192k".into(),
+        ]);
+    }
     args.extend(["--".into(), url.into()]);
-    ytdlp(&args, Some(stop), |_| {})?;
+    crate::diagnostics::record(format_args!("yt-dlp | отрезок {dur:.2}с высота до {max_h} точный={exact}"));
+    let result=ytdlp(&args, Some(stop), |_| {});
+    crate::diagnostics::record(format_args!("yt-dlp | отрезок получен={}",result.is_ok() && out.exists()));
+    result?;
     if out.exists() { Ok(out.to_path_buf()) } else { Err("YouTube не отдал отрезок".into()) }
 }
 
@@ -389,7 +398,7 @@ pub fn cut_url(url: &str, start: f64, dur: f64, out: &Path, max_h: u32, stop: &A
 pub fn section_bytes(url: &str, seconds: f64, max_h: u32, stop: &AtomicBool) -> Option<u64> {
     if !ytdlp_path().is_file() { return None; }
     let data = ytdlp(&["-J".into(), "--skip-download".into(), "-f".into(),
-        format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b"), "--".into(), url.into()], Some(stop), |_| {}).ok()?;
+        format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b[height<=?{max_h}]"), "--".into(), url.into()], Some(stop), |_| {}).ok()?;
     let v: Value = serde_json::from_str(data.trim()).ok()?;
     let length = v["duration"].as_f64().filter(|v| *v > 0.0);
     let estimate = |track: &Value| {

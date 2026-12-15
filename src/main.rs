@@ -20,6 +20,7 @@ mod engine;
 mod extra;
 mod logo;
 mod ff;
+mod diagnostics;
 mod frame_ui;
 mod full_recording;
 mod history;
@@ -400,7 +401,9 @@ fn main() -> eframe::Result {
         vb = vb.with_position([-4000.0, -4000.0]).with_taskbar(false);
     }
     let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
-    eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None)))))
+    let result = eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None)))));
+    diagnostics::record(format_args!("Закрытие окна | штатно={}", result.is_ok()));
+    result
 }
 
 /// Проверка сборки без окна: ffmpeg, шрифты, Twitch, при желании распознавание речи на файле.

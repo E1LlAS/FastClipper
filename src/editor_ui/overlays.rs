@@ -202,12 +202,13 @@ impl EditorUi {
     pub(super) fn add_blur(&mut self, rect: Rect4) {
         let time = Timing::new(self.player.now_pos()-self.e.a,self.e.span());
         let layer = Layer::Blur(self.e.blurs.len());
-        self.e.blurs.push(edit::BlurRegion { rect, strength: 65., at:time.at, length:time.length });
+        self.e.blurs.push(edit::BlurRegion { auto:false,review:false,feather:false, rect, strength: 65., at:time.at, length:time.length });
         self.select_overlay(layer);
         self.jump_overlay(layer,false);
     }
 
     pub(super) fn tool_blurs(&mut self, ui: &mut Ui, p: &Pal) {
+        self.auto_blur_ui(ui,p);
         let mut selected = match self.e.layer {
             Some(Layer::Blur(i)) if i < self.e.blurs.len() => Some(i),
             _ => None,
@@ -247,6 +248,7 @@ impl EditorUi {
                 ui.spacing_mut().slider_width = (ui.available_width()-72.).clamp(48.,200.);
                 ui.add(egui::Slider::new(&mut self.e.blurs[i].strength,1.0..=100.0).integer().suffix(" %"));
             });
+            w::check(ui,p,&mut self.e.blurs[i].feather,"Мягкие края");
             self.overlay_times(ui,p,Layer::Blur(i));
         }
     }

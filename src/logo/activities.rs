@@ -213,7 +213,7 @@ impl Routine {
             self.act = None;
             return;
         }
-        if asleep && !busy {
+        if asleep && !(busy && self.prefs.code && now >= self.job_at) {
             if self.act != Some(Act::Blanket) {
                 self.begin(Act::Blanket, now);
             }
@@ -895,7 +895,13 @@ impl Routine {
             } else {
                 h
             };
-            p.rect_filled(Rect::from_center_size(pt(x, y), vec2(w, h) * s), 2, col);
+            let bounds = Rect::from_center_size(pt(x, y), vec2(w, h) * s);
+            if act == Act::Blanket {
+                // На маленьком логотипе амплитуда дыхания меньше пикселя.
+                p.add(egui::epaint::RectShape::filled(bounds, 2, col).with_round_to_pixels(false));
+            } else {
+                p.rect_filled(bounds, 2, col);
+            }
         };
         let hand = |x: f32, y: f32| {
             let lead = if side == 0. {
@@ -1673,5 +1679,37 @@ mod tests {
         assert!(!r.playing());
         r.step(45., false, None, true, true, 0., 0, false);
         assert_eq!(r.act, None);
+    }
+}
+
+#[test]
+fn settings_preview_clicks_cycle_without_locking_context() {
+    let ctx = egui::Context::default();
+    let p = crate::w::palette("oled");
+    let frame = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(600.,120.))),
+            events, ..Default::default()
+        };
+        let mut act = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            super::preview(ui,&p);
+            let id = ui.scope_id().with("fastik_settings_preview");
+            act = ui.ctx().data_mut(|d| d.get_temp::<Routine>(id)).and_then(|a| a.act);
+        });
+        output.textures_delta.clear();
+        let _ = ctx.tessellate(output.shapes,output.pixels_per_point);
+        act
+    };
+    assert_eq!(frame(vec![]),None);
+    for (n,expected) in [Act::Phone,Act::Movie,Act::Type,Act::Read,Act::Tea,Act::Ball,
+        Act::Clap,Act::Blanket,Act::Peek,Act::Sweep,Act::Phone].into_iter().enumerate() {
+        let pos = pos2([25.,150.,71.][n%3],32.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+        };
+        frame(vec![egui::Event::PointerMoved(pos),button(true)]);
+        assert_eq!(frame(vec![button(false)]),Some(expected));
+        assert_eq!(frame(vec![]),Some(expected));
     }
 }

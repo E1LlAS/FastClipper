@@ -101,6 +101,7 @@ impl Progress {
     }
 
     pub fn begin(&self, stage:Stage) {
+        crate::diagnostics::record(format_args!("Экспорт | {}",stage.title()));
         *self.meter.lock().unwrap() = Meter::new(stage,Instant::now());
     }
 
@@ -118,7 +119,21 @@ impl Progress {
 
     pub fn ffmpeg<S:AsRef<std::ffi::OsStr>>(&self, stage:Stage, seconds:f64, args:&[S]) -> std::process::Output {
         self.begin(stage);
-        crate::ff::run_monitored(args,&self.stop,Duration::MAX,Some((seconds,&mut |part|self.fraction(part))))
+        let codec = args.windows(2).find(|a| a[0].as_ref()=="-c:v")
+            .and_then(|a| a[1].as_ref().to_str())
+            .filter(|s| matches!(*s,"libx264"|"h264_nvenc"|"h264_amf"|"h264_qsv"|"h264_mf"|"copy")).unwrap_or("auto");
+        let opencl=args.iter().any(|a| a.as_ref()=="-init_hw_device");
+        crate::diagnostics::record(format_args!("FFmpeg | {codec} OpenCL={opencl} длина={seconds:.2}с"));
+        let mut last=Instant::now();
+        let result=crate::ff::run_monitored(args,&self.stop,Duration::MAX,Some((seconds,&mut |part|{
+            self.fraction(part);
+            if last.elapsed()>=Duration::from_secs(10) {
+                crate::diagnostics::record(format_args!("FFmpeg | {codec} {:.0}%",part*100.));
+                last=Instant::now();
+            }
+        })));
+        crate::diagnostics::record(format_args!("FFmpeg | {codec} завершён код={:?}",result.status.code()));
+        result
     }
 }
 

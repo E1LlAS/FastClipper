@@ -511,3 +511,28 @@ fn click_scene_then_remove_game_and_merge() {
     ed.e.merge_scene();
     assert_eq!(ed.e.rects.len(),2);
 }
+
+#[test]
+fn automatic_regions_share_a_lane_but_delete_separately() {
+    let mut ed=editor();
+    ed.add_blur([0.1,0.2,0.3,0.4]);
+    let h=ed.line_h();
+    for i in 0..50 {
+        let mut b=ed.e.blurs[0].clone();
+        b.auto=true;
+        b.review=true;
+        b.at=i as f64/6.;
+        ed.e.blurs.push(b);
+    }
+    assert_eq!(ed.line_h(),h+28.);
+    let rows=ed.video_rows(Rect::from_min_size(Pos2::ZERO,vec2(512.,ed.line_h())));
+    let areas:Vec<_>=rows.iter().filter(|r|r.kind==Lane::Blur).collect();
+    assert_eq!(areas.len(),51);
+    assert!(areas[..50].iter().all(|r|r.rect==areas[0].rect));
+    assert_ne!(areas[0].rect,areas[50].rect);
+    ed.select_overlay(Layer::Blur(20));
+    frame(&mut ed,vec![],|ed,ui|ed.tool_blurs(ui,&w::palette("dark")));
+    ed.delete_selected();
+    assert_eq!(ed.e.blurs.len(),50);
+    assert!(!ed.e.blurs[0].auto);
+}

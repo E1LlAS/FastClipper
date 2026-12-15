@@ -28,9 +28,16 @@ impl EditorUi {
         let stack = self.e.video_tracks();
         let mut rows = vec![];
         let mut y=r.top()+46.;
-        let mut add = |kind,index,track| {
+        let mut auto_lane=None;
+        let mut add = |kind,index:Option<usize>,track| {
+            let auto=kind==Lane::Blur && index.is_some_and(|i|self.e.blurs[i].auto);
+            if auto && let Some(rect)=auto_lane {
+                rows.push(Row{kind,index,rect,track:None});
+                return;
+            }
             let height = if kind == Lane::Sub {32.} else {24.};
             let rect = Rect::from_min_max(pos2(r.left()+8.,y),pos2(r.right()-8.,y+height));
+            if auto { auto_lane=Some(rect); }
             rows.push(Row { kind, index, rect, track });
             y += height+4.;
         };
@@ -58,7 +65,8 @@ impl EditorUi {
         let empty = if !self.compact_lanes && self.e.track_order.is_empty() {
             self.e.banners.is_empty() as usize + self.e.texts.is_empty() as usize
         } else { 0 };
-        84. + 28. * (self.e.texts.len()+self.e.blurs.len()+self.e.banners.len()
+        let collapsed=self.e.blurs.iter().filter(|b|b.auto).count().saturating_sub(1);
+        84. + 28. * (self.e.texts.len()+self.e.blurs.len()-collapsed+self.e.banners.len()
             +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize) as f32
     }
 
@@ -87,8 +95,12 @@ impl EditorUi {
             let hot = response.hovered();
             if hot || on { ui.painter().rect_filled(rect,5.,if on {p.accent} else {p.soft_hover}); }
             let color = if on {p.on_accent} else if hot {p.text} else {p.muted};
+            if matches!(t,V::Blur(i) if self.e.blurs[i].auto) {
+                ui.painter().text(rect.center(),Align2::CENTER_CENTER,"18+",w::fb(10.),color);
+            } else {
             for x in [-2.5,2.5] {
                 for y in [-5.,0.,5.] { ui.painter().circle_filled(rect.center()+vec2(x,y),1.35,color); }
+            }
             }
             response.on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text("Тяни вверх или вниз. Верхние дорожки видны поверх нижних.");
@@ -97,7 +109,7 @@ impl EditorUi {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             let (pointer,down) = ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_down()));
             if let Some(pt) = pointer {
-                let mut stack = self.e.video_tracks();
+                let mut stack:Vec<_> = rows.iter().filter_map(|r|r.track).collect();
                 if let Some(old) = stack.iter().position(|v|*v==t) {
                     let others:Vec<_> = rows.iter().filter(|r| r.track.is_some() && r.track!=Some(t)).collect();
                     let new = others.iter().filter(|r|pt.y>=r.rect.center().y).count();
@@ -108,6 +120,10 @@ impl EditorUi {
                         if !down {
                             stack.remove(old);
                             stack.insert(new,t);
+                            let auto:Vec<_>=rows.iter().filter_map(|r|r.index.filter(|&i|r.kind==Lane::Blur && self.e.blurs[i].auto).map(V::Blur)).collect();
+                            if let Some(first)=auto.first() && let Some(idx)=stack.iter().position(|v|v==first) {
+                                stack.splice(idx..=idx,auto);
+                            }
                             insert=Some(stack);
                         }
                     }

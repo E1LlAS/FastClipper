@@ -272,6 +272,29 @@ fn cache_path(
         .join("source.mkv")
 }
 
+fn duration_tolerance(duration: f64) -> f64 {
+    (duration * 0.001).clamp(0.35, 4.)
+}
+
+fn check_voice(video: f64, audio: f64, whole: bool) -> R<()> {
+    // При копировании целиком лишний хвост звука увеличивает длительность MKV.
+    let delta = audio - video;
+    if delta.abs() > 4.0_f64.max(video * 0.005)
+        || (whole && delta > duration_tolerance(video))
+    {
+        return Err(format!("Длительность озвучки отличается от видео на {:.1} с. Выбери другую озвучку.", delta.abs()));
+    }
+    Ok(())
+}
+
+#[test]
+fn voice_length_checked_before_downloading() {
+    assert!(check_voice(4008.003, 4018.918, true).is_err());
+    assert!(check_voice(4008.003, 4008.09, true).is_ok());
+    assert!(check_voice(4008., 4006., true).is_ok());
+    assert!(check_voice(4008., 4070., false).is_err());
+}
+
 fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection) -> R<()> {
     let stop = &engine.stop;
     check(stop)?;
@@ -294,11 +317,8 @@ fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection) -> R<
         return Err("Проверь начало и конец отрывка.".into());
     }
     let duration = end - begin;
-    if audio
-        .as_ref()
-        .is_some_and(|a| (a.duration - offer.duration).abs() > 4.0_f64.max(offer.duration * 0.005))
-    {
-        return Err("Длительности звука и видео расходятся. Выбери другую озвучку.".into());
+    if let Some(a) = &audio {
+        check_voice(offer.duration, a.duration, selection.range.is_none())?;
     }
     let (pictures, video_offset) = offer.video.window(selection.range)?;
     let (sound, audio_offset) = if let Some(a) = &audio {
@@ -439,7 +459,7 @@ fn assemble(engine: &Engine, path: &Path, inputs: Inputs<'_>) -> R<()> {
     let tolerance = if trim {
         0.3
     } else {
-        (duration * 0.001).clamp(0.35, 4.)
+        duration_tolerance(duration)
     };
     if !sound || size.0 == 0 || size.1 == 0 || (length - duration).abs() > tolerance {
         return Err("Запись пришла не полностью. Файл не сохранён.".into());
