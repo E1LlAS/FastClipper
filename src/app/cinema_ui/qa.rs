@@ -98,7 +98,7 @@ impl App {
                         .get(Number::FIRST)
                         .filter(|e| e.connected() && Path::new(&e.source).starts_with(&root))
                     {
-                        open_source(&self.eng, t, Number::FIRST, e.source.clone());
+                        open_source(&self.eng, t, Number::FIRST, e.source.clone(), None);
                     }
                 }
             }
@@ -114,7 +114,7 @@ impl App {
                         .get(n)
                         .filter(|e| e.connected() && Path::new(&e.source).starts_with(&root))
                 {
-                    open_source(&self.eng, t, n, e.source.clone());
+                    open_source(&self.eng, t, n, e.source.clone(), None);
                 }
             }
             9 => {
@@ -164,7 +164,7 @@ impl App {
                     (ui.selected.as_ref(), ui.offer.as_ref(), ui.selection.range)
                     && (b - a - 2.5).abs() < 0.01
                 {
-                    open_online(&self.eng, t, ui.number, o.clone(), ui.selection);
+                    open_online(&self.eng, t, ui.number, o.clone(), ui.selection, None);
                 }
             }
             14 => ui.search(ctx, "https://www.imdb.com/title/tt2560140/".into()),

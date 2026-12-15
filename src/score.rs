@@ -171,6 +171,13 @@ pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, 
     } else {
         audio / 25.0 * 100.0
     };
+    // Даже единственное сообщение в записи включает смешанную шкалу.
+    // Оцениваем всплеск и отдельно, без двойного начисления за один звук.
+    let independent = 85.0 * clamp((db_over - 4.0) / 13.0);
+    if has_chat && has_audio && independent > total {
+        let points = independent.round() as i32;
+        return (points, format!("звук громче обычного на {db_over:.0} дБ: {points} из 85; вместе с чатом: {total:.0} из 100. Взята большая оценка"));
+    }
     let mut parts = vec![];
     if has_chat {
         parts.push(format!("чат ускорился в {ratio:.1} раза: {chat:.0} из 40"));
@@ -179,7 +186,8 @@ pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, 
         parts.push("чат недоступен".into());
     }
     if has_audio {
-        parts.push(format!("звук громче обычного на {:.0} дБ: {audio:.0} из 25", db_over.max(0.0)));
+        let (points, max) = if has_chat { (audio, 25) } else { (total, 100) };
+        parts.push(format!("звук громче обычного на {:.0} дБ: {points:.0} из {max}", db_over.max(0.0)));
     }
     if has_chat && has_audio {
         parts.push(format!("чат и звук совпали: {bonus:.0} из 15"));
@@ -501,6 +509,21 @@ mod moment_tests {
         let mut seconds: Vec<_> = moments.iter().map(|m| m.1).collect();
         seconds.sort_unstable();
         seconds
+    }
+
+    #[test]
+    fn loud_event_survives_an_inactive_chat() {
+        let mut audio = [-32.0; 120];
+        audio[80] = -18.0;
+        let mut chat = [0; 120];
+        chat[1] = 1;
+        let found = find_moments(120, Some(&chat), None, Some(&audio), 3, 55, 5, (10,10,false));
+        assert_eq!(peaks(&found), [80]);
+        assert_eq!(found[0].0, 65);
+        assert_eq!(score_moment(0.,0.,14.,true,true).0, 65);
+        assert_eq!(score_moment(0.,0.,14.,true,false).0, 0);
+        assert_eq!(score_moment(6.,1.,18.,true,true).0, 100);
+        assert!(score_moment(1.,0.,6.,true,true).0 < 35);
     }
 
     #[test]

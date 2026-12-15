@@ -42,6 +42,7 @@ pub enum Event {
     EditorOpened(Clip),
     OpenEditor(Clip),
     CinemaReady(Result<(Clip,Box<crate::cinema::Title>,crate::cinema::Number,String),String>),
+    CinemaParts(Result<(Clip,Box<crate::cinema::Title>,crate::cinema::Number,String),String>),
     NeedRestore(Clip),
     Restored(Result<Clip, String>),
     /// Проверка обновлений: Some — вышла версия новее этой.
@@ -722,7 +723,9 @@ impl Engine {
             // клипы качаются и пережимаются по три сразу: так в 2–3 раза быстрее, чем по одному
             let done = std::sync::atomic::AtomicUsize::new(0);
             let items: Vec<(usize, (i32, usize, String))> = moments.into_iter().enumerate().collect();
-            let made = extra::par_map(&items, 3, |(i, (sc, ev, why))| {
+            // Каждая точная нарезка запускает собственный декодер и кодировщик.
+            let workers = if cfg.quality <= 1080 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 16) { 2 } else { 1 };
+            let made = extra::par_map(&items, workers, |(i, (sc, ev, why))| {
                 if self.stopped() {
                     return 0;
                 }
@@ -919,18 +922,7 @@ impl Engine {
     pub fn cut_recording(&self, source: RecordingSource, cfg: store::Config, part_seconds: Option<u32>) {
         self.start(move |e| {
             if let Some(seconds) = part_seconds {
-                let batch = format!("{:016x}", rand::random::<u64>());
-                let work = store::tmp_dir().join("slice").join(&batch);
-                let result = std::fs::create_dir_all(&work)
-                    .map_err(|err| err.to_string())
-                    .and_then(|_| e.slice_job(source, &cfg, seconds.max(1), &batch, &work));
-                if let Err(err) = &result {
-                    if !e.stopped() {
-                        e.log(format!("Нарезка: {err}"));
-                    }
-                }
-                let _ = std::fs::remove_dir_all(&work);
-                e.emit(Event::SliceFinished(result));
+                e.slice_recording(source, &cfg, seconds);
                 return;
             }
             match source {
@@ -939,6 +931,21 @@ impl Engine {
                 RecordingSource::FileOrUrl(src) => e.movie_job(src, cfg),
             }
         });
+    }
+
+    pub(crate) fn slice_recording(&self, source: RecordingSource, cfg: &store::Config, seconds: u32) {
+        let batch = format!("{:016x}", rand::random::<u64>());
+        let work = store::tmp_dir().join("slice").join(&batch);
+        let result = std::fs::create_dir_all(&work)
+            .map_err(|err| err.to_string())
+            .and_then(|_| self.slice_job(source, cfg, seconds.max(1), &batch, &work));
+        if let Err(err) = &result {
+            if !self.stopped() {
+                self.log(format!("Нарезка: {err}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work);
+        self.emit(Event::SliceFinished(result));
     }
 
     fn slice_job(&self, source: RecordingSource, cfg: &store::Config, seconds: u32, batch: &str, work: &Path) -> Result<(usize, usize), String> {

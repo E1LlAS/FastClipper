@@ -27,7 +27,7 @@ pub(crate) fn library_tab(home: &str) -> usize {
 }
 
 /// Страницы настроек в переключателе. Журнал (страница 2) открывается кнопкой внизу настроек.
-const PAGES: &[&str] = &["Сохранение","Эфиры","Внешний вид","Программа","База стримеров"];
+const PAGES: &[&str] = &["Сохранение","Эфиры","Внешний вид","База стримеров","Программа"];
 const PAGE_LOG: usize = 2;
 const KINDS: [&str; 4] = ["Исходные", "В работе", "Готовые", "Все"];
 const ORIGINAL: usize = 0;
@@ -307,7 +307,7 @@ fn tone(t: &str) -> Option<u8> {
 }
 const TRANS: f64 = 0.34;
 
-pub const SCALE_TEXT: &str = "75 и выше: Огонь. 55–74: Хороший. 35–54: Средний. Ниже 35: Слабый.\n\nСвои моменты (эфир, записи, YouTube):\n  • чат резко ускорился: до 40 баллов\n  • в чате смайлики 7TV, смех, «))», капс: до 20\n  • звук громче обычного (крик, смех): до 25\n  • чат и звук сработали вместе: ещё 15\nЕсли чата нет, момент оценивается только по звуку и получает не больше 75.\n\nГотовые клипы зрителей:\n  • просмотры: до 40 баллов\n  • скорость набора просмотров: до 15\n  • длина 12–45 секунд: до 15\n  • перепад громкости внутри клипа: до 20\n  • зритель дал клипу своё название: 10";
+pub const SCALE_TEXT: &str = "75 и выше: Огонь. 55–74: Хороший. 35–54: Средний. Ниже 35: Слабый.\n\nСвои моменты (эфир, записи, YouTube):\n  • чат резко ускорился: до 40 баллов\n  • в чате смайлики 7TV, смех, «))», капс: до 20\n  • звук громче обычного (крик, смех): до 25\n  • чат и звук сработали вместе: ещё 15\nСильный скачок громкости оценивается и отдельно, до 85 баллов. Берём большую оценку. Без чата звук даёт до 100 баллов.\n\nГотовые клипы зрителей:\n  • просмотры: до 40 баллов\n  • скорость набора просмотров: до 15\n  • длина 12–45 секунд: до 15\n  • перепад громкости внутри клипа: до 20\n  • зритель дал клипу своё название: 10";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
@@ -465,6 +465,7 @@ impl App {
         let pal = { let c = &store.lock().unwrap().cfg; w::configured(&theme, c) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
         crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::start();
         // видеокарту проверяем заранее в фоне, чтобы первое сохранение и настройки не ждали
         std::thread::spawn(|| {
             for _ in 0..120 {
@@ -1117,21 +1118,16 @@ impl App {
                 Event::ClipAdded => self.last_clip_at = Some(now),
                 Event::Clips | Event::Status => {}
                 Event::OpenEditor(c) => self.open_editor(Some(c),now),
+                Event::CinemaParts(result) => {
+                    self.job_started(VIDEO_TAB);
+                    if let Ok((c,t,n,source)) = result {
+                        self.remember_source(&c, *t, n, source);
+                    }
+                }
                 Event::CinemaReady(result) => match result {
                     Ok((c,t,n,source))=>{
                         self.editor.remember_episode(true);
-                        let mut title=*t;
-                        if let Some(saved)=self.editor.shelf.get(&title.id){
-                            let mut latest=saved.clone();
-                            latest.merge_details(title);
-                            title=latest;
-                        }
-                        title.ensure(n).connect(source);
-                        if let Some(remote)=crate::cinema::Online::from_clip(&c){
-                            title.voice.clone_from(&remote.voice);
-                            title.ensure(n).online=Some(remote);
-                        }
-                        self.editor.shelf.update(title);
+                        self.remember_source(&c, *t, n, source);
                         self.open_editor(Some(c),now);
                     }
                     Err(msg)=>self.say_err(msg),
@@ -2687,6 +2683,20 @@ impl App {
         }
     }
 
+    fn remember_source(&mut self, c: &Clip, mut title: crate::cinema::Title, n: crate::cinema::Number, source: String) {
+        if let Some(saved)=self.editor.shelf.get(&title.id){
+            let mut latest=saved.clone();
+            latest.merge_details(title);
+            title=latest;
+        }
+        title.ensure(n).connect(source);
+        if let Some(remote)=crate::cinema::Online::from_clip(c){
+            title.voice.clone_from(&remote.voice);
+            title.ensure(n).online=Some(remote);
+        }
+        self.editor.shelf.update(title);
+    }
+
     pub fn open_editor(&mut self, c: Option<Clip>, now: f64) {
         let Some(c) = c else {
             self.say_hint("Сначала выбери клип в списке.");
@@ -3400,10 +3410,11 @@ impl App {
     // ---------- настройки ----------
 
     fn tab_settings(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
-        let mut pg=match self.page{0=>self.desk.settings,1=>4,_=>PAGES.len()};
+        // Внутренний индекс «Программы» остаётся прежним для сохранённых настроек.
+        let mut pg=match self.page{0 if self.desk.settings==3=>4,0=>self.desk.settings,1=>3,_=>PAGES.len()};
         if w::seg(ui,p,"pages",PAGES,&mut pg){
             self.page_from=self.page;
-            self.page=if pg==4 {1}else{self.desk.settings=pg;0};
+            self.page=if pg==3 {1}else{self.desk.settings=pg.min(3);0};
             self.page_t0=now;
         }
         if self.page == PAGE_LOG {
@@ -3515,14 +3526,7 @@ impl App {
                 color_row(ui, self, &mut cfg, "Цвет акцента", 0);
             }),
             "fastik" => section(ui, p, "Фастик", |ui| {
-                ui.horizontal(|ui| {
-                    crate::logo::preview(ui, p);
-                    if cfg.scenes.helper {
-                        crate::logo::helper_preview(ui, p.helper, 26.);
-                    }
-                    ui.add_space(6.);
-                    w::wrap(ui,p,"Нажми на Фастика, чтобы посмотреть следующую сценку.",w::T_TEXT,false);
-                });
+                crate::logo::preview(ui, p);
                 color_row(ui, self, &mut cfg, "Цвет Фастика", 1);
                 let row = |ui: &mut Ui, title: &str| {
                     ui.spacing_mut().item_spacing.x = 2.;
@@ -3687,14 +3691,19 @@ impl App {
                         w::toggle(ui, p, &mut cfg.gpu_encode);
                         crate::ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
                         let note = if !cfg.gpu_encode { "Обработка на процессоре".to_string() } else { match crate::ff::gpu_known() {
-                            Some(Some(e)) => format!("Доступно ускорение · {}", crate::ff::gpu_name(e)),
+                            Some(Some(e)) => format!("Доступен кодировщик · {}", crate::ff::gpu_name(e)),
                             Some(None) => {
                                 let why = crate::ff::gpu_why();
-                                if why.is_empty() { "подходящей видеокарты нет, сохраняю на процессоре".to_string() } else { format!("{why}, пока сохраняю на процессоре") }
+                                if why.is_empty() { "Экспорт на процессоре".to_string() } else { format!("{why}, пока сохраняю на процессоре") }
                             }
-                            None => "проверяю видеокарту…".to_string(),
+                            None => "Проверяю кодировщик…".to_string(),
                         }};
-                        w::wrap(ui, p, &note, w::T_HINT, true);
+                        ui.vertical(|ui| {
+                            w::wrap(ui, p, &note, w::T_HINT, true);
+                            if cfg.gpu_encode {
+                                w::wrap(ui, p, "Для авторазмытия программа сравнит скорость CPU и GPU. При сбое продолжит на процессоре.", w::T_HINT, true);
+                            }
+                        });
                     });
                     ui.end_row();
                 });
@@ -3870,6 +3879,21 @@ impl App {
     }
 
     fn page_log(&mut self, ui: &mut Ui, p: &Pal) {
+        ui.horizontal_wrapped(|ui| {
+            if w::button(ui, p, "Скопировать диагностику", Kind::Soft)
+                .on_hover_text("Последние 180 записей, включая прошлые запуски. Без названий клипов, путей и ссылок.").clicked() {
+                match crate::diagnostics::recent() {
+                    Ok(text) if !text.is_empty() => {
+                        ui.ctx().copy_text(text);
+                        self.say_ok("Диагностика скопирована".to_string());
+                    }
+                    _ => self.say_err("Не удалось прочитать файл диагностики"),
+                }
+            }
+            let hint = if crate::diagnostics::failed() { "Часть диагностики не записалась. Проверь свободное место и доступ к папке." }
+                else { "Этапы сохранения клипа остаются в журнале после перезапуска." };
+            w::label(ui, p, hint, w::T_TEXT, true);
+        });
         egui::Frame::new().fill(p.field).corner_radius(12).inner_margin(10).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {

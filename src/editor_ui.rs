@@ -366,6 +366,7 @@ pub struct EditorUi {
     sub_note: (String, bool),
     sub_busy: bool,
     sub_stop: Arc<AtomicBool>,
+    auto_blur: auto_blur::Scan,
     /// Повторный поиск мата не меняет ни фразы, ни слова для пересборки субтитров.
     censor_words: Option<Vec<subs::Word>>,
     censor_matches: Option<CensorMatches>,
@@ -978,6 +979,7 @@ impl EditorUi {
             sub_note: (String::new(), false),
             sub_busy: false,
             sub_stop: Arc::new(AtomicBool::new(false)),
+            auto_blur: Default::default(),
             censor_words: None,
             censor_matches: None,
             beep_sound: Sound::default(),
@@ -1222,6 +1224,7 @@ impl EditorUi {
         self.audition_end = None;
         let keep_sub = self.e.sub.clone();
         let stock = (self.e.stock.clone(), self.e.stock_size);
+        self.auto_blur = Default::default();
         self.e = opened;
         self.voices = voices;
         self.e.sub = keep_sub;
@@ -2067,7 +2070,7 @@ impl EditorUi {
 
     /// Размытая копия кадра нужна для «С фоном», свободных рамок и баннеров с размытием фона.
     fn need_blur(&self) -> bool {
-        self.e.mode == "fit" || self.e.frame_shape(0) != FrameShape::Rect
+        matches!(self.e.mode.as_str(),"fit"|"wide") || self.e.frame_shape(0) != FrameShape::Rect
             || (self.e.mode == "split" && self.e.rects.iter().any(|r| r.free || r.shape != FrameShape::Rect))
             || self.e.banners.iter().any(|b| b.pause && b.blur)
     }
@@ -2087,6 +2090,7 @@ impl EditorUi {
             self.refresh_assets();
         }
         self.poll_cam();
+        self.poll_auto_blur();
         self.pull_frame();
         self.sync_scene(self.player.now_pos());
         if self.player.pending_frame() { self.ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
@@ -3486,7 +3490,8 @@ impl EditorUi {
         // зоны захвата касаются друг друга ровно на одном пикселе.
         let selected_sub=self.sub_sel;
         let lane = |pos: Pos2| {
-            for row in &rows {
+            for row in rows.iter().filter(|r|r.kind==Lane::Blur && r.index==selected_blur)
+                .chain(rows.iter().filter(|r|r.kind!=Lane::Blur || r.index!=selected_blur)) {
                 if !row.rect.expand2(vec2(8.,2.)).contains(pos) { continue; }
                 let (items,sel) = match row.kind {
                     Lane::Banner => (&banners,selected_banner),
@@ -3561,10 +3566,14 @@ impl EditorUi {
             }
             if on || hovered(Lane::Music,0) { grips(&pnt,mr,audio[0],l,rr,p.text); }
         }
-        for row in &rows {
+        let mut drew_auto=false;
+        for row in rows.iter().filter(|r|r.kind!=Lane::Blur || r.index!=selected_blur)
+            .chain(rows.iter().filter(|r|r.kind==Lane::Blur && r.index==selected_blur)) {
             let lane = row.rect;
             if row.kind == Lane::Music { continue; }
-            pnt.rect_filled(lane,6.,p.soft.gamma_multiply(0.55));
+            let auto=row.kind==Lane::Blur && row.index.is_some_and(|i|self.e.blurs[i].auto);
+            if !auto || !drew_auto {pnt.rect_filled(lane,6.,p.soft.gamma_multiply(0.55));}
+            drew_auto |= auto;
             let Some(i) = row.index else {
                 let name = match row.kind { Lane::Text=>"надписи", Lane::Banner=>"медиа", _=>continue };
                 pnt.text(lane.left_center()+vec2(8.,0.),Align2::LEFT_CENTER,name,w::f(11.),p.muted);
@@ -3572,6 +3581,7 @@ impl EditorUi {
             };
             let (ends,sel,col,name) = match row.kind {
                 Lane::Text => (texts[i],selected_text,Color32::from_rgb(0x5a,0xa9,0xff),self.e.texts[i].text.clone()),
+                Lane::Blur if auto => (blurs[i],selected_blur,if self.e.blurs[i].review{Color32::from_rgb(255,176,65)}else{p.accent},"18+".into()),
                 Lane::Blur => (blurs[i],selected_blur,Color32::from_rgb(0xba,0x88,0xff),format!("Размытие {}",i+1)),
                 _ => continue,
             };
@@ -3878,7 +3888,15 @@ impl EditorUi {
             ui.label(egui::RichText::new("Вид клипа").font(w::fb(w::T_TEXT)).color(p.muted));
             w::help(ui,p,edit::hint(&self.e.mode));
         });
-        // четыре вида с маленькой схемой: что окажется в вертикальном клипе
+        let mut format=match self.e.mode.as_str(){"wide"=>1,"frame"=>2,_=>0};
+        if w::seg(ui,p,"canvas_aspect",&["9:16","16:9","По рамке"],&mut format){
+            self.commit_step();
+            self.e.mode=match format{1=>"wide",2=>"frame",_=>"fit"}.into();
+            self.make_blur();
+            self.commit_step();
+            if !self.e.blurs.is_empty(){self.say("Проверь положение размытия после смены формата.");}
+        }
+        if self.e.mode!="wide" {
         let cw = ((ui.available_width() - 8.0) / 2.0).floor();
         for row in MODES.chunks(2) {
             ui.horizontal(|ui| {
@@ -3894,6 +3912,7 @@ impl EditorUi {
                     }
                 }
             });
+        }
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -5092,8 +5111,8 @@ impl EditorUi {
                 if on && self.e.stock.is_none() {
                     self.say("Сначала скачай видео или добавь свой файл.");
                 } else {
-                    if on && self.e.mode == "frame" {
-                        self.say("В виде «Вырезать область» фоновое видео не добавляется: выбери другой вид клипа.");
+                    if on && matches!(self.e.mode.as_str(),"wide"|"frame") {
+                        self.say("Для фонового видео выбери формат 9:16.");
                     }
                     self.e.sdvg = on;
                     self.e.refit();
@@ -5844,6 +5863,7 @@ impl EditorUi {
     fn export(&mut self) {
         if self.exporting.is_some() { return; }
         let Some(clip) = self.clip.clone() else { return };
+        crate::diagnostics::record(format_args!("Редактор | сохранить | YouTube={} | GPU разрешён={}",clip.home()=="YouTube",crate::ff::GPU_ON.load(std::sync::atomic::Ordering::Relaxed)));
         self.player.stop();
         self.save_desc();
         let root = self.store.lock().unwrap().cfg.edited_root();
@@ -5878,6 +5898,7 @@ impl EditorUi {
                 Err("при сборке клипа случился сбой. Попробуй ещё раз. Если ошибка повторится, проверь последнюю правку.".into())
             });
             let done = if progress.cancelled() && done.is_err() { Err("остановлено".into()) } else {done};
+            crate::diagnostics::record(format_args!("Экспорт | {}", if done.is_ok() {"файл сохранён"} else if progress.cancelled() {"отменён"} else {"ошибка"}));
             let mut description_error = None;
             let r = done.map(|(dur, out)| {
                 let stock_credits = e.stock.as_ref().filter(|_| e.has_sdvg())
@@ -6468,3 +6489,5 @@ fn font_buttons(ui: &mut Ui, p: &Pal) -> Option<String> {
     }
     note
 }
+
+mod auto_blur;

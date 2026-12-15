@@ -265,6 +265,7 @@ pub fn cut_exact(src: &str, start: f64, duration: f64, out: &Path, stop: &Atomic
 
 fn exact_args(src: &str, start: f64, duration: f64, out: &Path, video: Vec<String>) -> Vec<String> {
     let mut args = vec!["-ss".into(), format!("{start:.3}")];
+    args.extend(["-threads:v", "2", "-filter_threads", "2", "-filter_complex_threads", "2"].map(String::from));
     args.extend(in_args(src));
     args.extend(["-t".into(), format!("{duration:.3}")]);
     args.extend(["-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"].map(String::from));
@@ -802,7 +803,7 @@ fn render_vertical(src: &str, out: &str, mode: &str, gpu: bool, stop: Option<&At
     let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
     let render = |gpu| {
         let (video, hardware) = video_args(19, true, gpu);
-        let mut args: Vec<String> = ["-i", src, "-filter_complex", graph, "-map", "[v]", "-map", "0:a?"].map(String::from).to_vec();
+        let mut args: Vec<String> = ["-threads:v", "2", "-i", src, "-filter_complex_threads", "2", "-filter_complex", graph, "-map", "[v]", "-map", "0:a?"].map(String::from).to_vec();
         args.extend(video);
         args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
         args.extend(["-movflags", "+faststart", out].map(String::from));
@@ -928,6 +929,7 @@ pub fn gpu_encoder() -> Option<&'static str> {
     ffmpeg()?;
     let mut found = None;
     for enc in ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"] {
+        crate::diagnostics::record(format_args!("Тест кодировщика {enc}"));
         let mut args = vec!["-f", "lavfi", "-i", "color=black:s=320x240:d=0.3", "-c:v", enc];
         if enc == "h264_mf" {
             args.extend(["-pix_fmt", "nv12", "-hw_encoding", "1", "-rate_control", "quality", "-quality", "75"]);
@@ -936,6 +938,7 @@ pub fn gpu_encoder() -> Option<&'static str> {
         }
         args.extend(["-f", "null", "-"]);
         let r = run(&args);
+        crate::diagnostics::record(format_args!("Тест {enc} | код={:?}",r.status.code()));
         if ok(&r) {
             found = Some(enc);
             break;
@@ -979,7 +982,7 @@ pub fn video_args(crf: u32, fast: bool, gpu: bool) -> (Vec<String>, bool) {
         Some("h264_amf") => vec!["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-pix_fmt", "yuv420p"],
         Some("h264_qsv") => vec!["-c:v", "h264_qsv", "-global_quality", &q, "-pix_fmt", "nv12"],
         Some("h264_mf") => vec!["-c:v", "h264_mf", "-hw_encoding", "1", "-rate_control", "quality", "-quality", &mf_quality, "-pix_fmt", "nv12"],
-        _ => vec!["-c:v", "libx264", "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
+        _ => vec!["-c:v", "libx264", "-threads:v", "4", "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
     };
     (v.into_iter().map(String::from).collect(), enc.is_some())
 }

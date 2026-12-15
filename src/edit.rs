@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod text_layout;
+mod blur_sequence;
+mod acceleration;
 mod scenes;
 use scenes::FrameScene;
 
@@ -88,6 +90,7 @@ pub fn hint(mode: &str) -> &'static str {
     match mode {
         "fill" => "Кадр 9:16 вырезается из ролика без полос. Кликни или тяни по ролику, чтобы сдвинуть рамку, или тяни картинку прямо на «Что получится».",
         "split" => "Области ролика встают друг под другом: вебка сверху, игра снизу. Выбери рамку и выдели её на ролике, углы тянутся мышью.",
+        "wide" => "Горизонтальный клип 1920 × 1080. В кадре весь ролик или выбранная область. По краям размытый фон.",
         "fit" => "Ролик целиком по центру, по краям размытый фон. Можно выделить область мышью. На «Что получится» колесо мыши приближает ролик, мышью его можно двигать.",
         _ => "Сохраняется только выделенная область, как есть, без поворота в вертикаль.",
     }
@@ -212,6 +215,12 @@ pub struct BlurRegion {
     pub rect: Rect4,
     pub strength: f64,
     #[serde(default)]
+    pub feather: bool,
+    #[serde(default)]
+    pub auto: bool,
+    #[serde(default)]
+    pub review: bool,
+    #[serde(default)]
     pub at: f64,
     #[serde(default)]
     pub length: Option<f64>,
@@ -232,6 +241,15 @@ impl BlurRegion {
         let (x0,y0) = (edge(l,ow,true), edge(t,oh,true));
         let (x1,y1) = (edge(r,ow,false), edge(b,oh,false));
         (x1.saturating_sub(x0) >= 4 && y1.saturating_sub(y0) >= 4).then_some([x0,y0,x1,y1])
+    }
+
+    // The full-strength core stays fixed, even when the falloff meets the canvas edge.
+    pub fn patch(&self, ow:u32, oh:u32) -> Option<([u32;4],u32)> {
+        let core @ [l,t,r,b] = self.pixel_rect(ow,oh)?;
+        if !self.feather { return Some((core,0)); }
+        let pad = ((r-l).min(b-t)/6).clamp(2,48)*2;
+        Some(([l.saturating_sub(pad),t.saturating_sub(pad),
+               (r+pad).min(ow & !1),(b+pad).min(oh & !1)],pad))
     }
 
     pub fn radius(&self, ow: u32, oh: u32) -> u32 {
@@ -829,7 +847,7 @@ impl Edit {
     }
 
     pub fn has_sdvg(&self) -> bool {
-        self.sdvg && self.mode != "frame"
+        self.sdvg && !matches!(self.mode.as_str(),"frame"|"wide")
     }
 
     /// Высота основной части клипа: вся высота или без СДВГ-видео.
@@ -838,7 +856,7 @@ impl Edit {
     }
 
     pub fn out_size(&self) -> (u32, u32) {
-        if self.mode == "frame" {
+        if self.mode=="wide" { (1920,1080) } else if self.mode == "frame" {
             self.crop_size(self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]))
         } else {
             (1080, 1920)
@@ -1080,13 +1098,13 @@ impl Edit {
     pub fn zoom_footage(&mut self, i: usize, k: f64) -> bool {
         let r = match self.mode.as_str() {
             "split" => self.rects.get(i).map(|x| x.rect),
-            "fit" => Some(self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0])),
+            "fit" | "wide" => Some(self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0])),
             _ => None,
         };
         let Some(r) = r else { return false };
         let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
         let (w, h) = ((r[2] - r[0]) * k, (r[3] - r[1]) * k);
-        if self.mode == "fit" && w >= 0.999 && h >= 0.999 {
+        if matches!(self.mode.as_str(),"fit"|"wide") && w >= 0.999 && h >= 0.999 {
             self.crop = None;
             return true;
         }
@@ -1136,7 +1154,7 @@ impl Edit {
     pub fn apply_preset(&mut self, p: &Preset) -> Vec<String> {
         let mut miss = vec![];
         let vertical = self.mode == "frame" && self.size.1 > self.size.0;
-        if !(vertical && p.mode != "frame") || p.mode == "fill" {
+        if !(vertical && p.mode != "frame") || matches!(p.mode.as_str(),"fill"|"wide") {
             self.mode = p.mode.clone();
         }
         self.scenes.clear();
@@ -1276,7 +1294,7 @@ impl Edit {
                 let ph = (c[3] - c[1]) as f32 * self.size.1 as f32;
                 let k = (w / pw).min(mh / ph);
                 let (fw, fh) = (pw * k, ph * k);
-                out.push(([0.0, top, w, top + mh], if self.mode == "fit" { Src::Blur }
+                out.push(([0.0, top, w, top + mh], if matches!(self.mode.as_str(),"fit"|"wide") { Src::Blur }
                     else if self.shape != FrameShape::Rect { Src::Mirror(f(c)) } else { Src::Black }));
                 let (x0, y0) = ((w - fw) / 2.0, top + (mh - fh) / 2.0);
                 out.push(([x0, y0, x0 + fw, y0 + fh], Src::Frame(f(c))));
@@ -1641,24 +1659,30 @@ impl Edit {
     }
 
     /// Цепочка фильтров ffmpeg и дополнительные входы (после клипа) в том же порядке.
-    pub fn graph(&self, work: &Path, banner_imgs: &[Option<String>]) -> (String, Vec<String>, String) {
+    #[cfg(test)]
+    fn graph(&self, work: &Path, imgs: &[Option<String>]) -> (String, Vec<String>, String) {
+        self.try_graph(work, imgs).unwrap()
+    }
+
+    fn try_graph(&self, work: &Path, banner_imgs: &[Option<String>]) -> Result<(String, Vec<String>, String), String> {
         let mh = self.main_h();
         let mut inputs: Vec<String> = vec![];
         let mut chain = match self.mode.as_str() {
             mode if mode != "split" && self.shape != FrameShape::Rect => {
                 let crop = if mode == "fill" { self.fill_rect() } else { self.crop.unwrap_or([0.,0.,1.,1.]) };
-                let canvas = if mode == "frame" { self.out_size() } else { (1080,mh) };
+                let canvas = if matches!(mode,"frame"|"wide") { self.out_size() } else { (1080,mh) };
                 let skin = self.look.skin_filter().map(|f| f + ",").unwrap_or_default();
                 self.shape.shaped_graph(&format!("[0:v]{},{skin}", self.px(crop)), "m", canvas,
-                    (mode == "fit").then(|| self.crop_size(crop)), mode != "fit", "(H-h)/2")
+                    matches!(mode,"fit"|"wide").then(|| self.crop_size(crop)), !matches!(mode,"fit"|"wide"), "(H-h)/2")
             }
             "fill" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
             "split" => self.scene_graph(mh),
-            "fit" => {
+            "fit" | "wide" => {
+                let (width,mh)=if self.mode=="wide"{self.out_size()}else{(1080,mh)};
                 let pre = self.crop.map(|c| format!("{},", self.px(c))).unwrap_or_default();
                 format!(
-                    "[0:v]{pre}{sk}split[a][b];[a]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},boxblur=6:2,scale=1080:{mh}:flags=bilinear,eq=brightness=-0.08[bg];[b]scale=1080:{mh}:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[m]",
-                    q = mh / 4,
+                    "[0:v]{pre}{sk}split[a][b];[a]scale={small}:{q}:force_original_aspect_ratio=increase,crop={small}:{q},boxblur=6:2,scale={width}:{mh}:flags=bilinear,eq=brightness=-0.08[bg];[b]scale={width}:{mh}:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[m]",
+                    small=width/4, q = mh / 4,
                     sk = self.look.skin_filter().map(|f| f + ",").unwrap_or_default()
                 )
             }
@@ -1774,7 +1798,24 @@ impl Edit {
             match track {
                 VideoTrack::Blur(i) => {
                     let area = &self.blurs[i];
-                    let Some([x,y,right,bottom]) = area.pixel_rect(ow,oh) else { continue; };
+                    if self.blurs.len()>16 && area.feather && area.strength==100. && ow>=64 && oh>=64 {
+                        let mut group=vec![i];
+                        while let Some(&VideoTrack::Blur(j))=tracks.peek(){
+                            if !self.blurs[j].feather || self.blurs[j].strength!=100. {break}
+                            group.push(j);
+                            tracks.next();
+                        }
+                        let list = self.blur_sequence(work, &group, total, &late_all)
+                            .map_err(|reason| format!("Не удалось подготовить размытие: {reason}"))?;
+                        let idx=1+count_inputs(&inputs);
+                        inputs.extend(["-f".into(),"concat".into(),"-safe".into(),"0".into(),"-i".into(),list.to_string_lossy().into()]);
+                        let radius=(ow.min(oh)/18).max(1);
+                        let chroma=radius/2;
+                        chain+=&format!(";[{cur}]split[main{i}][copy{i}];[copy{i}]boxblur={radius}:2:{chroma}:2[soft{i}];[{idx}:v]fps=30,scale={ow}:{oh}:flags=bilinear,format=gray[alpha{i}];[soft{i}][alpha{i}]alphamerge[hidden{i}];[main{i}][hidden{i}]overlay=eof_action=pass[blurred{i}]");
+                        cur=format!("blurred{i}");
+                        continue;
+                    }
+                    let Some(([x,y,right,bottom],pad)) = area.patch(ow,oh) else { continue; };
                     let Some((a,b)) = visible_interval(area.at,area.length,span) else { continue; };
                     let (start,end) = (late_all(a),late_all(b));
                     if end <= start { continue; }
@@ -1782,9 +1823,16 @@ impl Edit {
                     let radius = area.radius(ow,oh);
                     let chroma = radius / 2;
                     let active = format!("gte(t,{start:.9}-0.0000001)*lt(t,{end:.9}-0.0000001)");
+                    let mask = if pad > 0 {
+                        let [l,t,r,d] = area.pixel_rect(ow,oh).unwrap();
+                        let dx = format!("max(0,max({}-X-0.5,X+0.5-{}))",l-x,r-x);
+                        let dy = format!("max(0,max({}-Y-0.5,Y+0.5-{}))",t-y,d-y);
+                        // Only evaluate the static alpha plane once. alphamerge repeats it.
+                        format!("[soft{i}];nullsrc=s={w}x{h},trim=end_frame=1,format=gray,geq=lum='127.5*(1+cos(PI*min(1,hypot({dx},{dy})/{pad})))'[mask{i}];[soft{i}][mask{i}]alphamerge")
+                    } else {String::new()};
                     chain += &format!(
                         ";[{cur}]split=2[base{i}][roi{i}];[roi{i}]crop={w}:{h}:{x}:{y},\
-                         boxblur=luma_radius={radius}:luma_power=2:chroma_radius={chroma}:chroma_power=2:enable='{active}'[patch{i}];\
+                         boxblur=luma_radius={radius}:luma_power=2:chroma_radius={chroma}:chroma_power=2:enable='{active}'{mask}[patch{i}];\
                          [base{i}][patch{i}]overlay=x={x}:y={y}:enable='{active}':eof_action=pass[blurred{i}]"
                     );
                     cur = format!("blurred{i}");
@@ -1943,7 +1991,7 @@ impl Edit {
             chain = chain.replace("[0:a]", &format!("[0:a:{track}]"));
             if amap == "0:a?" { amap = format!("0:a:{track}"); }
         }
-        (chain, inputs, amap)
+        Ok((chain, inputs, amap))
     }
 
     /// Субтитры для ffmpeg: картинки состояний и список «какая картинка сколько кадров идёт».
@@ -2085,6 +2133,7 @@ impl Edit {
     }
 
     fn publish_export(&self, out: &Path, step: &dyn Fn(String), replace: bool, progress:&Progress) -> Result<f64, String> {
+        crate::diagnostics::record(format_args!("Подготовка | вход={:?} выход={:?} длина={:.2}с улучшение={}", self.size, self.out_size(), self.out_dur(), self.look.sharp));
         progress.check()?;
         use crate::store::{disk_hint, PendingFile};
         if !self.path.starts_with("https://") && !self.path.starts_with("http://") && !Path::new(&self.path).is_file() {
@@ -2152,14 +2201,18 @@ impl Edit {
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         // картинки баннеров: у видео-баннера своя дорожка, у картинки — сам файл
         let imgs: Vec<Option<String>> = self.banners.iter().map(|b| Some(b.path.clone())).collect();
-        let (graph, inputs, amap) = self.graph(&work, &imgs);
+        crate::diagnostics::record(format_args!("Сборка фильтров редактора"));
+        let (graph, inputs, amap) = self.try_graph(&work, &imgs).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&work);
+        })?;
         let dur = self.out_dur();
         let gf = work.join("graph.txt");
         if let Err(e) = std::fs::write(&gf, &graph) {
             let _ = std::fs::remove_dir_all(&work);
             return Err(crate::store::disk_hint(&e));
         }
-        let mut head: Vec<String> = vec!["-ss".into(), format!("{:.6}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.6}", self.span()), "-i".into(), self.path.clone()];
+        let mut head: Vec<String> = vec!["-filter_complex_threads".into(), "2".into(), "-threads:v".into(), "2".into(),
+            "-ss".into(), format!("{:.6}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.6}", self.span()), "-i".into(), self.path.clone()];
         head.extend(inputs);
         let tail_for = |gpu: bool| -> (Vec<String>, bool) {
             let (v, used) = ff::video_args(18, false, gpu);
@@ -2168,7 +2221,15 @@ impl Edit {
             t.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", &out.to_string_lossy()].iter().map(|s| s.to_string()));
             (t, used)
         };
-        let (mut tail, mut on_gpu) = tail_for(true);
+        crate::diagnostics::record(format_args!("Выбор ускорения и кодировщика"));
+        let plan=acceleration::plan(self.out_size(),dur,&graph,progress);
+        let (mut tail, mut on_gpu) = tail_for(plan.encoder);
+        let mut opencl=plan.opencl;
+        let accelerated=work.join("graph-opencl.txt");
+        if opencl {
+            let graph_gpu=acceleration::accelerate(&graph,self.out_size());
+            opencl=graph_gpu!=graph && std::fs::write(&accelerated,graph_gpu).is_ok();
+        }
         let ready = |r:&std::process::Output| ff::ok(r) && out.metadata().is_ok_and(|m|m.is_file() && m.len()>0);
         let mut last = String::new();
         let mut ok = false;
@@ -2178,10 +2239,21 @@ impl Edit {
             args.extend(way.clone());
             args.extend(tail.clone());
             if progress.cancelled() { break; }
-            let mut r = progress.ffmpeg(Stage::Encode,dur,&args);
+            let mut r = if opencl && way[0]!="-filter_complex" {
+                let mut hw=acceleration::DEVICE.map(String::from).to_vec();
+                hw.extend(head.clone());
+                hw.extend([way[0].clone(),accelerated.to_string_lossy().into_owned()]);
+                hw.extend(tail.clone());
+                let result=progress.ffmpeg(Stage::Encode,dur,&hw);
+                if ready(&result) || progress.cancelled(){result}else{
+                    opencl=false;
+                    progress.ffmpeg(Stage::Encode,dur,&args)
+                }
+            }else{progress.ffmpeg(Stage::Encode,dur,&args)};
             if progress.cancelled() { break; }
             // видеокарта не справилась: тот же клип на процессоре
             if on_gpu && !ready(&r) {
+                crate::diagnostics::record(format_args!("Ошибка аппаратного экспорта, повтор на CPU"));
                 on_gpu = false;
                 tail = tail_for(false).0;
                 let mut args = head.clone();
@@ -2243,7 +2315,7 @@ mod range_tests {
         assert!(old.blurs.is_empty() && edit.blurs.is_empty());
         assert!(old.track_order.is_empty() && edit.track_order.is_empty());
         assert_eq!(edit.video_tracks(), vec![VideoTrack::Subs]);
-        let mut area = BlurRegion { rect: [-0.5, 0.1, 0.5, 1.1], strength: 150., at: -0.5, length: Some(1.25) };
+        let mut area = BlurRegion { auto:false,review:false,feather:false, rect: [-0.5, 0.1, 0.5, 1.1], strength: 150., at: -0.5, length: Some(1.25) };
         assert_eq!(area.pixel_rect(320,180), Some([0,18,160,180]));
         assert_eq!(area.radius(1080,1920), 60);
         assert_eq!(visible_interval(area.at,area.length,3.), Some((0.,0.75)));
@@ -2297,6 +2369,62 @@ mod range_tests {
     }
 
     #[test]
+    fn wide_output_fits_original() {
+        let e = Edit {mode:"wide".into(),size:(320,240),a:0.,b:1.,dur:1.,has_audio:false,..Default::default()};
+        assert_eq!(e.out_size(), (1920,1080));
+        assert_eq!(e.regions(1920.,1080.)[1].0,[240.,0.,1680.,1080.]);
+        if ff::ffmpeg().is_none() {return;}
+        let (graph,_,_)=e.graph(&std::env::temp_dir(),&[]);
+        let result=ff::run(&["-filter_complex_threads","1","-f","lavfi","-i","testsrc2=s=320x240:r=5:d=1",
+            "-filter_complex",&graph,"-map","[v]","-frames:v","1","-pix_fmt","gray","-f","rawvideo","-"]);
+        assert!(ff::ok(&result),"{}",String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.stdout.len(),1920*1080);
+    }
+
+    #[test]
+    fn many_masks_share_one_track_and_follow_motion() {
+        if ff::ffmpeg().is_none() {return;}
+        let work=std::env::temp_dir().join(format!("fc_masks_{:016x}",rand::random::<u64>()));
+        std::fs::create_dir(&work).unwrap();
+        let e=Edit{mode:"frame".into(),size:(160,96),a:0.,b:3.,dur:3.,has_audio:false,
+            blurs:(0..48).map(|i|BlurRegion{
+                rect:if i<24{[0.1,0.2,0.4,0.8]}else{[0.6,0.2,0.9,0.8]},
+                at:0.4+i as f64/30.,length:Some(1./30.),strength:100.,auto:false,review:false,feather:true
+            }).collect(),..Default::default()};
+        let (graph,inputs,_) =e.graph(&work,&[]);
+        assert_eq!(graph.matches("boxblur").count(),1,"{graph}");
+        let mut args=vec!["-filter_complex_threads","1","-f","lavfi","-i",
+            "nullsrc=s=160x96:r=30:d=3,geq=lum='if(mod(X,2),235,16)':cb=128:cr=128"];
+        args.extend(inputs.iter().map(String::as_str));
+        args.extend(["-filter_complex",&graph,"-map","[v]","-an","-pix_fmt","gray","-f","rawvideo","-"]);
+        let result=ff::run(&args);
+        let _=std::fs::remove_dir_all(&work);
+        assert!(ff::ok(&result),"{}",String::from_utf8_lossy(&result.stderr));
+        let px=|f:usize,x:usize|result.stdout[(f*96+48)*160+x];
+        assert!(px(5,40)<10 && px(20,40)>100 && px(20,120)<10 && px(48,120)>100 && px(48,40)<10 && px(70,120)<10);
+    }
+
+    #[test]
+    fn soft_mask_fades_after_core_and_stops_with_layer() {
+        if ff::ffmpeg().is_none() {return;}
+        let e = Edit {
+            mode:"frame".into(),size:(96,96),a:0.,b:1.,dur:1.,has_audio:false,
+            blurs:vec![BlurRegion {rect:[0.25,0.25,0.75,0.75],strength:100.,
+                auto:false,review:false,feather:true,at:0.2,length:Some(0.5)}],..Default::default()
+        };
+        let (graph,_,_) = e.graph(&std::env::temp_dir(),&[]);
+        let source = "nullsrc=s=96x96:r=30:d=1,geq=lum='if(mod(X,2),235,16)':cb=128:cr=128";
+        let result=ff::run(&["-filter_complex_threads","1","-f","lavfi","-i",source,
+            "-filter_complex",&graph,"-map","[v]","-an","-pix_fmt","gray","-f","rawvideo","-"]);
+        assert!(ff::ok(&result),"{}",String::from_utf8_lossy(&result.stderr));
+        let px=|f:usize,x:usize|result.stdout[(f*96+48)*96+x];
+        assert!(px(1,24)<5 && px(26,24)<5 && px(12,8)<5);
+        assert!((40..90).contains(&px(12,16)));
+        assert!((110..145).contains(&px(12,24)));
+        assert_eq!(px(12,24),px(12,48));
+    }
+
+    #[test]
     fn blur_render_clips_to_rectangle_and_obeys_cut_pause_and_speed() {
         if ff::ffmpeg().is_none() { return; }
         let dir = std::env::temp_dir().join(format!("fc_blur_{:016x}", rand::random::<u64>()));
@@ -2313,7 +2441,7 @@ mod range_tests {
             d: 0.6, max: 60., video: false, pause: true, aspect: 1.,
             anim: "Без анимации".into(), out: "Без анимации".into(), vol: 0., sound: false, blur: false,
         });
-        let region = |rect,at,length| BlurRegion { rect, at, length: Some(length), strength: 100. };
+        let region = |rect,at,length| BlurRegion { auto:false,review:false,feather:false, rect, at, length: Some(length), strength: 100. };
         e.blurs = vec![
             region([0.1,0.2,0.6,0.8],1.,0.7),
             region([0.4,0.2,0.9,0.8],1.2,1.2),
@@ -2412,7 +2540,7 @@ mod range_tests {
         std::fs::create_dir(&dir).unwrap();
         let e = Edit {
             mode: "frame".into(), size: (320,180), dur: 1.2, b: 1.2, has_audio: false,
-            blurs: vec![BlurRegion { rect: [0.25,0.2,0.75,0.8], strength: 100., at: 0., length: None }],
+            blurs: vec![BlurRegion { auto:false,review:false,feather:false, rect: [0.25,0.2,0.75,0.8], strength: 100., at: 0., length: None }],
             texts: vec![Text { text: "TEST".into(), font, size: 124., color: "Белый".into(),
                 x: 0.5, y: 0.5, anim: no_anim(), out: "Без анимации".into(), at: 0.3, length: Some(0.6) }],
             ..Default::default()
