@@ -310,11 +310,11 @@ fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool
     let frames = input.frames;
     let samples = frames * u64::from(SAMPLE_RATE / FPS);
     let video = format!("fps={FPS}:start_time=0,scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=PTS-STARTPTS");
-    let audio = format!("aformat=channel_layouts=stereo,aresample={SAMPLE_RATE}:async=1:first_pts=0,apad,atrim=end_sample={samples},asetpts=N/SR/TB");
+    let audio = format!("aformat=channel_layouts=stereo,aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB");
 
     let mut args = vec!["-i".into(), input.path.clone()];
     if !input.audio {
-        args.extend(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"].map(String::from));
+        args.extend(["-f", "lavfi", "-i", &format!("anullsrc=r=48000:cl=stereo:d={:.6}", seconds(frames) + 0.1)].map(String::from));
     }
     args.extend(["-map".into(), "0:v:0".into(), "-map".into(),
         if input.audio { "0:a:0" } else { "1:a:0" }.into(),

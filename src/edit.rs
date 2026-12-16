@@ -405,8 +405,62 @@ impl Text {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChromaKey {
+    pub color: [u8; 3],
+    pub tolerance: u8,
+    pub softness: u8,
+}
+
+impl Default for ChromaKey {
+    fn default() -> Self {
+        Self { color: [0, 255, 0], tolerance: 20, softness: 8 }
+    }
+}
+
+impl ChromaKey {
+    fn limits(self) -> (f64, f64) {
+        (self.tolerance.clamp(1, 100) as f64 / 100., self.softness.min(100) as f64 / 100.)
+    }
+
+    pub fn apply(self, rgba: &mut [u8]) {
+        let (threshold, blend) = self.limits();
+        let [r, g, b] = self.color.map(f64::from);
+        for px in rgba.chunks_exact_mut(4) {
+            let dr = px[0] as f64 - r;
+            let dg = px[1] as f64 - g;
+            let db = px[2] as f64 - b;
+            let distance = ((dr*dr + dg*dg + db*db) / (3. * 255. * 255.)).sqrt();
+            if distance <= threshold {
+                px[3] = 0;
+            } else if distance < threshold + blend {
+                px[3] = (px[3] as f64 * (distance - threshold) / blend) as u8;
+            }
+        }
+    }
+
+    // colorkey replaces alpha. Multiply its mask by the original alpha before fades.
+    fn filter(self, k: usize) -> String {
+        let (threshold, blend) = self.limits();
+        let [r, g, b] = self.color;
+        format!("split=3[baseck{k}][oldck{k}][rgbck{k}];[oldck{k}]alphaextract[oa{k}];[rgbck{k}]colorkey=0x{r:02x}{g:02x}{b:02x}:{threshold}:{blend},alphaextract[ka{k}];[oa{k}][ka{k}]blend=all_mode=multiply[maskck{k}];[baseck{k}][maskck{k}]alphamerge,")
+    }
+}
+
+#[test]
+fn chroma_preserves_alpha_and_softens_the_edge() {
+    let mut px = [0,255,0,255, 255,0,0,128, 0,0,255,0, 106,255,0,200];
+    ChromaKey::default().apply(&mut px);
+    assert_eq!([px[3], px[7], px[11]], [0,128,0]);
+    assert!((95..105).contains(&px[15]));
+    ChromaKey { color: [255,0,0], softness: 0, ..Default::default() }.apply(&mut px);
+    assert_eq!(px[7], 0);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Banner {
+    #[serde(default)]
+    pub chroma: Option<ChromaKey>,
     pub path: String,
     pub x: f64,
     pub y: f64,
@@ -1742,8 +1796,8 @@ impl Edit {
             let sh = self.sdvg_h;
             let [px, py] = self.sdvg_pan;
             let order = if self.sdvg_top { "[s][m]" } else { "[m][s]" };
-            chain += &format!(";[1:v]scale=1080:{sh}:force_original_aspect_ratio=increase,crop=1080:{sh}:(iw-1080)*{px:.3}:(ih-{sh})*{py:.3},setsar=1,fps=30[s];{order}vstack=inputs=2[ms]");
-            inputs.extend(["-stream_loop".into(), "-1".into(), "-i".into(), stock.clone()]);
+            chain += &format!(";[1:v]scale=1080:{sh}:force_original_aspect_ratio=increase,crop=1080:{sh}:(iw-1080)*{px:.3}:(ih-{sh})*{py:.3},setsar=1,fps=30[s];{order}vstack=inputs=2:shortest=1[ms]");
+            inputs.extend(["-stream_loop".into(), "-1".into(), "-t".into(), format!("{:.6}", self.span() + 0.1), "-i".into(), stock.clone()]);
             cur = "ms".into();
         }
         let (ow, oh) = self.out_size();
@@ -1860,7 +1914,7 @@ impl Edit {
                         if let Some(decoder) = ff::webm_decoder(&bn.path) {
                             inputs.extend(["-c:v".into(), decoder.into()]);
                         }
-                        inputs.extend(["-i".into(), bn.path.clone()]);
+                        inputs.extend(["-t".into(), format!("{:.6}", bn.d + 0.1), "-i".into(), bn.path.clone()]);
                     } else if let Some(list) = &pop_list {
                         inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
                     } else {
@@ -1895,9 +1949,10 @@ impl Edit {
                         chain += &format!(";[{cur}]boxblur=luma_radius='min(26,min(w,h)/2)':luma_power=2:chroma_radius='min(13,min(cw,ch)/2)':chroma_power=2:enable='{active}'[fog{k}]");
                         cur = format!("fog{k}");
                     }
+                    let key = bn.chroma.map(|c| c.filter(k)).unwrap_or_default();
                     let fps = if pop_list.is_some() { "fps=30," } else { "" };
                     chain += &format!(
-                        ";[{idx}:v]{fps}scale={bw}:{bh},format=rgba,settb=AVTB,setpts=PTS-STARTPTS+floor({t0:.9}/TB){fade}[bn{k}];[{cur}][bn{k}]overlay=x='{xe}':y='{ye}':eof_action=pass:eval=frame:enable='{active}'[l{k}]"
+                        ";[{idx}:v]{fps}scale={bw}:{bh},format=rgba,{key}settb=AVTB,setpts=PTS-STARTPTS+floor({t0:.9}/TB){fade}[bn{k}];[{cur}][bn{k}]overlay=x='{xe}':y='{ye}':eof_action=pass:eval=frame:enable='{active}'[l{k}]"
                     );
                     cur = format!("l{k}");
                 }
@@ -1949,7 +2004,7 @@ impl Edit {
             if at < total - 0.1 {
                 let idx = 1 + count_inputs(&inputs);
                 if m.repeat {
-                    inputs.extend(["-stream_loop".into(), "-1".into()]);
+                    inputs.extend(["-stream_loop".into(), "-1".into(), "-t".into(), format!("{:.6}", m.from.max(0.) + end - at + 0.1)]);
                 }
                 inputs.extend(["-i".into(), m.path.clone()]);
                 chain += &format!(
@@ -2233,6 +2288,11 @@ impl Edit {
         let ready = |r:&std::process::Output| ff::ok(r) && out.metadata().is_ok_and(|m|m.is_file() && m.len()>0);
         let mut last = String::new();
         let mut ok = false;
+        crate::diagnostics::record(format_args!("Монтаж | фон={} баннеров={} сцен={} субтитров={} размытий={} музыка={} скорость={:.2}",
+            self.has_sdvg(), self.banners.len(), self.scenes.len(), self.subs.len(), self.blurs.len(), self.music.is_some(), self.speed));
+        let stop_retry = |r: &std::process::Output| {
+            ff::stalled(r) || ff::memory_error(r.status.code(), &r.stderr) && (progress.snapshot().fraction >= 0.95 || r.stderr.ends_with("мало доступной памяти".as_bytes()))
+        };
         // цепочку отдаём файлом: в командной строке Windows длинная не помещается; старый ffmpeg знает другой ключ
         for way in [vec!["-/filter_complex".to_string(), gf.to_string_lossy().into()], vec!["-filter_complex_script".into(), gf.to_string_lossy().into()], vec!["-filter_complex".into(), graph.clone()]] {
             let mut args = head.clone();
@@ -2245,14 +2305,14 @@ impl Edit {
                 hw.extend([way[0].clone(),accelerated.to_string_lossy().into_owned()]);
                 hw.extend(tail.clone());
                 let result=progress.ffmpeg(Stage::Encode,dur,&hw);
-                if ready(&result) || progress.cancelled(){result}else{
+                if ready(&result) || progress.cancelled() || stop_retry(&result) {result}else{
                     opencl=false;
                     progress.ffmpeg(Stage::Encode,dur,&args)
                 }
             }else{progress.ffmpeg(Stage::Encode,dur,&args)};
             if progress.cancelled() { break; }
             // видеокарта не справилась: тот же клип на процессоре
-            if on_gpu && !ready(&r) {
+            if on_gpu && !ready(&r) && !stop_retry(&r) {
                 crate::diagnostics::record(format_args!("Ошибка аппаратного экспорта, повтор на CPU"));
                 on_gpu = false;
                 tail = tail_for(false).0;
@@ -2263,6 +2323,15 @@ impl Edit {
             }
             if ready(&r) {
                 ok = true;
+                break;
+            }
+            if ff::stalled(&r) {
+                last = "Экспорт остановлен. За 5 минут FFmpeg не продвинулся ни на кадр. Подробности в журнале работы.".into();
+                break;
+            }
+            if ff::memory_error(r.status.code(), &r.stderr) {
+                crate::diagnostics::record(format_args!("FFmpeg | ошибка выделения памяти | {:.1}%", progress.snapshot().fraction * 100.));
+                last = "FFmpeg не смог выделить память. Закрой тяжёлые программы и попробуй сохранить короткий отрезок. Подробности в журнале работы.".into();
                 break;
             }
             last = export_error(&r.stderr);
@@ -2283,6 +2352,14 @@ impl Edit {
 }
 
 // Строки FFmpeg могут содержать локальные пути, URL с токенами и текст субтитров.
+#[test]
+fn detect_export_allocation_failure() {
+    assert!(ff::memory_error(Some(-12), b""));
+    assert!(ff::memory_error(Some(1), b"Cannot allocate memory"));
+    assert!(!ff::memory_error(Some(1), b"encoder not found"));
+    assert!(!ff::memory_error(Some(1), b"No space left on device"));
+}
+
 fn export_error(stderr: &[u8]) -> String {
     let s = String::from_utf8_lossy(stderr).to_lowercase();
     if s.contains("no space left") || s.contains("disk full") || s.contains("нет места") {
@@ -2307,6 +2384,34 @@ fn export_error(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod range_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Двухминутный экспорт с FFmpeg и ffprobe"]
+    fn export_two_minutes_with_looping_background() {
+        let dir = std::env::temp_dir().join(format!("fc_loop_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("source.mp4");
+        let bg = dir.join("stock.mp4");
+        for (path, src) in [(&input,"color=navy:s=1280x720:r=30:d=120"), (&bg,"testsrc2=s=160x90:r=30:d=3")] {
+            let r = ff::run(&["-f","lavfi","-i",src,"-f","lavfi","-i","sine=frequency=440",
+                "-shortest","-c:v","libx264","-preset","ultrafast","-c:a","aac",&path.to_string_lossy()]);
+            assert!(ff::ok(&r), "{}", ff::err_text(&r));
+        }
+        let mut ed = Edit::open(&input.to_string_lossy());
+        ed.mode = "fill".into();
+        ed.sdvg = true;
+        ed.stock = Some(bg.to_string_lossy().into_owned());
+        ed.sdvg_h = 640;
+        ed.b = 120.;
+        let out = dir.join("result.mp4");
+        ed.export(&out).unwrap();
+        let (duration, size, audio) = ff::probe(&out.to_string_lossy());
+        assert_eq!(size, (1080,1920));
+        assert!(audio && (duration-120.).abs() < 0.1, "{duration} audio={audio}");
+        let last = ff::run(&["-ss","119.9","-i",&out.to_string_lossy(),"-frames:v","1","-f","rawvideo","-pix_fmt","gray","-"]);
+        assert_eq!(last.stdout.len(), 1080*1920);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn blur_times_geometry_and_preset_round_trip() {
@@ -2352,7 +2457,7 @@ mod range_tests {
         e.banners.push(Banner {
             path: String::new(), x: 0.5, y: 0.5, w: 0.1, t: 0.0, d: 0.5, max: 60.,
             video: false, pause: true, aspect: 1., anim: "Без анимации".into(),
-            out: "Без анимации".into(), vol: 0., sound: false, blur: false,
+            out: "Без анимации".into(), vol: 0., sound: false, blur: false, chroma: None,
         });
         let (mut graph, _, audio) = e.graph(&std::env::temp_dir(), &[None]);
         graph.push_str(";[v]nullsink");
@@ -2439,7 +2544,7 @@ mod range_tests {
         e.banners.push(Banner {
             path: image.to_string_lossy().into_owned(), x: 0.5, y: 0.5, w: 0.1, t: 1.2,
             d: 0.6, max: 60., video: false, pause: true, aspect: 1.,
-            anim: "Без анимации".into(), out: "Без анимации".into(), vol: 0., sound: false, blur: false,
+            anim: "Без анимации".into(), out: "Без анимации".into(), vol: 0., sound: false, blur: false, chroma: None,
         });
         let region = |rect,at,length| BlurRegion { auto:false,review:false,feather:false, rect, at, length: Some(length), strength: 100. };
         e.blurs = vec![
@@ -2580,7 +2685,7 @@ mod range_tests {
             path: (if video { &clip } else { &square }).to_string_lossy().into_owned(),
             x, y: 0.5, w: 0.05, t: if pause { 0.3 } else { 0. },
             d: if pause { 0.3 } else { 1.8 }, max: 60., video, pause, aspect: 1.,
-            anim: no_anim(), out: no_anim(), vol: 1., sound: video, blur: pause,
+            anim: no_anim(), out: no_anim(), vol: 1., sound: video, blur: pause, chroma: None,
         };
         let label = |x| Text { text: "TEST".into(), font: font.clone(), size: 96., color: "Белый".into(),
             x, y: 0.2, anim: no_anim(), out: "Без анимации".into(), at: 0., length: None };
@@ -2881,7 +2986,7 @@ mod range_tests {
         e.ranges.push(Range { t0:4.0, t1:5.0, cut:true, beep: 0.0, sound: Default::default() });
         e.music = Some(Music { path:e.path.clone(), vol:0.2, at:0.5, from:0.0, dur:10.0, repeat:false, length:Some(2.0) });
         e.banners.push(Banner { path:e.path.clone(), x:0.5, y:0.5, w:0.4, t:2.0, d:1.0, max:10.0, video:true,
-            pause:true, aspect:180.0/320.0, anim:"Без анимации".into(), out:"Без анимации".into(), vol:0.4, sound:true, blur:true });
+            pause:true, aspect:180.0/320.0, anim:"Без анимации".into(), out:"Без анимации".into(), vol:0.4, sound:true, blur:true, chroma: None });
         if let Some(font) = paint::available().into_iter().next() {
             e.texts.push(Text { text:"Заголовок".into(), font, size:28.0, color:"Белый".into(), x:0.5, y:0.15,
                 anim:"Без анимации".into(), out: "Без анимации".into(), at:0.5, length:Some(2.0) });
