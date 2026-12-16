@@ -974,7 +974,7 @@ mod tests {
         edit.banners.push(Banner {
             path, x: 0.5, y: 0.5, w: 0.8, t: 0.0, d: duration, max: duration, video: true,
             pause: false, aspect: media.aspect, anim: "Без анимации".into(), out: "Без анимации".into(),
-            vol: 1.0, sound: false, blur: false,
+            vol: 1.0, sound: false, blur: false, chroma: None,
         });
         let export = folder.0.join("export.mp4");
         edit.export(&export).unwrap();
@@ -985,6 +985,18 @@ mod tests {
             let img = image::open(png).unwrap().to_rgb8();
             assert!(img.get_pixel(opaque_x, 160).0[channel] > 185);
             assert!(img.get_pixel(clear_x, 160).0[2] > 185);
+        }
+        // The red frame stays visible, green is keyed out, and transparent GIF pixels stay clear.
+        edit.banners[0].chroma = Some(Default::default());
+        let keyed = folder.0.join("keyed.mp4");
+        edit.export(&keyed).unwrap();
+        for (at, left) in [("0.15", 0), ("0.65", 2)] {
+            let png = folder.0.join(format!("keyed-{at}.png"));
+            let result = ff::run(&["-ss", at, "-i", &keyed.to_string_lossy(), "-frames:v", "1", "-threads", "1", &png.to_string_lossy()]);
+            assert!(ff::ok(&result), "{}", ff::err_text(&result));
+            let img = image::open(png).unwrap().to_rgb8();
+            assert!(img.get_pixel(54, 160).0[left] > 185);
+            assert!(img.get_pixel(126, 160).0[2] > 185);
         }
     }
 }

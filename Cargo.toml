@@ -35,7 +35,7 @@ zip = "9.9.0"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows = { version = "0.54", features = ["AI_MachineLearning", "Foundation_Collections", "Win32_System_WinRT"] }
+windows = { version = "0.54", features = ["AI_MachineLearning", "Foundation_Collections", "Win32_System_WinRT", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_Foundation"] }
 
 [build-dependencies]
 winresource = "0.1.34"

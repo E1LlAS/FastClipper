@@ -256,7 +256,11 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     if let Some(n) = track { args.extend(["-map".into(), format!("0:a:{n}")]); }
     args.extend(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"].map(String::from));
     args.push(wav.to_string_lossy().into_owned());
-    let r = ff::run(&args);
+    let r = ff::run_stoppable(&args, stop, std::time::Duration::from_secs(3600));
+    if stop.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("остановлено".into());
+    }
     if !ff::ok(&r) || std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 2000 {
         let _ = std::fs::remove_dir_all(&work);
         return Err("в этом клипе нет звука".into());

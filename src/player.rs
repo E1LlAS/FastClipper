@@ -590,7 +590,7 @@ pub struct StockLoop {
 
 impl StockLoop {
     pub fn reset(&mut self) {
-        self.stop();
+        if !self.path.is_empty() { self.stop(); }
         self.path.clear();
     }
 
@@ -605,12 +605,12 @@ impl StockLoop {
         self.streaming = false;
     }
 
-    fn spawn(&mut self, t: f64, single: bool) {
+    fn spawn(&mut self, t: f64, single: bool, remaining: f64) {
         self.stop();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let off = if self.dur > 0.5 { t.rem_euclid(self.dur) } else { 0.0 };
         let (fw, fh) = (STOCK_W as usize, self.h);
-        let mut args: Vec<String> = vec!["-stream_loop".into(), "-1".into(), "-ss".into(), format!("{off:.3}"), "-i".into(), self.path.clone()];
+        let mut args: Vec<String> = vec!["-stream_loop".into(), "-1".into(), "-ss".into(), format!("{off:.3}"), "-t".into(), format!("{:.3}", remaining.max(0.1) + 0.1), "-i".into(), self.path.clone()];
         if single {
             args.extend(["-frames:v".into(), "1".into()]);
         }
@@ -643,7 +643,7 @@ impl StockLoop {
     }
 
     /// Кадр футажа для момента t (секунды от начала отрезка), если он сменился. stock_h — высота кадра при ширине 480.
-    pub fn update(&mut self, path: &str, stock_h: u32, t: f64, playing: bool, speed: f64) -> Option<Frame> {
+    pub fn update(&mut self, path: &str, stock_h: u32, t: f64, remaining: f64, playing: bool, speed: f64) -> Option<Frame> {
         if path != self.path {
             self.stop();
             self.path = path.to_string();
@@ -651,15 +651,16 @@ impl StockLoop {
             self.h = ((stock_h.max(2) / 2) * 2) as usize;
             self.shown = -1.0;
         }
+        if !playing && self.streaming { self.stop(); }
         if playing {
             // поток идёт, пока время не прыгнуло (перемотка): тогда запускаем заново с нужного места
             let fps = FPS / speed.max(1.0);
             if !self.streaming || self.fps != fps || t < self.base - 0.05 || t > self.shown.max(self.base) + speed.max(1.0) {
                 self.fps = fps;
-                self.spawn(t, false);
+                self.spawn(t, false, remaining);
             }
         } else if (t - self.shown).abs() > 0.04 && !(self.rx.is_some() && !self.streaming && (self.base - t).abs() < 0.04) {
-            self.spawn(t, true);
+            self.spawn(t, true, remaining);
         }
         let generation = self.generation.load(Ordering::SeqCst);
         let rx = self.rx.clone()?;
@@ -667,7 +668,15 @@ impl StockLoop {
         loop {
             let f = match self.pending.take() {
                 Some(f) => Some(f),
-                None => rx.try_recv().ok().flatten(),
+                None => match rx.try_recv() {
+                    Ok(frame) => frame,
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        self.rx = None;
+                        self.shown = self.base;
+                        break;
+                    }
+                },
             };
             let Some(f) = f else { break };
             if f.generation != generation {

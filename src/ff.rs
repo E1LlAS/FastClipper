@@ -145,6 +145,76 @@ pub fn run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Output {
     })
 }
 
+#[cfg(windows)]
+fn export_memory(child: &Child) -> (String, bool) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+    }};
+    let mut mem = MEMORYSTATUSEX::default();
+    mem.dwLength = std::mem::size_of_val(&mem) as u32;
+    let mut proc = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of_val(&proc) as u32;
+    // Both buffers live through these calls. The borrowed process handle stays owned by Child.
+    let mut info = String::new();
+    if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        info.push_str(&format!("свободно ОЗУ={} МиБ, резерв commit={} МиБ", mem.ullAvailPhys >> 20, mem.ullAvailPageFile >> 20));
+    }
+    if unsafe { K32GetProcessMemoryInfo(HANDLE(child.as_raw_handle() as isize), &mut proc, size) }.as_bool() {
+        info.push_str(&format!(" | FFmpeg ОЗУ={} МиБ, пик={} МиБ, commit={} МиБ", proc.WorkingSetSize >> 20, proc.PeakWorkingSetSize >> 20, proc.PagefileUsage >> 20));
+    }
+    // Only interrupt a large job when the system is close to its commit limit.
+    let critical = mem.ullTotalPageFile > 0 && mem.ullAvailPageFile < 512 * 1024 * 1024
+        && proc.PagefileUsage >= 1024 * 1024 * 1024;
+    (info, critical)
+}
+
+#[cfg(not(windows))]
+fn export_memory(_: &Child) -> (String, bool) { (String::new(), false) }
+
+const STALLED: &str = "FastClipper: нет прогресса FFmpeg";
+const MEMORY_STOP: &str = "FastClipper: мало доступной памяти";
+
+pub(crate) fn memory_error(code: Option<i32>, stderr: &[u8]) -> bool {
+    if matches!(code, Some(-12 | 244)) { return true; }
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    ["cannot allocate memory", "out of memory", "error_out_of_memory", "not enough memory"]
+        .iter().any(|needle| text.contains(needle)) || text.contains("мало доступной памяти")
+}
+
+pub(crate) fn stalled(output: &Output) -> bool {
+    output.stderr.ends_with(STALLED.as_bytes())
+}
+
+fn error_tail(mut pipe: impl Read) -> Vec<u8> {
+    // Drain even after the cap, otherwise a full stderr pipe blocks FFmpeg.
+    const LIMIT: usize = 128 * 1024;
+    let mut buffer = [0; 8192];
+    let mut tail = Vec::new();
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                if tail.len() + n > LIMIT { tail.drain(..LIMIT/2); }
+                tail.extend_from_slice(&buffer[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    tail
+}
+
+#[test]
+fn noisy_ffmpeg_keeps_final_error_only_in_bounded_buffer() {
+    let mut data = vec![b'x'; 1024 * 1024];
+    data.extend_from_slice(b"Cannot allocate memory");
+    let tail = error_tail(&data[..]);
+    assert!(tail.len() <= 128 * 1024);
+    assert!(memory_error(Some(1), &tail));
+}
+
 /// Статус «не получилось» для случаев, когда процесс не запустился или его не дождались.
 fn failed_status() -> std::process::ExitStatus {
     #[cfg(windows)]
@@ -162,6 +232,8 @@ pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, m
 pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
     args: &[S], stop: &AtomicBool, max: Duration, mut progress: Option<(f64, &mut dyn FnMut(f64))>,
 ) -> Output {
+    let export = args.iter().any(|a| a.as_ref() == "-filter_complex_threads")
+        && args.iter().any(|a| a.as_ref() == "[v]") && progress.is_some();
     let mut c = base_cmd();
     if progress.is_some() {
         c.args(["-progress", "pipe:1", "-stats_period", "0.5", "-nostats"]);
@@ -173,29 +245,38 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
         Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
     };
     // ошибки читаются в отдельном потоке: иначе при длинном выводе ffmpeg встанет, упёршись в полный канал
-    let reader = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut b = vec![];
-            let _ = s.read_to_end(&mut b);
-            b
-        })
-    });
+    let reader = child.stderr.take().map(|s| std::thread::spawn(move || error_tail(s)));
     let (progress_tx, progress_rx) = std::sync::mpsc::channel();
     let progress_reader = child.stdout.take().map(|stdout| std::thread::spawn(move || {
+        let mut frame = 0u64;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(n) = line.strip_prefix("frame=").and_then(|v| v.trim().parse::<u64>().ok()) {
+                frame = n;
+            }
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|s| s.parse::<f64>().ok()) {
-                let _ = progress_tx.send(us / 1e6);
+                let _ = progress_tx.send((us / 1e6, frame));
             }
         }
     }));
     let began = Instant::now();
     let mut note = "";
+    let mut latest = (0., 0u64);
+    let mut next_log = began;
+    let mut next_check = began;
+    let mut advanced = began;
+    let mut high_water = (0., 0u64);
     let status = loop {
         if let Some((duration, callback)) = progress.as_mut() {
-            if let Some(time) = progress_rx.try_iter().last() {
-                callback((time / *duration).clamp(0.0, 0.99));
+            if let Some(sample) = progress_rx.try_iter().last() {
+                if sample.0 > high_water.0 || sample.1 > high_water.1 {
+                    high_water = (sample.0.max(high_water.0), sample.1.max(high_water.1));
+                    advanced = Instant::now();
+                }
+                latest = sample;
+                callback((sample.0 / *duration).clamp(0.0, 0.99));
             }
         }
+
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {}
@@ -205,6 +286,19 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
             note = "остановлено";
         } else if began.elapsed() > max {
             note = "ffmpeg не уложился в отведённое время и был остановлен";
+        } else if note.is_empty() && progress.is_some() && Instant::now() >= next_check {
+            next_check = Instant::now() + Duration::from_secs(1);
+            let (memory, critical) = export_memory(&child);
+            if critical || (export && Instant::now() >= next_log) {
+                next_log = Instant::now() + Duration::from_secs(10);
+                crate::diagnostics::record(format_args!("FFmpeg | кадр={} время={:.2}с | {memory}", latest.1, latest.0));
+            }
+            if critical {
+                note = MEMORY_STOP;
+            } else if export && advanced.elapsed() >= Duration::from_secs(300) {
+                note = STALLED;
+            }
+            if !note.is_empty() { crate::diagnostics::record(format_args!("{note}")); }
         }
         if !note.is_empty() {
             let _ = child.kill();
@@ -504,7 +598,8 @@ pub fn slice_exact(src: &str, range: (f64, f64), out: &Path, vertical: Option<(&
         (result, hardware)
     };
     let (mut result, hardware) = render(*gpu);
-    if hardware && !ok(&result) && !stop.load(Ordering::Relaxed) {
+    if hardware && !ok(&result) && !stop.load(Ordering::Relaxed)
+        && !stalled(&result) && !memory_error(result.status.code(), &result.stderr) {
         *gpu = false; // Не пробуем снова на каждой части этой же записи.
         result = render(false).0;
     }
@@ -815,7 +910,7 @@ fn render_vertical(src: &str, out: &str, mode: &str, gpu: bool, stop: Option<&At
         (result, hardware)
     };
     let (mut result, hardware) = render(gpu);
-    if hardware && (!ok(&result) || !Path::new(out).is_file()) && !stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+    if hardware && !memory_error(result.status.code(), &result.stderr) && (!ok(&result) || !Path::new(out).is_file()) && !stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         result = render(false).0;
     }
     if !ok(&result) || !Path::new(out).is_file() {

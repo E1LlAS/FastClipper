@@ -473,7 +473,7 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     }
     let _ = im.save(&png);
     for (k, a) in crate::edit::BANNER_ANIMS.iter().enumerate() {
-        e2.banners.push(crate::edit::Banner { path: png.to_string_lossy().into(), x: 0.5, y: 0.3 + 0.08 * k as f64, w: 0.5, t: 0.2 + 0.8 * k as f64, d: 1.5, max: 60.0, video: false, pause: false, aspect: 400.0 / 120.0, anim: a.to_string(), out: crate::edit::BANNER_OUTS[k % 3].into(), vol: 1.0, sound: false, blur: false });
+        e2.banners.push(crate::edit::Banner { path: png.to_string_lossy().into(), x: 0.5, y: 0.3 + 0.08 * k as f64, w: 0.5, t: 0.2 + 0.8 * k as f64, d: 1.5, max: 60.0, video: false, pause: false, aspect: 400.0 / 120.0, anim: a.to_string(), out: crate::edit::BANNER_OUTS[k % 3].into(), vol: 1.0, sound: false, blur: false, chroma: None });
     }
     e2.b = e2.dur.min(6.0);
     lines.push(format!("без кириллицы, примеры: {:?}", fonts.iter().filter(|f| !f.cyr).take(25).map(|f| f.name.clone()).collect::<Vec<_>>()));
@@ -490,12 +490,12 @@ fn edit_test(video: &str, dir: &std::path::Path) {
     e3.refit();
     e3.rects[0].free = true;
     e3.rects[0].rect = [0.30, 0.05, 0.55, 0.95];
-    e3.banners.push(crate::edit::Banner { path: png.to_string_lossy().into(), x: 0.5, y: 0.5, w: 0.6, t: 1.0, d: 1.6, max: 60.0, video: false, pause: true, aspect: 400.0 / 120.0, anim: "Выскакивает".into(), out: crate::edit::BANNER_OUTS[0].into(), vol: 1.0, sound: false, blur: true });
+    e3.banners.push(crate::edit::Banner { path: png.to_string_lossy().into(), x: 0.5, y: 0.5, w: 0.6, t: 1.0, d: 1.6, max: 60.0, video: false, pause: true, aspect: 400.0 / 120.0, anim: "Выскакивает".into(), out: crate::edit::BANNER_OUTS[0].into(), vol: 1.0, sound: false, blur: true, chroma: None });
     let snd = dir.join("banner_sound.webm");
     if snd.exists() {
         let p = snd.to_string_lossy().to_string();
         let (d, sz, has_a) = ff::probe(&p);
-        e3.banners.push(crate::edit::Banner { path: p, x: 0.5, y: 0.85, w: 0.9, t: 3.0, d: d.min(3.0), max: d, video: true, pause: false, aspect: sz.0 as f64 / sz.1.max(1) as f64, anim: "Выезжает снизу".into(), out: "Растворяется".into(), vol: 1.5, sound: has_a, blur: false });
+        e3.banners.push(crate::edit::Banner { path: p, x: 0.5, y: 0.85, w: 0.9, t: 3.0, d: d.min(3.0), max: d, video: true, pause: false, aspect: sz.0 as f64 / sz.1.max(1) as f64, anim: "Выезжает снизу".into(), out: "Растворяется".into(), vol: 1.5, sound: has_a, blur: false, chroma: None });
         lines.push(format!("видео-баннер: {:.1} с, {:?}, звук {}", d, sz, has_a));
     }
     lines.push(format!("участки со свободной рамкой: {:?}", e3.regions(1080.0, 1920.0).iter().map(|(d, s)| (d.map(|v| v.round()), format!("{s:?}").chars().take(6).collect::<String>())).collect::<Vec<_>>()));

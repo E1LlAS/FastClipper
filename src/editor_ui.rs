@@ -339,6 +339,7 @@ pub struct EditorUi {
     banner_files: Vec<String>,
     banner_pick: usize,
     library: Library,
+    picking_bg: Option<usize>,
     bn_next: Banner,
     stock_files: Vec<String>,
     stock_dl: usize,
@@ -421,6 +422,8 @@ pub struct EditorUi {
 
 #[derive(Default)]
 struct BannerPreview {
+    source: Option<Arc<RgbaImage>>,
+    chroma: Option<edit::ChromaKey>,
     path: String,
     playback: crate::player::MediaPlayback,
     texture: Option<TextureHandle>,
@@ -452,6 +455,7 @@ impl BannerPreview {
         let (restart, frame) = self.playback.update(&banner.path, banner.aspect, time, playing, speed);
         if self.path != banner.path {
             self.path.clone_from(&banner.path);
+            self.source = None;
             self.texture = None;
             self.image = None;
         }
@@ -460,8 +464,17 @@ impl BannerPreview {
         }
         self.volume.store(banner.vol.to_bits(), Ordering::Relaxed);
         if let Some(frame) = frame {
-            let image = ColorImage::from_rgba_unmultiplied(frame.size, &frame.rgba);
-            self.image = RgbaImage::from_raw(frame.size[0] as u32,frame.size[1] as u32,frame.rgba).map(Arc::new);
+            self.source = RgbaImage::from_raw(frame.size[0] as u32, frame.size[1] as u32, frame.rgba).map(Arc::new);
+            self.image = None;
+        }
+        if self.image.is_none() || self.chroma != banner.chroma {
+            let mut pixels = self.source.clone()?;
+            if let Some(key) = banner.chroma {
+                key.apply(Arc::make_mut(&mut pixels).as_mut());
+            }
+            self.chroma = banner.chroma;
+            let image = ColorImage::from_rgba_unmultiplied([pixels.width() as usize, pixels.height() as usize], pixels.as_raw());
+            self.image = Some(pixels);
             match &mut self.texture {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
                 None => self.texture = Some(ctx.load_texture("media preview", image, TextureOptions::LINEAR)),
@@ -500,6 +513,28 @@ fn hint_help(ui: &mut Ui, p: &Pal, line: &str, tip: &str) {
         help(ui, p, tip);
         ui.add(egui::Label::new(egui::RichText::new(line).font(w::f(w::T_HINT)).color(p.muted)).wrap());
     });
+}
+
+fn sample_banner(image: &RgbaImage, rect: Rect, pos: Pos2) -> Option<[u8; 3]> {
+    if !rect.is_positive() || !rect.contains(pos) || image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    let uv = (pos - rect.min) / rect.size();
+    let x = ((uv.x * image.width() as f32) as u32).min(image.width() - 1);
+    let y = ((uv.y * image.height() as f32) as u32).min(image.height() - 1);
+    let [r, g, b, a] = image.get_pixel(x, y).0;
+    (a != 0).then_some([r, g, b])
+}
+
+#[test]
+fn sample_scaled_banner_without_background() {
+    let rect = Rect::from_min_size(pos2(-20., 10.), vec2(80., 30.));
+    let mut image = RgbaImage::new(4, 2);
+    image.put_pixel(3, 1, image::Rgba([15, 155, 67, 255]));
+    assert_eq!(sample_banner(&image, rect, pos2(51., 33.)), Some([15, 155, 67]));
+    assert_eq!(sample_banner(&image, rect, rect.max), Some([15, 155, 67]));
+    assert_eq!(sample_banner(&image, rect, pos2(10., 20.)), None);
+    assert_eq!(sample_banner(&image, rect, pos2(61., 33.)), None);
 }
 
 /// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
@@ -961,7 +996,8 @@ impl EditorUi {
             banner_files: vec![],
             banner_pick: 0,
             library: Library::default(),
-            bn_next: Banner { path: String::new(), x: 0.5, y: 0.78, w: 0.7, t: 1.0, d: 5.0, max: 60.0, video: false, pause: false, aspect: 4.0, anim: edit::BANNER_ANIMS[0].into(), out: edit::BANNER_OUTS[0].into(), vol: 1.0, sound: false, blur: false },
+            picking_bg: None,
+            bn_next: Banner { path: String::new(), x: 0.5, y: 0.78, w: 0.7, t: 1.0, d: 5.0, max: 60.0, video: false, pause: false, aspect: 4.0, anim: edit::BANNER_ANIMS[0].into(), out: edit::BANNER_OUTS[0].into(), vol: 1.0, sound: false, blur: false, chroma: None },
             stock_files: vec![],
             stock_dl: 0,
             stock_busy: false,
@@ -1028,6 +1064,9 @@ impl EditorUi {
 
     /// Только остановить просмотр: перед удалением программы новый процесс запускать нельзя, файл останется занят.
     pub fn stop_player(&mut self) {
+        self.stock_play.reset();
+        self.music_audio = None;
+        self.banner_previews.clear();
         self.player.stop();
     }
 
@@ -1169,6 +1208,8 @@ impl EditorUi {
     }
 
     pub fn leave(&mut self) {
+        self.stock_play.reset();
+        self.picking_bg = None;
         censor::stop_audition();
         self.scrub = None;
         self.track_drag = None;
@@ -2049,10 +2090,12 @@ impl EditorUi {
             self.seek_preview(self.e.a);
         }
         // СДВГ-видео идёт по часам клипа: раньше здесь стоял один неподвижный кадр футажа
-        if self.e.has_sdvg() {
+        if !self.e.has_sdvg() || self.e.stock.is_none() {
+            self.stock_play.reset();
+        } else {
             if let Some(path) = self.e.stock.clone() {
                 let t = (self.player.now_pos() - self.e.a).max(0.0);
-                if let Some(f) = self.stock_play.update(&path, self.e.stock_size.1, t, self.player.playing, self.e.speed) {
+                if let Some(f) = self.stock_play.update(&path, self.e.stock_size.1, t, self.e.span() - t, self.player.playing, self.e.speed) {
                     let ci = ColorImage::from_rgb([f.w, f.h], &f.rgb);
                     match &mut self.stock_tex {
                         Some(tx) if tx.size() == [f.w, f.h] => tx.set(ci, TextureOptions::LINEAR),
@@ -2083,6 +2126,11 @@ impl EditorUi {
     // ---------- экран ----------
 
     pub fn show(&mut self, ui: &mut Ui, p: &Pal, source_dialog: bool) {
+        if self.picking_bg.is_some() && (self.picking_bg != self.sel_banner() || self.tool != 3
+            || self.watching() || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            || ui.input(|input| input.pointer.secondary_clicked())) {
+            self.picking_bg = None;
+        }
         self.ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         if now - self.assets_at > 3.0 {
@@ -4588,6 +4636,58 @@ impl EditorUi {
                 changed = true;
             }
         });
+        let before = bn.chroma;
+        ui.horizontal(|ui| {
+            w::form_label(ui, p, "Фон", TOOL_LABEL, true);
+            let kind = if bn.chroma.is_some() { Kind::Accent } else { Kind::Soft };
+            if w::button(ui, p, "Хромакей", kind)
+                .on_hover_text("Убрать однотонный фон. Нажми ещё раз, чтобы вернуть фон.")
+                .clicked()
+            {
+                self.picking_bg = None;
+                bn.chroma = if bn.chroma.is_some() { None } else { Some(Default::default()) };
+            }
+            if let Some(key) = &mut bn.chroma {
+                ui.color_edit_button_srgb(&mut key.color).on_hover_text("Цвет фона, который нужно убрать");
+            }
+        });
+        if let Some(key) = &mut bn.chroma {
+            for (label, value, min) in [("Допуск", &mut key.tolerance, 1), ("Мягкость", &mut key.softness, 0)] {
+                ui.horizontal(|ui| {
+                    w::form_label(ui, p, label, TOOL_LABEL, true);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 64.).clamp(50., 160.);
+                    ui.add(egui::Slider::new(value, min..=100).suffix(" %"));
+                });
+            }
+        }
+        changed |= bn.chroma != before;
+        if let Some(i) = idx {
+            let picking = self.picking_bg == Some(i);
+            ui.horizontal(|ui| {
+                ui.add_space(TOOL_LABEL);
+                let label = if picking { "Отмена · Esc" } else { "Пипетка" };
+                if w::button(ui, p, label, Kind::Soft).on_hover_text("Выбрать цвет на самом баннере и убрать его").clicked() {
+                    if picking {
+                        self.picking_bg = None;
+                    } else if bn.t >= self.e.span() || self.e.cut_inside(bn.t) {
+                        self.say("Перемести медиа на видимую часть клипа.");
+                    } else {
+                        if self.watching() { self.toggle_play(); }
+                        let start = self.e.a + bn.t + self.e.shift(i);
+                        if !(start..start + bn.d).contains(&self.timeline_position()) {
+                            self.seek_timeline(start, self.e.a + bn.t, true);
+                            self.scrub = None;
+                        }
+                        self.tracks_preview = 1;
+                        if self.large_preview == Some(0) { self.preview_mode(Some(1)); }
+                        self.picking_bg = Some(i);
+                    }
+                }
+            });
+            if self.picking_bg == Some(i) {
+                w::wrap(ui, p, "Нажми на цвет фона баннера в окне «Что получится».", w::T_HINT, true);
+            }
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             if ui.available_width() < 318.0 && span >= 3600.0 {
@@ -4709,6 +4809,7 @@ impl EditorUi {
                 Some(i) if i < self.e.banners.len() => {
                     // следующий баннер унаследует эти же настройки
                     self.bn_next = bn.clone();
+                    self.bn_next.chroma = None;
                     self.e.banners[i] = bn;
                 }
                 None => self.bn_next = bn,
@@ -4801,6 +4902,7 @@ impl EditorUi {
             vol: n.vol,
             sound,
             blur: n.blur,
+            chroma: n.chroma,
         });
         self.e.layer = Some(Layer::Banner(self.e.banners.len() - 1));
         if !self.watching() {
@@ -5504,6 +5606,7 @@ impl EditorUi {
         }).collect();
         self.banner_previews.retain(|&i, _| times.get(i).is_some_and(Option::is_some) && self.e.banners[i].video);
         use crate::blur_preview::Op;
+        let mut sample = None;
         let mut boxes: Vec<(Layer, Rect)> = vec![];
         let mut ops = Vec::new();
         let mut images = HashMap::new();
@@ -5521,7 +5624,8 @@ impl EditorUi {
                     }
                 }
                 VideoTrack::Banner(i) => {
-                    let bn = self.e.banners[i].clone();
+                    let mut bn = self.e.banners[i].clone();
+                    if self.picking_bg == Some(i) { bn.chroma = None; }
                     // Выделение за пределами интервала не меняет порядок и видимость.
                     let at = times[i];
                     if at.is_none() { continue; }
@@ -5538,7 +5642,22 @@ impl EditorUi {
                     });
                     let id = frame.or_else(|| {
                         if bn.video && at.is_some() && playing { None } else {
-                            self.tex(&key, || Self::banner_image(&path)).map(|(id, _, rgba)| (id,rgba))
+                            if let Some(ck) = bn.chroma {
+                                let prefix = format!("keyed:{i}:");
+                                let tag = format!("{prefix}{ck:?}:{path}");
+                                if let Some((texture, _, rgba)) = self.textures.get(&tag) {
+                                    return Some((texture.id(), rgba.clone()));
+                                }
+                                self.textures.retain(|name, _| !name.starts_with(&prefix));
+                                let (_, _, rgba) = self.tex(&key, || Self::banner_image(&path))?;
+                                self.tex(&tag, || {
+                                    let mut pixels = (*rgba).clone();
+                                    ck.apply(pixels.as_mut());
+                                    Some(pixels)
+                                }).map(|(id, _, rgba)| (id, rgba))
+                            } else {
+                                self.tex(&key, || Self::banner_image(&path)).map(|(id, _, rgba)| (id, rgba))
+                            }
                         }
                     });
                     if let Some((id,rgba)) = id {
@@ -5553,6 +5672,7 @@ impl EditorUi {
                             alpha = a as f32;
                         }
                         images.insert(ops.len(),id);
+                        if self.picking_bg == Some(i) { sample = Some((id, br2, rgba.clone())); }
                         ops.push(Op::Image { rect:br2,rgba,alpha });
                     }
                 }
@@ -5613,6 +5733,31 @@ impl EditorUi {
             } else if patches.peek().is_some_and(|patch|patch.0 == index) {
                 if let Some((_,id,dst)) = patches.next() { pnt.image(id,dst,full,Color32::WHITE); }
             }
+        }
+        if let Some(i) = self.picking_bg.filter(|i| self.sel_banner() == Some(*i)) {
+            if let Some((id, rect, pixels)) = sample {
+                // Pick the selected layer even if another overlay covers it.
+                pnt.image(id, rect, full, Color32::WHITE);
+                if let Some(pos) = resp.hover_pos().filter(|pos| r.contains(*pos)) {
+                    if let Some(rgb) = sample_banner(&pixels, rect, pos) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        let swatch = pos + vec2(if pos.x > r.center().x { -20. } else { 20. }, 0.);
+                        pnt.circle_filled(swatch, 9., Color32::BLACK);
+                        pnt.circle_filled(swatch, 8., Color32::WHITE);
+                        pnt.circle_filled(swatch, 6., Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                        if resp.clicked() {
+                            self.commit_step();
+                            self.e.banners[i].chroma.get_or_insert_with(Default::default).color = rgb;
+                            self.picking_bg = None;
+                            self.commit_step();
+                            ui.ctx().request_repaint();
+                        }
+                    } else {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    }
+                }
+            }
+            return;
         }
         if self.tool == BLUR_TOOL && self.time_sel.is_none() {
             self.blur_canvas(ui,p,r,resp,&active_blurs);
