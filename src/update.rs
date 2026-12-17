@@ -6,6 +6,12 @@ use crate::twitch::{self, R};
 pub const REPO: &str = "E1LlAS/FastClipper";
 /// Версию приложения и ресурсов Windows задаёт build.rs.
 pub const VERSION: &str = env!("FASTCLIPPER_VERSION");
+const UPDATE_ASSET: &str = "FastClipper.exe";
+
+fn asset_url(tag: &str) -> String {
+    format!("https://github.com/{REPO}/releases/download/{tag}/{UPDATE_ASSET}")
+}
+
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
@@ -43,19 +49,25 @@ pub fn check() -> R<Option<Release>> {
         return Err(format!("GitHub ответил {code}"));
     }
     let d: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(release_from_metadata(&d, VERSION))
+}
+
+fn release_from_metadata(d: &serde_json::Value, current: &str) -> Option<Release> {
     let tag = d["tag_name"].as_str().unwrap_or_default().to_string();
-    if tag.is_empty() || !newer(&tag, VERSION) {
-        return Ok(None);
+    if tag.is_empty() || !newer(&tag, current) {
+        return None;
     }
-    let asset = d["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("FastClipper-update-v1.exe"))).cloned()).unwrap_or_default();
+    let asset = d["assets"].as_array()
+        .and_then(|assets| assets.iter().find(|x| x["name"].as_str() == Some(UPDATE_ASSET)))
+        .unwrap_or(&serde_json::Value::Null);
     let url = asset["browser_download_url"].as_str().unwrap_or_default().to_string();
-    Ok(Some(Release {
+    Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         // файл берём только со страниц релизов этого репозитория
-        url: if url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) { url } else { String::new() },
+        url: if url == asset_url(&tag) { url } else { String::new() },
         size: asset["size"].as_u64().unwrap_or(0),
         sha256: asset["digest"].as_str().and_then(|x| x.strip_prefix("sha256:")).unwrap_or_default().to_lowercase(),
-    }))
+    })
 }
 
 /// Validate an exact-size, bounded binary or archive without reading it all in
@@ -127,8 +139,8 @@ pub(crate) static RESTART_REQUESTED: std::sync::atomic::AtomicBool = std::sync::
 pub fn install(rel: &Release, progress: impl FnMut(f64)) -> R<()> {
     let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
     if prepared.is_some() { return Err("обновление уже подготовлено".into()); }
-    let official = format!("https://github.com/{REPO}/releases/download/");
-    if !rel.url.starts_with(&official) || !rel.url.ends_with("/FastClipper-update-v1.exe") || rel.size < 1_000_000 {
+    if !["v", "V", ""].iter().any(|prefix| rel.url == asset_url(&format!("{prefix}{}", rel.version)))
+        || rel.size < 1_000_000 {
         return Err("Релиз не поддерживает безопасное обновление. Скачай его вручную с официальной страницы.".into());
     }
     let target = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -248,6 +260,29 @@ pub fn restart() -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_use_the_public_exe_and_its_own_digest() {
+        let mut data = serde_json::json!({
+            "tag_name":"v1.0.1",
+            "assets":[
+                {"name":"FastClipper.zip","size":12},
+                {"name":"FastClipper-update-v1.exe","size":34},
+                {"name":"FastClipper.exe","size":5000000,
+                 "browser_download_url":format!("https://github.com/{REPO}/releases/download/v1.0.1/FastClipper.exe"),
+                 "digest":format!("sha256:{}", "a".repeat(64))}
+            ]
+        });
+        let rel = release_from_metadata(&data, "1.0.0").unwrap();
+        assert_eq!(rel.url, asset_url("v1.0.1"));
+        assert_eq!(rel.size, 5000000);
+        assert_eq!(rel.sha256, "a".repeat(64));
+        assert!(release_from_metadata(&data,"1.0.1").is_none());
+        data["assets"][2]["browser_download_url"] = asset_url("v1.0.0").into();
+        assert!(release_from_metadata(&data,"1.0.0").unwrap().url.is_empty());
+        data["assets"].as_array_mut().unwrap().pop();
+        assert!(release_from_metadata(&data,"1.0.0").unwrap().url.is_empty());
+    }
 
     #[test]
     fn version_order() {
