@@ -14,10 +14,10 @@ pub struct Entry {
 
 /// Кадрирование в черновике привязано к конкретному исходнику. Вертикальный
 /// экспорт не заменяет пропавший горизонтальный файл в таком проекте.
-pub fn editor_path<'a>(c: &'a Clip, draft: Option<&str>) -> Option<&'a str> {
+pub fn editor_path<'a>(c: &'a Clip, draft: Option<&'a str>) -> Option<&'a str> {
     let files = || std::iter::once(c.src.as_str()).chain(c.files.iter().map(String::as_str));
     if let Some(path) = draft {
-        return files().find(|f| *f == path && Path::new(f).is_file())
+        return Path::new(path).is_file().then_some(path)
             .or_else(|| Path::new(&c.src).is_file().then_some(c.src.as_str()));
     }
     files().find(|f| !f.is_empty() && Path::new(f).is_file())
@@ -30,6 +30,7 @@ pub struct Media {
 }
 
 impl Media {
+    pub(crate) fn from_edit(e:&crate::edit::Edit)->Self { Self {size:e.size,duration:e.dur} }
     pub fn compatible(self, size: (u32, u32), duration: f64) -> bool {
         let aspect = |(w,h): (u32, u32)| w as f64 / h.max(1) as f64;
         (self.duration - duration).abs() <= 0.1 && (aspect(size) / aspect(self.size) - 1.0).abs() <= 0.005

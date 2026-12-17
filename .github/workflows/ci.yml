@@ -8,13 +8,69 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   test:
-    name: Сборка и тесты
-    runs-on: windows-latest
+    name: Windows — сборка, ресурсы и тесты
+    runs-on: windows-2022
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install $env:RUST_VERSION --profile minimal
       - name: Тесты
-        run: cargo test --locked
+        run: cargo "+$env:RUST_VERSION" test --locked
+      - name: Ресурсы Windows
+        shell: pwsh
+        run: |
+          cargo "+$env:RUST_VERSION" build --locked
+          if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+          $info = (Get-Item target/debug/fastclipper.exe).VersionInfo
+          if ($info.OriginalFilename -cne 'FastClipper.exe' -or
+              $info.ProductName -cne 'FastClipper' -or
+              $info.FileVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            throw "FastClipper Windows resource metadata missing"
+          }
+
+  media:
+    name: Windows — склейка синтетических клипов
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install $env:RUST_VERSION --profile minimal
+      - name: Проверенные ffmpeg и ffprobe
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg-ci.zip'
+          $folder = Join-Path $env:RUNNER_TEMP 'ffmpeg-ci'
+          # Hash recorded from the primary, versioned upstream release asset.
+          $sha = 'e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673'
+          Invoke-WebRequest 'https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine $sha) { throw "FFmpeg SHA-256 mismatch" }
+          Expand-Archive $archive $folder
+          $ff = @(Get-ChildItem $folder -Filter ffmpeg.exe -File -Recurse)
+          if ($ff.Count -ne 1 -or !(Test-Path (Join-Path $ff[0].DirectoryName 'ffprobe.exe'))) {
+            throw "FFmpeg tools not found in the verified archive"
+          }
+          Add-Content $env:GITHUB_PATH $ff[0].DirectoryName
+      - name: Проверка реального результата
+        shell: pwsh
+        run: |
+          $profile = Join-Path $env:RUNNER_TEMP 'fastclipper-synthetic-qa'
+          $env:APPDATA = Join-Path $profile 'AppData'
+          $env:LOCALAPPDATA = $env:APPDATA
+          $env:TEMP = Join-Path $profile 'temp'
+          $env:TMP = $env:TEMP
+          New-Item $env:APPDATA,$env:TEMP -ItemType Directory -Force | Out-Null
+          cargo "+$env:RUST_VERSION" test --locked compilation::tests::ffmpeg_compilation_preserves_order_duration_and_default_audio -- --ignored --exact --nocapture

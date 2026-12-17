@@ -290,6 +290,7 @@ const CENSOR_PLAN: &[S] = &[
             crate::subs::Word {t0:2.2,t1:2.7,text:"орбита".into()},
             crate::subs::Word {t0:3.1,t1:3.7,text:"сюрприз".into()},
         ];
+        a.editor.e.speech_origin=crate::editor_ui::SpeechOrigin::capture(&a.editor.e);
         a.editor.seek_test(3.0);
     }),
     S::Wait(0.9), S::Shot("proposed"),
@@ -567,11 +568,12 @@ const EXPORT_PROGRESS_PLAN: &[S] = &[
     S::Do(|a,ctx,_| {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
         a.test_yt_clips();
-        a.go_tab(3,a.now());
+        a.go_tab(crate::app::VIDEO_TAB,a.now());
         a.test_kind(3);
-        if let Some(clip)=a.visible(3).into_iter().find(|c|c.id=="qa-first") {
-            a.open_editor(Some(clip),a.now());
-        }
+        let fixture = a.visible(crate::app::VIDEO_LIST).into_iter().find(|c|c.id=="qa-first")
+            .expect("QA export needs local qa-first in isolated Video library");
+        a.open_editor(Some(fixture),a.now());
+        assert!(!a.editor.e.path.is_empty(), "QA export could not open the local fixture");
     }),
     S::Wait(1.0), S::Shot("before"),
     S::Do(|a,_,_| a.editor.export_test()),
@@ -599,9 +601,9 @@ const DRAFT_PLAN: &[S] = &[
     S::Wait(0.7),
     S::Shot("work_before"),
     S::Do(|a, _, log| {
-        log.push(format!("Черновиков при запуске: {}", a.visible(3).len()));
+        log.push(format!("Черновиков при запуске: {}", a.visible(crate::app::VIDEO_LIST).len()));
         a.test_kind(3);
-        let clips = a.visible(3);
+        let clips = a.visible(crate::app::VIDEO_LIST);
         let Some(clip) = clips.iter().find(|c| c.id == "qa-first") else { return };
         a.open_editor(Some(clip.clone()), a.now());
         if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("create") {
@@ -618,7 +620,7 @@ const DRAFT_PLAN: &[S] = &[
         if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("resume") {
             a.editor.export_test();
         } else {
-            let second = a.visible(3).into_iter().find(|c| c.id == "qa-second");
+            let second = a.visible(crate::app::VIDEO_LIST).into_iter().find(|c| c.id == "qa-second");
             a.open_editor(second, a.now());
         }
     }),
@@ -626,7 +628,7 @@ const DRAFT_PLAN: &[S] = &[
     S::Do(|a, _, log| {
         a.go_tab(3, a.now());
         a.test_kind(1);
-        log.push(format!("Черновиков после: {}, без правок: {}", a.visible(3).len(), !a.editor.has_draft("qa-second")));
+        log.push(format!("Черновиков после: {}, без правок: {}", a.visible(crate::app::VIDEO_LIST).len(), !a.editor.has_draft("qa-second")));
         if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("resume") {
             a.test_kind(2);
             log.push(format!("Экспорт: {:?}", a.test_edited_file()));

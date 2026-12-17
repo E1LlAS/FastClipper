@@ -442,6 +442,34 @@ pub fn clip_download_url_q(slug: &str, max_h: u32) -> R<String> {
     Ok(format!("{}?{}", s(&q[pick], "sourceURL"), query(&[("sig", &s(t, "signature")), ("token", &s(t, "value"))])))
 }
 
+mod download_space;
+
+/// Strictly bounded download for verified release assets (no media/HLS
+/// dispatch and no alternate transport with a different size limit).
+pub(crate) fn download_bounded(url: &str, path: &std::path::Path, limit: u64, mut progress: impl FnMut(f64)) -> R<()> {
+    download_space::budget(path, Some(limit), limit)?;
+    let response = agent_long().get(url).call().map_err(|_| "не удалось получить артефакт релиза")?;
+    if !response.status().is_success() {
+        return Err(format!("сервер релиза ответил {}", response.status().as_u16()));
+    }
+    let mut reader = response.into_body().into_reader().take(limit.saturating_add(1));
+    let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(path).map_err(|e|e.to_string())?;
+    let mut count = 0u64;
+    let mut bytes = [0; 65536];
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(30 * 60) { return Err("скачивание прервано по времени".into()); }
+        let n = reader.read(&mut bytes).map_err(|_| "ошибка чтения артефакта релиза")?;
+        if n == 0 { break; }
+        count += n as u64;
+        if count > limit { return Err("артефакт релиза превысил опубликованный размер".into()); }
+        file.write_all(&bytes[..n]).map_err(|e|e.to_string())?;
+        progress(count as f64 / limit as f64);
+    }
+    if count != limit { return Err("файл скачался не целиком".into()); }
+    file.sync_all().map_err(|e|crate::store::disk_hint(&e))
+}
+
 /// Скачивает файл по ссылке. progress(доля) вызывается по ходу.
 pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<()> {
     // клипы Kick лежат плейлистом, а не одним файлом
@@ -466,15 +494,18 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
         return Err(format!("сервер ответил {}", r.status().as_u16()));
     }
     let total: u64 = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let budget = download_space::budget(path, (total > 0).then_some(total), MEDIA_LIMIT)?;
     let mut rd = r.into_body().into_reader();
-    let tmp = path.with_extension("part");
-    // при любой ошибке недокачанный файл убираем: раньше он оставался лежать (до 200 МБ)
-    let res = (|| -> R<()> {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    // Only this operation's temporary output is removed on failure.
+    let (pending, handle) = crate::store::PendingFile::create(path, "fc-part").map_err(|e| crate::store::disk_hint(&e))?;
+    (|| -> R<()> {
+        let mut f = handle;
         let mut buf = vec![0u8; 1 << 16];
         let mut got = 0u64;
         let mut last = Instant::now();
+        let start = last;
         loop {
+            if start.elapsed() > Duration::from_secs(12 * 60 * 60) { return Err("скачивание превысило лимит по времени".into()); }
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return Err("остановлено".into());
             }
@@ -482,8 +513,9 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
             if k == 0 {
                 break;
             }
-            f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
             got += k as u64;
+            if got > budget || (total > 0 && got > total) { return Err("Скачивание остановлено: файл больше доступного лимита.".into()); }
+            f.write_all(&buf[..k]).map_err(|e| crate::store::disk_hint(&e))?;
             if total > 0 && last.elapsed() > Duration::from_millis(150) {
                 last = Instant::now();
                 progress(got as f64 / total as f64);
@@ -492,13 +524,9 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
         if total > 0 && got != total {
             return Err("файл скачался не целиком".into());
         }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| crate::store::disk_hint(&e))
+    })()?;
+    std::fs::rename(pending.path(), path).map_err(|e| format!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))?;
     progress(1.0);
     Ok(())
 }
@@ -531,24 +559,35 @@ pub fn net_hint() -> String {
 }
 
 /// Запасной путь скачивания: curl из состава Windows. Доли прогресса не даёт.
+const MEDIA_LIMIT: u64 = 128 * 1024 * 1024 * 1024;
+
 fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>) -> R<()> {
-    let tmp = path.with_extension("part");
+    let budget = download_space::budget(path, None, MEDIA_LIMIT)?;
+    let (pending, handle) = crate::store::PendingFile::create(path, "fc-part").map_err(|e| crate::store::disk_hint(&e))?;
+    drop(handle);
     let mut cmd = std::process::Command::new(crate::kick::curl_exe());
-    cmd.args(["-sS", "-f", "-L", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60", "-A", UA, "-o"]).arg(&tmp).arg(url);
+    cmd.args(["-sS", "-f", "-L", "--connect-timeout", "20", "--max-time", "43200", "--max-filesize"])
+        .arg(budget.to_string()).args(["--speed-limit", "1", "--speed-time", "60", "-A", UA, "-o"])
+        .arg(pending.path()).arg(url);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     let mut child = crate::ff::hide(&mut cmd).spawn().map_err(|e| format!("curl не запустился ({e})"))?;
     let status = loop {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&tmp);
             return Err("остановлено".into());
+        }
+        if pending.path().metadata().is_ok_and(|m| m.len() > budget) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Скачивание остановлено: файл больше доступного лимита.".into());
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => std::thread::sleep(Duration::from_millis(150)),
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(e.to_string());
             }
         }
@@ -558,11 +597,13 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>) -
         if let Some(mut e) = child.stderr.take() {
             let _ = e.read_to_string(&mut err);
         }
-        let _ = std::fs::remove_file(&tmp);
         let err = err.trim().trim_start_matches("curl: ").to_string();
         return Err(if err.is_empty() { format!("код {}", status.code().unwrap_or(-1)) } else { err });
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if pending.path().metadata().map_err(|e| crate::store::disk_hint(&e))?.len() > budget {
+        return Err("Скачивание остановлено: файл больше доступного лимита.".into());
+    }
+    std::fs::rename(pending.path(), path).map_err(|e| format!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))
 }
 
 // ---------- чат записи ----------
@@ -726,6 +767,9 @@ pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str)
 }
 
 fn chat_loop(login: &str, stop: &AtomicBool, on_message: &impl Fn(&str,&str)) -> std::io::Result<()> {
+    if crate::proxy::configured() {
+        return Err(std::io::Error::other("IRC Twitch не поддерживает прокси; прямое соединение отключено"));
+    }
     let tcp = TcpStream::connect(("irc.chat.twitch.tv", 6697))?;
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
     let conn = native_tls::TlsConnector::new().map_err(std::io::Error::other)?;
@@ -764,7 +808,7 @@ fn chat_loop(login: &str, stop: &AtomicBool, on_message: &impl Fn(&str,&str)) ->
 
 // ---------- аккаунт пользователя: клипы на Twitch ----------
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TokenInfo {
     pub token: String,
     pub login: String,
@@ -772,16 +816,32 @@ pub struct TokenInfo {
     pub scopes: Vec<String>,
 }
 
+fn twitch_auth_header(prefix: &str, token: &str) -> R<ureq::http::HeaderValue> {
+    let mut value = ureq::http::HeaderValue::from_str(&format!("{prefix} {token}"))
+        .map_err(|_| "Неверный формат токена Twitch.".to_string())?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
     let mut t = token.trim().to_string();
     if t.to_lowercase().starts_with("oauth:") {
         t = t[6..].to_string();
     }
-    let mut r = agent().get("https://id.twitch.tv/oauth2/validate").header("Authorization", &format!("OAuth {t}")).call().map_err(|e| e.to_string())?;
-    if r.status().as_u16() != 200 {
+    if t.is_empty() || t.len() > 8192 || t.bytes().any(|b| b.is_ascii_control()) {
         return Ok(None);
     }
-    let d: Value = r.body_mut().read_json().map_err(|e| e.to_string())?;
+    // Never render underlying request/body errors: they may include sensitive input.
+    // Send the authorization header only to the official validation origin.
+    let mut r = agent().get("https://id.twitch.tv/oauth2/validate").config().max_redirects(0).build()
+        .header("Authorization", twitch_auth_header("OAuth", &t)?).call()
+        .map_err(|_| "Не удалось связаться с Twitch. Проверь подключение и повтори.".to_string())?;
+    match r.status().as_u16() {
+        200 => {}
+        400 | 401 | 403 => return Ok(None),
+        _ => return Err("Twitch не ответил на проверку токена. Попробуй позже.".into()),
+    }
+    let d: Value = r.body_mut().read_json().map_err(|_| "Twitch вернул неожиданный ответ. Попробуй позже.".to_string())?;
     Ok(Some(TokenInfo {
         token: t,
         login: s(&d, "login"),
@@ -803,7 +863,9 @@ static CLIP_SHORT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::
 
 /// Реальная длина клипа на Twitch в секундах. Сразу после создания клипа ещё нет: спрашивать секунд через 15.
 pub fn clip_duration(token: &str, client: &str, id: &str) -> Option<f64> {
-    let mut r = agent().get(&format!("https://api.twitch.tv/helix/clips?id={id}")).header("Authorization", &format!("Bearer {token}")).header("Client-Id", client).call().ok()?;
+    let mut r = agent().get(&format!("https://api.twitch.tv/helix/clips?id={id}"))
+        .config().max_redirects(0).build()
+        .header("Authorization", twitch_auth_header("Bearer", token).ok()?).header("Client-Id", client).call().ok()?;
     if r.status().as_u16() != 200 {
         return None;
     }
@@ -820,6 +882,8 @@ pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Optio
     // без этой добавки у клипа на Twitch срезалось начало момента
     const LATE: f64 = 6.0;
     let asked = duration.map(|d| (d as f64 + LATE + short + extra.max(0.0)).clamp(5.0, 60.0));
+    let authorization = twitch_auth_header("Bearer", token)?;
+    let network_error = |_| "Не удалось связаться с Twitch.".to_string();
     let call = |with_dur: bool, with_title: bool| {
         let mut url = format!("https://api.twitch.tv/helix/clips?broadcaster_id={broadcaster}");
         if let (true, Some(d)) = (with_dur, asked) {
@@ -828,17 +892,18 @@ pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Optio
         if let (true, Some(t)) = (with_title, title.filter(|t| !t.trim().is_empty())) {
             url += &format!("&{}", query(&[("title", t)]));
         }
-        agent().post(&url).header("Authorization", &format!("Bearer {token}")).header("Client-Id", client).send_empty()
+        agent().post(&url).config().max_redirects(0).build()
+            .header("Authorization", authorization.clone()).header("Client-Id", client).send_empty()
     };
-    let mut r = call(true, true).map_err(|e| e.to_string())?;
+    let mut r = call(true, true).map_err(network_error)?;
     // Twitch не принял название (например, запрещённые слова): клип важнее, создаём без него
     if r.status().as_u16() == 400 && title.is_some() {
-        r = call(true, false).map_err(|e| e.to_string())?;
+        r = call(true, false).map_err(network_error)?;
     }
     // Twitch не принял длину: клип выйдет своей длины по умолчанию, по нему запас подстраивать нельзя
     let mut asked = asked;
     if r.status().as_u16() == 400 && duration.is_some() {
-        r = call(false, false).map_err(|e| e.to_string())?;
+        r = call(false, false).map_err(network_error)?;
         asked = None;
     }
     let code = r.status().as_u16();
@@ -848,7 +913,7 @@ pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Optio
         403 => return Err("стример запретил создавать клипы этому аккаунту".into()),
         404 => return Err("стример не в эфире".into()),
         200 | 202 => {}
-        c => return Err(format!("Twitch отказал ({c}): {}", s(&d, "message"))),
+        c => return Err(format!("Twitch отказал ({c}).")),
     }
     let x = &d["data"][0];
     let id = s(x, "id");
@@ -878,9 +943,11 @@ pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Optio
 }
 
 pub fn clip_exists(token: &str, client: &str, id: &str) -> bool {
+    let Ok(header) = twitch_auth_header("Bearer", token) else { return false; };
     agent()
         .get(&format!("https://api.twitch.tv/helix/clips?id={id}"))
-        .header("Authorization", &format!("Bearer {token}"))
+        .config().max_redirects(0).build()
+        .header("Authorization", header)
         .header("Client-Id", client)
         .call()
         .ok()
@@ -891,6 +958,15 @@ pub fn clip_exists(token: &str, client: &str, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_header_is_sensitive_and_invalid_header_error_contains_no_token() {
+        let marker = "SYNTHETIC_TWITCH_HTTP_FIXTURE";
+        let auth = twitch_auth_header("Bearer", marker).unwrap();
+        assert!(auth.is_sensitive());
+        assert!(!format!("{auth:?}").contains(marker));
+        assert!(!twitch_auth_header("OAuth", &format!("{marker}\ninvalid")).unwrap_err().contains(marker));
+    }
 
     fn test_page(messages: Vec<ChatMessage>) -> ChatPage {
         ChatPage { messages, cursor: None, done: false }

@@ -1,7 +1,8 @@
 //! Экран редактора: ролик с рамками, шкала времени, инструменты и окно «Что получится».
+use crate::w::{GlassCombo as _, GlassUi as _};
 use crate::censor::{self, Sound};
 use crate::edit::{self, Banner, Edit, Layer, Presets, Rect4, Src, Text, MODES, SUB_ANIMS, TEXT_ANIMS};
-use crate::engine::{Engine, Event};
+use crate::engine::{Engine, Event, Notice, RenderedClip};
 use crate::extra;
 use crate::{edit::FrameShape, frame_ui};
 use crate::library::Library;
@@ -19,17 +20,33 @@ use std::sync::Arc;
 
 mod overlays;
 mod tracks;
+mod track_selection;
+mod camera_motion;
+mod speech_trim;
 mod scenes;
 mod snap;
 use edit::VideoTrack;
 use overlays::{Timing, BlurDrag};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimelineGroup { Audio, More }
+
+#[derive(Default)]
+struct TimelineTools {
+    open: Option<TimelineGroup>,
+    restore: Option<TimelineGroup>,
+    keys: [Option<egui::Id>; 4],
+}
 
 const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео", "Картинка", "Размытие"];
 const BLUR_TOOL: usize = 6;
 /// Ширина колонки подписей в панелях инструментов: поля встают ровно друг под другом.
 const TOOL_LABEL: f32 = 92.0;
 /// Ниже этой высоты «Что получится» не сжимается: дальше прокручивается то, что стоит под ним.
-const OUT_MIN_H: f32 = 172.0;
+// Below this, three fixed-width columns leave too little room for editor controls.
+const EDITOR_REFLOW_WIDTH: f32 = 940.;
+// Keep the timeline at least 400 pt and the inspector at least 340 pt before switching to pages.
+const EDITOR_TABBED_WIDTH: f32 = 760.;
 /// Высота поля описания: две с половиной строки, длинный текст прокручивается внутри и не толкает кнопки вниз.
 const DESC_H: f32 = 46.0;
 /// Высота шкалы времени: метки, отрезок клипа и три дорожки.
@@ -40,6 +57,37 @@ const UNDO_MAX: usize = 50;
 const DIM: u8 = 120;
 /// Тёмная подложка под линиями и ручками: они читаются на любом кадре и при любом цвете акцента.
 const UNDER: u8 = 150;
+
+/// Allocate the Classic stage by viewport only; clip aspect and current
+/// tool/export status are painted within these stable columns.
+fn classic_columns(area:Rect)->[Rect;3] {
+    let gap=12.;
+    let room=(area.width()-gap*2.).max(0.);
+    let tool=(room*0.26).clamp(276.,370.);
+    let result=(room*0.245).clamp(258.,340.);
+    let source=(room-tool-result).max(0.);
+    let left=Rect::from_min_size(area.min,vec2(source,area.height()));
+    let mid=Rect::from_min_size(pos2(left.right()+gap,area.top()),vec2(tool,area.height()));
+    let right=Rect::from_min_max(pos2(mid.right()+gap,area.top()),area.max);
+    [left,mid,right]
+}
+
+#[test]
+fn classic_wide_stage_budgets_are_nonoverlapping_and_keep_source_largest() {
+    for w in [940.,1060.,1250.,1400.,1750.] {
+        let area=Rect::from_min_size(pos2(16.,110.),vec2(w,485.));
+        let [source,tools,result]=classic_columns(area);
+        assert_eq!(source.left(),area.left());
+        assert_eq!(result.right(),area.right());
+        assert_eq!(tools.left()-source.right(),12.);
+        assert_eq!(result.left()-tools.right(),12.);
+        assert!([source,tools,result].iter().all(|r| r.top()==area.top() && r.height()==area.height()));
+        assert!(source.width()>tools.width().max(result.width()));
+        assert!((276. ..=370.).contains(&tools.width()));
+        assert!((258. ..=340.).contains(&result.width()));
+    }
+}
+
 
 /// За что взяли рамку на ролике.
 #[derive(Clone, Copy, PartialEq)]
@@ -232,6 +280,8 @@ fn drag_interval(start: f64, end: f64, mode: u8, value: f64, span: f64, cap: f64
 struct Draft {
     #[serde(default)]
     recording: Option<Clip>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    source: Option<SourceId>,
     edit: Edit,
     desc: String,
     baseline: String,
@@ -244,7 +294,25 @@ fn draft_path(id: &str) -> PathBuf {
 }
 
 fn draft_stamp(e: &Edit, desc: &str) -> String {
-    format!("{}\n{}", stamp(e), desc.trim())
+    let mut draft=format!("{}\n{}", stamp(e), desc.trim());
+    if e.speech_origin.is_some() || !e.speech_signals.is_empty() || e.visual_coverage.is_some() {
+        use std::hash::{Hash, Hasher};
+        let mut h=std::collections::hash_map::DefaultHasher::new();
+        let evidence=serde_json::to_vec(&(&e.speech_origin,&e.speech_signals,&e.visual_coverage)).unwrap_or_default();
+        evidence.hash(&mut h);
+        draft.push_str(&format!("\n/analysis/{:016x}",h.finish()));
+    }
+    draft
+}
+
+struct SpeechRequest {
+    origin: SpeechOrigin,
+    captions: Option<Vec<Phrase>>,
+}
+impl SpeechRequest {
+    fn current(&self, e:&Edit)->bool {
+        self.origin.matches_request(e) && self.captions.as_ref().is_none_or(|before| *before==e.subs)
+    }
 }
 
 struct CamJob {
@@ -266,15 +334,46 @@ fn cam_file(path: &str) -> Option<(u64, std::time::SystemTime)> {
     Some((m.len(),m.modified().ok()?))
 }
 
+type SilenceKey = (String, f64, f64, usize);
+type SilenceResult = Result<Vec<(f64, f64)>, String>;
+
+struct DuplicateScan {
+    id: String,
+    stop: Arc<AtomicBool>,
+    checked: Arc<std::sync::atomic::AtomicUsize>,
+    total: usize,
+    rx: std::sync::mpsc::Receiver<Result<edit::clip_review::DuplicateResult,String>>,
+}
+impl Drop for DuplicateScan {
+    fn drop(&mut self) { self.stop.store(true,Ordering::Relaxed); }
+}
+
+struct ExportProblem {
+    clip_id: String,
+    detail: String,
+    // A created MP4 is not equivalent to a committed catalog entry.
+    pending_output: Option<String>,
+    registration_failed: bool,
+}
+
+impl ExportProblem {
+    fn title(&self) -> &'static str {
+        if self.registration_failed { "Видео создано, но не в библиотеке" } else { "Экспорт не завершён" }
+    }
+}
+
 pub struct EditorUi {
     /// поиск вебки идёт в фоне: какой файл и откуда придёт ответ
     cam_job: Option<CamJob>,
+    motion_job: Option<camera_motion::MotionJob>,
+    trim_job: Option<speech_trim::TrimJob>,
     /// найденные раскладки по файлам: повторное открытие клипа не ищет заново
     cam_cache: HashMap<String, ((u64, std::time::SystemTime), crate::camfind::Layout)>,
     /// клипы, открытые в редакторе разом: между ними переключаются стрелками в заголовке
     pub queue: Vec<Clip>,
     /// Черновики привязаны к клипу, а не к текущей очереди редактора.
     drafts: HashMap<String, Draft>,
+    active_source: Option<SourceId>,
     pub(crate) extend_request: Option<Clip>,
     draft_baseline: String,
     draft_last: String,
@@ -309,8 +408,6 @@ pub struct EditorUi {
     banner_previews: HashMap<usize, BannerPreview>,
     textures: HashMap<String, (TextureHandle, [usize; 2], Arc<RgbaImage>)>,
     tool: usize,
-    tool_t0: f64,
-    tool_from: usize,
     grab: Option<Grab>,
     line_drag: Option<LineDrag>,
     magnet: snap::Magnet,
@@ -321,7 +418,6 @@ pub struct EditorUi {
     /// на сколько точек выше или ниже границы её взяли: линия не прыгает под курсор
     div_off: f32,
     /// измеренная высота всего, что стоит под «Что получится»: по ней считается высота результата
-    right_low: f32,
     desc: String,
     text_input: String,
     text_font: String,
@@ -357,6 +453,10 @@ pub struct EditorUi {
     sub_list_h: f32,
     timeline_zoom: f64,
     timeline_start: f64,
+    lane_hint: Option<String>,
+    stock_revision:u64,
+    exit_problem:Option<String>,
+    track_selection: track_selection::Selection,
     tracks_expanded: bool,
     tracks_sidebar: bool,
     tracks_sidebar_tab: usize,
@@ -367,13 +467,28 @@ pub struct EditorUi {
     sub_note: (String, bool),
     sub_busy: bool,
     sub_stop: Arc<AtomicBool>,
+    sub_request: Option<SpeechRequest>,
     auto_blur: auto_blur::Scan,
+    director: director::Director,
+    timeline_tools: TimelineTools,
+    pause_scan: Option<(SilenceKey, std::sync::mpsc::Receiver<SilenceResult>, Arc<AtomicBool>)>,
+    pause_review: Option<(SilenceKey, Vec<(f64, f64)>)>,
+    audio_ab: Option<crate::audio::Audio>,
+    subtitle_query: String,
+    semantic_scan: Option<(u64, std::sync::mpsc::Receiver<Result<Vec<usize>, String>>)>,
+    semantic_matches: Option<(u64, Vec<usize>)>,
+    pub(crate) semantic_probe: edit::clip_review::SemanticProbe,
+    duplicate_scan: Option<DuplicateScan>,
+    duplicate_matches: Vec<String>,
     /// Повторный поиск мата не меняет ни фразы, ни слова для пересборки субтитров.
-    censor_words: Option<Vec<subs::Word>>,
+    censor_words: Option<(SpeechOrigin, Vec<subs::Word>)>,
     censor_matches: Option<CensorMatches>,
     /// Выбор для новых сигналов. Существующие хранят свой звук в Range.
     beep_sound: Sound,
     exporting: Option<Arc<crate::export_progress::Progress>>,
+    export_error: Option<ExportProblem>,
+    narrow_page: usize,
+    narrow_tool_view: Option<(usize, usize)>,
     last_saved: Option<String>,
     pub want_editor: bool,
     pub saved_now: bool,
@@ -498,12 +613,12 @@ fn btn_if(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool) -> egui::
     resp
 }
 
-/// Кружок «?»: длинное объяснение живёт в подсказке и не занимает место в панели.
+/// Подсказка с прежней зоной наведения и общей иконкой «вопрос → галочка».
 fn help(ui: &mut Ui, p: &Pal, tip: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     ui.painter().circle_filled(r.center(), 10.0, w::lerp(p.soft, p.soft_hover, h));
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, "?", w::fb(w::T_HINT), w::lerp(p.muted, p.text, h));
+    w::help_at(ui, p, r.center(), resp.id, resp.enabled() && resp.hovered());
     resp.on_hover_text(tip)
 }
 
@@ -540,7 +655,7 @@ fn sample_scaled_banner_without_background() {
 /// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
 fn stamp(e: &Edit) -> String {
     let frames=if e.scenes.is_empty(){&e.rects[..]}else{&[]};
-    let mut stamp=format!("{:?}", ((e.a, e.b, &e.mode, e.shape, e.crop, e.fill_x, frames, &e.scenes), (&e.texts, &e.banners, &e.blurs, &e.track_order), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume, e.speed), (&e.ranges, &e.music), &e.look));
+    let mut stamp=format!("{:?}", ((e.a, e.b, &e.mode, e.shape, e.crop, e.fill_x, frames, &e.scenes), (&e.texts, &e.banners, &e.blurs, &e.track_order), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume, e.speed), (&e.ranges, &e.music, e.improve_audio), &e.look));
     if let Some(n)=e.audio_track {stamp.push_str(&format!("/audio/{n}"));}
     stamp
 }
@@ -577,6 +692,8 @@ fn source_time(at: f64, start: f64, pauses: &[(f64,f64)]) -> f64 {
 fn inserted_time(source: f64, start: f64, pauses: &[(f64, f64)]) -> f64 {
     source + pauses.iter().filter(|(at, _)| start + at < source).map(|(_, d)| *d).sum::<f64>()
 }
+
+const RULER_KEYS: &str = "Шкала времени (F6) · ←/→: 1/30 с · Shift + ←/→: 1 с · Home/End: границы записи · Shift + Home/End: поставить начало/конец клипа";
 
 fn t_fmt(sec: f64) -> String {
     let tenths = (sec.max(0.0) * 10.0).round() as u64;
@@ -766,6 +883,78 @@ mod speed_tests {
     }
 
     #[test]
+    fn ruler_tab_focus_seeks_and_leaves_text_and_horizontal_shortcuts_alone() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        let store = Arc::new(std::sync::Mutex::new(store::Store { cfg: Default::default(), clips: vec![] }));
+        let mut ed = EditorUi::new(store.clone(), Engine::new(store,crossbeam_channel::unbounded().0), ctx.clone());
+        // A missing local fixture keeps this a UI/transport test, with no network or renderer dependency.
+        ed.player.path = std::env::temp_dir().join("fastclipper-keyboard-missing-fixture.mp4").to_string_lossy().into_owned();
+        ed.player.pos = 0.9;
+        ed.e.dur = 10.0;
+        ed.e.b = 10.0;
+        ed.e.banners.push(edit::Banner { t: 1.0, d: 2.0, pause: true, ..ed.bn_next.clone() });
+        let mut text = String::new();
+        let mut field = None;
+        let mut frame = |ed: &mut EditorUi, events| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(616.0,260.0))), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ed.timeline(ui, &p, 616.0);
+                field = Some(ui.text_edit_singleline(&mut text).id);
+            });
+            output.textures_delta.clear();
+            let has_ring = output.shapes.iter().any(|clip| matches!(&clip.shape,
+                egui::Shape::Rect(rect) if rect.stroke.width == 1.5 && rect.stroke.color == p.text && rect.rect.height() == 19.0
+            ));
+            (ctx.memory(|m| m.focused()), has_ring, field)
+        };
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let nearly = |a:f64,b:f64| assert!((a-b).abs() < 1e-8, "{a} != {b}");
+        frame(&mut ed, vec![]);
+        frame(&mut ed, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        nearly(ed.player.pos, 0.9);
+        let (ruler, ring, _) = frame(&mut ed, vec![key(Key::Tab, Modifiers::NONE)]);
+        assert!(ruler.is_some() && ring, "Tab should focus and visibly outline the ruler");
+        frame(&mut ed, vec![]);
+        assert_eq!(frame(&mut ed, vec![key(Key::ArrowRight, Modifiers::NONE)]).0, ruler);
+        nearly(ed.player.pos, 0.9 + 1.0 / crate::player::FPS);
+        frame(&mut ed, vec![key(Key::ArrowRight, Modifiers::ALT)]);
+        nearly(ed.player.pos, 0.9 + 1.0 / crate::player::FPS);
+        frame(&mut ed, vec![key(Key::ArrowLeft, Modifiers::NONE)]);
+        nearly(ed.player.pos, 0.9);
+        frame(&mut ed, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        nearly(ed.player.pos, 0.9 + 1.0 / crate::player::FPS);
+        frame(&mut ed, vec![key(Key::ArrowRight, Modifiers::SHIFT)]);
+        nearly(ed.player.pos, 1.0);
+        nearly(ed.timeline_position(), 1.9 + 1.0 / crate::player::FPS);
+        assert!(ed.bn_hold.is_some());
+        ed.timeline_zoom = 4.0;
+        frame(&mut ed, vec![key(Key::End, Modifiers::NONE)]);
+        nearly(ed.player.pos, 10.0);
+        nearly(ed.timeline_start, 9.0);
+        assert!(ed.bn_hold.is_none());
+        frame(&mut ed, vec![key(Key::Home, Modifiers::NONE)]);
+        nearly(ed.player.pos, 0.0);
+        nearly(ed.timeline_start, 0.0);
+        let mut moved_through_row = false;
+        let mut reached_field = false;
+        for _ in 0..10 {
+            let (focus, ring, field) = frame(&mut ed, vec![key(Key::Tab, Modifiers::NONE)]);
+            assert!(!ring);
+            if focus == field {
+                reached_field = true;
+                break;
+            }
+            moved_through_row |= ed.track_selection.owner == focus && focus.is_some();
+        }
+        assert!(moved_through_row && reached_field);
+        frame(&mut ed, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        nearly(ed.player.pos, 0.0);
+    }
+
+    #[test]
     fn long_recording_keeps_tiny_bodies_and_trim_separate() {
         let ctx = egui::Context::default();
         w::setup_fonts(&ctx);
@@ -871,13 +1060,18 @@ mod censor_ui_tests {
         ed.e.a = 10.;
         ed.e.b = 18.;
         let word = |at| subs::Word { t0: at, t1: at + 0.25, text: "shit".into() };
+        let file=std::env::temp_dir().join(format!("fc-censor-source-{:x}",rand::random::<u64>()));
+        std::fs::write(&file,b"synthetic source").unwrap();
+        ed.e.path=file.to_string_lossy().into_owned();
         ed.e.words = vec![word(11.)];
+        ed.e.speech_origin=SpeechOrigin::capture(&ed.e);
         ed.e.subs = vec![Phrase { t0: 11., t1: 12.8, text: "Моя фраза".into() }];
         let original = ed.e.subs.clone();
         assert_eq!(ed.censor_count(), 1);
         let cache = ed.censor_matches.as_ref().unwrap();
         assert!(!cache.current(&ed.e, cache.revision.wrapping_add(1)));
         let job = ed.sub_stop.clone();
+        ed.sub_request=Some(SpeechRequest { origin: SpeechOrigin::capture(&ed.e).unwrap(), captions: None });
         ed.event(Event::Subs(Ok(vec![word(14.)]), job.clone(), true));
         assert_eq!(ed.e.subs, original);
         assert_eq!(ed.e.words, [word(11.)]);
@@ -899,9 +1093,67 @@ mod censor_ui_tests {
         assert_eq!(ed.e.ranges[0].sound, Sound::Robot);
         assert!((ed.e.ranges[0].t1 - 4.325).abs() < 1e-6);
         ed.e.ranges.clear();
+        ed.sub_request=Some(SpeechRequest { origin: SpeechOrigin::capture(&ed.e).unwrap(), captions: None });
         ed.event(Event::Subs(Ok(vec![]), job, true));
         assert_eq!(ed.censor_count(), 0);
         assert_eq!(ed.e.subs, original);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn recognition_does_not_cross_voice_trim_source_or_manual_edits() {
+        let mut ed=editor();
+        let file=std::env::temp_dir().join(format!("fc-audio-scope-{:x}",rand::random::<u64>()));
+        std::fs::write(&file,b"synthetic editable audio source").unwrap();
+        ed.e.path=file.to_string_lossy().into_owned();
+        ed.e.a=10.; ed.e.b=18.;
+        ed.e.audio_track=Some(0);
+        ed.player.audio_track=Some(0);
+        ed.e.words=vec![subs::Word {t0:11., t1:11.4,text:"shit".into()}];
+        ed.e.speech_origin=SpeechOrigin::capture(&ed.e);
+        ed.e.subs=vec![Phrase {t0:11.,t1:12.,text:"Ручная фраза".into()}];
+        ed.e.ranges=vec![signal(6.,0.4,Sound::Double)];
+        ed.voices=vec![crate::cinema::Voice::default(),crate::cinema::Voice::default()];
+        assert_eq!(ed.censor_count(),1);
+        let mut old_job=ed.sub_stop.clone();
+        let request=|ed:&EditorUi|Some(SpeechRequest{origin:SpeechOrigin::capture(&ed.e).unwrap(),captions:Some(ed.e.subs.clone())});
+        ed.sub_request=request(&ed);
+        ed.sub_busy=true;
+        ed.select_voice(1);
+        assert!(ed.is_stale_signal(&ed.e.ranges[0]));
+        assert!(old_job.load(Ordering::Relaxed));
+        assert_eq!(ed.censor_count(),0);
+        assert!(ed.speech_note().is_some());
+        assert_eq!(ed.e.ranges.len(),1);
+        ed.event(Event::Subs(Ok(vec![subs::Word{t0:11.,t1:11.5,text:"Старый результат".into()}]),old_job,true));
+        assert_eq!(ed.e.subs[0].text,"Ручная фраза");
+        old_job=ed.sub_stop.clone();
+        ed.sub_request=request(&ed);
+        ed.sub_busy=true;
+        let signal_source_time = ed.e.a + ed.e.ranges[0].t0;
+        ed.move_start(9.);
+        assert_eq!(ed.e.a + ed.e.ranges[0].t0, signal_source_time);
+        ed.event(Event::Subs(Ok(vec![]),old_job.clone(),false));
+        assert_eq!(ed.e.words.len(),1);
+        assert!(ed.verified_words().is_empty());
+        ed.sub_request=request(&ed);
+        ed.sub_busy=true;
+        ed.e.subs[0].text="Новая ручная фраза".into();
+        ed.event(Event::Subs(Ok(vec![subs::Word {t0:12.,t1:13.,text:"Подмена".into()}]),old_job.clone(),false));
+        assert_eq!(ed.e.subs[0].text,"Новая ручная фраза");
+        ed.e.speech_origin=SpeechOrigin::capture(&ed.e);
+        assert!(ed.is_stale_signal(&ed.e.ranges[0]));
+        assert!(ed.speech_note().is_some());
+        ed.sub_request=request(&ed);
+        ed.sub_busy=true;
+        std::fs::write(&file,b"different synthetic revision").unwrap();
+        ed.event(Event::Subs(Ok(vec![]),old_job,false));
+        assert!(ed.verified_words().is_empty());
+        assert_eq!(ed.e.ranges.len(),1);
+        let serialized=serde_json::to_vec(&ed.e).unwrap();
+        let reopened:Edit=serde_json::from_slice(&serialized).unwrap();
+        assert!(reopened.speech_origin.is_some_and(|origin|!origin.covers(&ed.e)));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
@@ -923,6 +1175,254 @@ mod censor_ui_tests {
     }
 }
 
+#[cfg(test)]
+mod responsive_editor_tests {
+    use super::*;
+    use egui::{Event as Input, Modifiers, PointerButton, RawInput, epaint::{ClippedShape, Shape}};
+
+    fn test_editor() -> EditorUi {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let store = Arc::new(std::sync::Mutex::new(store::Store { cfg: Default::default(), clips: vec![] }));
+        let mut ed = EditorUi::new(store.clone(), Engine::new(store, crossbeam_channel::unbounded().0), ctx);
+        ed.e.dur = 10.;
+        ed.e.b = 10.;
+        ed.e.path = "responsive-editor-fixture.mp4".into();
+        ed.e.size = (1920,1080);
+        ed.clip = Some(Clip {id:"responsive-editor-fixture".into(), title:"Тестовый клип".into(), ..Default::default()});
+        ed.draft_baseline = draft_stamp(&ed.e,&ed.desc);
+        ed
+    }
+
+    fn frame(ed:&mut EditorUi,width:f32,events:Vec<Input>)->egui::FullOutput{
+        let ctx=ed.ctx.clone();
+        let p=w::palette("dark");
+        let input=RawInput {
+            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(width,620.))),
+            events,
+            ..Default::default()
+        };
+        let mut out=ctx.run_ui(input,|ui| ed.show(ui,&p,false));
+        // Headless input test: render commands are inspected, no GPU painter owns the textures.
+        out.textures_delta.clear();
+        out
+    }
+
+    fn locate(shapes:&[ClippedShape],candidate:&str)->Option<Pos2>{
+        fn find(shape:&Shape,clip:Rect,candidate:&str)->Option<Pos2>{
+            match shape {
+                Shape::Text(t) if t.galley.job.text.contains(candidate) => {
+                    let center=t.pos+t.galley.rect.center().to_vec2();
+                    clip.contains(center).then_some(center)
+                }
+                Shape::Vec(group)=>group.iter().find_map(|s|find(s,clip,candidate)),
+                _=>None,
+            }
+        }
+        shapes.iter().find_map(|s|find(&s.shape,s.clip_rect,candidate))
+    }
+
+    fn click(ed:&mut EditorUi,width:f32,at:Pos2)->egui::FullOutput{
+        let button=|pressed|Input::PointerButton{pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        frame(ed,width,vec![Input::PointerMoved(at),button(true)]);
+        frame(ed,width,vec![Input::PointerMoved(at),button(false)])
+    }
+
+    #[test]
+    fn narrow_editor_tabs_keep_clip_and_controls_accessible(){
+        let mut ed=test_editor();
+        let width=680.;
+        let first=frame(&mut ed,width,vec![]);
+        assert!(locate(&first.shapes,"Экспорт MP4").is_some());
+        assert_eq!(ed.narrow_page,0);
+        assert!(locate(&first.shapes,"Смотреть").is_some());
+        let at=locate(&first.shapes,"Инструменты").expect("visible tools tab");
+        let tools=click(&mut ed,width,at);
+        assert_eq!(ed.narrow_page,1);
+        assert!(locate(&tools.shapes,"Рамки").is_some());
+        let at=locate(&tools.shapes,"Итоговый кадр").expect("visible contextual result");
+        let other=click(&mut ed,width,at);
+        assert_eq!(ed.narrow_tool_view,Some((0,1)));
+        assert_eq!(ed.narrow_page,1);
+        let at=locate(&other.shapes,"Результат").expect("visible result tab");
+        let result=click(&mut ed,width,at);
+        assert_eq!(ed.narrow_page,2);
+        assert!(locate(&result.shapes,"Что получится").is_some());
+        assert!(locate(&result.shapes,"Экспорт MP4").is_some());
+        let wide=frame(&mut ed,1240.,vec![]);
+        assert!(locate(&wide.shapes,"Что получится").is_some());
+        assert!(locate(&wide.shapes,"Развернуть дорожки").is_some());
+        let narrow_again=frame(&mut ed,width,vec![]);
+        assert!(locate(&narrow_again.shapes,"Монтаж").is_some());
+        assert_eq!(ed.narrow_page,2);
+        assert_eq!(ed.e.path,"responsive-editor-fixture.mp4");
+        assert_eq!(ed.e.b,10.);
+    }
+
+    #[test]
+    fn compact_toolbar_keeps_primary_actions_and_keyboard_focus() {
+        let mut ed = test_editor();
+        ed.e.has_audio = true;
+        let width = 680.;
+        let key = |key| vec![Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let base = frame(&mut ed,width,vec![]);
+        for label in ["Смотреть", "Вырезать кусок", "Звук", "Ещё"] {
+            assert!(locate(&base.shapes,label).is_some(), "missing visible {label}");
+        }
+        for label in ["Убрать звук", "Громкость клипа", "Найти паузы", "1.5×"] {
+            assert!(locate(&base.shapes,label).is_none(), "{label} leaked out of groups");
+        }
+
+        let ctx = ed.ctx.clone();
+        let audio_key = ed.timeline_tools.keys[1].unwrap();
+        ctx.memory_mut(|m| m.request_focus(audio_key));
+        frame(&mut ed,width,key(egui::Key::Space));
+        assert!(ed.timeline_tools.open == Some(TimelineGroup::Audio), "Space must open the focused group, not playback");
+        let audio_ui = frame(&mut ed,width,vec![]);
+        let close_focus = ctx.memory(|m| m.focused());
+        assert!(close_focus.is_some() && close_focus != Some(audio_key));
+        assert!(locate(&audio_ui.shapes,"Громкость клипа").is_some());
+        assert!(locate(&audio_ui.shapes,"Найти паузы").is_none());
+        frame(&mut ed,width,key(egui::Key::Tab));
+        assert_ne!(ctx.memory(|m| m.focused()),close_focus, "Tab must enter Audio controls");
+        let more = ed.timeline_tools.keys[2].unwrap();
+        frame(&mut ed,width,key(egui::Key::Escape));
+        frame(&mut ed,width,vec![]);
+        assert!(ed.timeline_tools.open.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(audio_key), "Escape returns to the opener");
+        ctx.memory_mut(|m| m.request_focus(more));
+        frame(&mut ed,width,key(egui::Key::Enter));
+        let more_ui=frame(&mut ed,width,vec![]);
+        assert!(ed.timeline_tools.open == Some(TimelineGroup::More));
+        assert!(locate(&more_ui.shapes,"Найти паузы").is_some());
+        let target=locate(&more_ui.shapes,"1.5×").expect("speed choice is visible in More");
+        click(&mut ed,width,target);
+        assert_eq!(ed.e.speed,1.5);
+        frame(&mut ed,width,key(egui::Key::Escape));
+        let idle=frame(&mut ed,width,vec![]);
+        let at=locate(&idle.shapes,"Звук").unwrap();
+        click(&mut ed,width,at);
+        let audio=frame(&mut ed,width,vec![]);
+        let at=locate(&audio.shapes,"Убрать звук").unwrap();
+        click(&mut ed,width,at);
+        assert_eq!(ed.e.ranges.len(),1);
+        assert!(!ed.e.ranges[0].cut);
+        assert!(ed.timeline_tools.open.is_none());
+    }
+
+    #[test]
+    fn closed_toolbar_processes_pause_search_and_only_review_can_add_ranges() {
+        let mut ed = test_editor();
+        ed.e.has_audio = true;
+        let (tx,rx)=std::sync::mpsc::channel();
+        ed.pause_scan=Some((ed.silence_key(),rx,Arc::new(AtomicBool::new(false))));
+        tx.send(Ok(vec![(2.0,3.0)])).unwrap();
+        let width=680.;
+        let idle=frame(&mut ed,width,vec![]);
+        assert!(ed.timeline_tools.open.is_none());
+        assert!(ed.pause_scan.is_none() && ed.pause_review.is_some());
+        assert!(ed.e.ranges.is_empty());
+        click(&mut ed,width,locate(&idle.shapes,"Ещё").unwrap());
+        let review=frame(&mut ed,width,vec![]);
+        click(&mut ed,width,locate(&review.shapes,"Добавить вырезки: 1").unwrap());
+        assert_eq!(ed.e.ranges.len(),1);
+        assert!(ed.e.ranges[0].cut);
+    }
+
+    #[test]
+    fn compact_actions_and_ruler_remain_visible_with_a_tall_track_stack() {
+        let mut ed = test_editor();
+        ed.timeline_zoom = 2.0;
+        ed.e.banners = vec![ed.bn_next.clone(); 16];
+        let viewport = Rect::from_min_size(Pos2::ZERO,vec2(735.0,480.0));
+        let ctx = ed.ctx.clone();
+        let p = w::palette("dark");
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| ed.show(ui,&p,false));
+        out.textures_delta.clear();
+        for label in ["Смотреть", "Вырезать кусок", "Звук", "Ещё", "0:"] {
+            assert!(locate(&out.shapes,label).is_some_and(|at| viewport.contains(at)), "{label} needs to stay visible");
+        }
+        assert!(ed.timeline_tools.keys[..3].iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn medium_editor_keeps_timeline_and_inspector_side_by_side(){
+        let mut ed=test_editor();
+        let width=820.;
+        let first=frame(&mut ed,width,vec![]);
+        let source=locate(&first.shapes,"Исходник").expect("preview toggle");
+        let inspector=locate(&first.shapes,"Инструменты").expect("inspector toggle");
+        assert!(inspector.x > source.x + 300.);
+        assert!(locate(&first.shapes,"Экспорт MP4").is_some());
+        // The middle arrangement discloses clip settings while the timeline stays put.
+        let at=locate(&first.shapes,"Клип").expect("clip settings toggle");
+        let output=click(&mut ed,width,at);
+        assert_eq!(ed.tracks_sidebar_tab,1);
+        assert_eq!(ed.tracks_preview,1);
+        assert!(locate(&output.shapes,"Исходник").is_some());
+        assert!(locate(&output.shapes,"Описание").is_some());
+        ed.export_id=ed.clip.as_ref().unwrap().id.clone();
+        let _=ed.finish_export(Err("Не хватает места.".into()));
+        for w in [1240.,820.,680.] {
+            let failure=frame(&mut ed,w,vec![]);
+            assert!(locate(&failure.shapes,"Экспорт не завершён").is_some());
+            assert!(locate(&failure.shapes,"Скопировать диагностику").is_some());
+        }
+    }
+
+    #[test]
+    fn rendered_file_without_catalog_commit_is_warning_not_ready() {
+        let temp = crate::live::SessionDir::new("editor-catalog-warning").unwrap();
+        let file = temp.0.join("rendered.mp4");
+        std::fs::write(&file,b"local synthetic artifact").unwrap();
+        let mut ed = test_editor();
+        let id = ed.clip.as_ref().unwrap().id.clone();
+        ed.export_id = id.clone();
+        ed.saved_ok = true; // pre-existing green state must not survive the failure
+        let artifact = |has_recovery_record| RenderedClip {
+            clip: Clip { files:vec![file.to_string_lossy().into_owned()], ..Default::default() },
+            has_recovery_record, description_warning:None,
+        };
+        let reject = |_: &Shared, _: Clip| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let pending = ed.finish_export_with(Ok(artifact(true)), reject);
+        assert!(matches!(pending, Notice::Warning(ref msg) if msg.contains("Запись восстановления есть")));
+        assert!(!ed.saved_ok && !ed.saved_now && !ed.saved_ids.contains(&id));
+        let problem = ed.export_error.as_ref().unwrap();
+        assert_eq!(problem.title(), "Видео создано, но не в библиотеке");
+        assert_eq!(problem.pending_output.as_deref(), file.to_str());
+        let view = frame(&mut ed, 820., vec![]);
+        assert!(locate(&view.shapes,"Видео создано, но не в библиотеке").is_some());
+        assert!(locate(&view.shapes,"Клип сохранён").is_none());
+        let unknown = ed.finish_export_with(Ok(artifact(false)), reject);
+        assert!(matches!(unknown, Notice::Warning(ref msg) if msg.contains("Автоматическое восстановление не подтверждено")));
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn header_can_cancel_export_with_sidebar_closed_and_stays_visible_in_large_preview(){
+        let mut ed=test_editor();
+        ed.tracks_expanded=true;
+        ed.tracks_sidebar=false;
+        let width=1240.;
+        let job=Arc::new(crate::export_progress::Progress::default());
+        ed.export_id=ed.clip.as_ref().unwrap().id.clone();
+        ed.exporting=Some(job.clone());
+        let layout=frame(&mut ed,width,vec![]);
+        let at=locate(&layout.shapes,"Остановить экспорт").expect("global stop");
+        assert!(!job.cancelled());
+        let stopping=click(&mut ed,width,at);
+        assert!(job.cancelled());
+        assert!(locate(&stopping.shapes,"Останавливаю").is_some());
+        ed.exporting=None;
+        ed.preview_mode(Some(1));
+        for w in [1240.,680.] {
+            let view=frame(&mut ed,w,vec![]);
+            assert!(locate(&view.shapes,"К дорожкам").is_some());
+            assert!(locate(&view.shapes,"Экспорт MP4").is_some());
+        }
+    }
+}
+
 impl EditorUi {
     pub fn new(store: Shared, eng: Engine, ctx: egui::Context) -> Self {
         let fonts = paint::available();
@@ -931,15 +1431,18 @@ impl EditorUi {
             .filter_map(|file| {
                 let path = file.path();
                 if path.extension()?.to_str()? != "json" { return None; }
-                let mut draft = store::read_json::<Draft>(&path)?;
+                let mut draft=store::read_json::<Draft>(&path)?;
                 draft.edit.speed = edit::bounded_speed(draft.edit.speed);
                 Some((path.file_stem()?.to_str()?.to_owned(), draft))
             }).collect();
         Self {
             cam_job: None,
+            motion_job: None,
+            trim_job: None,
             cam_cache: HashMap::new(),
             queue: vec![],
             drafts,
+            active_source: None,
             extend_request: None,
             draft_baseline: String::new(),
             draft_last: String::new(),
@@ -970,8 +1473,6 @@ impl EditorUi {
             banner_previews: HashMap::new(),
             textures: HashMap::new(),
             tool: 0,
-            tool_t0: -10.0,
-            tool_from: 0,
             grab: None,
             line_drag: None,
             magnet: Default::default(),
@@ -980,7 +1481,6 @@ impl EditorUi {
             div_drag: None,
             scene_drag: None,
             div_off: 0.0,
-            right_low: 236.0,
             desc: String::new(),
             text_input: String::new(),
             text_font: font,
@@ -1015,11 +1515,26 @@ impl EditorUi {
             sub_note: (String::new(), false),
             sub_busy: false,
             sub_stop: Arc::new(AtomicBool::new(false)),
+            sub_request: None,
             auto_blur: Default::default(),
+            director: Default::default(),
+            timeline_tools: TimelineTools::default(),
+            pause_scan: None,
+            pause_review: None,
+            audio_ab: None,
+            subtitle_query: String::new(),
+            semantic_scan: None,
+            semantic_matches: None,
+            semantic_probe: Default::default(),
+            duplicate_scan: None,
+            duplicate_matches: Vec::new(),
             censor_words: None,
             censor_matches: None,
             beep_sound: Sound::default(),
             exporting: None,
+            export_error: None,
+            narrow_page: 0,
+            narrow_tool_view: None,
             last_saved: None,
             want_editor: false,
             saved_now: false,
@@ -1032,6 +1547,8 @@ impl EditorUi {
             sub_style_open: false,
             timeline_zoom: 1.0,
             timeline_start: 0.0,
+            lane_hint:None, stock_revision:0, exit_problem:None,
+            track_selection: Default::default(),
             tracks_expanded: false,
             tracks_sidebar: true,
             tracks_sidebar_tab: 0,
@@ -1064,10 +1581,30 @@ impl EditorUi {
 
     /// Только остановить просмотр: перед удалением программы новый процесс запускать нельзя, файл останется занят.
     pub fn stop_player(&mut self) {
+        self.audio_ab = None;
         self.stock_play.reset();
         self.music_audio = None;
         self.banner_previews.clear();
         self.player.stop();
+    }
+
+    pub(crate) fn preview_cinema_cue(&mut self, pos: f64) {
+        self.seek_preview(pos.clamp(self.e.a, self.e.b));
+    }
+
+    pub(crate) fn cinema_skip_preview(&mut self, jump: impl FnOnce(f64, f64, f64) -> Option<f64>) {
+        if !self.player.playing || self.bn_hold.is_some() || self.audition_end.is_some() {
+            return;
+        }
+        let Some(next) = jump(self.player.now_pos(), self.e.a, self.e.b) else { return; };
+        if next >= self.e.b - 0.01 {
+            self.seek_preview((self.e.b - 0.01).max(self.e.a));
+        } else {
+            self.seek_preview(next);
+            self.bn_prev = next - self.e.a;
+            self.player.sound_edits(self.e.a, &self.e.ranges);
+            self.player.play(next, self.e.b);
+        }
     }
 
     pub fn has_draft(&self, id: &str) -> bool {
@@ -1091,8 +1628,15 @@ impl EditorUi {
     }
 
     pub(crate) fn select_voice(&mut self, index: usize) {
+        self.audio_ab = None;
         if index>=self.voices.len() || self.e.audio_track==Some(index) {return}
         self.commit_step();
+        // Legacy beeps had no tag. Preserve them, but label the ones that
+        // existed on the previous voice until a person checks them.
+        if let Some(origin)=SpeechOrigin::capture(&self.e) {
+            let old=self.e.ranges.iter().filter(|r|!r.cut&&r.beep>0.).cloned().collect::<Vec<_>>();
+            self.tag_speech_signals(&origin,&old);
+        }
         self.e.audio_track=Some(index);
         self.apply_voice();
         self.commit_step();
@@ -1100,14 +1644,11 @@ impl EditorUi {
 
     fn apply_voice(&mut self) {
         if self.player.audio_track==self.e.audio_track {return}
-        if self.sub_busy {
-            self.sub_stop.store(true,Ordering::SeqCst);
-            self.sub_stop=Arc::new(AtomicBool::new(false));
-            self.sub_busy=false;
-            self.sub_note=("Озвучка изменена. Запусти распознавание ещё раз.".into(),false);
-        }
+        self.cancel_recognition();
+        self.trim_job = None;
         self.censor_matches=None;
         self.censor_words=None;
+        self.sub_note=("Озвучка изменена. Для проверки речи на этой дорожке запусти распознавание.".into(),false);
         let resume=self.player.playing;
         let pos=self.player.now_pos();
         self.player.audio_track=self.e.audio_track;
@@ -1119,16 +1660,43 @@ impl EditorUi {
         self.remember_episode(true);
     }
 
-    pub fn recording_drafts(&self) -> impl Iterator<Item=&Clip> {
-        self.drafts.values().filter_map(|d| d.recording.as_ref()).filter(|c|c.is_full_recording())
+    /// Sources and assets used by other drafts must survive a library removal.
+    pub(crate) fn retained_media_paths(&self, excluding: &std::collections::HashSet<String>) -> Vec<String> {
+        fn collect(out: &mut Vec<String>, edit: &Edit) {
+            if !edit.path.is_empty() { out.push(edit.path.clone()); }
+            out.extend(edit.stock.iter().cloned());
+            out.extend(edit.music.iter().map(|track| track.path.clone()));
+            out.extend(edit.banners.iter().map(|banner| banner.path.clone()));
+        }
+        let mut out = Vec::new();
+        for (id, draft) in &self.drafts {
+            if excluding.contains(id) { continue; }
+            collect(&mut out, &draft.edit);
+            if let Some(recording) = &draft.recording {
+                out.extend(recording.media_references().map(str::to_owned));
+            }
+        }
+        if self.clip.as_ref().is_some_and(|clip| !excluding.contains(&clip.id)) {
+            collect(&mut out, &self.e);
+        }
+        out
     }
 
-    pub fn editor_path<'a>(&self, c: &'a Clip) -> Option<&'a str> {
+    pub fn recording_drafts(&self) -> impl Iterator<Item=&Clip> {
+        self.drafts.values().filter_map(|d| d.recording.as_ref()).filter(|c|c.is_full_recording() || c.id.starts_with("local-project-"))
+    }
+
+    pub fn editor_path<'a>(&'a self, c: &'a Clip) -> Option<&'a str> {
         crate::history::editor_path(c, self.drafts.get(&c.id).map(|d| d.edit.path.as_str()))
     }
 
+    pub(crate) fn draft_source_name(&self,id:&str)->Option<String> {
+        let draft=self.drafts.get(id)?;
+        std::path::Path::new(&draft.edit.path).file_name().map(|name|name.to_string_lossy().into_owned())
+    }
+
     pub fn draft_media(&self, id: &str) -> Option<crate::history::Media> {
-        self.drafts.get(id).map(|d| crate::history::Media { size: d.edit.size, duration: d.edit.dur })
+        self.drafts.get(id).map(|d|crate::history::Media::from_edit(&d.edit))
     }
 
     pub fn clip_home(&self) -> &'static str {
@@ -1146,7 +1714,9 @@ impl EditorUi {
     fn sync_draft(&mut self, id: &str) {
         if store::NO_SAVE.load(Ordering::Relaxed) { return; }
         let path = draft_path(id);
-        let result = if let Some(draft) = self.drafts.get(id) {
+        let result = if path.try_exists().unwrap_or(true) && store::read_json::<Draft>(&path).is_none() {
+            Err(std::io::Error::other("Исходный черновик не прочитан и оставлен без изменений"))
+        } else if let Some(draft) = self.drafts.get(id) {
             std::fs::create_dir_all(store::app_dir().join("drafts"))
                 .and_then(|_| store::write_json(&path, draft))
         } else {
@@ -1154,7 +1724,7 @@ impl EditorUi {
         };
         if let Err(e) = result {
             if self.draft_retry.insert(id.to_owned()) {
-                self.say(format!("Не удалось обновить черновик на диске. Правки остались в памяти до выхода. {e}"));
+                self.say(format!("Не удалось обновить черновик на диске. При выходе можно сохранить копию. {e}"));
             }
         } else {
             self.draft_retry.remove(id);
@@ -1176,7 +1746,8 @@ impl EditorUi {
         } else if now != self.draft_last || leaving {
             self.saved_ok = false;
             self.drafts.insert(id.clone(), Draft {
-                recording: self.clip.as_ref().filter(|c|c.is_full_recording()).cloned(),
+                recording:self.clip.as_ref().filter(|c|c.is_full_recording() || c.id.starts_with("local-project-")).cloned(),
+                source:self.active_source.clone(),
                 edit: self.e.clone(), desc: self.desc.clone(), baseline: self.draft_baseline.clone(),
                 position: self.player.now_pos(), sub_per: self.sub_per,
             });
@@ -1191,8 +1762,11 @@ impl EditorUi {
             self.clip = None;
             self.sub_stop.store(true, Ordering::SeqCst);
             self.cam_job = None;
+            self.motion_job = None;
+            self.trim_job = None;
             self.leave();
             self.e = Edit::default();
+            self.active_source = None;
             self.voices.clear();
             self.censor_words = None;
             self.censor_matches = None;
@@ -1207,7 +1781,40 @@ impl EditorUi {
         self.draft_retry.is_disjoint(gone)
     }
 
+    pub fn prepare_close(&mut self)->bool {
+        self.remember_draft(true);
+        if self.draft_retry.is_empty(){ self.exit_problem=None; return true; }
+        self.exit_problem=Some("Не удалось записать черновик. Закрой программы, которые держат файл открытым, или сохрани копии в другую папку.".into());
+        false
+    }
+    pub fn close_dialog(&mut self,ctx:&egui::Context) {
+        let Some(msg)=self.exit_problem.clone() else{return};
+        egui::Modal::new(egui::Id::unique("draft_save_error")).show(ctx,|ui|{
+            ui.set_max_width(420.);
+            ui.heading("Правки не сохранены");
+            ui.label(msg);
+            if ui.button("Повторить").clicked() && self.prepare_close(){ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+            if ui.button("Сохранить копии и выйти").clicked()
+              && let Some(dir)=rfd::FileDialog::new().pick_folder(){
+                let folder=dir.join(format!("FastClipper-drafts-{:016x}",rand::random::<u64>()));
+                let saved=std::fs::create_dir(&folder).and_then(|_|{
+                    for id in &self.draft_retry {
+                        if let Some(d)=self.drafts.get(id){store::write_json(&folder.join(format!("{}.json",store::safe_name(id))),d)?;}
+                    }
+                    Ok(())
+                });
+                match saved {
+                    Ok(())=>{self.exit_problem=None;ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+                    Err(e)=>self.exit_problem=Some(format!("Не удалось сохранить копии. {e}"))
+                }
+            }
+            if ui.button("Вернуться").clicked(){self.exit_problem=None;}
+        });
+    }
     pub fn leave(&mut self) {
+        self.audio_ab=None;
+        self.cancel_pause_search();
+        self.track_selection = Default::default();
         self.stock_play.reset();
         self.picking_bg = None;
         censor::stop_audition();
@@ -1231,15 +1838,49 @@ impl EditorUi {
         self.eng.emit(Event::Say(t.into()));
     }
 
-    /// Открывает клип. Возвращает сообщение для строки состояния.
-    pub fn load(&mut self, c: &Clip) -> Result<Option<String>, String> {
-        let path = self.editor_path(c).map(str::to_owned);
-        let Some(path) = path else { return Err("Файл клипа не найден: его удалили или переместили.".into()) };
-        // вернулись к тому же клипу (ушли на другую вкладку и открыли его снова): ничего не сбрасываем,
-        // иначе пропадали несохранённые правки и обрывалось идущее распознавание речи
+    /// Synchronous entry point for the isolated scripted editor checks.
+    pub fn load(&mut self,c:&Clip)->Result<Option<String>,String> {
+        let path=self.editor_path(c).ok_or("Файл клипа не найден: его удалили или переместили.")?;
+        let media=PreparedMedia::read(path,false,&AtomicBool::new(false))?;
+        self.load_prepared(c,media,false)
+    }
+
+    pub(crate) fn draft_gate(&mut self,c:&Clip,media:&PreparedMedia)->Result<DraftGate,String> {
+        if !media.is_current() || (!media.chosen && self.editor_path(c)!=Some(media.path())) {
+            return Err("Исходник изменился во время проверки. Черновик сохранён; открой его снова.".into());
+        }
+        // If the current editor still has unsaved work, capture its original
+        // proof before admitting any other source for the same clip ID.
+        self.remember_draft(true);
+        if !self.drafts.contains_key(&c.id) && draft_path(&c.id).try_exists().unwrap_or(true) {
+            return Ok(DraftGate::Unread);
+        }
+        let Some(d)=self.drafts.get(&c.id) else {return Ok(DraftGate::Ready);};
+        if d.source.as_ref().is_some_and(|source|source!=media.source()) {
+            return Ok(DraftGate::Different);
+        }
+        if !crate::history::Media::from_edit(&d.edit).compatible(media.opened.size,media.opened.dur) {
+            return Ok(DraftGate::Geometry);
+        }
+        Ok(if d.source.is_some() { DraftGate::Ready } else { DraftGate::Legacy })
+    }
+
+    pub(crate) fn load_prepared(&mut self,c:&Clip,media:PreparedMedia,confirm_legacy:bool)->Result<Option<String>,String> {
+        let gate=self.draft_gate(c,&media)?;
+        match gate {
+            DraftGate::Ready => (),
+            DraftGate::Legacy if confirm_legacy => (),
+            DraftGate::Legacy => return Err("Исходник старого черновика не подтверждён. Правки сохранены.".into()),
+            DraftGate::Different => return Err("Это другой исходник. Старый черновик не изменён.".into()),
+            DraftGate::Unread => return Err("Не удалось прочитать черновик. Файл сохранён.".into()),
+            DraftGate::Geometry => return Err("Размеры или длина исходника не подходят черновику. Правки сохранены.".into()),
+        }
+        let path=media.path().to_owned();
+        let source=media.source().clone();
         let binding = crate::cinema::Binding::from_clip(c);
-        if self.e.path == path && self.clip.as_ref().is_some_and(|k| k.id == c.id)
-            && self.cinema_key() == binding && !self.saved_ok {
+        if gate==DraftGate::Ready && self.active_source.as_ref()==Some(&source)
+            && self.e.path == path && self.clip.as_ref().is_some_and(|k|k.id==c.id)
+            && self.cinema_key()==binding && !self.saved_ok {
             if let Some(key)=binding.as_ref() {
                 self.shelf.mark_open(key,c);
                 self.remember_episode(true);
@@ -1247,26 +1888,29 @@ impl EditorUi {
             self.eng.emit(Event::EditorOpened(c.clone()));
             return Ok(None);
         }
-        self.remember_draft(true);
-        let draft = self.drafts.get(&c.id).cloned();
-        let (opened, voices) = Edit::open_with_voices(&path);
-        if opened.dur <= 0.0 {
-            return Err("Не удалось открыть видео. Проверь файл и наличие FFmpeg.".into());
-        }
-        if self.draft_media(&c.id).is_some_and(|d| !d.compatible(opened.size, opened.dur)) {
-            return Err("Исходник черновика изменился. Верни исходный файл, чтобы продолжить монтаж.".into());
-        }
+        let draft=self.drafts.get(&c.id).cloned();
+        let relocate=draft.as_ref().is_some_and(|d|d.edit.path!=path);
+        let clean=media.clean;
+        let (opened,voices)=(media.opened,media.voices);
+        self.active_source=Some(source);
         censor::stop_audition();
         self.player.stop();
+        self.timeline_tools = TimelineTools::default();
         self.cam_job = None;
+        self.motion_job = None;
+        self.trim_job = None;
         self.music_audio = None;
         self.library.reset_clip();
         self.banner_previews.clear();
         self.audition_end = None;
         let keep_sub = self.e.sub.clone();
-        let stock = (self.e.stock.clone(), self.e.stock_size);
+        let stock = if clean { (None,(16,9)) } else {(self.e.stock.clone(),self.e.stock_size)};
         self.auto_blur = Default::default();
+        self.director = Default::default();
         self.e = opened;
+        self.stock_revision=self.stock_revision.wrapping_add(1);
+        self.audio_ab=None;
+        self.track_selection = Default::default();
         self.voices = voices;
         self.e.sub = keep_sub;
         (self.e.stock, self.e.stock_size) = stock;
@@ -1274,6 +1918,8 @@ impl EditorUi {
         self.clip = Some(c.clone());
         self.timeline_zoom = 1.0;
         self.timeline_start = 0.0;
+        self.narrow_page = 0;
+        self.narrow_tool_view = None;
         self.desc = c.desc.clone();
         self.sub_sel = None;
         self.sub_note = (String::new(), false);
@@ -1291,9 +1937,7 @@ impl EditorUi {
         self.div_drag = None;
         self.scene_drag = None;
         self.foot_drag = None;
-        self.sub_stop.store(true, Ordering::SeqCst);
-        self.sub_stop=Arc::new(AtomicBool::new(false));
-        self.sub_busy=false;
+        self.cancel_recognition();
         self.censor_words = None;
         self.censor_matches = None;
         self.frame_img = None;
@@ -1310,6 +1954,18 @@ impl EditorUi {
             let (size, dur, has_audio) = (self.e.size, self.e.dur, self.e.has_audio);
             self.e = d.edit;
             self.e.path = path.clone();
+            if gate==DraftGate::Legacy {
+                self.e.words.clear();
+                self.e.speech_origin=None;
+                self.e.visual_coverage=None;
+                for mask in self.e.blurs.iter_mut().filter(|mask|mask.auto) {mask.review=true;}
+                if let Some(origin)=SpeechOrigin::capture(&self.e) {
+                    let ranges=self.e.ranges.iter().filter(|r|!r.cut&&r.beep>0.).cloned().collect::<Vec<_>>();
+                    self.tag_speech_signals(&origin,&ranges);
+                }
+                for tag in &mut self.e.speech_signals {tag.invalidate();}
+                note=Some("Черновик открыт. Проверь субтитры, сигналы и области 18+; автоматические проверки нужно запустить заново.".into());
+            }
             self.e.size = size;
             self.e.dur = dur;
             self.e.has_audio = has_audio;
@@ -1324,9 +1980,9 @@ impl EditorUi {
             if let Some(stock) = self.e.stock.clone() {
                 self.pick_stock(&stock);
             }
-        } else if let Some(pr) = self.presets.auto.clone().and_then(|n| self.presets.get(&n).cloned()) {
-            note = Some(self.apply_preset_now(&pr));
-        } else if self.e.mode != "frame" && binding.is_none() {
+        } else if !clean && let Some(pr)=self.presets.auto.clone().and_then(|n|self.presets.get(&n).cloned()) {
+            note=Some(self.apply_preset_now(&pr));
+        } else if !clean && self.e.mode!="frame" && binding.is_none() {
             // свой шаблон не выбран: рамки ставит поиск вебки (вертикальным клипам он не нужен)
             self.start_cam(&path, false);
         }
@@ -1352,10 +2008,22 @@ impl EditorUi {
             self.draft_baseline = self.draft_last.clone();
         }
         if let Some(pos)=resume { self.player.seek(pos.clamp(0.,(self.e.dur-0.04).max(0.))); }
+        if gate==DraftGate::Legacy || relocate {
+            if let Some(saved)=self.drafts.get_mut(&c.id) {
+                saved.source=self.active_source.clone();
+                saved.edit=self.e.clone();
+            }
+            self.sync_draft(&c.id);
+        }
         self.remember_episode(true);
         self.dirty = false;
         // у нового клипа своя история правок
         self.undo.clear();
+        self.subtitle_query.clear();
+        self.semantic_scan = None;
+        self.semantic_matches = None;
+        self.duplicate_scan = None;
+        self.duplicate_matches.clear();
         self.redo.clear();
         self.hist_base = self.e.clone();
         self.hist_stamp = stamp(&self.e);
@@ -1379,7 +2047,12 @@ impl EditorUi {
             self.eng.emit(Event::NeedRestore(cur));
             return Ok(None);
         }
-        self.load(&cur)
+        if cfg!(test) || std::env::var_os("FC_TEST").is_some() {
+            self.load(&cur)
+        } else {
+            self.eng.emit(Event::OpenEditor(cur));
+            Ok(None)
+        }
     }
 
     /// Лента над редактором: клип, состояние (0 – ничего, 1 – есть несохранённые правки, 2 – сохранён) и открыт ли он сейчас.
@@ -1411,6 +2084,10 @@ impl EditorUi {
         }
         if self.editor_path(&next).is_none() {
             self.eng.emit(Event::NeedRestore(next));
+            return;
+        }
+        if !cfg!(test) && std::env::var_os("FC_TEST").is_none() {
+            self.eng.emit(Event::OpenEditor(next));
             return;
         }
         match self.load(&next) {
@@ -1558,6 +2235,7 @@ impl EditorUi {
         if s == self.hist_stamp {
             return;
         }
+        self.track_selection.clear(); // Indexed objects must never survive changes to edit history.
         let old = std::mem::replace(&mut self.hist_base, self.e.clone());
         self.undo.push(old);
         if self.undo.len() > UNDO_MAX {
@@ -1611,6 +2289,7 @@ impl EditorUi {
 
     /// Ставит клип из истории и обновляет всё, что от него зависит: размытие, фоновое видео, громкость.
     fn restore(&mut self, mut s: Edit) {
+        self.track_selection.clear();
         censor::stop_audition();
         let stock_was = self.e.stock.clone();
         if s.stock.is_none() {
@@ -1620,6 +2299,8 @@ impl EditorUi {
         self.blur_drag = None;
         self.text_input.clear();
         s.active = s.active.min(s.rects.len().saturating_sub(1));
+        self.cancel_recognition();
+        self.censor_words = None;
         self.e = s;
         self.apply_voice();
         self.censor_matches = None;
@@ -1712,9 +2393,11 @@ impl EditorUi {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) && self.exporting.is_none() {
             self.export();
         }
-        if ui.ctx().text_edit_focused() {
+        if self.timeline_tools.open.is_some() || ui.ctx().text_edit_focused() {
             return;
         }
+        let focus = ui.memory(|m|m.focused());
+        let space_playback = !focus.is_some_and(|id|self.timeline_tools.keys.contains(&Some(id)));
         let (redo, undo, play, del, zoom) = ui.input_mut(|i| {
             let zoom = if i.consume_key(Modifiers::COMMAND, Key::Plus) || i.consume_key(Modifiers::COMMAND, Key::Equals) {
                 1.5
@@ -1731,7 +2414,7 @@ impl EditorUi {
             let mut del=false;
             i.events.retain(|e| match e {
                 egui::Event::Key { key: Key::Delete, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {del |= !*repeat; false}
-                egui::Event::Key { key: Key::Space, pressed: true, repeat, modifiers, .. } if !(modifiers.ctrl || modifiers.command || modifiers.mac_cmd) => {
+                egui::Event::Key { key: Key::Space, pressed: true, repeat, modifiers, .. } if space_playback && !(modifiers.ctrl || modifiers.command || modifiers.mac_cmd) => {
                     play |= !*repeat;
                     false
                 }
@@ -1750,7 +2433,11 @@ impl EditorUi {
         if play {
             self.toggle_play();
         }
-        if del && self.tool==0 && self.e.mode=="split" && self.time_sel.is_none() && self.e.layer.is_none() && !self.tracks_expanded {
+        // Never reinterpret a displayed multi-selection as a single destructive action.
+        let del = del && !self.track_selection.many
+            && !(self.track_selection.owns_focus(ui)
+                && ui.input(|i| i.events.iter().any(|e| track_selection::shortcut(Key::A,e))));
+        if del && self.tool==0 && self.e.mode=="split" && self.time_sel.is_none() && self.e.layer.is_none() && (!self.tracks_expanded) {
             self.remove_selected_frame();
         } else if del {
             self.delete_selected();
@@ -1819,13 +2506,13 @@ impl EditorUi {
             let shown = if self.preset_pick.is_empty() { "Шаблон: выбери".to_string() } else { self.preset_pick.clone() };
             let gap = ui.spacing().item_spacing.x;
             let cw = (ui.available_width() - w::button_width(ui, "Применить") - w::CTL_H - 4.0 - gap * 2.0).max(90.0);
-            egui::ComboBox::from_id_salt("preset").selected_text(shown).width(cw).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("preset").selected_text(shown).width(cw).show_combo(ui, |ui| {
                 if names.is_empty() {
                     ui.label("Шаблонов пока нет");
                 }
                 for n in &names {
                     let auto = self.presets.auto.as_deref() == Some(n.as_str());
-                    ui.selectable_value(&mut self.preset_pick, n.clone(), if auto { format!("{n} · для новых") } else { n.clone() });
+                    ui.fc_value(&mut self.preset_pick, n.clone(), if auto { format!("{n} · для новых") } else { n.clone() });
                 }
             });
             let has = self.presets.get(&self.preset_pick).cloned();
@@ -1851,11 +2538,15 @@ impl EditorUi {
                         self.say("Впиши название шаблона, например «Вебка сверху».");
                     } else {
                         let again = self.presets.get(&n).is_some();
-                        self.presets.put(self.e.to_preset(&n));
-                        self.preset_pick = n.clone();
-                        self.preset_name.clear();
-                        self.say(if again { format!("Шаблон «{n}» обновлён.") } else { format!("Шаблон «{n}» сохранён.") });
-                        ui.close();
+                        match self.presets.put(self.e.to_preset(&n)) {
+                            Ok(()) => {
+                                self.preset_pick = n.clone();
+                                self.preset_name.clear();
+                                self.say(if again { format!("Шаблон «{n}» обновлён.") } else { format!("Шаблон «{n}» сохранён.") });
+                                ui.close();
+                            }
+                            Err(err) => self.say(format!("Шаблон не сохранён. {}", store::disk_hint(&err))),
+                        }
                     }
                 }
                 if let Some(pr) = &has {
@@ -1863,15 +2554,20 @@ impl EditorUi {
                     w::label(ui, p, format!("Шаблон «{}»", pr.name), w::T_HINT, true);
                     let mut auto = self.presets.auto.as_deref() == Some(pr.name.as_str());
                     if w::check(ui, p, &mut auto, "Ставить каждому новому клипу").changed() {
-                        self.presets.auto = auto.then(|| pr.name.clone());
-                        self.presets.save();
+                        if let Err(err) = self.presets.set_auto(auto.then(|| pr.name.clone())) {
+                            self.say(format!("Автоматический шаблон не изменён. {}", store::disk_hint(&err)));
+                        }
                     }
                     if w::button(ui, p, "Удалить", Kind::Ghost).clicked() {
                         let n = self.preset_pick.clone();
-                        self.presets.remove(&n);
-                        self.preset_pick.clear();
-                        self.say(format!("Шаблон «{n}» удалён."));
-                        ui.close();
+                        match self.presets.remove(&n) {
+                            Ok(()) => {
+                                self.preset_pick.clear();
+                                self.say(format!("Шаблон «{n}» удалён."));
+                                ui.close();
+                            }
+                            Err(err) => self.say(format!("Шаблон не удалён. {}", store::disk_hint(&err))),
+                        }
                     }
                 }
             });
@@ -1879,6 +2575,7 @@ impl EditorUi {
     }
 
     fn pick_stock(&mut self, name: &str) {
+        self.stock_revision=self.stock_revision.wrapping_add(1);
         let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { folder(&self.store, "стоки").join(name) };
         if !path.is_file() {
             return;
@@ -1948,14 +2645,17 @@ impl EditorUi {
 
     pub fn event(&mut self, e: Event) -> Option<String> {
         match e {
-            Event::Stock(r) => {
+            Event::Stock(r,rev,old) => {
                 self.stock_busy = false;
                 self.stock_t0 = None;
                 match r {
                     Ok(p) => {
                         self.refresh_assets();
                         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        self.pick_stock(&name);
+                        if rev!=self.stock_revision || old!=self.e.stock || self.stock_stop.load(Ordering::Relaxed) {
+                            return Some(format!("Видео добавлено в библиотеку: {name}. Фон оставлен без изменений."));
+                        }
+                        self.pick_stock(&p.to_string_lossy());
                         Some(format!("Видео готово: {name}. Включи «Фоновое видео»."))
                     }
                     Err(e) => Some(format!("Видео не скачалось: {e}")),
@@ -1970,78 +2670,123 @@ impl EditorUi {
             Event::Subs(r, job, find_only) => {
                 if !Arc::ptr_eq(&job,&self.sub_stop) { return None; }
                 self.sub_busy = false;
+                let request=self.sub_request.take();
                 if job.load(Ordering::Relaxed) {
                     self.sub_note=("Распознавание остановлено.".into(),false);
                     return None;
                 }
+                let Some(request)=request.filter(|r|r.current(&self.e)) else {
+                    self.sub_note=("Исходник, дорожка, отрезок или субтитры изменились. Результат не применён.".into(),true);
+                    return None;
+                };
+                let origin=request.origin;
                 match r {
                     Err(e) => self.sub_note = (format!("Не получилось: {e}."), true),
                     Ok(words) if find_only => {
                         self.censor_matches = None;
                         let empty = words.is_empty();
                         if !empty && self.e.subs.is_empty() {
-                            // Первое распознавание пригодится и для «Пересобрать».
-                            // Готовые субтитры и исходные слова к ним не трогаем.
                             self.e.words = words;
+                            self.e.speech_origin = Some(origin);
                             self.censor_words = None;
                         } else {
-                            self.censor_words = Some(words);
+                            self.censor_words = Some((origin, words));
                         }
                         self.sub_note = (if empty {
                             "В выбранном отрезке не удалось распознать речь.".into()
                         } else { String::new() }, false);
                     }
-                    Ok(words) if words.is_empty() => self.sub_note = ("Речи в этом отрезке не нашлось. Фразы можно вписать руками в список ниже.".into(), false),
                     Ok(words) => {
                         self.censor_matches = None;
                         self.censor_words = None;
                         self.e.words = words;
-                        self.rechunk();
+                        self.e.speech_origin = Some(origin);
+                        if self.e.words.is_empty() {
+                            self.sub_note = ("Речи в этом отрезке не нашлось. Прежние фразы сохранены.".into(), false);
+                        } else {
+                            self.rechunk();
+                        }
                     }
                 }
                 None
-            }
-            Event::Edited(r) => {
-                self.exporting = None;
-                match r {
-                    Ok(c) => {
-                        // пока шло сохранение, могли открыть другой клип: его блок «Клип сохранён» этот файл не трогает
-                        let id = self.export_id.clone();
-                        let mine = self.clip.as_ref().is_some_and(|k| k.id == id);
-                        if mine {
-                            self.last_saved = c.files.first().cloned();
-                            self.draft_baseline = self.export_stamp.clone();
-                            self.remember_draft(true);
-                            self.saved_ok = self.draft_last == self.export_stamp;
-                        } else if let Some(draft) = self.drafts.get_mut(&id) {
-                            if draft_stamp(&draft.edit, &draft.desc) == self.export_stamp {
-                                self.drafts.remove(&id);
-                            } else {
-                                draft.baseline = self.export_stamp.clone();
-                            }
-                            self.sync_draft(&id);
-                        }
-                        let tab = crate::app::TABS[crate::app::library_tab(c.home())];
-                        self.store.lock().unwrap().add_clip(c);
-                        self.saved_now = mine && self.saved_ok;
-                        if !self.has_draft(&id) {
-                            self.saved_ids.insert(id);
-                        }
-                        Some(format!("Клип сохранён в «{tab}» → «Готовые»."))
-                    }
-                    Err(e) if e == "остановлено" => Some("Сохранение остановлено. Правки остались в редакторе.".into()),
-                    Err(e) => Some(format!("Клип не сохранился: {e}")),
-                }
             }
             _ => None,
         }
     }
 
+    pub(crate) fn finish_export(&mut self, result: Result<RenderedClip, String>) -> Notice {
+        self.finish_export_with(result, |store, clip| store.lock().unwrap().add_clip_checked(clip))
+    }
+
+    fn finish_export_with(
+        &mut self,
+        result: Result<RenderedClip, String>,
+        commit: impl FnOnce(&Shared, Clip) -> std::io::Result<Clip>,
+    ) -> Notice {
+        self.exporting = None;
+        self.saved_now = false;
+        match result {
+            Ok(RenderedClip {clip, has_recovery_record, description_warning}) => {
+                let tab = crate::app::TABS[crate::app::library_tab(clip.home())];
+                let id = self.export_id.clone();
+                let mine = self.clip.as_ref().is_some_and(|clip| clip.id == id);
+                let file = clip.files.first().cloned();
+                let c = match commit(&self.store, clip) {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        if mine { self.saved_ok = false; }
+                        let recovery = if has_recovery_record {
+                            "Запись восстановления есть; при следующем запуске FastClipper попробует добавить клип."
+                        } else {
+                            "Автоматическое восстановление не подтверждено. MP4 можно найти через «В проводнике»."
+                        };
+                        let detail = format!("MP4 создан, но запись в библиотеку не подтверждена. Правки не удалены. {recovery} {}", store::disk_hint(&err));
+                        self.export_error = Some(ExportProblem {
+                            clip_id: id, detail: detail.clone(), pending_output: file, registration_failed: true,
+                        });
+                        return Notice::Warning(detail);
+                    }
+                };
+                if mine {
+                    self.last_saved = c.files.first().cloned();
+                    self.draft_baseline = self.export_stamp.clone();
+                    self.remember_draft(true);
+                    self.saved_ok = self.draft_last == self.export_stamp;
+                } else if let Some(draft) = self.drafts.get_mut(&id) {
+                    if draft_stamp(&draft.edit, &draft.desc) == self.export_stamp {
+                        self.drafts.remove(&id);
+                    } else {
+                        draft.baseline = self.export_stamp.clone();
+                    }
+                    self.sync_draft(&id);
+                }
+                self.export_error = None;
+                self.saved_now = mine && self.saved_ok;
+                if !self.has_draft(&id) {
+                    self.saved_ids.insert(id);
+                }
+                if let Some(warning) = description_warning {
+                    Notice::Warning(format!("Клип в библиотеке, но отдельный файл описания не записан. {warning}"))
+                } else {
+                    Notice::Success(format!("Клип сохранён в «{tab}» → «Готовые»."))
+                }
+            }
+            Err(e) if e == "остановлено" => Notice::Warning("Сохранение остановлено. Правки остались в редакторе.".into()),
+            Err(e) => {
+                self.export_error = Some(ExportProblem {
+                    clip_id: self.export_id.clone(), detail: e.clone(), pending_output: None, registration_failed: false,
+                });
+                Notice::Error(format!("Клип не сохранился: {e}"))
+            }
+        }
+    }
+
     fn rechunk(&mut self) {
-        if self.e.words.is_empty() {
+        let words=self.verified_words();
+        if words.is_empty() {
             return;
         }
-        self.e.subs = subs::chunk(&self.e.words, self.sub_per + 1);
+        self.e.subs = subs::chunk(words, self.sub_per + 1);
         // фраза не висит дольше самого ролика: последней добавляется полсекунды показа, и она выходила за конец
         let end = self.e.dur;
         if end > 0.5 {
@@ -2126,7 +2871,14 @@ impl EditorUi {
     // ---------- экран ----------
 
     pub fn show(&mut self, ui: &mut Ui, p: &Pal, source_dialog: bool) {
-        if self.picking_bg.is_some() && (self.picking_bg != self.sel_banner() || self.tool != 3
+        w::static_editor_icons(ui, |ui| self.show_inner(ui,p,source_dialog));
+    }
+
+    fn show_inner(&mut self, ui: &mut Ui, p: &Pal, source_dialog: bool) {
+        if let Some(error)=self.player.play_error.take(){self.say(error);}
+        if !self.audition_active(){self.audio_ab=None;}
+        if self.audio_ab.is_some(){ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));}
+        if self.timeline_tools.open.is_none() && self.picking_bg.is_some() && (self.picking_bg != self.sel_banner() || self.tool != 3
             || self.watching() || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             || ui.input(|input| input.pointer.secondary_clicked())) {
             self.picking_bg = None;
@@ -2138,7 +2890,12 @@ impl EditorUi {
             self.refresh_assets();
         }
         self.poll_cam();
+        self.poll_camera_motion();
+        self.poll_speech_trim();
+        self.poll_pause_search();
+        self.poll_duplicate_review();
         self.poll_auto_blur();
+        self.poll_director();
         self.pull_frame();
         self.sync_scene(self.player.now_pos());
         if self.player.pending_frame() { self.ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
@@ -2164,10 +2921,19 @@ impl EditorUi {
                 Err(_) => {}
             }
         }
-        let full = ui.available_rect_before_wrap();
         self.watch_fonts(now);
-        if !self.library.open && !source_dialog {
-            if (self.tracks_expanded || self.large_preview.is_some()) && !ui.ctx().egui_wants_keyboard_input()
+        self.track_selection.suspended = self.library.open || source_dialog;
+        if !self.track_selection.suspended {
+            if self.timeline_tools.open.is_none() && !ui.ctx().text_edit_focused()
+                && self.track_selection.owns_focus(ui)
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.track_selection.clear();
+                self.time_sel = None;
+                self.e.layer = None;
+                self.sub_sel = None;
+                ui.ctx().request_repaint();
+            }
+            if self.timeline_tools.open.is_none() && ((self.tracks_expanded) || self.large_preview.is_some()) && !ui.ctx().egui_wants_keyboard_input()
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 if self.large_preview.is_some() { self.preview_mode(None); }
@@ -2175,14 +2941,27 @@ impl EditorUi {
             }
             self.hotkeys(ui);
         }
-        self.compact_lanes = full.height() < 650.;
+        let narrow = ui.available_width() < EDITOR_REFLOW_WIDTH;
+        if !self.editor_header(ui, p, narrow) { return; }
+        if self.director.running() {
+            ui.horizontal(|ui|{
+                self.director_controls(ui,p,true);
+                self.director_status(ui,p);
+            });
+        } else {self.director_status(ui,p);}
+        let full = ui.available_rect_before_wrap();
+        self.compact_lanes=full.height()<650.;
+
         if let Some(view) = self.large_preview {
             self.large_editor(ui,p,full,view);
-        } else if self.tracks_expanded {
-            self.expanded_tracks(ui, p, now, full);
+        } else if full.width() < EDITOR_TABBED_WIDTH {
+            self.narrow_layout(ui, p, now, full);
+        } else if narrow || self.tracks_expanded {
+            self.expanded_tracks(ui, p, now, full, narrow);
         } else {
             self.compact_layout(ui, p, now, full);
         }
+        if let Some(text)=self.lane_hint.take(){egui::Tooltip::always_open(ui.ctx().clone(),ui.layer_id(),ui.scope_id().with("lane_help"),egui::PopupAnchor::Pointer).show(|ui|{ui.label(text);});}
         ui.allocate_rect(full, Sense::hover());
         self.library.show(ui.ctx(), p);
         self.track_history(ui);
@@ -2192,20 +2971,73 @@ impl EditorUi {
     }
 
     fn compact_layout(&mut self, ui: &mut Ui, p: &Pal, now: f64, full: Rect) {
-        // три колонки без общей прокрутки: ролик со шкалой времени, инструмент, «Что получится».
-        // Правая колонка не уже 340: под результатом в ряд стоят «Показать в папке» и «К списку клипов»
-        let out_w = ((full.height() - 36.0 - self.right_low).max(OUT_MIN_H) * 9.0 / 16.0).clamp(340.0, (full.width() * 0.3).max(340.0));
-        let left_w = full.width() - out_w - 22.0;
-        let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
-        let right = Rect::from_min_size(pos2(full.right() - out_w, full.top()), vec2(out_w, full.height()));
-        let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)));
-        lu.set_clip_rect(left.intersect(ui.clip_rect()));
-        self.left(&mut lu, p, now);
-        let mut ru = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)));
-        self.right(&mut ru, p);
+        let mut frame=ui.new_child(egui::UiBuilder::new().id(ui.scope_id().with("classic_editor"))
+            .max_rect(full).layout(egui::Layout::top_down(egui::Align::Min)));
+        frame.set_clip_rect(full.intersect(ui.clip_rect()));
+        self.classic_tool_strip(&mut frame,p,now);
+        frame.add_space(5.);
+        let body=frame.available_rect_before_wrap().intersect(full);
+        let [source,tools,result]=classic_columns(body);
+        let draw_child=|frame:&mut Ui,name:&str,area:Rect|{
+            let mut child=frame.new_child(egui::UiBuilder::new().id(frame.scope_id().with(name))
+                .max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(area.intersect(frame.clip_rect()));
+            child
+        };
+        let mut input=draw_child(&mut frame,"source",source);
+        frame_ui::scroll_hint(&mut input);
+        egui::ScrollArea::vertical().id_salt("edvid").auto_shrink([false,false]).show(&mut input,|ui|{
+            ui.set_width(source.width()-10.);
+            self.classic_source(ui,p,source.height());
+        });
+        let mut tool=draw_child(&mut frame,"tool",tools);
+        frame_ui::scroll_hint(&mut tool);
+        egui::ScrollArea::vertical().id_salt(("edtool",self.tool,self.time_sel.is_some())).auto_shrink([false,false])
+            .show(&mut tool,|ui|w::panel(p).show(ui,|ui|{
+                ui.set_width((tools.width()-30.).max(200.));
+                self.editor_tool(ui,p);
+            }));
+        let mut output=draw_child(&mut frame,"result",result);
+        self.right(&mut output,p);
     }
 
-    fn editor_header(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+    fn classic_source(&mut self,ui:&mut Ui,p:&Pal,height:f32) {
+        let width=ui.available_width();
+        let summary=self.time_summary_height(ui,p);
+        let gap=if height<480. {4.} else {6.};
+        ui.spacing_mut().item_spacing.y=gap;
+        let track_h=self.line_h().min((height*0.25).clamp(72.,150.));
+        let bottom_rows=3.*w::CTL_H+1.*w::CTL_H*if width<340. {1.} else {0.};
+        let room=(height-track_h-bottom_rows-summary-gap*6.).max(82.);
+        // The fit is against the same stage at every zoom/play state. Tracks
+        // scroll within their well; playing doesn't push transport off-frame.
+        let preview_h=(width*9./16.).min(room);
+        self.source_cell(ui,p,width,preview_h);
+        if self.line_h()<=track_h {
+            self.timeline_panel(ui,p,width);
+        } else {
+            // Reserve the header outside the scroll area so both ruler and
+            // trim handles stay in the same place with a large track stack.
+            let lane_width=(width-12.).max(40.);
+            let area=Rect::from_min_size(ui.cursor().min,vec2(lane_width,tracks::RULER_HEIGHT));
+            let x=(area.left()+self.timeline_layout_gutter()).min(area.right()-24.);
+            let header=Rect::from_min_max(pos2(x,area.top()),area.max);
+            let mut ruler=ui.new_child(egui::UiBuilder::new().id(ui.scope_id().with("classic_pinned_ruler")).max_rect(header));
+            ruler.set_clip_rect(header.intersect(ui.clip_rect()));
+            let (_,response)=ruler.allocate_exact_size(header.size(),Sense::click_and_drag());
+            ui.painter_at(area).text(pos2(area.left()+4.,area.top()+4.),Align2::LEFT_TOP,"Дорожки",w::f(11.),p.text);
+            ui.advance_cursor_after_rect(area);
+            egui::ScrollArea::vertical().id_salt("classic_lanes").max_height((track_h-tracks::RULER_HEIGHT-gap).max(25.))
+                .auto_shrink([false,false]).show(ui,|ui|{
+                    self.timeline_panel_with_ruler(ui,p,lane_width,Some(tracks::PinnedRuler{ui:&mut ruler,response}));
+                });
+        }
+        self.timeline_pan(ui,p,width,true);
+        self.video_transport(ui,p,width);
+        self.video_actions(ui,p,width,summary);
+    }
+
+    fn editor_header(&mut self, ui: &mut Ui, p: &Pal, narrow: bool) -> bool {
         let title = self.clip.as_ref().map(|clip| {
             if clip.login.trim().is_empty() {
                 clip.title.clone()
@@ -2213,101 +3045,197 @@ impl EditorUi {
                 format!("{} · {}", clip.login, clip.title)
             }
         }).unwrap_or_default();
-        let mut go: Option<usize> = None;
-        if self.queue.len() > 1 && !self.library.open && !ui.ctx().egui_wants_keyboard_input() {
-            if let Some(pos) = self.queue_pos() {
-                let n = self.queue.len();
-                if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
-                    go = Some((pos + n - 1) % n);
-                }
-                if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
-                    go = Some((pos + 1) % n);
-                }
+        if self.queue.len() > 1 && !self.library.open && !ui.ctx().egui_wants_keyboard_input()
+            && let Some(pos) = self.queue_pos()
+        {
+            let n = self.queue.len();
+            let to = ui.input(|i| {
+                if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) { Some((pos+n-1)%n) }
+                else if i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) { Some((pos+1)%n) }
+                else { None }
+            });
+            if let Some(to) = to {
+                self.queue_go(to);
+                return false;
             }
         }
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let title_row = |ui: &mut Ui| {
+            ui.add(egui::Label::new(egui::RichText::new(title.as_str()).font(w::fb(w::T_HEAD)).color(p.text)).truncate())
+                .on_hover_text(&title);
+        };
+        if narrow {
+            title_row(ui);
+            ui.horizontal_wrapped(|ui| self.editor_header_actions(ui, p, true));
+        } else {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.editor_header_actions(ui, p, narrow);
+                ui.add_space(w::GAP_S);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), title_row);
+            });
+        }
+        if let Some(job) = &self.exporting {
+            let other = self.clip.as_ref().is_none_or(|clip| clip.id != self.export_id);
+            if other { w::wrap(ui,p,"Идёт экспорт другого клипа",w::T_HINT,true); }
+            Self::export_status(ui,p,job.snapshot());
+        } else if let Some(problem)=&self.export_error
+            && self.clip.as_ref().is_some_and(|c| c.id == problem.clip_id)
+        {
+            let color = if problem.registration_failed { p.text } else { p.danger };
+            ui.add(egui::Label::new(egui::RichText::new(format!("{}: {}", problem.title(), problem.detail))
+                .font(w::f(w::T_HINT)).color(color)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                let (copy, queued) = w::clipboard_button(ui,p,"Скопировать диагностику",true,false,
+                    || crate::diagnostics::recent().ok());
+                if queued { self.say("Диагностика скопирована."); }
+                else if copy.clicked() { self.say("Не удалось прочитать файл диагностики."); }
+                if w::button(ui,p,"Скрыть ошибку",Kind::Soft).clicked() {
+                    self.export_error=None;
+                }
+            });
+        }
+        if self.exporting.is_none() && let Some(notice)=crate::ff::editor_gpu_notice() {
+            ui.horizontal_wrapped(|ui|{
+                w::label(ui,p,notice,w::T_HINT,true);
+                if ui.link("Настройки ускорения").on_hover_text("Показать настройки видеокарты и совместимого FFmpeg").clicked() {
+                    crate::app::request_gpu_settings(ui.ctx());
+                }
+            });
+        }
+        ui.add_space(w::GAP_XS);
+        true
+    }
+
+    fn editor_header_actions(&mut self, ui: &mut Ui, p: &Pal, narrow: bool) {
+        if let Some(job) = &self.exporting {
+            let state = job.snapshot();
+            if state.stopping || state.stage == crate::export_progress::Stage::Publish {
+                w::label(ui,p,if state.stopping {"Останавливаю…"} else {"Завершаю…"},w::T_HINT,true);
+            } else if w::button(ui,p,"Остановить экспорт",Kind::Danger)
+                .on_hover_text("Исходное видео и правки останутся.").clicked()
+            {
+                job.cancel();
+            }
+        } else {
+            let folder = self.store.lock().unwrap().cfg.edited_root();
+            if w::button(ui,p,"Экспорт MP4",Kind::Accent)
+                .on_hover_text(format!("Сохранить отдельный файл · Ctrl+S\nПапка экспорта: {}",folder.display())).clicked()
+            {
+                self.export();
+            }
+        }
+        if !narrow && self.large_preview.is_none() {
             let view = if self.tracks_expanded { "Обычный вид" } else { "Развернуть дорожки" };
             let tip = if self.tracks_expanded {
                 "Вернуться к обычному редактору · Esc"
             } else {
                 "Дать шкале больше места для монтажа"
             };
-            if w::button(ui, p, view, Kind::Soft).on_hover_text(tip).clicked() {
+            if w::button(ui,p,view,Kind::Soft).on_hover_text(tip).clicked() {
                 self.set_tracks_expanded(!self.tracks_expanded);
             }
             if self.tracks_expanded {
                 let label = if self.tracks_sidebar { "Скрыть панель" } else { "Показать панель" };
-                if w::button(ui, p, label, Kind::Soft).on_hover_text("Панель инструментов и настроек клипа").clicked() {
+                if w::button(ui,p,label,Kind::Soft).on_hover_text("Панель инструментов и настроек клипа").clicked() {
                     self.tracks_sidebar = !self.tracks_sidebar;
                 }
             }
-            if btn_if(ui, p, "Вернуть", Kind::Soft, !self.redo.is_empty()).on_hover_text("Вернуть отменённое действие: Ctrl+Shift+Z или Ctrl+Y").clicked() {
-                self.redo_step();
-            }
+        }
+        let history_width = w::button_width(ui,"Отменить") + w::button_width(ui,"Вернуть")
+            + ui.spacing().item_spacing.x;
+        ui.allocate_ui_with_layout(vec2(history_width,w::CTL_H),egui::Layout::left_to_right(egui::Align::Center),|ui| {
             let can_undo = !self.undo.is_empty() || self.dirty;
-            if btn_if(ui, p, "Отменить", Kind::Soft, can_undo).on_hover_text("Отменить последнее действие: Ctrl+Z").clicked() {
+            if btn_if(ui,p,"Отменить",Kind::Soft,can_undo)
+                .on_hover_text("Отменить последнее действие: Ctrl+Z").clicked() && can_undo
+            {
                 self.undo_step();
             }
-            ui.add_space(w::GAP_S);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(title.as_str()).font(w::fb(w::T_HEAD)).color(p.text)).truncate())
-                    .on_hover_text(title);
-            });
+            if btn_if(ui,p,"Вернуть",Kind::Soft,!self.redo.is_empty())
+                .on_hover_text("Вернуть отменённое действие: Ctrl+Shift+Z или Ctrl+Y").clicked() && !self.redo.is_empty()
+            {
+                self.redo_step();
+            }
         });
-        if let Some(to) = go {
-            self.queue_go(to);
-            return false;
-        }
-        true
     }
 
-    fn left(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
-        if !self.editor_header(ui, p) {
-            return;
+    fn narrow_layout(&mut self, ui: &mut Ui, p: &Pal, now: f64, full: Rect) {
+        let mut frame = ui.new_child(egui::UiBuilder::new().id_salt("narrow_editor")
+            .max_rect(full).layout(egui::Layout::top_down(egui::Align::Min)));
+        frame.set_clip_rect(full.intersect(ui.clip_rect()));
+        w::seg_padded(&mut frame,p,"narrow_pages",&["Монтаж","Инструменты","Результат"],&mut self.narrow_page,7.);
+        frame.add_space(w::GAP_XS);
+        let page=self.narrow_page;
+        if page==0 {
+            // At high zoom the timeline fills the scroll area. Playback and trim
+            // buttons must remain reachable without scrolling past its tracks.
+            let width=frame.available_width();
+            self.video_transport(&mut frame,p,width);
+            frame.add_space(w::GAP_XS);
         }
-        ui.add_space(2.0);
-        // инструменты стоят прямо над роликом и видны всегда
-        let mut t = self.tool;
-        let padding = (12.0 + (ui.available_width() - w::seg_width(ui, TOOLS)) / (2 * TOOLS.len()) as f32).clamp(4.0,12.0);
-        let short = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фон", "Картинка", "Размытие"];
-        let labels = if ui.available_width() < w::seg_width(ui, TOOLS) - 16.0 * TOOLS.len() as f32 { &short[..] } else { TOOLS };
-        if w::seg_padded(ui, p, "tools", labels, &mut t, padding) {
-            self.set_tool(t, now);
+        let selection = self.time_sel;
+        let width = frame.available_width();
+        let pan_h = if self.timeline_zoom > 1.001 { w::CTL_H } else { 0.0 };
+        let action_h = if width < 270.0 && self.audition_active() { w::CTL_H * 2.0 } else { w::CTL_H };
+        // At very high zoom or with many lanes, keep both action rows above
+        // the scroll area instead of making them follow the entire track stack.
+        let pinned = page == 0 && frame.available_height() < self.line_h() + pan_h + action_h + 18.0;
+        if pinned {
+            self.video_actions(&mut frame,p,width,0.0);
+            frame.add_space(w::GAP_XS);
         }
-        ui.add_space(6.0);
-        let body = ui.available_rect_before_wrap();
-        let total = body.width();
-        // слева ролик со шкалой времени, справа настройки выбранного инструмента со своей прокруткой
-        let tool_w = (total * 0.44).clamp(360.0, 470.0).min((total - 252.0).max(200.0));
-        let vid_w = (total - tool_w - 12.0).max(240.0);
-        let vid = Rect::from_min_size(body.min, vec2(vid_w, body.height()));
-        let tl = Rect::from_min_max(pos2(vid.right() + 12.0, body.top()), body.max);
-        let mut vu = ui.new_child(egui::UiBuilder::new().max_rect(vid).layout(egui::Layout::top_down(egui::Align::Min)));
-        vu.set_clip_rect(vid.intersect(ui.clip_rect()));
-        egui::ScrollArea::vertical().id_salt("edvid").auto_shrink([false, false]).show(&mut vu, |ui| {
-            ui.set_width(vid_w);
-            self.video_col(ui, p, vid_w, body.height());
+        let height = frame.available_height();
+        frame_ui::scroll_hint(&mut frame);
+        egui::ScrollArea::vertical().id_salt(("narrow_editor_page",page)).auto_shrink([false,false]).show(&mut frame,|ui|{
+            let width=ui.available_width();
+            match page {
+                0 => {
+                    if pinned || height < self.line_h()+150.0 {
+                        // The fixed transport and early ruler keep editing reachable
+                        // before the source preview in a short viewport.
+                        self.timeline_panel(ui,p,width);
+                        self.timeline_pan(ui,p,width,false);
+                        let summary_h=self.time_summary_height(ui,p);
+                        if pinned { self.time_summary(ui,p,width,summary_h); }
+                        else { self.video_actions(ui,p,width,summary_h); }
+                        let preview_h=(height*0.45).clamp(72.,150.);
+                        self.source_cell(ui,p,width,preview_h);
+                    } else {
+                        self.video_col(ui,p,width,height,false);
+                    }
+                    if self.time_sel.is_some() && self.time_sel != selection {
+                        self.narrow_page=1;
+                    }
+                }
+                1 => {
+                    // Frame editing may need both input handles and the final composition.
+                    let mut view=self.narrow_tool_view.filter(|(tool,_)| *tool==self.tool)
+                        .map_or(usize::from(self.tool!=0),|(_,view)| view);
+                    if w::seg_padded(ui,p,"narrow_tool_preview",&["Исходный кадр","Итоговый кадр"],&mut view,7.) {
+                        self.narrow_tool_view=Some((self.tool,view));
+                        self.preview_mode(None);
+                    }
+                    let fit=(height*0.37).clamp(105.,230.);
+                    if view == 0 { self.source_cell(ui,p,width,fit); }
+                    else { self.result_cell(ui,p,width,fit,true); }
+                    self.tool_panel(ui,p,(width-24.).max(0.),now);
+                }
+                _ => {
+                    w::title(ui,p,"Что получится",w::T_HEAD);
+                    self.result_cell(ui,p,width,(height*0.56).clamp(140.,370.),true);
+                    self.output_controls(ui,p);
+                }
+            }
         });
-        // панель инструмента появляется плавно
-        let k = ((now - self.tool_t0) / 0.22).clamp(0.0, 1.0) as f32;
-        let e = w::ease_out(k);
-        let dir = if self.tool >= self.tool_from { 1.0 } else { -1.0 };
-        let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(tl.translate(vec2(dir * (1.0 - e) * 18.0, 0.0))).id_salt(("tool", self.tool)).layout(egui::Layout::top_down(egui::Align::Min)));
-        tu.set_clip_rect(tl.intersect(ui.clip_rect()));
-        tu.multiply_opacity(e.max(0.02));
-        frame_ui::scroll_hint(&mut tu);
-        egui::ScrollArea::vertical().id_salt(("edtool", self.tool, self.time_sel.is_some())).auto_shrink([false, false]).show(&mut tu, |ui| {
-            // справа остаётся место под полосу прокрутки
-            let inner = tl.width() - 24.0 - 10.0;
-            w::panel(p).show(ui, |ui| {
-                ui.set_width(inner);
-                self.editor_tool(ui, p);
-            });
+    }
+
+    fn classic_tool_strip(&mut self,ui:&mut Ui,p:&Pal,now:f64) {
+        let mut selected=self.tool;
+        w::editor_tools_hover(ui,|ui|{
+            let padding=(12.+(ui.available_width()-w::seg_width(ui,TOOLS))/(2*TOOLS.len()) as f32).clamp(4.,12.);
+            let short=["Рамки","Надписи","Субтитры","Медиа","Фон","Картинка","Размытие"];
+            let labels=if ui.available_width()<w::seg_width(ui,TOOLS)-16.*TOOLS.len() as f32 {&short[..]} else {TOOLS};
+            let changed=w::seg_stationary(ui,p,"tools",labels,&mut selected,padding);
+            if changed {self.set_tool(selected,now);}
         });
-        ui.allocate_rect(body, Sense::hover());
-        if k < 1.0 {
-            ui.ctx().request_repaint();
-        }
     }
 
     fn set_tracks_expanded(&mut self, expanded: bool) {
@@ -2371,10 +3299,11 @@ impl EditorUi {
             if self.time_sel.is_none() {
                 ui.horizontal(|ui| {
                     w::form_label(ui, p, "Инструмент", TOOL_LABEL, true);
-                    egui::ComboBox::from_id_salt("expanded_tool").selected_text(TOOLS[self.tool]).width(165.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("expanded_tool").selected_text(TOOLS[self.tool]).width(165.0).show_combo(ui, |ui| {
                         for (index, label) in TOOLS.iter().enumerate() {
-                            if ui.selectable_label(self.tool == index, *label).clicked() {
+                            if ui.fc_choice(self.tool == index, *label).clicked() {
                                 self.set_tool(index, now);
+                                if index==BLUR_TOOL { self.tracks_preview=1; }
                                 if self.large_preview.is_some() {
                                     self.preview_mode(Some(usize::from(index != 0)));
                                 }
@@ -2390,9 +3319,10 @@ impl EditorUi {
 
     /// Превью меняет размер без смены клипа, масштаба дорожек и позиции просмотра.
     fn large_editor(&mut self, ui: &mut Ui, p: &Pal, full: Rect, mut view: usize) {
-        let w = (full.width() * 0.34).clamp(320., 390.);
+        let spacious=full.width()>=EDITOR_REFLOW_WIDTH;
+        let w = if spacious { (full.width() * 0.34).clamp(320., 390.) } else {0.};
         let side = Rect::from_min_max(pos2(full.right() - w, full.top()), full.max);
-        let main = Rect::from_min_max(full.min, pos2(side.left() - 12., full.bottom()));
+        let main = if spacious { Rect::from_min_max(full.min, pos2(side.left() - 12., full.bottom())) } else {full};
         let layout = egui::Layout::top_down(egui::Align::Min);
         let mut screen = ui.new_child(egui::UiBuilder::new().id_salt("big_preview").max_rect(main).layout(layout));
         screen.set_clip_rect(main.intersect(ui.clip_rect()));
@@ -2430,6 +3360,7 @@ impl EditorUi {
             if !seek.dragged() { self.scrub = None; }
             ui.label(egui::RichText::new(clock).font(w::fb(w::T_HINT)).color(p.text));
         });
+        if !spacious { return; }
         let mut tools = ui.new_child(egui::UiBuilder::new().id_salt("big_tools").max_rect(side).layout(layout));
         tools.set_clip_rect(side.intersect(ui.clip_rect()));
         frame_ui::scroll_hint(&mut tools);
@@ -2454,17 +3385,14 @@ impl EditorUi {
         }
     }
 
-    fn expanded_tracks(&mut self, ui: &mut Ui, p: &Pal, now: f64, full: Rect) {
+    fn expanded_tracks(&mut self, ui: &mut Ui, p: &Pal, now: f64, full: Rect, reflow: bool) {
         let layout = egui::Layout::top_down(egui::Align::Min);
         let mut frame = ui.new_child(egui::UiBuilder::new().id_salt("expanded_tracks").max_rect(full).layout(layout));
         frame.set_clip_rect(full.intersect(ui.clip_rect()));
-        if !self.editor_header(&mut frame, p) {
-            return;
-        }
-        frame.add_space(w::GAP_S);
         let body = frame.available_rect_before_wrap();
         let side_w = (body.width() * 0.33).clamp(340.0, 390.0);
-        let main_right = if self.tracks_sidebar { body.right() - side_w - w::GAP_M } else { body.right() };
+        let show_tools=reflow || self.tracks_sidebar;
+        let main_right = if show_tools { body.right() - side_w - w::GAP_M } else { body.right() };
         let main = Rect::from_min_max(body.min, pos2(main_right, body.bottom()));
         let mut editor = frame.new_child(egui::UiBuilder::new().id_salt("expanded_tracks_body").max_rect(main).layout(layout));
         editor.set_clip_rect(main.intersect(frame.clip_rect()));
@@ -2477,7 +3405,7 @@ impl EditorUi {
             let preview_h = if let Some(ratio) = self.tracks_preview_ratio {
                 (main.height() * ratio).clamp(90.0, max_preview)
             } else {
-                let rows = if width >= 652. { 3. } else { 4. };
+                let rows = 2.;
                 let zoom_row = if self.timeline_zoom > 1.001 { w::CTL_H } else { 0. };
                 (main.height() * 0.46).min(room - rows*w::CTL_H - 64. - zoom_row).max(130.0)
             };
@@ -2510,11 +3438,14 @@ impl EditorUi {
                 self.tracks_sidebar_tab = 0;
             }
         });
-        if self.tracks_sidebar {
+        if show_tools {
             let side = Rect::from_min_max(pos2(main_right + w::GAP_M, body.top()), body.max);
             let mut tools = frame.new_child(egui::UiBuilder::new().id_salt("expanded_tracks_sidebar").max_rect(side).layout(layout));
             tools.set_clip_rect(side.intersect(frame.clip_rect()));
-            w::seg(&mut tools, p, "expanded_sidebar_tabs", &["Инструменты", "Клип"], &mut self.tracks_sidebar_tab);
+            let switched=w::seg(&mut tools,p,"expanded_sidebar_tabs",&["Инструменты","Клип"],&mut self.tracks_sidebar_tab);
+            if switched && self.tracks_sidebar_tab==1 {
+                self.tracks_preview=1;
+            }
             frame_ui::scroll_hint(&mut tools);
             egui::ScrollArea::vertical().id_salt(("expanded_sidebar_scroll",self.tracks_sidebar_tab,self.tool,self.time_sel.is_some())).auto_shrink([false, false]).show(&mut tools, |ui| {
                 if self.tracks_sidebar_tab == 0 {
@@ -2528,12 +3459,13 @@ impl EditorUi {
     }
 
     /// Колонка ролика: исходник с рамками, шкала времени, просмотр и громкость.
-    fn video_col(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
-        // Сначала резервируем шкалу, четыре ряда действий и две строки времени.
+    fn video_col(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32, with_transport: bool) {
+        // Сначала резервируем шкалу, транспорт, компактные действия и время.
         // Если высоты мало, уменьшаем отступы, а затем оставляем доступную прокрутку.
         let summary_h = self.time_summary_height(ui, p);
         let zoom = self.timeline_zoom > 1.001;
-        let rows = if zoom { 5.0 } else { 4.0 } + if (400.0..490.0).contains(&width) || width<285.0 {1.0} else {0.0};
+        let rows = (1 + usize::from(zoom) + usize::from(with_transport)
+            + usize::from(width < 270.0 && self.audition_active())) as f32;
         let available = height - self.line_h() - rows * w::CTL_H - summary_h - 2.0;
         let gap = ((available - 100.0) / (rows + 2.0)).clamp(3.0, 8.0).floor();
         ui.spacing_mut().item_spacing.y = gap;
@@ -2541,7 +3473,7 @@ impl EditorUi {
         self.source_cell(ui, p, width, vh);
         self.timeline_panel(ui, p, width);
         self.timeline_pan(ui, p, width, false);
-        self.video_transport(ui, p, width);
+        if with_transport {self.video_transport(ui,p,width);}
         self.video_actions(ui, p, width, summary_h);
     }
 
@@ -2622,20 +3554,36 @@ impl EditorUi {
         }
     }
 
-    fn video_transport(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
+    fn mark_trim_here(&mut self, start: bool) {
+        let at = self.player.now_pos();
+        if start {
+            self.move_start(at.min(self.e.b - 1.0).max(0.0));
+        } else {
+            self.e.b = at.max(self.e.a + 1.0).min(self.e.dur.max(self.e.a));
+        }
+    }
+
+    fn video_transport(&mut self,ui:&mut Ui,p:&Pal,width:f32) {
+        self.video_transport_row(ui,p,width,false);
+    }
+
+    fn video_transport_row(&mut self, ui: &mut Ui, p: &Pal, width: f32, combined_actions: bool) {
+        let active=self.timeline_tools.open;
         // в узкой колонке «Начало здесь» и «Конец здесь» сжимаются до иконок: ряд остаётся в одну строку
         ui.horizontal(|ui| {
             let playing = self.watching();
             if w::button_sized(ui, p, if playing { "Пауза" } else { "Смотреть" }, Kind::Accent, 110.0).on_hover_text("Пробел").clicked() {
                 self.toggle_play();
             }
-            let icon_trim = width < 486.0;
-            if w::button_compact(ui, p, "Начало здесь", Kind::Soft, icon_trim).on_hover_text("Клип начнётся с того места, где сейчас стоит просмотр").clicked() {
-                let na = self.player.now_pos().min(self.e.b - 1.0).max(0.0);
-                self.move_start(na);
+            let icon_trim = width < 486.0 || combined_actions;
+            if w::button_compact(ui, p, "Начало здесь", Kind::Soft, icon_trim).on_hover_text("Клип начнётся здесь. Со шкалы: F6 → Shift + Home").clicked() {
+                self.mark_trim_here(true);
             }
-            if w::button_compact(ui, p, "Конец здесь", Kind::Soft, icon_trim).on_hover_text("Клип закончится там, где сейчас стоит просмотр").clicked() {
-                self.e.b = self.player.now_pos().max(self.e.a + 1.0).min(self.e.dur.max(self.e.a));
+            if w::button_compact(ui, p, "Конец здесь", Kind::Soft, icon_trim).on_hover_text("Клип закончится здесь. Со шкалы: F6 → Shift + End").clicked() {
+                self.mark_trim_here(false);
+            }
+            if combined_actions {
+                ui.scope(|ui|self.video_action_buttons(ui,p,active));
             }
             if ui.available_width() >= 72.0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2647,6 +3595,15 @@ impl EditorUi {
                     if w::button_dim(ui, p, "−", Kind::Soft, can_zoom_out, false).on_hover_text("Отдалить шкалу · Ctrl −").clicked() && can_zoom_out {
                         self.zoom_timeline(1.0/1.5, self.timeline_position(), None);
                     }
+                    if self.timeline_zoom > 1.001 {
+                        let time=self.timeline_position();
+                        let room=self.timeline_length()/self.timeline_zoom;
+                        if (time < self.timeline_start || time > self.timeline_start + room)
+                            && w::button(ui,p,"К курсору",Kind::Soft).on_hover_text(
+                                if time < self.timeline_start { "Курсор левее видимой шкалы" } else { "Курсор правее видимой шкалы" }).clicked() {
+                            self.timeline_start=(time-room/2.0).clamp(0.0,(self.timeline_length()-room).max(0.0));
+                        }
+                    }
                     let clock=format!("{}  /  {}",t_fmt(self.timeline_position()),t_fmt(self.timeline_length()));
                     if ui.available_width() >= ui.painter().layout_no_wrap(clock.clone(),w::fb(w::T_HINT),p.text).size().x+12.0 {
                         ui.add_space(10.0);
@@ -2655,32 +3612,133 @@ impl EditorUi {
                 });
             }
         });
+        if combined_actions { self.video_action_modal(ui,p,active); }
     }
 
-    fn video_actions(&mut self, ui: &mut Ui, p: &Pal, width: f32, summary_h: f32) {
-        let tight = width < 400.0;
-        // действия над куском клипа — отдельным рядом: в ряд с «Конец здесь» они не помещаются
-        ui.horizontal_wrapped(|ui| {
-            if tight { ui.spacing_mut().item_spacing.x=4.0; }
-            // линия просмотра стоит внутри куска или он выбран: та же кнопка его возвращает
-            let rel = self.player.now_pos() - self.e.a;
-            let cur = |me: &Self, cut: bool| -> Option<usize> {
-                match me.time_sel {
-                    Some(TimeSel::Range(i)) if me.e.ranges.get(i).is_some_and(|r| r.cut == cut) => Some(i),
-                    _ => me.e.ranges.iter().position(|r| r.cut == cut && rel >= r.t0 && rel < r.t1),
-                }
-            };
-            let (cur_cut, cur_mute) = (cur(self, true), cur(self, false));
-            if let Some(i) = cur_cut {
-                if w::button_compact(ui, p, "Вернуть кусок", Kind::Soft, tight).on_hover_text("Вернуть вырезанный кусок в клип").clicked() {
-                    self.e.ranges.remove(i);
-                    self.time_sel = None;
-                }
-            } else if w::button_compact(ui, p, "Вырезать кусок", Kind::Soft, tight).on_hover_text("Убрать кусок из середины клипа: картинку и звук. Кусок на 2 секунды встанет там, где сейчас стоит просмотр, дальше его края тянутся мышью на шкале").clicked() {
-                self.add_range(true);
+    fn range_here(&self, cut: bool) -> Option<usize> {
+        let rel = self.player.now_pos() - self.e.a;
+        match self.time_sel {
+            Some(TimeSel::Range(i)) if self.e.ranges.get(i).is_some_and(|r| r.cut == cut) => Some(i),
+            _ => self.e.ranges.iter().position(|r| r.cut == cut && rel >= r.t0 && rel < r.t1),
+        }
+    }
+
+    fn audition_active(&self) -> bool {
+        self.audio_ab.as_ref().is_some_and(|audio| matches!(audio.pos(), crate::audio::Pos::Waiting | crate::audio::Pos::At(_)))
+    }
+
+    fn video_actions(&mut self,ui:&mut Ui,p:&Pal,width:f32,summary_h:f32) {
+        let active=self.timeline_tools.open;
+        ui.horizontal_wrapped(|ui|self.video_action_buttons(ui,p,active));
+        self.video_action_modal(ui,p,active);
+        if summary_h>0.0 { self.time_summary(ui,p,width,summary_h); }
+    }
+
+    fn video_action_buttons(&mut self,ui:&mut Ui,p:&Pal,active:Option<TimelineGroup>) {
+        self.video_action_buttons_compact(ui,p,active,false,false,false);
+    }
+
+    fn video_action_buttons_compact(
+        &mut self,ui:&mut Ui,p:&Pal,active:Option<TimelineGroup>,compact_cut:bool,stable:bool,_compact_stop:bool,
+    ) {
+        use TimelineGroup::{Audio,More};
+        let focus_actions = active.is_none() && !ui.ctx().text_edit_focused()
+            && ui.memory(|m|m.is_above_modal_layer(ui.layer_id()))
+            && ui.input_mut(|input|input.focused && input.consume_key(egui::Modifiers::SHIFT,egui::Key::F6));
+        let mut open = None;
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let cut = self.range_here(true);
+        let cut_label=if cut.is_some() {"Вернуть кусок"} else {"Вырезать кусок"};
+        let cut_button=if compact_cut {w::button_compact(ui,p,cut_label,Kind::Soft,true)}
+            else if stable {w::button_exact(ui,p,cut_label,Kind::Soft,
+                w::button_width(ui,"Вернуть кусок").max(w::button_width(ui,"Вырезать кусок")))}
+            else {w::button(ui,p,cut_label,Kind::Soft)}            .on_hover_text(if cut.is_some() { "Вернуть вырезанный кусок в клип" }
+                else { "Убрать картинку и звук на две секунды от курсора. Границы можно изменить на шкале.
+Фокус на панели действий: Shift+F6" });
+        if focus_actions { cut_button.request_focus(); }
+        self.timeline_tools.keys[0] = Some(cut_button.id);
+        if cut_button.clicked() {
+            if let Some(i) = cut { self.e.ranges.remove(i); self.time_sel = None; }
+            else { self.add_range(true); }
+        }
+
+        let result = self.pause_review.is_some() || !self.duplicate_matches.is_empty();
+        let running = self.pause_scan.is_some() || self.duplicate_scan.is_some() || self.trim_job.is_some();
+        for (i, group, label, tip) in [
+            (1, Audio, "Звук", "Громкость клипа, музыка, заглушение, сигналы и улучшение звука"),
+            (2, More, "Ещё", if result { "Есть результаты поиска. Открой, чтобы проверить." }
+                else if running { "Идёт анализ. Открой, чтобы посмотреть или остановить." }
+                else { "Скорость, целые фразы, поиск пауз, источники и похожие клипы" }),
+        ] {
+            let response = w::button(ui, p, label, Kind::Soft).on_hover_text(tip);
+            self.timeline_tools.keys[i] = Some(response.id);
+            if self.timeline_tools.restore == Some(group) {
+                self.timeline_tools.restore = None;
+                response.request_focus();
             }
-            // номера могли сдвинуться, если кусок только что вернули: ищем заново
-            let cur_mute = cur_mute.and_then(|_| cur(self, false));
+            if group == More && (result || running) {
+                ui.painter().circle_filled(response.rect.right_top() + vec2(-7.0, 7.0), 2.5, if result { p.ok } else { p.accent });
+                let status = if result { "Ещё: есть результаты поиска" } else { "Ещё: идёт анализ" };
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), status));
+            }
+            if response.clicked() { open = Some(group); }
+        }
+        self.timeline_tools.keys[3] = None;
+        let can_stop=self.audition_active() && active!=Some(Audio);
+        if stable || can_stop {
+            let stop=ui.add_enabled_ui(can_stop,|ui|w::button_dim(ui,p,"Стоп звука",Kind::Soft,can_stop,false)).inner;
+            let stop=stop.on_hover_text("Стоп звука · остановить сравнение исходного и улучшенного звука");
+            self.timeline_tools.keys[3]=can_stop.then_some(stop.id);
+            if can_stop && stop.clicked() { self.audio_ab=None; }
+        }
+        if let Some(group) = open {
+            self.timeline_tools.open = Some(group);
+        }
+    }
+
+    fn video_action_modal(&mut self,ui:&mut Ui,p:&Pal,active:Option<TimelineGroup>) {
+        use TimelineGroup::{Audio,More};
+        if let Some(group) = self.timeline_tools.open {
+            let first = active != Some(group);
+            let old_sel = self.time_sel;
+            let old_page = self.narrow_page;
+            let old_sidebar = self.tracks_sidebar_tab;
+            let bounds = ui.ctx().content_rect();
+            let panel_width = (bounds.width() - 42.0).clamp(160.0, 440.0);
+            let title = match group { Audio => "Звук", More => "Ещё: монтаж и поиск" };
+            let response = egui::Modal::new(egui::Id::unique(("timeline_tools", group as u8)))
+                .frame(w::card(p).inner_margin(10))
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(panel_width);
+                    ui.horizontal(|ui| {
+                        w::title(ui, p, title, w::T_HEAD);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close = w::button(ui, p, "Закрыть", Kind::Soft).on_hover_text("Закрыть · Esc");
+                            if first { close.request_focus(); }
+                            // The activation key belongs to the opener on the first frame.
+                            if !first && close.clicked() { ui.close(); }
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height((bounds.height() - 110.0).max(64.0)).show(ui, |ui| match group {
+                        Audio => self.timeline_audio_controls(ui, p, panel_width),
+                        More => self.timeline_more_controls(ui, p, panel_width),
+                    });
+                });
+            let navigation = self.narrow_page != old_page || self.tracks_sidebar_tab != old_sidebar
+                || (self.time_sel != old_sel && self.time_sel.is_some());
+            if response.should_close() || navigation || self.timeline_tools.open != Some(group) {
+                self.timeline_tools.open = None;
+                self.timeline_tools.restore = (!navigation).then_some(group);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    fn timeline_audio_controls(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
+        let tight = width < 275.0;
+        ui.horizontal_wrapped(|ui| {
+            let cur_mute = self.range_here(false);
             if let Some(i) = cur_mute {
                 if w::button_compact(ui, p, "Вернуть звук", Kind::Soft, tight).on_hover_text("Вернуть звук клипа на этом куске").clicked() {
                     self.e.ranges.remove(i);
@@ -2697,7 +3755,7 @@ impl EditorUi {
                     add.context_menu(|ui| {
                         w::label(ui, p, "Запикать слово", w::T_HINT, true);
                         for &sound in censor::SOUNDS {
-                            if ui.selectable_label(sound == self.beep_sound, sound.label()).clicked() {
+                            if ui.fc_choice(sound == self.beep_sound, sound.label()).clicked() {
                                 self.beep_sound = sound;
                                 self.add_beep();
                                 ui.close();
@@ -2714,39 +3772,284 @@ impl EditorUi {
                     self.pick_music();
                 }
             } else if w::button(ui, p, if width < 400.0 { "Аудио" } else { "Настроить аудио" }, Kind::Soft).on_hover_text("Настройки аудио под клипом").clicked() {
-                self.time_sel = Some(TimeSel::Music);
+                self.time_sel=Some(TimeSel::Music);
+                self.narrow_page=1;
+                self.tracks_sidebar_tab=0;
+                self.timeline_tools.open=None;
+                ui.close();
             }
         });
-        let combined=width>=652.0;
+        w::label(ui, p, "Громкость клипа", w::T_TEXT, true);
         ui.horizontal(|ui| {
-            w::label(ui, p, if tight || combined { "Громкость" } else { "Громкость клипа" }, w::T_TEXT, true);
             let reset = (self.e.volume - 1.0).abs() > 0.01;
-            let reset_w = if !reset { 0.0 } else if tight || combined { 36.0 } else { w::button_width(ui, "Сбросить") };
+            let reset_w = if !reset { 0.0 } else { w::button_width(ui, "Сбросить") };
             let gap = ui.spacing().item_spacing.x;
-            let reserve=if combined { 332. } else { 0. };
-            ui.spacing_mut().slider_width = (ui.available_width() - reserve - reset_w - 60.0 - 2.0 * gap).clamp(42.0, 245.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - reset_w - 2.0 * gap).clamp(42.0, 245.0);
             let mut v = (self.e.volume * 100.0).round();
-            if ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").step_by(5.0).max_decimals(0)).changed() {
+            let changed = ui.scope(|ui| {
+                ui.visuals_mut().widgets.inactive.bg_fill=w::audio_slider_rail(p);
+                ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").step_by(5.0).max_decimals(0)).changed()
+            }).inner;
+            if changed {
                 self.e.volume = v / 100.0;
                 self.player.set_volume(self.e.volume);
             }
-            if reset && w::button_compact(ui, p, "Сбросить", Kind::Soft, tight||combined).on_hover_text("Вернуть громкость 100%").clicked() {
+            if reset && w::button_compact(ui, p, "Сбросить", Kind::Soft, false).on_hover_text("Вернуть громкость 100%").clicked() {
                 self.e.volume = 1.0;
                 self.player.set_volume(1.0);
             }
-            if combined {
-                ui.add_space(10.);
-                let (_, speed) = speed_row(ui,p,self.e.speed,305.);
-                if (self.e.speed - speed).abs() > 0.001 {self.set_preview_speed(speed);}
+        });
+        self.enhance_audio_controls(ui,p);
+    }
+
+    fn timeline_more_controls(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
+        ui.horizontal(|ui| {
+            let (_, speed) = speed_row(ui, p, self.e.speed, width);
+            if (self.e.speed - speed).abs() > 0.001 { self.set_preview_speed(speed); }
+        });
+        self.speech_trim_control(ui, p, false);
+        self.pause_controls(ui,p);
+        self.duplicate_review_ui(ui,p);
+        if w::button(ui,p,"Открыть источники видео",Kind::Soft).clicked() {
+            crate::app::request_video_sources(ui.ctx());
+            ui.close();
+        }
+    }
+
+    fn poll_duplicate_review(&mut self) {
+        let Some(current) = self.clip.as_ref().map(|c| c.id.clone()) else { return; };
+        if let Some(scan) = &self.duplicate_scan {
+            let got = match scan.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Не удалось завершить сравнение.".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result)=got {
+                let current_scan=scan.id==current;
+                self.duplicate_scan=None;
+                if current_scan {
+                    match result {
+                        Ok(result) => {
+                            let n=result.matches.len();
+                            self.duplicate_matches=result.matches;
+                            self.say(if result.unreadable>0 {
+                                format!("Похожих: {n}. Не удалось прочитать: {}.",result.unreadable)
+                            } else if n>0 {format!("Похожих клипов: {n}. Проверь их в «Ещё».")}
+                            else {"Среди проверенных клипов похожих не найдено.".into()});
+                        }
+                        Err(e)=>self.say(e),
+                    }
+                }
+            }
+        }
+    }
+
+    fn duplicate_review_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let Some(current) = self.clip.as_ref().map(|c| c.id.clone()) else { return; };
+        if self.queue.len() < 2 || !(1.0..=180.).contains(&self.e.dur) {
+            let reason=if self.queue.len()<2 {
+                "Сравнение работает по очереди редактора. Выдели несколько клипов и открой их вместе."
+            } else {
+                "Для сравнения нужен клип длиной от 1 секунды до 3 минут."
+            };
+            w::feature_button(ui,p,"Найти похожие клипы",Kind::Soft,Some(reason));
+            w::wrap(ui,p,reason,w::T_HINT,true);
+            return;
+        }
+        if let Some(scan)=&self.duplicate_scan {
+            let mut cancel=false;
+            ui.horizontal_wrapped(|ui| {
+                w::label(ui,p,format!("Проверено: {} из {}",scan.checked.load(Ordering::Relaxed),scan.total),w::T_HINT,true);
+                cancel=w::button(ui,p,"Остановить сравнение",Kind::Soft).clicked();
+            });
+            if cancel {
+                self.duplicate_scan=None;
+                self.say("Сравнение остановлено. Клипы не изменились.");
+            } else {ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
+        } else if self.is_exporting() {
+            let (_,help)=w::feature_button_help(ui,p,"Найти похожие клипы",Kind::Soft,
+                Some(("Идёт экспорт. Сравнение будет доступно после завершения.","К результату")));
+            if help {
+                self.narrow_page=2;
+                self.tracks_sidebar_tab=1;
+                ui.close();
+            }
+        } else if w::button(ui,p,"Найти похожие клипы",Kind::Soft)
+            .on_hover_text("Сравнивает все локальные клипы близкой длительности в открытой очереди. Ничего не удаляет.")
+            .clicked()
+        {
+            let source=(self.e.path.clone(),self.e.dur);
+            let candidates: Vec<_> = self.queue.iter().filter(|c| c.id!=current
+                && edit::clip_review::comparable_length(source.1,c.duration)).filter_map(|c| {
+                self.editor_path(c).filter(|path|std::path::Path::new(path).is_file())
+                    .map(|path|(c.id.clone(),path.to_owned(),c.duration))
+            }).collect();
+            if candidates.is_empty() {
+                self.say("В очереди нет локальных клипов близкой длительности (от 1 секунды до 3 минут).");
+            } else {
+                let total=candidates.len();
+                let (tx,rx)=std::sync::mpsc::channel();
+                let ctx=ui.ctx().clone();
+                let stop=Arc::new(AtomicBool::new(false));
+                let checked=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                self.duplicate_scan=Some(DuplicateScan {id:current,stop:stop.clone(),checked:checked.clone(),total,rx});
+                self.duplicate_matches.clear();
+                std::thread::spawn(move || {
+                    let result=edit::clip_review::find_visual_duplicates(&source,&candidates,&stop,&checked);
+                    let _=tx.send(result);
+                    ctx.request_repaint();
+                });
+            }
+        }
+        let mut open = None;
+        if !self.duplicate_matches.is_empty() {
+            w::label(ui,p,"Возможные дубли по кадрам",w::T_HINT,true);
+            ui.horizontal_wrapped(|ui| {
+                for (i,c) in self.queue.iter().enumerate().filter(|(_,c)|self.duplicate_matches.contains(&c.id)) {
+                    if w::button(ui,p,&format!("Клип {}",i+1),Kind::Soft).on_hover_text(&c.title).clicked() {
+                        open = Some(i);
+                    }
+                }
+            });
+        }
+        if let Some(i) = open { self.queue_go(i); }
+    }
+
+    fn audition_dialogue(&mut self, enhanced: bool) {
+        if self.watching() { self.toggle_play(); }
+        crate::censor::stop_audition();
+        self.audio_ab = None;
+        let from = self.player.now_pos().clamp(self.e.a, self.e.b);
+        let duration = (self.e.b - from).min(5.0);
+        if duration < 0.1 { self.say("Передвинь курсор на нужный фрагмент."); return; }
+        // Both versions use the same source, selected track, position and output gain.
+        let audio = crate::audio::Audio::edited(
+            &self.e.path, from, duration, Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits())),
+            1.0, enhanced.then(|| edit::audio_tools::ENHANCE.to_owned()), self.e.audio_track,
+        );
+        audio.open_gate();
+        self.audio_ab = Some(audio);
+    }
+
+    fn silence_key(&self) -> SilenceKey {
+        (self.e.path.clone(), self.e.a, self.e.b, self.e.audio_track.unwrap_or(0))
+    }
+
+    fn cancel_pause_search(&mut self) {
+        if let Some((_, _, stop)) = self.pause_scan.take() { stop.store(true, Ordering::Release); }
+    }
+
+    fn poll_pause_search(&mut self) {
+        let key = self.silence_key();
+        if self.pause_scan.as_ref().is_some_and(|(active, _, _)| *active != key) {
+            self.cancel_pause_search();
+        }
+        if let Some((scan_key, rx, _)) = &self.pause_scan {
+            let got = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Не удалось завершить поиск пауз.".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = got {
+                let same = *scan_key == key;
+                self.pause_scan = None;
+                if same {
+                    match result {
+                        Ok(r) if r.is_empty() => self.say("Подходящих пауз не найдено."),
+                        Ok(r) => {
+                            self.pause_review = Some((key.clone(), r));
+                            self.say("Найдены паузы. Проверь результаты в «Ещё».");
+                        }
+                        Err(e) => self.say(e),
+                    }
+                }
+            }
+        }
+        if self.pause_review.as_ref().is_some_and(|(review_key, _)| *review_key != key) {
+            self.pause_review = None;
+        }
+    }
+
+    fn audio_unavailable(&self) -> Option<&'static str> {
+        if self.is_exporting() { Some("Дождись завершения экспорта.") }
+        else if self.e.path.is_empty() { Some("Сначала открой видео.") }
+        else if !self.e.has_audio { Some("В исходном файле нет звуковой дорожки.") }
+        else { None }
+    }
+
+    fn pause_controls(&mut self, ui: &mut Ui, p: &Pal) {
+        let key = self.silence_key();
+        let audio_unavailable = self.audio_unavailable();
+        let enabled = audio_unavailable.is_none();
+        ui.horizontal_wrapped(|ui| {
+            if self.pause_scan.is_some() {
+                if w::button(ui,p,"Остановить поиск пауз",Kind::Soft).clicked() {
+                    self.cancel_pause_search();
+                    self.say("Поиск пауз остановлен.");
+                }
+                return;
+            }
+            let label = "Найти паузы";
+            let scan_reason = audio_unavailable.or_else(|| if !(0.8..=3600.).contains(&self.e.span()) { Some("Выбери отрезок от 0,8 секунды до часа.") }
+                else { None });
+            if ui.fc_add(scan_reason.is_none(), egui::Button::new(label), false)
+                .on_hover_text("Найти тихие участки от 0,8 секунды. Вырезки появятся только после подтверждения.")
+                .on_disabled_hover_text(scan_reason.unwrap_or_default())
+                .clicked() && scan_reason.is_none()
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let req = key.clone();
+                let ctx = ui.ctx().clone();
+                let stop = Arc::new(AtomicBool::new(false));
+                self.pause_scan = Some((key.clone(), rx, stop.clone()));
+                self.pause_review = None;
+                std::thread::spawn(move || {
+                    let result = edit::audio_tools::silence_candidates(&req.0, req.1, req.2 - req.1, req.3, &stop);
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                });
             }
         });
-        if !combined { ui.horizontal(|ui| {
-            let (_, speed) = speed_row(ui, p, self.e.speed, width);
-            if (self.e.speed - speed).abs() > 0.001 {
-                self.set_preview_speed(speed);
+        if let Some((_, ranges)) = &self.pause_review {
+            let label = format!("Добавить вырезки: {}", ranges.len());
+            let mut add = false;
+            let mut dismiss = false;
+            ui.horizontal_wrapped(|ui| {
+                add = ui.fc_add(enabled, egui::Button::new(&label), false).on_disabled_hover_text(audio_unavailable.unwrap_or_default())
+                    .on_hover_text("Добавить на таймлайн. Границы можно изменить, а вырезки удалить или отменить Ctrl+Z.")
+                    .clicked() && enabled;
+                dismiss = w::button(ui,p,"Не добавлять",Kind::Soft).clicked();
+            });
+            if add {
+                let count = edit::audio_tools::add_silence_ranges(&mut self.e, ranges);
+                self.pause_review = None;
+                self.say(format!("Добавлено вырезок: {count}. Проверь границы на таймлайне."));
+            } else if dismiss {
+                self.pause_review = None;
             }
-        }); }
-        self.time_summary(ui, p, width, summary_h);
+        }
+    }
+
+    fn enhance_audio_controls(&mut self, ui: &mut Ui, p: &Pal) {
+        let audio_unavailable = self.audio_unavailable();
+        let enabled = audio_unavailable.is_none();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut self.e.improve_audio, "Улучшить звук при экспорте"))
+                .on_hover_text("Шумоподавление, выравнивание громкости и ограничение пиков исходной дорожки.")
+                .on_disabled_hover_text(audio_unavailable.unwrap_or_default());
+            let preview_reason = audio_unavailable.or_else(|| (self.e.b - self.player.now_pos().max(self.e.a) < 0.1)
+                .then_some("Передвинь курсор ближе к началу фрагмента."));
+            for (label, enhanced, tip) in [("До",false,"Пять секунд исходного звука от курсора"),
+                ("После",true,"Тот же фрагмент с обработкой, без изменения проекта")] {
+                if ui.fc_add(preview_reason.is_none(), egui::Button::new(label), false)
+                    .on_hover_text(tip).on_disabled_hover_text(preview_reason.unwrap_or_default())
+                    .clicked() && preview_reason.is_none()
+                {
+                    self.audition_dialogue(enhanced);
+                }
+            }
+            if self.audition_active() && w::button(ui,p,"Стоп звука",Kind::Soft).clicked() { self.audio_ab = None; }
+        });
     }
 
     fn time_summary(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
@@ -2780,7 +4083,7 @@ impl EditorUi {
         let (span, total) = (self.e.span(), self.e.out_dur());
         let length = w::time_label(span, 1);
         let output = w::time_label(total, 1);
-        let result = if (span - total).abs() >= 0.05 {
+        let result=if (span-total).abs()>=0.05 {
             format!("Итог {length} → {output}")
         } else { format!("Длина {output}") };
         let combined = layout(format!("{}  ·  {result}",line.text()));
@@ -2793,7 +4096,9 @@ impl EditorUi {
         } else {
             painter.galley(r.min,line,p.muted);
             let mut res = layout(result);
-            if res.size().x + 70.0 > width { res = layout(output.clone()); }
+            if res.size().x + 70.0 > width {
+            res=layout(output.clone());
+            }
             let w = res.size().x;
             painter.galley(pos2(r.left(), r.bottom()-res.size().y),res,p.muted);
             w
@@ -2816,16 +4121,12 @@ impl EditorUi {
         resp.on_hover_text(hint);
     }
 
-    fn set_tool(&mut self, t: usize, now: f64) {
+    fn set_tool(&mut self, t: usize, _now: f64) {
         if t==0 {self.e.layer=None;}
         self.time_sel = None;
         self.blur_drag = None;
         if t == BLUR_TOOL && self.tracks_expanded { self.tracks_preview = 1; }
-        if t != self.tool {
-            self.tool_from = self.tool;
-            self.tool = t;
-            self.tool_t0 = now;
-        }
+        self.tool=t;
     }
 
     /// Идёт ли просмотр: сам ролик или остановка под баннер посреди просмотра.
@@ -2900,6 +4201,7 @@ impl EditorUi {
     }
 
     fn toggle_play(&mut self) {
+        self.audio_ab = None;
         censor::stop_audition();
         self.audition_end=None;
         if let Some(hold) = &mut self.bn_hold {
@@ -2931,6 +4233,7 @@ impl EditorUi {
     }
 
     fn seek_preview(&mut self, pos: f64) {
+        self.audio_ab = None;
         self.audition_end=None;
         self.bn_hold = None;
         self.last_hold_end = None;
@@ -3236,11 +4539,77 @@ impl EditorUi {
         }
     }
 
+    fn cached_transcript(&self)->Option<&[subs::Word]> {
+        self.e.speech_origin.as_ref().filter(|origin|origin.covers(&self.e)).map(|_|self.e.words.as_slice())
+    }
+
+    fn verified_words(&self)->&[subs::Word] {
+        self.cached_transcript().unwrap_or_default()
+    }
+
+    fn censor_evidence(&self)->Option<(&SpeechOrigin,&[subs::Word])> {
+        if let Some((origin,words))=self.censor_words.as_ref().filter(|(origin,_)|origin.covers(&self.e)) {
+            Some((origin,words))
+        } else {
+            self.e.speech_origin.as_ref().zip(self.cached_transcript())
+        }
+    }
+
+    fn censor_transcript(&self)->Option<&[subs::Word]> {
+        self.censor_evidence().map(|(_,words)|words)
+    }
+
+    fn tag_speech_signals(&mut self,origin:&SpeechOrigin,ranges:&[edit::Range]) {
+        let mut tags=std::mem::take(&mut self.e.speech_signals);
+        tags.retain(|tag| self.e.ranges.iter().any(|r|tag.identifies(&self.e,r)));
+        for r in ranges.iter().filter(|r|!r.cut&&r.beep>0.) {
+            if !tags.iter().any(|tag|tag.identifies(&self.e,r)) {
+                tags.push(SpeechSignal::new(origin,&self.e,r));
+            }
+        }
+        self.e.speech_signals=tags;
+    }
+
+    fn is_stale_signal(&self,r:&edit::Range)->bool {
+        let tags=&self.e.speech_signals;
+        if !tags.iter().any(|tag|tag.identifies(&self.e,r)) { return false; }
+        let source=SpeechOrigin::capture(&self.e);
+        tags.iter().any(|tag|tag.identifies(&self.e,r) && !tag.belongs_to(source.as_ref()))
+    }
+
     fn words_for_censor(&self) -> &[subs::Word] {
-        self.censor_words.as_deref().unwrap_or(&self.e.words)
+        self.censor_transcript().unwrap_or_default()
+    }
+
+    fn visual_review_note(&self,mode:analysis_scope::VisualMode)->Option<&'static str> {
+        match &self.e.visual_coverage {
+            Some(coverage) if !coverage.is_current(&self.e,mode) =>
+                Some("Исходник, отрезок, раскладка или режим изменились. Прежние области сохранены, но актуальная 18+ проверка ещё не пройдена."),
+            None if self.e.blurs.iter().any(|b|b.auto) =>
+                Some("Прежние области сохранены. Нет подтверждения, что 18+ проверка покрыла текущий отрезок."),
+            _ => None,
+        }
+    }
+
+    fn speech_note(&self)->Option<&'static str> {
+        let current=(!self.e.speech_signals.is_empty()).then(||SpeechOrigin::capture(&self.e)).flatten();
+        if self.e.speech_signals.iter().any(|tag|!tag.belongs_to(current.as_ref()) &&
+            self.e.ranges.iter().any(|r|tag.identifies(&self.e,r))) {
+            Some("Некоторые сигналы относятся к прежней озвучке. Они не удалены: проверь эти участки на текущей дорожке.")
+        } else if self.e.speech_origin.as_ref().is_some_and(|o|!o.matches_track(&self.e)) {
+            Some("Субтитры и уже добавленные сигналы сохранены. Они могли относиться к прежней озвучке, проверь их. Для автоматических подсказок распознай текущую дорожку.")
+        } else if (!self.e.words.is_empty() || self.e.speech_origin.is_some())
+            && self.cached_transcript().is_none()
+        {
+            Some("Нет подтверждённого распознавания для всего отрезка. Субтитры и сигналы не менялись.")
+        } else {None}
     }
 
     fn censor_count(&mut self) -> usize {
+        if self.censor_transcript().is_none() {
+            self.censor_matches=None;
+            return 0;
+        }
         let revision = crate::user_words::revision();
         if let Some(matches) = &self.censor_matches {
             if matches.current(&self.e, revision) { return matches.proposed.len(); }
@@ -3270,6 +4639,9 @@ impl EditorUi {
         let first = self.e.ranges.len();
         let at = self.e.a + found.proposed[0].t0;
         for r in &mut found.proposed { r.sound = self.beep_sound; }
+        if let Some(origin)=self.censor_evidence().map(|(origin,_)|origin.clone()) {
+            self.tag_speech_signals(&origin,&found.proposed);
+        }
         self.e.ranges.extend(found.proposed);
         self.select_beep(first);
         self.seek_preview(at);
@@ -3343,16 +4715,7 @@ impl EditorUi {
         self.timeline_start = (anchor - visible * offset).clamp(0.0, (dur - visible).max(0.0));
     }
 
-    fn timeline(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
-        // сверху вниз: метки времени, отрезок клипа, дорожки баннеров, надписей и субтитров
-        let (r, resp) = ui.allocate_exact_size(vec2(width, self.line_h()), Sense::click_and_drag());
-        let pnt = ui.painter_at(r);
-        let dur = self.timeline_length();
-        let source_length = self.e.dur.max(0.01);
-        let trim_start = self.e.a;
-        let pauses = self.e.pauses();
-        let (l, rr) = (r.left() + 8.0, r.right() - 8.0);
-        let pixels = (rr - l).max(1.0) as f64;
+    fn timeline_wheel(&mut self,ui:&Ui,resp:&egui::Response,l:f32,pixels:f64,dur:f64) {
         if let Some(mouse) = resp.hover_pos().filter(|_| self.line_drag.is_none()) {
             let (zoom, pan) = ui.input(|i| {
                 let zoom = if i.modifiers.ctrl || i.modifiers.command { i.zoom_delta() as f64 } else { 1.0 };
@@ -3371,6 +4734,101 @@ impl EditorUi {
                 ui.input_mut(|i| i.smooth_scroll_delta.x = 0.0);
             }
         }
+    }
+
+    fn timeline_ruler_keys(&mut self,ui:&Ui,ruler_resp:&egui::Response,ruler_rect:Rect,dur:f64)->bool {
+        let ruler_available = self.timeline_tools.open.is_none() && ruler_resp.enabled() && !ui.ctx().text_edit_focused()
+            && ui.memory(|m| m.is_above_modal_layer(ruler_resp.layer_id));
+        let focus_shortcut = ruler_available && (
+            ui.input_mut(|i| i.focused && i.consume_key(egui::Modifiers::NONE, egui::Key::F6))
+        );
+        if focus_shortcut { ruler_resp.request_focus(); }
+        if focus_shortcut || ruler_resp.gained_focus() {
+            if !ui.clip_rect().contains_rect(ruler_rect) { ui.scroll_to_rect(ruler_rect,None); }
+            ui.ctx().request_repaint();
+        }
+        let ruler_focused = ruler_resp.has_focus() && ruler_available;
+        if ruler_focused {
+            ui.memory_mut(|m| m.set_focus_lock_filter(ruler_resp.id, egui::EventFilter {
+                horizontal_arrows: true, ..Default::default()
+            }));
+            if !self.player.path.is_empty() && self.line_drag.is_none() && self.track_drag.is_none() {
+                let mut at = self.timeline_position();
+                let mut seek = false;
+                let mut mark = None;
+                ui.input_mut(|input| input.events.retain(|event| {
+                    let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true; };
+                    use egui::Key;
+                    if modifiers.ctrl || modifiers.command || modifiers.mac_cmd || modifiers.alt { return true; }
+                    // Как и весь монтажный таймлайн, шаг задан сеткой 30 fps,
+                    // независимо от частоты кадров исходника и скорости просмотра.
+                    if modifiers.shift && matches!(key, Key::Home | Key::End) {
+                        mark = Some(*key == Key::Home);
+                        return false;
+                    }
+                    let step = if modifiers.shift { 1.0 } else { 1.0 / crate::player::FPS };
+                    at = match key {
+                        Key::ArrowLeft => (at - step).max(0.0),
+                        Key::ArrowRight => (at + step).min(dur),
+                        Key::Home if modifiers.is_none() => 0.0,
+                        Key::End if modifiers.is_none() => dur,
+                        _ => return true,
+                    };
+                    seek = true;
+                    false
+                }));
+                if seek {
+                    let source = source_time(at,self.e.a,&self.e.pauses()).clamp(0.0,self.e.dur.max(0.01));
+                    self.seek_timeline(at, source, true);
+                    self.scrub = None;
+                    let visible = dur / self.timeline_zoom;
+                    if at < self.timeline_start || at > self.timeline_start + visible {
+                        self.timeline_start = (at - visible * 0.5).clamp(0.0, (dur - visible).max(0.0));
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if let Some(start) = mark {
+                    self.mark_trim_here(start);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        ruler_focused
+    }
+
+    #[cfg(test)]
+    fn timeline(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
+        self.timeline_with_ruler(ui,p,width,None);
+    }
+
+    fn timeline_with_ruler(&mut self, ui: &mut Ui, p: &Pal, width: f32, mut pinned: Option<tracks::PinnedRuler<'_>>) {
+        // Classic remains a single surface. The timeline-first layout paints the ruler
+        // and trim lane outside the vertical scroller but uses the same horizontal transform.
+        let skipped = if pinned.is_some() { tracks::RULER_HEIGHT } else { 0.0 };
+        let (body, body_resp) = ui.allocate_exact_size(vec2(width, self.line_h()-skipped), Sense::click_and_drag());
+        let r = Rect::from_min_max(body.min - vec2(0.,skipped),body.max);
+        let header = pinned.as_ref().map_or(r, |head| head.response.rect);
+        let ruler_resp = pinned.as_ref().map_or_else(||body_resp.clone(), |head|head.response.clone());
+        let resp = if pinned.is_some() { ruler_resp.union(body_resp.clone()) } else { body_resp.clone() };
+        let lane_pnt = ui.painter_at(body);
+        let pnt = pinned.as_ref().map_or_else(||lane_pnt.clone(),|head|head.ui.painter_at(header));
+        let pinned = pinned.as_mut().map(|head| &mut *head.ui);
+        let sticky = pinned.is_some();
+        let body_clip = body.intersect(ui.clip_rect());
+        let over_body = |at: Pos2| !sticky || body_clip.contains(at);
+        let pointer_within = |at: Pos2| if sticky {
+            header.intersect(pnt.clip_rect()).contains(at) || body_clip.contains(at)
+        } else { r.contains(at) };
+        self.lane_hint=None;
+        let dur = self.timeline_length();
+        let source_length = self.e.dur.max(0.01);
+        let trim_start = self.e.a;
+        let pauses = self.e.pauses();
+        let (l, rr) = (r.left() + 8.0, r.right() - 8.0);
+        let pixels = (rr - l).max(1.0) as f64;
+        self.timeline_wheel(ui,&resp,l,pixels,dur);
+        let ruler_rect = Rect::from_min_max(header.min,pos2(r.right(),header.top()+21.0));
+        let ruler_focused=self.timeline_ruler_keys(pinned.as_deref().unwrap_or(&*ui),&ruler_resp,ruler_rect,dur);
         // Пока тянут паузу, не меняем под мышью масштаб и видимый участок.
         let visible = if let Some(LineDrag::Banner(_,_,_,_,scale)) = self.line_drag {
             pixels * scale
@@ -3392,8 +4850,8 @@ impl EditorUi {
         };
         let output_time = |px: f32| (from + (px - l) as f64 / pixels * visible).clamp(0.0, dur);
         let tt = |px: f32| source_time(output_time(px), trim_start, &pauses).clamp(0., source_length);
-        let ruler = r.top() + 12.0;
-        let track = Rect::from_min_max(pos2(l, r.top() + 20.0), pos2(rr, r.top() + 40.0));
+        let ruler = header.top() + 12.0;
+        let track = Rect::from_min_max(pos2(l, header.top() + 20.0), pos2(rr, header.top() + 40.0));
         let rows = self.video_rows(r);
         let row_rect = |kind:Lane,index:Option<usize>| rows.iter().find(|row|row.kind==kind && row.index==index)
             .map(|row|row.rect).unwrap_or(Rect::NOTHING);
@@ -3422,16 +4880,16 @@ impl EditorUi {
         // обрезки клипа, нижняя часть дорожки отвечает за сам кусок.
         let near_trim = |px:f32| (px-x(a0)).abs().min((px-x(b0)).abs()) <= 10.0;
         let head_x = output_x(self.timeline_position());
-        let on_head = |p:Pos2| (p.x-head_x).abs() <= 7.0 && (r.top()+11.0..=r.top()+22.0).contains(&p.y);
+        let on_head = |p:Pos2| (p.x-head_x).abs() <= 7.0 && (header.top()+11.0..=header.top()+22.0).contains(&p.y);
         let geom = |rg: &edit::Range| -> Option<(f32, f32)> {
             let (g0, g1) = ((a0 + rg.t0).clamp(a0, b0), (a0 + rg.t1).clamp(a0, b0));
             (g1 - g0 > 0.01).then(|| bar(x(g0), x(g1)))
         };
         let range_bounds: Vec<_> = self.e.ranges.iter().map(|rg| geom(rg)
             .unwrap_or((f32::INFINITY, f32::INFINITY))).collect();
-        let selected_range = match self.time_sel { Some(TimeSel::Range(i)) => Some(i), _ => None };
+        let selected_range = match self.time_sel { Some(TimeSel::Range(i)) if !self.track_selection.many => Some(i), _ => None };
         let range_hit = |px: f32, py: f32| -> Option<(usize, u8)> {
-            if py < track.top() || py > track.bottom() + 2.0 || on_head(pos2(px,py))
+            if (sticky && py > header.bottom()) || py < track.top() || py > track.bottom() + 2.0 || on_head(pos2(px,py))
                 || (near_trim(px) && py < track.top()+8.0) {
                 return None;
             }
@@ -3440,6 +4898,7 @@ impl EditorUi {
         // кнопка «убрать кусок»: кружок над серединой куска
         let kill_at = |x0: f32, x1: f32| pos2((x0 + x1) / 2.0, track.top() - 12.0);
         let hot_range = hover0.and_then(|h| {
+            if sticky && !header.contains(h) { return None; }
             if h.y >= track.top() { return range_hit(h.x, h.y).map(|(i,_)| i); }
             (0..self.e.ranges.len()).rev().find(|&i| geom(&self.e.ranges[i]).is_some_and(|(x0, x1)| {
                 let zone = Rect::from_min_max(pos2(x0 - 4.0, track.top() - 22.0), pos2(x1 + 4.0, track.bottom() + 2.0));
@@ -3449,11 +4908,11 @@ impl EditorUi {
         for (i, rg) in self.e.ranges.iter().enumerate() {
             let Some((x0, x1)) = geom(rg) else { continue };
             let gr = Rect::from_min_max(pos2(x0, track.top()), pos2(x1, track.bottom()));
-            let on = self.time_sel == Some(TimeSel::Range(i));
+            let on = selected_range == Some(i);
             let hot = hot_range == Some(i);
             if rg.cut {
                 pnt.rect_filled(gr, CornerRadius::same(2), w::lerp(p.field, Color32::BLACK, 0.35));
-                let viewport = gr.intersect(r);
+                let viewport = gr.intersect(header);
                 let gp = pnt.with_clip_rect(viewport);
                 let mut sx = gr.left() - gr.height() + ((viewport.left() - gr.left()) / 7.0).floor().max(0.0) * 7.0;
                 while sx < viewport.right() {
@@ -3465,7 +4924,7 @@ impl EditorUi {
                 pnt.rect_filled(area,CornerRadius::same(2),Color32::from_rgb(255,184,80));
                 if area.width()>22.0 && !(on||hot) {
                     let label=if area.width()>58.0 {"Сигнал"} else {"Пик"};
-                    pnt.with_clip_rect(area.intersect(r)).text(area.center(),Align2::CENTER_CENTER,label,w::fb(10.0),Color32::BLACK);
+                    pnt.with_clip_rect(area.intersect(header)).text(area.center(),Align2::CENTER_CENTER,label,w::fb(10.0),Color32::BLACK);
                 }
             } else {
                 let low = Rect::from_min_max(pos2(gr.left(), gr.bottom() - gr.height() * 0.4), gr.max);
@@ -3490,6 +4949,7 @@ impl EditorUi {
             if on {
                 pnt.rect_stroke(gr, CornerRadius::same(2), Stroke::new(1.5, p.text), StrokeKind::Outside);
             }
+            self.track_selection.outline(&pnt, gr, p, track_selection::Object::Range(i));
             // пока тянут край, над куском видно, откуда докуда он и сколько длится; иначе длина внутри куска
             let dragging_edge = matches!(self.line_drag, Some(LineDrag::Range(j, m, _)) if j == i && m != 0);
             if dragging_edge {
@@ -3508,9 +4968,7 @@ impl EditorUi {
                     pnt.circle_filled(kc, 9.0, if over { Color32::from_rgb(0xe5, 0x48, 0x4d) } else { Color32::from_rgb(0x2a, 0x2a, 0x2e) });
                     // тонкий светлый ободок: на тёмной шкале тёмный кружок без него теряется
                     pnt.circle_stroke(kc, 9.0, Stroke::new(1.0, Color32::from_white_alpha(if over { 0 } else { 110 })));
-                    for (dx, dy) in [(3.5, 3.5), (3.5, -3.5)] {
-                        pnt.line_segment([kc - vec2(dx, dy), kc + vec2(dx, dy)], Stroke::new(1.6, Color32::WHITE));
-                    }
+                    w::icon_hover_for(pinned.as_deref().unwrap_or(ui), kc, '\u{e4f6}', 12., Color32::WHITE, resp.id, resp.enabled() && over);
                     if over {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -3530,14 +4988,16 @@ impl EditorUi {
             let at = (ca+b.t).min(cb) + self.e.shift(i);
             bar(output_x(at), output_x((at+b.d).min(dur)))
         }).collect();
-        let selected_text = if let Some(Layer::Text(i)) = self.e.layer { Some(i) } else { None };
-        let selected_banner = if let Some(Layer::Banner(i)) = self.e.layer { Some(i) } else { None };
-        let selected_audio = (self.time_sel == Some(TimeSel::Music)).then_some(0);
-        let selected_blur = if let Some(Layer::Blur(i)) = self.e.layer { Some(i) } else { None };
+        let solo = !self.track_selection.many;
+        let selected_text = if let Some(Layer::Text(i)) = self.e.layer.filter(|_|solo) { Some(i) } else { None };
+        let selected_banner = if let Some(Layer::Banner(i)) = self.e.layer.filter(|_|solo) { Some(i) } else { None };
+        let selected_audio = (solo && self.time_sel == Some(TimeSel::Music)).then_some(0);
+        let selected_blur = if let Some(Layer::Blur(i)) = self.e.layer.filter(|_|solo) { Some(i) } else { None };
         // Не выбираем дорожку второй раз по Y. Между соседними полосами
         // зоны захвата касаются друг друга ровно на одном пикселе.
-        let selected_sub=self.sub_sel;
+        let selected_sub=self.sub_sel.filter(|_|solo);
         let lane = |pos: Pos2| {
+            if !over_body(pos) { return None; }
             for row in rows.iter().filter(|r|r.kind==Lane::Blur && r.index==selected_blur)
                 .chain(rows.iter().filter(|r|r.kind!=Lane::Blur || r.index!=selected_blur)) {
                 if !row.rect.expand2(vec2(8.,2.)).contains(pos) { continue; }
@@ -3566,7 +5026,7 @@ impl EditorUi {
         let hovered = |row:Lane,i:usize| hot.is_some_and(|(kind,j,_)| kind == row && i == j);
         if let Some(h) = hover0.filter(|h| !self.has_scene_lane() || h.y < r.bottom()-28.) {
             let mode = hot.map(|(_,_,m)| m).or_else(|| range_hit(h.x,h.y).map(|(_,m)| m));
-            let trim = !on_head(h) && h.y >= track.top() && h.y <= track.bottom()+3.0 && near_trim(h.x);
+            let trim = (!sticky || header.contains(h)) && !on_head(h) && h.y >= track.top() && h.y <= track.bottom()+3.0 && near_trim(h.x);
             let (cursor, help) = if mode == Some(0) {
                 (egui::CursorIcon::Grab, "Тяни за середину, чтобы сдвинуть фрагмент")
             } else if mode.is_some() {
@@ -3576,7 +5036,7 @@ impl EditorUi {
             } else { (egui::CursorIcon::ResizeHorizontal, "Нажми или тяни для перемотки. Ctrl+колесо меняет масштаб.") };
             if self.line_drag.is_none() {
                 let over_x = hot_range.is_some_and(|i| geom(&self.e.ranges[i]).is_some_and(|(x0,x1)| h.distance(kill_at(x0,x1)) <= 9.0))
-                    && (h.y < r.top()+11.0 || (h.x-output_x(self.timeline_position())).abs() > 7.0);
+                    && (h.y < header.top()+11.0 || (h.x-output_x(self.timeline_position())).abs() > 7.0);
                 let label = hot.and_then(|(kind,i,_)| {
                     let path = match kind {
                         Lane::Text => return Some(self.e.texts.get(i)?.text.clone()),
@@ -3589,30 +5049,40 @@ impl EditorUi {
                 });
                 if over_x {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    resp.clone().on_hover_text("Убрать отметку и вернуть фрагмент");
+                    if sticky {
+                        self.lane_hint=Some("Убрать отметку и вернуть фрагмент".into());
+                    } else { body_resp.clone().on_hover_text("Убрать отметку и вернуть фрагмент"); }
                 } else {
                     ui.ctx().set_cursor_icon(cursor);
-                    let mut hint = label.map_or_else(|| help.to_owned(), |name| format!("{name}\n{help}"));
-                    if mode.is_some() || trim { hint.push_str("\nКрая притягиваются к другим дорожкам. Для движения без привязки держи Alt до отпускания мыши."); }
-                    resp.clone().on_hover_text(hint);
+                    if sticky {
+                        let action=if mode==Some(0) {"Перетащи · Alt: без привязки"}
+                            else if mode.is_some() || trim {"Потяни край · Alt: без привязки"}
+                            else {"Щелчок: перемотка · Ctrl+колесо: масштаб"};
+                        self.lane_hint=Some(label.map_or_else(||action.into(),|name|format!("{action}  ·  {}",name.replace(['\r','\n']," "))));
+                    } else {
+                        let mut hint = label.map_or_else(|| help.to_owned(), |name| format!("{name}\n{help}"));
+                        if mode.is_some() || trim { hint.push_str("\nКрая притягиваются к другим дорожкам. Для движения без привязки держи Alt до отпускания мыши."); }
+                        body_resp.clone().on_hover_text(hint);
+                    }
                 }
             }
         }
         // дорожка аудио
         if let Some(m) = &self.e.music {
-            pnt.rect_filled(lane_m, CornerRadius::same(6), p.soft.gamma_multiply(0.55));
+            lane_pnt.rect_filled(lane_m, CornerRadius::same(6), p.soft.gamma_multiply(0.55));
             let (x0, x1) = audio[0];
             let mr = Rect::from_min_max(pos2(x0, lane_m.top() + 3.0), pos2(x1, lane_m.bottom() - 3.0));
             let col = Color32::from_rgb(0x2e, 0xc4, 0xb6);
-            let on = self.time_sel == Some(TimeSel::Music);
-            pnt.rect_filled(mr, CornerRadius::same(4), col.gamma_multiply(if on { 0.75 } else { 0.45 }));
-            pnt.rect_filled(Rect::from_min_max(mr.min, pos2(mr.left() + 4.0, mr.bottom())), CornerRadius::same(2), col);
+            let on = selected_audio.is_some();
+            lane_pnt.rect_filled(mr, CornerRadius::same(4), col.gamma_multiply(if on { 0.75 } else { 0.45 }));
+            lane_pnt.rect_filled(Rect::from_min_max(mr.min, pos2(mr.left() + 4.0, mr.bottom())), CornerRadius::same(2), col);
             let name = Path::new(&m.path).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            lane_label(&pnt,mr,&name,p.text);
+            lane_label(&lane_pnt,mr,&name,p.text);
             if on {
-                pnt.rect_stroke(mr, CornerRadius::same(4), Stroke::new(1.5, p.text), StrokeKind::Outside);
+                lane_pnt.rect_stroke(mr, CornerRadius::same(4), Stroke::new(1.5, p.text), StrokeKind::Outside);
             }
-            if on || hovered(Lane::Music,0) { grips(&pnt,mr,audio[0],l,rr,p.text); }
+            if on || hovered(Lane::Music,0) { grips(&lane_pnt,mr,audio[0],l,rr,p.text); }
+            self.track_selection.outline(&lane_pnt,mr,p,track_selection::Object::Music);
         }
         let mut drew_auto=false;
         for row in rows.iter().filter(|r|r.kind!=Lane::Blur || r.index!=selected_blur)
@@ -3620,11 +5090,11 @@ impl EditorUi {
             let lane = row.rect;
             if row.kind == Lane::Music { continue; }
             let auto=row.kind==Lane::Blur && row.index.is_some_and(|i|self.e.blurs[i].auto);
-            if !auto || !drew_auto {pnt.rect_filled(lane,6.,p.soft.gamma_multiply(0.55));}
+            if !auto || !drew_auto {lane_pnt.rect_filled(lane,6.,p.soft.gamma_multiply(0.55));}
             drew_auto |= auto;
             let Some(i) = row.index else {
                 let name = match row.kind { Lane::Text=>"надписи", Lane::Banner=>"медиа", _=>continue };
-                pnt.text(lane.left_center()+vec2(8.,0.),Align2::LEFT_CENTER,name,w::f(11.),p.muted);
+                lane_pnt.text(lane.left_center()+vec2(8.,0.),Align2::LEFT_CENTER,name,w::f(11.),p.muted);
                 continue;
             };
             let (ends,sel,col,name) = match row.kind {
@@ -3637,42 +5107,45 @@ impl EditorUi {
             if x1 < l || x0 > rr { continue; }
             let rect = Rect::from_min_max(pos2(x0,lane.top()+3.),pos2(x1,lane.bottom()-3.));
             let on = sel == Some(i);
-            pnt.rect_filled(rect,4.,if on {w::lerp(p.soft,col,0.64)} else {col.gamma_multiply(0.32)});
-            pnt.rect_filled(Rect::from_min_max(rect.min,pos2(rect.left()+4.,rect.bottom())),2.,col);
-            lane_label(&pnt,rect,&name,p.text);
-            if on { pnt.rect_stroke(rect,4.,Stroke::new(1.5,p.text),StrokeKind::Outside); }
-            if on || hovered(row.kind,i) { grips(&pnt,rect,ends,l,rr,p.text); }
+            lane_pnt.rect_filled(rect,4.,if on {w::lerp(p.soft,col,0.64)} else {col.gamma_multiply(0.32)});
+            lane_pnt.rect_filled(Rect::from_min_max(rect.min,pos2(rect.left()+4.,rect.bottom())),2.,col);
+            lane_label(&lane_pnt,rect,&name,p.text);
+            if on { lane_pnt.rect_stroke(rect,4.,Stroke::new(1.5,p.text),StrokeKind::Outside); }
+            if on || hovered(row.kind,i) { grips(&lane_pnt,rect,ends,l,rr,p.text); }
+            self.track_selection.outline(&lane_pnt,rect,p,track_selection::Track::row(row,&self.e).object(i));
         }
         if self.e.subs.is_empty() {
-            pnt.text(lane_s.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "субтитры", w::f(11.0), p.muted);
+            lane_pnt.text(lane_s.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "субтитры", w::f(11.0), p.muted);
         }
         // баннеры
         for (i, bn) in self.e.banners.iter().enumerate() {
             let lane_b = row_rect(Lane::Banner,Some(i));
             let (x0,x1) = banners[i];
             let br = Rect::from_min_max(pos2(x0, lane_b.top() + 3.0), pos2(x1, lane_b.bottom() - 3.0));
-            pnt.rect_filled(br, CornerRadius::same(4), if bn.pause { Color32::from_rgb(0xff, 0x7a, 0x59) } else { Color32::from_rgb(0xf5, 0xc5, 0x42) });
+            lane_pnt.rect_filled(br, CornerRadius::same(4), if bn.pause { Color32::from_rgb(0xff, 0x7a, 0x59) } else { Color32::from_rgb(0xf5, 0xc5, 0x42) });
             let name = Path::new(&bn.path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            lane_label(&pnt,br,&name,Color32::from_rgb(40, 24, 10));
-            if self.e.layer == Some(Layer::Banner(i)) {
-                pnt.rect_stroke(br, CornerRadius::same(4), Stroke::new(1.5, p.text), StrokeKind::Outside);
+            lane_label(&lane_pnt,br,&name,Color32::from_rgb(40, 24, 10));
+            if selected_banner == Some(i) {
+                lane_pnt.rect_stroke(br, CornerRadius::same(4), Stroke::new(1.5, p.text), StrokeKind::Outside);
             }
-            if selected_banner == Some(i) || hovered(Lane::Banner,i) { grips(&pnt,br,banners[i],l,rr,p.text); }
+            if selected_banner == Some(i) || hovered(Lane::Banner,i) { grips(&lane_pnt,br,banners[i],l,rr,p.text); }
+            self.track_selection.outline(&lane_pnt,br,p,track_selection::Object::Banner(i));
         }
         // фразы субтитров: середину тянут, чтобы сдвинуть, края — чтобы растянуть
-        let hover = resp.hover_pos();
+        let hover = body_resp.hover_pos();
         for (i, ph) in self.e.subs.iter().enumerate() {
             let (x0, x1) = subtitles[i];
             let sr = Rect::from_min_max(pos2(x0, lane_s.top() + 3.0), pos2(x1, lane_s.bottom() - 3.0));
-            let on = self.sub_sel == Some(i);
+            let on = selected_sub == Some(i);
             let hot = hover.is_some_and(|h| sr.expand(2.0).contains(h));
-            pnt.rect_filled(sr, CornerRadius::same(5), if on { p.ok } else { w::lerp(p.ok.gamma_multiply(0.55), p.ok, if hot { 0.4 } else { 0.0 }) });
+            lane_pnt.rect_filled(sr, CornerRadius::same(5), if on { p.ok } else { w::lerp(p.ok.gamma_multiply(0.55), p.ok, if hot { 0.4 } else { 0.0 }) });
             let ink = if !on && p.dark { Color32::from_gray(241) } else { Color32::from_rgb(10, 30, 20) };
-            lane_label(&pnt,sr,&ph.text,ink);
+            lane_label(&lane_pnt,sr,&ph.text,ink);
             if on {
-                pnt.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.5, p.text), StrokeKind::Outside);
+                lane_pnt.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.5, p.text), StrokeKind::Outside);
             }
-            if on || hovered(Lane::Sub,i) { grips(&pnt,sr,subtitles[i],l,rr,p.text); }
+            if on || hovered(Lane::Sub,i) { grips(&lane_pnt,sr,subtitles[i],l,rr,p.text); }
+            self.track_selection.outline(&lane_pnt,sr,p,track_selection::Object::Sub(i));
         }
         for t in [ca, cb] {
             let edge = x(t);
@@ -3688,15 +5161,94 @@ impl EditorUi {
             i.pointer.interact_pos(), i.pointer.press_origin()));
         let begin = (pressed && resp.is_pointer_button_down_on()) || resp.drag_started_by(primary) || resp.clicked_by(primary);
         let scene_row=Rect::from_min_max(pos2(l,r.bottom()-28.),pos2(rr,r.bottom()-4.));
-        let scene_hit=self.has_scene_lane() && origin.or(pointer).is_some_and(|pp|scene_row.contains(pp));
-        if self.has_scene_lane(){
-            self.scene_lane(ui,p,&resp,scene_row,x,tt,begin && scene_hit,down,pointer,origin);
+        let scene_hit=self.has_scene_lane() && origin.or(pointer).is_some_and(|pp|over_body(pp) && scene_row.contains(pp));
+        use track_selection::{Object,Track};
+        let actual_scenes = self.has_scene_lane();
+        let selectable = resp.enabled() && self.timeline_tools.open.is_none()
+            && ui.memory(|m|m.is_above_modal_layer(resp.layer_id))
+            && !self.track_selection.suspended && !self.library.open
+            && self.picking_bg.is_none() && ui.input(|i|i.focused);
+        let row_shortcut = selectable && !ui.ctx().text_edit_focused();
+        let mut focus_rows = vec![(Track::Source,track)];
+        for row in &rows {
+            let key=Track::row(row,&self.e);
+            if !focus_rows.iter().any(|(t,_)|*t==key) { focus_rows.push((key,row.rect)); }
+        }
+        if actual_scenes { focus_rows.push((Track::Scenes,scene_row)); }
+        let primary_press = || ui.input(|i| i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, modifiers, .. } => Some(*modifiers),
+            _=>None,
+        }));
+        if selectable && pressed && (resp.is_pointer_button_down_on() || resp.clicked_by(primary)) {
+            self.track_selection.gesture=primary_press().and_then(track_selection::selection_modifier);
+        }
+        let gesture=self.track_selection.gesture;
+        let mut focus_target = None;
+        if selectable && begin {
+            if let Some(pp)=origin.or(pointer).filter(|pos|pointer_within(*pos)) {
+                let lane_object = lane(pp).and_then(|(kind,index,_)|rows.iter()
+                    .find(|row| row.kind==kind && (kind==Lane::Sub || row.index==Some(index)))
+                    .map(|row|{let key=Track::row(row,&self.e);(key,key.object(index))}));
+                let range_object=range_hit(pp.x,pp.y).map(|(i,_)|(Track::Source,Object::Range(i)));
+                let scene_object=(actual_scenes && (over_body(pp) && scene_row.contains(pp))).then(||{
+                    let at=tt(pp.x); self.e.scenes.iter().rposition(|s|s.at<=at).map(|i|(Track::Scenes,Object::Scene(i)))
+                }).flatten();
+                let hit=range_object.or(lane_object).or(scene_object);
+                let target=hit.map(|(key,_)|key).or_else(||focus_rows.iter().find(|(key,rect)|rect.contains(pp) && (!sticky || if *key==Track::Source { header.contains(pp) } else { over_body(pp) })).map(|(key,_)|*key));
+                if target.is_some() { focus_target=target; } else {resp.request_focus();}
+                match gesture {
+                    None=>self.track_selection.single(hit),
+                    Some(mode) if resp.clicked_by(primary)=>if let Some((track,obj))=hit {
+                        self.track_selection.modify(mode,track,obj,&track.objects(&self.e));
+                    },
+                    Some(_)=>{}
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if actual_scenes {
+            if sticky && body_resp.hover_pos().is_some_and(|at|scene_row.contains(at)) {
+                self.lane_hint=Some("Сцены · щелчок: перейти · перетащи границу: изменить время".into());
+            }
+            self.scene_lane(ui,p,&body_resp,scene_row,x,tt,begin && scene_hit && gesture.is_none(),down,pointer,origin);
+            for (i,s) in self.e.scenes.iter().enumerate() {
+                let right=self.e.scenes.get(i+1).map_or(self.e.dur,|s|s.at);
+                let area=Rect::from_min_max(pos2(x(s.at),scene_row.top()),pos2(x(right),scene_row.bottom())).intersect(scene_row);
+                self.track_selection.outline(&lane_pnt,area,p,Object::Scene(i));
+            }
         } else {self.scene_drag=None;}
-        if begin && !scene_hit && self.line_drag.is_none() {
-            if let Some(pp) = origin.or(pointer).filter(|pos| r.contains(*pos)) {
+        if selectable {
+            self.track_selection.body=Some(resp.id);
+            self.track_selection.owner=None;
+            for (key,area) in focus_rows {
+                let row_ui: &Ui = if key == Track::Source { pinned.as_deref().unwrap_or(&*ui) } else { &*ui };
+                let row=key.access(row_ui,resp.id,area);
+                if focus_target == Some(key) {row.request_focus();}
+                if !row.has_focus() {continue}
+                self.track_selection.owner=Some(row.id);
+                ui.memory_mut(|m|m.set_focus_lock_filter(row.id,egui::EventFilter{escape:true,..Default::default()}));
+                if row.gained_focus() && !row_ui.clip_rect().contains_rect(area) {row_ui.scroll_to_rect(area,None);}
+                (if !sticky || key==Track::Source { &pnt } else { &lane_pnt }).rect_stroke(area.shrink(1.),5.,Stroke::new(1.25,p.text),StrokeKind::Inside);
+                if row_shortcut && gesture.is_none() && self.line_drag.is_none() && self.track_drag.is_none() && self.scene_drag.is_none()
+                    && ui.input(|i|i.events.iter().any(|e|track_selection::shortcut(egui::Key::A,e))) {
+                    let ordered=key.objects(&self.e);
+                    if !ordered.is_empty() {
+                        let key_down=ui.input_mut(|i|{
+                            let mut hit=false;
+                            i.events.retain(|e|if track_selection::shortcut(egui::Key::A,e) {hit=true;false} else{true});
+                            hit
+                        });
+                        if key_down {self.track_selection.all(key,ordered);ui.ctx().request_repaint();}
+                    }
+                }
+            }
+        }
+        if !down {self.track_selection.gesture=None;}
+        if begin && gesture.is_none() && !scene_hit && self.line_drag.is_none() {
+            if let Some(pp) = origin.or(pointer).filter(|pos| pointer_within(*pos)) {
                 let t = tt(pp.x);
                 let on_head = on_head(pp);
-                let killed = (0..self.e.ranges.len()).rev().find(|&i| !on_head && geom(&self.e.ranges[i]).is_some_and(|(x0, x1)|
+                let killed = (0..self.e.ranges.len()).rev().find(|&i| (!sticky || header.contains(pp)) && !on_head && geom(&self.e.ranges[i]).is_some_and(|(x0, x1)|
                     pp.distance(kill_at(x0,x1)) <= 9.0 && (self.time_sel == Some(TimeSel::Range(i)) || hot_range == Some(i))));
                 if let Some(i) = killed {
                     if resp.clicked() {
@@ -3707,10 +5259,10 @@ impl EditorUi {
                 }
                 let sel_was = self.time_sel.take();
                 let pick = lane(pp);
-                self.line_drag = Some(if pp.y < track.top() || (on_head && pp.y < track.top()+3.0) {
+                self.line_drag = Some(if (!sticky || header.contains(pp)) && (pp.y < track.top() || (on_head && pp.y < track.top()+3.0)) {
                     // На линейке даже у нулевой отметки двигается позиция, а не обрезка.
                     LineDrag::Pos
-                } else if pp.y <= track.bottom()+3.0 {
+                } else if (!sticky || header.contains(pp)) && pp.y <= track.bottom()+3.0 {
                     let hit = range_hit(pp.x,pp.y);
                     let left = (pp.x - x(ca)).abs();
                     let right = (pp.x - x(cb)).abs();
@@ -3761,6 +5313,7 @@ impl EditorUi {
                 if let Some(d) = self.line_drag { self.magnet = self.drag_marks(d); }
                 if matches!(self.line_drag, Some(LineDrag::Pos | LineDrag::A(_) | LineDrag::B(_))) {
                     self.time_sel = sel_was;
+                } else {
                 }
                 ui.ctx().request_repaint();
             }
@@ -3843,30 +5396,66 @@ impl EditorUi {
         let pos = self.timeline_position();
         let line_end = if self.has_scene_lane(){r.bottom()-4.}else{rows.last().map_or(track.bottom(),|row|row.rect.bottom())};
         let px = output_x(pos);
-        pnt.line_segment([pos2(px, ruler - 2.0), pos2(px, line_end)], Stroke::new(2.0, p.live));
+        if sticky {
+            let paint_line = |painter: &egui::Painter, points| {
+                painter.line_segment(points, Stroke::new(4.0, Color32::from_gray(15)));
+                painter.line_segment(points, Stroke::new(2.0, Color32::from_rgb(255,230,223)));
+            };
+            paint_line(&pnt,[pos2(px,ruler-2.0),pos2(px,header.bottom())]);
+            paint_line(&lane_pnt,[pos2(px,body.top()),pos2(px,line_end)]);
+        } else {
+            pnt.line_segment([pos2(px, ruler - 2.0), pos2(px, line_end)], Stroke::new(2.0, p.live));
+        }
         // Головка ниже меток, зона захвата включает всю линейку.
-        let head = Rect::from_min_max(pos2(px - 7.0, r.top() + 11.0), pos2(px + 7.0, r.top() + 17.0));
+        let head = Rect::from_min_max(pos2(px - 7.0, header.top() + 11.0), pos2(px + 7.0, header.top() + 17.0));
         pnt.rect_filled(head, CornerRadius::same(4), p.live);
-        pnt.add(egui::Shape::convex_polygon(vec![pos2(px - 7.0, r.top() + 15.0), pos2(px + 7.0, r.top() + 15.0), pos2(px, r.top() + 22.0)], p.live, Stroke::NONE));
-        if self.scrub.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            // время рядом с головкой, пока линию тянут
-            let g = pnt.layout_no_wrap(t_fmt(pos), w::fb(11.0), p.text);
+        pnt.add(egui::Shape::convex_polygon(vec![pos2(px - 7.0, header.top() + 15.0), pos2(px + 7.0, header.top() + 15.0), pos2(px, header.top() + 22.0)], p.live,
+            if sticky { Stroke::new(1.0, Color32::from_rgb(255,230,223)) } else { Stroke::NONE }));
+        ruler_resp.widget_info(|| egui::WidgetInfo::slider(ruler_resp.enabled(), pos, RULER_KEYS));
+        if ruler_focused {
+            pnt.rect_stroke(ruler_rect.shrink(1.0), CornerRadius::same(4), Stroke::new(1.5, p.text), egui::StrokeKind::Inside);
+        }
+        if self.scrub.is_some() || ruler_focused {
+            if self.scrub.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+            // Точное время рядом с головкой, в том числе при покадровом перемещении.
+            let stamp = if ruler_focused { w::time_label(pos, 3) } else { t_fmt(pos) };
+            let g = pnt.layout_no_wrap(stamp, w::fb(11.0), p.text);
             let side = if px + 12.0 + g.size().x + 10.0 < rr { 1.0 } else { -1.0 };
-            let pr = Rect::from_center_size(pos2(px + side * (12.0 + g.size().x / 2.0 + 5.0), r.top() + 9.0), g.size() + vec2(10.0, 4.0));
-            pnt.rect_filled(pr, CornerRadius::same(4), p.field);
-            pnt.galley(pr.center() - g.size() / 2.0, g, p.text);
+            let pr = Rect::from_center_size(pos2(px + side * (12.0 + g.size().x / 2.0 + 5.0), header.top() + 9.0), g.size() + vec2(10.0, 4.0));
+            if (l - 0.5..=rr + 0.5).contains(&px) {
+                pnt.rect_filled(pr, CornerRadius::same(4), p.field);
+                pnt.galley(pr.center() - g.size() / 2.0, g, p.text);
+            }
+        }
+        if ruler_resp.hover_pos().is_some_and(|hover| ruler_rect.contains(hover)) {
+            ruler_resp.clone().on_hover_text(RULER_KEYS);
         }
         if let Some(at) = self.line_drag.and_then(|d| self.snap_guide(d)) {
             let at = output_x(at);
             let ink = Color32::from_rgb(90, 233, 227);
-            pnt.line_segment([pos2(at, ruler+5.),pos2(at,line_end)],Stroke::new(1.5,ink));
-            for y in [ruler+5.,line_end-2.] { pnt.circle_filled(pos2(at,y),3.,ink); }
+            if sticky {
+                pnt.line_segment([pos2(at,ruler+5.),pos2(at,header.bottom())],Stroke::new(1.5,ink));
+                lane_pnt.line_segment([pos2(at,body.top()),pos2(at,line_end)],Stroke::new(1.5,ink));
+                pnt.circle_filled(pos2(at,ruler+5.),3.,ink);
+                lane_pnt.circle_filled(pos2(at,line_end-2.),3.,ink);
+            } else {
+                pnt.line_segment([pos2(at, ruler+5.),pos2(at,line_end)],Stroke::new(1.5,ink));
+                for y in [ruler+5.,line_end-2.] { pnt.circle_filled(pos2(at,y),3.,ink); }
+            }
         }
         if released && self.line_drag.is_some() {
             self.magnet = Default::default();
-            if let Some(LineDrag::Sub(..)) = self.line_drag {
+            if let Some(LineDrag::Sub(index,..)) = self.line_drag {
+                let new_index=self.e.subs.get(index).map(|active| {
+                    self.e.subs.iter().enumerate().filter(|(i,other)| {
+                        other.t0.total_cmp(&active.t0).then(i.cmp(&index)).is_lt()
+                    }).count()
+                });
                 self.e.subs.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+                if let Some(i)=new_index {
+                    self.sub_sel=Some(i);
+                    self.track_selection.single(Some((track_selection::Track::Subs,track_selection::Object::Sub(i))));
+                }
             }
             self.scrub = None;
             self.line_drag = None;
@@ -3932,10 +5521,11 @@ impl EditorUi {
     // ---------- инструменты ----------
 
     fn tool_rects(&mut self, ui: &mut Ui, p: &Pal) {
-        ui.horizontal(|ui|{
-            ui.label(egui::RichText::new("Вид клипа").font(w::fb(w::T_TEXT)).color(p.muted));
-            w::help(ui,p,edit::hint(&self.e.mode));
-        });
+        if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("camera_mode_help"))).unwrap_or(false) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        ui.label(egui::RichText::new("Вид клипа").font(w::fb(w::T_TEXT)).color(p.muted))
+            .on_hover_text(edit::hint(&self.e.mode));
         let mut format=match self.e.mode.as_str(){"wide"=>1,"frame"=>2,_=>0};
         if w::seg(ui,p,"canvas_aspect",&["9:16","16:9","По рамке"],&mut format){
             self.commit_step();
@@ -3945,8 +5535,10 @@ impl EditorUi {
             if !self.e.blurs.is_empty(){self.say("Проверь положение размытия после смены формата.");}
         }
         if self.e.mode!="wide" {
-        let cw = ((ui.available_width() - 8.0) / 2.0).floor();
-        for row in MODES.chunks(2) {
+        let available=ui.available_width();
+    let columns=if available>=219. {2} else {1};
+    let cw=((available-8.*(columns-1) as f32)/columns as f32).floor();
+    for row in MODES.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 for (name, key) in row {
@@ -3979,6 +5571,7 @@ impl EditorUi {
                 if self.need_blur() { self.make_blur(); }
             }
         });
+        self.camera_motion_controls(ui,p);
         let tex=self.frame_tex.as_ref().map(|t|t.id());
         if self.e.mode != "split" {
             ui.add_space(4.0);
@@ -4048,9 +5641,9 @@ impl EditorUi {
             let name = |i:usize| format!("{} из {} · {}",i+1,self.e.texts.len(),self.e.texts[i].text);
             egui::ComboBox::from_id_salt("text_items")
                 .selected_text(sel_text.map_or_else(||"Выбрать надпись".into(), name))
-                .width(ui.available_width()).truncate().show_ui(ui,|ui| {
+                .width(ui.available_width()).truncate().show_combo(ui,|ui| {
                     for i in 0..self.e.texts.len() {
-                        ui.selectable_value(&mut selected,Some(i),name(i));
+                        ui.fc_value(&mut selected,Some(i),name(i));
                     }
                 });
             if let Some(i) = selected.filter(|_| sel_text != selected) {
@@ -4142,9 +5735,9 @@ impl EditorUi {
         });
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Начало", 72., true);
-            egui::ComboBox::from_id_salt("tanim").selected_text(TEXT_ANIMS[self.text_anim]).width(170.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("tanim").selected_text(TEXT_ANIMS[self.text_anim]).width(170.0).show_combo(ui, |ui| {
                 for (k, a) in TEXT_ANIMS.iter().enumerate() {
-                    if ui.selectable_value(&mut self.text_anim, k, *a).changed() {
+                    if ui.fc_value(&mut self.text_anim, k, *a).changed() {
                         if let Some(i) = sel_text {
                             self.e.texts[i].anim = a.to_string();
                         }
@@ -4155,9 +5748,9 @@ impl EditorUi {
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Уход", 72., true);
             egui::ComboBox::from_id_salt("text_out").selected_text(edit::TEXT_OUTS[self.text_out])
-                .width(170.0).show_ui(ui, |ui| {
+                .width(170.0).show_combo(ui, |ui| {
                     for (k, a) in edit::TEXT_OUTS.iter().enumerate() {
-                        if ui.selectable_value(&mut self.text_out, k, *a).changed() {
+                        if ui.fc_value(&mut self.text_out, k, *a).changed() {
                             if let Some(i) = sel_text { self.e.texts[i].out = a.to_string(); }
                         }
                     }
@@ -4179,9 +5772,9 @@ impl EditorUi {
             // В horizontal_wrapped available_width() отдаёт всю строку даже после подписи.
             let combo_w = (ui.available_rect_before_wrap().width() - play_w - 10.).clamp(126., 180.);
             egui::ComboBox::from_id_salt("beep_sound").selected_text(sound.label()).width(combo_w)
-                .show_ui(ui, |ui| {
+                .show_combo(ui, |ui| {
                     for &candidate in censor::SOUNDS {
-                        ui.selectable_value(&mut sound, candidate, candidate.label());
+                        ui.fc_value(&mut sound, candidate, candidate.label());
                     }
                 }).response.on_hover_text("Выбрать звук сигнала");
             if sound != prior { censor::stop_audition(); }
@@ -4208,7 +5801,8 @@ impl EditorUi {
         if !self.sub_busy {
             let model = subs::MODELS[self.sub_quality].0;
             let language = subs::LANGS[self.sub_lang].0;
-            if self.words_for_censor().is_empty() && self.censor_words.is_none() {
+            if let Some(note)=self.speech_note() { w::wrap(ui,p,note,w::T_HINT,true); }
+            if self.censor_transcript().is_none() {
                 if w::button(ui, p, "Найти мат", Kind::Soft)
                     .on_hover_text("Распознать речь и найти слова по словарю. Субтитры и их время останутся как есть.").clicked() {
                     self.start_recognition(true);
@@ -4245,14 +5839,15 @@ impl EditorUi {
     }
 
     fn tool_subs(&mut self, ui: &mut Ui, p: &Pal) {
+        if let Some(note)=self.speech_note() { w::wrap(ui,p,note,w::T_HINT,true); }
         // 1. распознать речь; модель и длина фраз на виду: от модели зависит и качество, и время ожидания
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, if self.sub_busy { "Остановить" } else { "Распознать речь" }, Kind::Accent).on_hover_text("Приложение послушает выбранный отрезок клипа и расставит фразы по времени").clicked() {
                 self.recognize();
             }
-            egui::ComboBox::from_id_salt("sublang").selected_text(subs::LANGS[self.sub_lang].0).width(104.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("sublang").selected_text(subs::LANGS[self.sub_lang].0).width(104.0).show_combo(ui, |ui| {
                 for (i, l) in subs::LANGS.iter().enumerate() {
-                    ui.selectable_value(&mut self.sub_lang, i, l.0);
+                    ui.fc_value(&mut self.sub_lang, i, l.0);
                 }
             });
         });
@@ -4274,7 +5869,8 @@ impl EditorUi {
         if !self.sub_note.0.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(&self.sub_note.0).font(w::f(w::T_HINT)).color(if self.sub_note.1 { p.danger } else { p.muted })).wrap());
             // модель не скачалась: даём прямой путь к архиву с ней и к инструкции, куда его положить
-            if self.sub_note.1 && self.sub_note.0.contains("модель не скачалась") {
+            let quality = subs::MODELS[self.sub_quality.min(subs::MODELS.len() - 1)].0;
+            if self.sub_note.1 && self.sub_note.0.contains("модель не скачалась") && !subs::have_model(quality) {
                 ui.horizontal_wrapped(|ui| {
                     if w::button(ui, p, "Скачать модель вручную", Kind::Soft).on_hover_text("Откроет в браузере страницу с архивом модели и инструкцией, куда его положить").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(subs::models_page()));
@@ -4306,20 +5902,102 @@ impl EditorUi {
         ui.horizontal_wrapped(|ui| {
             w::label(ui, p, "Слов во фразе", w::T_HINT, true);
             let before = self.sub_per;
-            egui::ComboBox::from_id_salt("subper").selected_text((self.sub_per + 1).to_string()).width(50.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("subper").selected_text((self.sub_per + 1).to_string()).width(50.0).show_combo(ui, |ui| {
                 for i in 0..5 {
-                    ui.selectable_value(&mut self.sub_per, i, (i + 1).to_string());
+                    ui.fc_value(&mut self.sub_per, i, (i + 1).to_string());
                 }
             }).response.on_hover_text("Для следующего распознавания. Готовые фразы меняются только по кнопке «Пересобрать».");
-            if self.e.words.is_empty() && before != self.sub_per {
+            if self.verified_words().is_empty() && before != self.sub_per {
                 self.sub_note.0.clear();
             }
-            if !self.e.words.is_empty() && w::button(ui, p, "Пересобрать", Kind::Soft)
+            if !self.verified_words().is_empty() && w::button(ui, p, "Пересобрать", Kind::Soft)
                 .on_hover_text("Заменяет текущие фразы текстом распознавания и сбрасывает ручные правки. Можно отменить.").clicked()
             {
                 self.rechunk();
             }
         });
+        if !self.e.subs.is_empty() {
+            ui.add(egui::TextEdit::singleline(&mut self.subtitle_query).hint_text("Найти в субтитрах"))
+                .on_hover_text("Поиск по тексту и небольшому словарю похожих слов. Только распознанная речь, не события в кадре.");
+        }
+        let stamp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.e.path.hash(&mut h);
+            self.subtitle_query.trim().hash(&mut h);
+            for p in &self.e.subs { p.text.hash(&mut h); }
+            h.finish()
+        };
+        if let Some((key, rx)) = &self.semantic_scan {
+            let got = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Локальный поиск не завершился.".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = got {
+                let current = *key == stamp;
+                self.semantic_scan = None;
+                if current { match result {
+                    Ok(found) => self.semantic_matches = Some((stamp, found)),
+                    Err(err) => self.say(err),
+                } }
+            }
+        }
+        if self.semantic_matches.as_ref().is_some_and(|(key,_)| *key != stamp) { self.semantic_matches = None; }
+        let prerequisite = if self.is_exporting() { Some("Дождись завершения экспорта.") }
+            else if self.semantic_scan.is_some() { Some("Поиск уже выполняется.") }
+            else if self.e.subs.is_empty() { Some("Сначала распознай речь или добавь субтитры.") }
+            else if self.e.subs.len() > edit::clip_review::MAX_SEMANTIC_PHRASES { Some("Локальная модель проверяет до 240 фраз. Поиск по словам доступен.") }
+            else if self.subtitle_query.trim().is_empty() { Some("Введи запрос.") }
+            else { None };
+        let status = self.semantic_probe.poll(ui.ctx(), prerequisite.is_none());
+        let troubleshoot = prerequisite.is_none() && status.is_some_and(|s| s.reason().is_some());
+        let install = status.is_some_and(|s| s.offers_install());
+        let reason = prerequisite.or_else(|| status.map_or(Some("Проверяю локальный Ollama и наличие bge-m3."), |s| s.reason()));
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.semantic_scan.is_some() { "Ищу похожие фразы…" } else { "По смыслу в субтитрах · локально" };
+            let button = if troubleshoot {
+                let hint = if install { "Как установить" } else { "Открыть настройки" };
+                let (button,help)=w::feature_button_help(ui,p,label,Kind::Soft,reason.map(|why| (why,hint)));
+                if help { crate::app::request_dependency_settings(ui.ctx(),crate::app::SettingsAnchor::SubtitleSearch); }
+                button
+            } else {
+                let button=ui.add_enabled_ui(reason.is_none(), |ui|w::button(ui,p,label,Kind::Soft)).inner;
+                match reason {
+                    Some(why)=>button.on_disabled_hover_text(why),
+                    None=>button.on_hover_text("Сравнивает запрос с 240 фразами через локальный Ollama (127.0.0.1). Сходство текста не подтверждает, кто говорил и как реагировал."),
+                }
+            };
+            if button.clicked() && reason.is_none() {
+                let query = self.subtitle_query.trim().to_owned();
+                let phrases: Vec<_> = self.e.subs.iter().map(|p|p.text.clone()).collect();
+                let (tx,rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.semantic_matches = None;
+                self.semantic_scan = Some((stamp,rx));
+                std::thread::spawn(move || {
+                    let _ = tx.send(edit::clip_review::semantic_subtitles(&query,&phrases));
+                    ctx.request_repaint();
+                });
+            }
+            if troubleshoot {
+                if w::button(ui,p,"Проверить снова",Kind::Soft).clicked() {
+                    self.semantic_probe.retry();
+                    ui.ctx().request_repaint();
+                }
+            }
+            if self.semantic_matches.is_some() && w::button(ui,p,"По словам",Kind::Soft).clicked() {
+                self.semantic_matches = None;
+            }
+        });
+        let query = self.subtitle_query.trim();
+        let indices: Vec<_> = self.semantic_matches.as_ref().map(|(_,i)|i.clone()).unwrap_or_else(||
+            self.e.subs.iter().enumerate().filter(|(_, phrase)| edit::clip_review::subtitle_matches(query, &phrase.text))
+            .map(|(i, _)| i).collect()
+        );
+        if !self.e.subs.is_empty() && indices.is_empty() {
+            w::wrap(ui,p,"Подходящих фраз не найдено.",w::T_HINT,true);
+        }
         let pos = self.player.now_pos();
         let mut seek = None;
         let mut remove = None;
@@ -4348,7 +6026,7 @@ impl EditorUi {
             let h = if self.e.subs.len() <= 4 { viewport_h } else { h.min(viewport_h) };
             let list = egui::ScrollArea::vertical().id_salt("subrows").max_height(h)
                 .animated(false).auto_shrink([false, true]).show(ui, |ui| {
-                for i in 0..self.e.subs.len() {
+                for i in indices {
                     let playing_now = self.e.subs[i].t0 <= pos && pos < self.e.subs[i].t1;
                     let on = self.sub_sel == Some(i);
                     let fill = if on { p.sel } else if playing_now { p.soft_hover } else if i % 2 == 1 { p.stripe } else { p.card };
@@ -4368,11 +6046,9 @@ impl EditorUi {
                                 seek = Some(self.e.subs[i].t0 + 0.02);
                             }
                             let clear = w::button_sized(ui, p, "", Kind::Ghost, 34.0).on_hover_text("Удалить фразу");
-                            let c = clear.rect.center();
-                            for dy in [-4.0, 4.0] {
-                                let d = vec2(4.0, dy);
-                                ui.painter().line_segment([c - d, c + d], Stroke::new(1.5, p.danger));
-                            }
+                            clear.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, clear.enabled(), "Удалить фразу"));
+                            w::icon_hover_for(ui, clear.rect.center(), '\u{e4f6}', 14., p.danger, clear.id,
+                                clear.enabled() && clear.hovered());
                             if clear.clicked() {
                                 remove = Some(i);
                             }
@@ -4428,6 +6104,7 @@ impl EditorUi {
             if btn_if(ui, p, "Убрать все", Kind::Ghost, any).on_hover_text("Убрать все субтитры. Одну выбранную фразу убирает клавиша Delete").clicked() && any {
                 self.e.subs.clear();
                 self.e.words.clear();
+                self.e.speech_origin = None;
                 self.censor_matches = None;
                 self.sub_sel = None;
                 self.sub_note = ("Субтитры убраны. Вернуть их можно кнопкой «Отменить».".into(), false);
@@ -4512,9 +6189,9 @@ impl EditorUi {
             });
             ui.horizontal(|ui| {
                 lab(ui, "Анимация");
-                egui::ComboBox::from_id_salt("subanim").selected_text(self.e.sub.anim.clone()).width(cw).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("subanim").selected_text(self.e.sub.anim.clone()).width(cw).show_combo(ui, |ui| {
                     for a in SUB_ANIMS {
-                        ui.selectable_value(&mut self.e.sub.anim, a.to_string(), *a);
+                        ui.fc_value(&mut self.e.sub.anim, a.to_string(), *a);
                     }
                 });
             });
@@ -4544,13 +6221,25 @@ impl EditorUi {
         self.start_recognition(false);
     }
 
+    fn cancel_recognition(&mut self) {
+        self.sub_stop.store(true, Ordering::SeqCst);
+        self.sub_stop=Arc::new(AtomicBool::new(false));
+        self.sub_busy=false;
+        self.sub_request=None;
+    }
+
     fn start_recognition(&mut self,find_only:bool) {
         if self.sub_busy {
             self.sub_stop.store(true, Ordering::SeqCst);
             self.sub_note = ("Останавливаю…".into(), false);
             return;
         }
+        let Some(origin)=SpeechOrigin::capture(&self.e) else {
+            self.sub_note=("Сначала открой доступный исходный файл и выбери отрезок.".into(),true);
+            return;
+        };
         self.sub_busy = true;
+        self.sub_request=Some(SpeechRequest { origin, captions: (!find_only).then(||self.e.subs.clone()) });
         let stop = Arc::new(AtomicBool::new(false));
         self.sub_stop = stop.clone();
         let (path, a, b) = (self.e.path.clone(), self.e.a, self.e.b);
@@ -4581,9 +6270,9 @@ impl EditorUi {
             if !self.banner_files.is_empty() {
                 let cw = (ui.available_width() - w::button_width(ui, "Добавить в клип") - ui.spacing().item_spacing.x - 16.0).clamp(120.0, 240.0);
                 egui::ComboBox::from_id_salt("bfile").selected_text(self.banner_files.get(self.banner_pick).cloned().unwrap_or_default())
-                    .width(cw).truncate().show_ui(ui, |ui| {
+                    .width(cw).truncate().show_combo(ui, |ui| {
                         for (i, n) in self.banner_files.iter().enumerate() {
-                            ui.selectable_value(&mut self.banner_pick, i, n);
+                            ui.fc_value(&mut self.banner_pick, i, n);
                         }
                     }).response.on_hover_text("Файлы из папки «баннеры»");
                 if w::button(ui, p, "Добавить в клип", Kind::Accent).on_hover_text("Поставить выбранный файл в клип").clicked() {
@@ -4723,9 +6412,9 @@ impl EditorUi {
         });
         ui.horizontal_wrapped(|ui| {
             w::form_label(ui, p, "Анимация", TOOL_LABEL, true);
-            egui::ComboBox::from_id_salt("banim").selected_text(bn.anim.clone()).width(170.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("banim").selected_text(bn.anim.clone()).width(170.0).show_combo(ui, |ui| {
                 for a in edit::BANNER_ANIMS {
-                    if ui.selectable_label(bn.anim == *a, *a).clicked() && bn.anim != *a {
+                    if ui.fc_choice(bn.anim == *a, *a).clicked() && bn.anim != *a {
                         bn.anim = a.to_string();
                         changed = true;
                     }
@@ -4743,9 +6432,9 @@ impl EditorUi {
         });
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Уход", TOOL_LABEL, true);
-            egui::ComboBox::from_id_salt("bout").selected_text(bn.out.clone()).width(170.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("bout").selected_text(bn.out.clone()).width(170.0).show_combo(ui, |ui| {
                 for a in edit::BANNER_OUTS {
-                    if ui.selectable_label(bn.out == *a, *a).clicked() && bn.out != *a {
+                    if ui.fc_choice(bn.out == *a, *a).clicked() && bn.out != *a {
                         bn.out = a.to_string();
                         changed = true;
                     }
@@ -4838,13 +6527,10 @@ impl EditorUi {
             return;
         }
         let dir = folder(&self.store, "баннеры");
-        let _ = std::fs::create_dir_all(&dir);
-        let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let dst = dir.join(&name);
-        if dst != f && std::fs::copy(&f, &dst).is_err() {
-            self.say("Не получилось скопировать файл в папку «баннеры».");
-            return;
-        }
+        let name = match store::import_asset(&f, &dir) {
+            Ok(path) => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            Err(err) => { self.say(format!("Медиа не добавлено. {}", store::disk_hint(&err))); return; }
+        };
         self.refresh_assets();
         if let Some(i) = self.banner_files.iter().position(|n| *n == name) {
             self.banner_pick = i;
@@ -4991,9 +6677,15 @@ impl EditorUi {
         let Some(at) = signals.iter().position(|(idx, _)| *idx == i) else { return };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
-            let prev = w::button_sized(ui, p, "‹", Kind::Soft, w::CTL_H).on_hover_text("Предыдущий сигнал").clicked();
+            let step = |ui: &mut Ui, base, tip: &str| {
+                let btn = w::button_sized(ui, p, "", Kind::Soft, w::CTL_H).on_hover_text(tip);
+                btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, btn.enabled(), tip));
+                w::icon_hover_for(ui, btn.rect.center(), base, 14., p.text, btn.id, btn.enabled() && btn.hovered());
+                btn.clicked()
+            };
+            let prev = step(ui, '\u{e138}', "Предыдущий сигнал");
             w::label(ui, p, format!("{} из {len}", at + 1), w::T_HINT, true).on_hover_text("Номер сигнала в клипе");
-            let next = w::button_sized(ui, p, "›", Kind::Soft, w::CTL_H).on_hover_text("Следующий сигнал").clicked();
+            let next = step(ui, '\u{e13a}', "Следующий сигнал");
             if prev || next {
                 let (id, t) = signals[if prev { (at + len - 1) % len } else { (at + 1) % len }];
                 censor::stop_audition();
@@ -5038,7 +6730,20 @@ impl EditorUi {
                         }
                         w::help(ui, p, "Меняется только звук исходника. Музыка и добавленные медиа продолжают играть.");
                     });
-                    if r.beep > 0. { self.signal_settings(ui, p, i, &mut r); }
+                    if r.beep > 0. {
+                        if self.is_stale_signal(&r) {
+                            w::wrap(ui,p,"Сигнал остался от прежней озвучки. Прослушай участок перед экспортом.",w::T_HINT,true);
+                            if w::button(ui,p,"Сигнал проверен",Kind::Soft).clicked() {
+                                if let Some(origin)=SpeechOrigin::capture(&self.e) {
+                                    let mut tags=std::mem::take(&mut self.e.speech_signals);
+                                    tags.retain(|tag|!tag.identifies(&self.e,&r));
+                                    tags.push(SpeechSignal::new(&origin,&self.e,&r));
+                                    self.e.speech_signals=tags;
+                                }
+                            }
+                        }
+                        self.signal_settings(ui,p,i,&mut r);
+                    }
                 }
                 // Автоматический сигнал между ручными участками тишины бывает короче
                 // 0,1 с. При открытии его нельзя расширять за счёт соседнего участка.
@@ -5161,8 +6866,8 @@ impl EditorUi {
 
     /// «Картинка»: цвет всего клипа и сглаживание кожи на вебке. Видно сразу в «Что получится».
     fn tool_look(&mut self, ui: &mut Ui, p: &Pal) {
-        let lw = 118.0;
-        ui.spacing_mut().slider_width = (ui.available_width() - lw - 70.0).max(120.0);
+        let lw=if ui.available_width()<315. {ui.available_width()}else{118.};
+        ui.spacing_mut().slider_width=(ui.available_width()-if lw==118. {lw}else{0.}-88.).clamp(48.,260.);
         ui.horizontal(|ui| {
             w::title(ui, p, "Цвет", w::T_HEAD);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5179,7 +6884,7 @@ impl EditorUi {
             ("Насыщенность", &mut look.sat, "Бледнее или ярче цвета"),
             ("Теплее", &mut look.warm, "Вправо: теплее и желтее, влево: холоднее и синее"),
         ] {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, name, lw, false);
                 ui.add(egui::Slider::new(v, -100..=100).custom_formatter(|x, _| if x > 0.0 { format!("+{x:.0}") } else { format!("{x:.0}") })).on_hover_text(tip);
             });
@@ -5223,9 +6928,9 @@ impl EditorUi {
             let cur = self.e.stock.as_ref().and_then(|s| Path::new(s).file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or("видео пока нет".into());
             let mut pick = None;
             let cw = (ui.available_width() - 16.0).clamp(140.0, 220.0);
-            egui::ComboBox::from_id_salt("stock").selected_text(cur).width(cw).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("stock").selected_text(cur).width(cw).show_combo(ui, |ui| {
                 for f in &self.stock_files {
-                    if ui.selectable_label(false, f).clicked() {
+                    if ui.fc_choice(false, f).clicked() {
                         pick = Some(f.clone());
                     }
                 }
@@ -5246,9 +6951,9 @@ impl EditorUi {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("stockdl").selected_text(extra::STOCK_TOPICS[self.stock_dl]).width(190.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("stockdl").selected_text(extra::STOCK_TOPICS[self.stock_dl]).width(190.0).show_combo(ui, |ui| {
                 for (i, &topic) in extra::STOCK_TOPICS.iter().enumerate() {
-                    ui.selectable_value(&mut self.stock_dl, i, topic);
+                    ui.fc_value(&mut self.stock_dl, i, topic);
                 }
             });
             if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать видео" }, Kind::Accent).on_hover_text("Скачивает следующий ролик из подборки. Автор и лицензия сохраняются в текстовом файле рядом.").clicked() && !self.stock_busy {
@@ -5262,9 +6967,10 @@ impl EditorUi {
                 self.stock_what = format!("видео «{name}»");
                 self.stock_pct.store(0, Ordering::Relaxed);
                 let pct = self.stock_pct.clone();
+                let (rev,old)=(self.stock_revision,self.e.stock.clone());
                 std::thread::spawn(move || {
                     let r = extra::stock_download(&name, &dir, &stop, |f| pct.store((f * 1000.0) as usize, Ordering::Relaxed));
-                    eng.emit(Event::Stock(r));
+                    eng.emit(Event::Stock(r,rev,old));
                 });
             }
             if self.stock_busy && w::button(ui, p, "Отменить", Kind::Soft).on_hover_text("Остановить скачивание").clicked() {
@@ -5281,6 +6987,7 @@ impl EditorUi {
                 self.stock_what = "набор видео".into();
                 self.stock_pct.store(0, Ordering::Relaxed);
                 let pct = self.stock_pct.clone();
+                let (rev,old)=(self.stock_revision,self.e.stock.clone());
                 std::thread::spawn(move || {
                     let names = extra::STOCK_TOPICS;
                     let done = std::sync::atomic::AtomicUsize::new(0);
@@ -5295,18 +7002,20 @@ impl EditorUi {
                     let ok = res.iter().filter(|r| r.is_ok()).count();
                     let last = res.into_iter().rev().find(|r| r.is_ok()).unwrap_or(Err(format!("ни одно видео не скачалось")));
                     eng.emit(Event::Say(format!("Набор видео скачан: {ok} из {total}")));
-                    eng.emit(Event::Stock(last));
+                    eng.emit(Event::Stock(last,rev,old));
                 });
             }
             if w::button(ui, p, "Свой файл", Kind::Soft).clicked() {
                 if let Some(f) = rfd::FileDialog::new().add_filter("Видео", edit::VID_EXT).pick_file() {
-                    let dst = folder(&self.store, "стоки").join(f.file_name().unwrap_or_default());
-                    if f != dst {
-                        let _ = std::fs::copy(&f, &dst);
+                    let dir = folder(&self.store, "стоки");
+                    match store::import_asset(&f, &dir) {
+                        Ok(dst) => {
+                            self.refresh_assets();
+                            self.pick_stock(&dst.to_string_lossy());
+                            self.say("Файл добавлен в фоновые видео.");
+                        }
+                        Err(err) => self.say(format!("Фоновое видео не добавлено. {}", store::disk_hint(&err))),
                     }
-                    self.refresh_assets();
-                    self.pick_stock(&dst.file_name().unwrap_or_default().to_string_lossy());
-                    self.say("Файл добавлен в фоновые видео.");
                 }
             }
             if w::button_compact(ui, p, "Открыть папку", Kind::Soft, true).clicked() {
@@ -5343,24 +7052,25 @@ impl EditorUi {
 
     // ---------- «Что получится» ----------
 
-    fn right(&mut self, ui: &mut Ui, p: &Pal) {
-        if ui.available_height() < 610.0 { ui.spacing_mut().item_spacing.y = 5.0; }
-        ui.horizontal(|ui| {
-            w::title(ui, p, "Что получится", w::T_HEAD);
-            self.enlarge_button(ui, p, 1);
+    fn right(&mut self, ui:&mut Ui,p:&Pal) {
+        ui.spacing_mut().item_spacing.y=6.;
+        let width=ui.available_width();
+        ui.horizontal(|ui|{
+            w::title(ui,p,"Что получится",w::T_HEAD);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                let title=if width<310. {"Увеличить"} else {"Увеличить превью"};
+                if w::button(ui,p,title,Kind::Soft).on_hover_text("Открыть большой итоговый кадр. Esc вернёт к дорожкам.").clicked() {
+                    self.preview_mode(Some(1));
+                }
+            });
         });
-        // результату достаётся всё, что осталось от нижней части колонки; её высота измерена в прошлом кадре
-        let gap = ui.spacing().item_spacing.y;
-        let maxh = (ui.available_height() - gap - self.right_low - 3.0).max(OUT_MIN_H);
-        let width = ui.available_width();
-        self.result_cell(ui, p, width, maxh, false);
-        // в совсем низком окне результат дальше не сжимается, а нижняя часть прокручивается: кнопки всегда достижимы
-        let low_h = ui.available_height();
-        let out = egui::ScrollArea::vertical().id_salt("edright").max_height(low_h).auto_shrink([false, true]).show(ui, |ui| {
-            self.output_controls(ui, p);
-        });
-        if (self.right_low - out.content_size.y).abs() > 0.5 { ui.ctx().request_repaint(); }
-        self.right_low = out.content_size.y;
+        // Stable aspect-fit well, not a feedback loop depending on how much
+        // metadata or which export state the previous frame measured.
+        let room=ui.available_height();
+        let stage=(room*0.53).clamp(90.,310.).min((room-76.).max(42.));
+        self.result_cell(ui,p,width,stage,true);
+        frame_ui::scroll_hint(ui);
+        egui::ScrollArea::vertical().id_salt("edright").auto_shrink([false,false]).show(ui,|ui|self.output_controls(ui,p));
     }
 
     fn result_cell(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32, keep_height: bool) {
@@ -5377,6 +7087,10 @@ impl EditorUi {
 
     fn output_controls(&mut self, ui: &mut Ui, p: &Pal) {
         ui.add_space(4.0);
+        if self.exporting.is_none() {
+            if !self.director.running(){self.director_row(ui, p);}
+            self.sharp_row(ui, p);
+        }
         w::label(ui, p, "Описание: название и хештеги", w::T_HINT, true);
         // поле постоянной высоты: длинное описание прокручивается внутри
         let dr = egui::Frame::new()
@@ -5398,39 +7112,24 @@ impl EditorUi {
             self.remember_draft(false);
         }
         ui.horizontal(|ui| {
-            let has_desc = !self.desc.trim().is_empty();
-            if btn_if(ui, p, "Скопировать", Kind::Soft, has_desc).on_hover_text("Скопировать описание").clicked() {
-                if has_desc {
-                    ui.ctx().copy_text(self.desc.trim().to_string());
-                    self.remember_draft(false);
-                    self.say("Описание скопировано.");
-                } else {
-                    self.say("Описание пока пустое.");
-                }
+            let desc=self.desc.trim();
+            let clip_id=self.clip.as_ref().map(|c|c.id.as_str()).unwrap_or_default();
+            let (copy, queued)=ui.push_id(( "editor_copy_clip",clip_id),|ui|
+                w::clipboard_button(ui,p,"Скопировать",!desc.is_empty(),false, || Some(desc.to_owned()))).inner;
+            copy.on_hover_text("Скопировать описание");
+            if queued {
+                self.remember_draft(false);
+                self.say("Описание скопировано.");
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(job) = &self.exporting {
-                    let state = job.snapshot();
-                    if state.stopping || state.stage == crate::export_progress::Stage::Publish {
-                        w::label(ui,p,if state.stopping {"Останавливаю…"} else {"Завершаю…"},w::T_HINT,true);
-                    } else if w::button(ui,p,"Остановить",Kind::Danger)
-                        .on_hover_text("Прервать сохранение. Исходное видео и правки останутся.").clicked() {
-                        job.cancel();
-                    }
-                } else if w::button(ui,p,"Сохранить клип",Kind::Accent).on_hover_text("Ctrl+S").clicked() {
-                    self.export();
-                }
-            });
         });
-        if let Some(job) = &self.exporting {
-            let other = self.clip.as_ref().is_none_or(|clip| clip.id != self.export_id);
-            if other { w::wrap(ui,p,"Идёт сохранение другого клипа",w::T_HINT,true); }
-            Self::export_status(ui,p,job.snapshot());
-        } else {
-            self.sharp_row(ui, p);
-        }
         self.presets_row(ui, p);
-        if self.exporting.is_none() { self.saved_block(ui, p); }
+        if self.exporting.is_none() {
+            let path=self.store.lock().unwrap().cfg.edited_root();
+            let text=format!("Папка экспорта: {}",path.display());
+            ui.add(egui::Label::new(egui::RichText::new(&text).font(w::f(w::T_HINT)).color(p.muted)).truncate())
+                .on_hover_text(text);
+            self.saved_block(ui, p);
+        }
     }
 
     fn export_status(ui:&mut Ui,p:&Pal,state:crate::export_progress::Snapshot) {
@@ -5442,6 +7141,10 @@ impl EditorUi {
         let title = match state.frames {
             Some((done,total)) => format!("Чёткость · кадр {done} из {total}"),
             None => state.stage.title().to_string(),
+        };
+        let title = match state.encoder {
+            Some(encoder) => format!("{title} · {encoder}"),
+            None => title,
         };
         let measured = state.frames.is_some() || state.fraction > 0.;
         let label = if measured {format!("{title} · {}%",(state.fraction*100.).floor() as u32)} else {title};
@@ -5479,36 +7182,64 @@ impl EditorUi {
 
     /// Переключатель «Чётче нейросетью» под сохранением: о долгой обработке человек узнаёт до нажатия.
     fn sharp_row(&mut self, ui: &mut Ui, p: &Pal) {
+        use crate::upscale::{self, Availability};
+        let capability = upscale::availability(ui.ctx());
         let h = self.e.size.1;
-        ui.horizontal(|ui| {
-            w::check(ui, p, &mut self.e.look.sharp, "Чётче нейросетью").on_hover_text(
-                "Нейросеть увеличивает каждый кадр вдвое и дорисовывает детали. Нужна видеокарта (NVIDIA, AMD или Intel). Работает только при сохранении, на слабых видеокартах это несколько минут.",
-            );
-            if self.e.look.sharp {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("≈ {} мин", self.sharp_minutes())).font(w::fb(w::T_HINT)).color(w::grade_color(p, "Средний")));
-                });
+        let help_label = match capability {
+            Availability::Missing | Availability::NoDevice | Availability::Unsupported | Availability::Checking => "Открыть настройки",
+            Availability::Unknown => "Проверить ещё раз",
+            Availability::Ready => "",
+        };
+        let (response, help_clicked) = w::feature_control_help(
+            ui, p, capability.reason().map(|reason| (reason, help_label)),
+            |ui| w::check(ui, p, &mut self.e.look.sharp, "Чётче нейросетью"),
+        );
+        if capability == Availability::Ready {
+            response.on_hover_text("Увеличивает каждый кадр вдвое при экспорте. Использует Vulkan, независимо от кодировщика FFmpeg.");
+            let details = if self.e.look.sharp {
+                format!("{h}p → {}p · около {} мин", h * 2, self.sharp_minutes())
+            } else { format!("{h}p → {}p · Vulkan", h * 2) };
+            ui.label(egui::RichText::new(details).font(w::f(w::T_HINT)).color(p.muted));
+        }
+        if help_clicked {
+            match capability {
+                Availability::Unknown => upscale::refresh_capability(),
+                _ => crate::app::request_dependency_settings(ui.ctx(),crate::app::SettingsAnchor::Upscale),
             }
-        });
-        let first = if crate::upscale::exe().is_none() { " · скачается 45 МБ" } else { "" };
-        ui.add(egui::Label::new(egui::RichText::new(format!("{h}p → {}p · нужна видеокарта{first}", h * 2)).font(w::f(w::T_HINT)).color(p.muted)).truncate());
+        }
+        if capability == Availability::NoDevice && ui.link("Проверить Vulkan снова").clicked() {
+            upscale::refresh_capability();
+        }
+        if capability.reason().is_some() && self.e.look.sharp
+            && ui.link("Отключить чёткость для этого клипа").clicked()
+        {
+            self.e.look.sharp = false;
+        }
     }
 
     /// Блок под кнопкой сохранения: до сохранения он серый, после — «Клип сохранён» и куда идти дальше.
     fn saved_block(&mut self, ui: &mut Ui, p: &Pal) {
-        let file = self.last_saved.clone().filter(|f| Path::new(f).exists());        let ok = self.saved_ok && file.is_some();
+        let problem = self.export_error.as_ref()
+            .filter(|problem| self.clip.as_ref().is_some_and(|c| c.id == problem.clip_id));
+        let committed = self.last_saved.clone().filter(|f| Path::new(f).is_file());
+        let file = problem.and_then(|problem| problem.pending_output.clone())
+            .filter(|f| Path::new(f).is_file()).or_else(|| committed.clone());
+        let ok = problem.is_none() && self.saved_ok && committed.is_some();
+        let problem_title = problem.map(|problem| (problem.title(), if problem.registration_failed { p.text } else { p.danger }));
         let k = ui.ctx().animate_bool_with_time(egui::Id::unique("fc_saved_ok"), ok, 0.25);
         egui::Frame::new().fill(w::lerp(p.field, w::lerp(p.field, p.ok, 0.22), k)).corner_radius(CornerRadius::same(10)).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (text, col) = if ok {
                 ("\u{e182}  Клип сохранён", p.ok)
+            } else if let Some(state) = problem_title {
+                state
             } else if file.is_some() {
                 ("Есть несохранённые правки", p.muted)
             } else {
                 ("Клип ещё не сохранён", p.muted)
             };
             ui.label(egui::RichText::new(text).font(w::fb(w::T_TEXT)).color(col));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if btn_if(ui, p, "В проводнике", Kind::Soft, file.is_some()).on_hover_text("Открыть папку с сохранённым клипом").clicked() {
                     match &file {
                         Some(f) => crate::app::reveal(f),
@@ -5522,16 +7253,6 @@ impl EditorUi {
         });
     }
 
-    fn save_desc(&mut self) {
-        if let Some(c) = &mut self.clip {
-            c.desc = self.desc.trim().to_string();
-            let mut s = self.store.lock().unwrap();
-            if let Some(x) = s.clips.iter_mut().find(|x| x.id == c.id) {
-                x.desc = c.desc.clone();
-            }
-            s.save();
-        }
-    }
 
     fn result_view(&mut self, ui: &mut Ui, p: &Pal, r: Rect, resp: &egui::Response) {
         let pnt = ui.painter_at(r);
@@ -5540,7 +7261,8 @@ impl EditorUi {
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let at = |q: [f32; 4]| Rect::from_min_max(pos2(r.left() + q[0], r.top() + q[1]), pos2(r.left() + q[2], r.top() + q[3]));
         let mut frame_index = 0;
-        for (dst, src) in self.e.regions(w, h) {
+        let pos=self.player.now_pos();
+        for (dst, src) in self.e.regions_at(w, h, pos) {
             let d = at(dst);
             match src {
                 Src::Frame(uv) => {
@@ -5577,7 +7299,6 @@ impl EditorUi {
             let (y0, y1) = self.e.sdvg_box(h);
             frame_stroke(&pnt, Rect::from_min_max(pos2(r.left(), r.top() + y0), pos2(r.right(), r.top() + y1)), p.accent, 2.0);
         }
-        let pos = self.player.now_pos();
         let rel = pos - self.e.a;
         let playing = self.watching();
         let hold = self.bn_hold.map(|hold| (hold.index, hold.time(self.e.speed)));
@@ -5721,7 +7442,7 @@ impl EditorUi {
             }
         }
         let patches = match (self.frame_img.as_ref(),ops.iter().rposition(|op| !matches!(op,Op::Image {..}))) {
-            (Some(frame),Some(last)) => self.blur_preview.paint_ordered(&pnt,r,&self.e,frame,self.stock_img.as_ref(),&ops[..=last]),
+            (Some(frame),Some(last)) => self.blur_preview.paint_ordered_at(&pnt,r,&self.e,frame,self.stock_img.as_ref(),&ops[..=last],Some(pos)),
             _ => vec![],
         };
         let mut patches = patches.into_iter().peekable();
@@ -6008,9 +7729,15 @@ impl EditorUi {
     fn export(&mut self) {
         if self.exporting.is_some() { return; }
         let Some(clip) = self.clip.clone() else { return };
+        if self.e.look.sharp {
+            if let Some(reason) = crate::upscale::availability(&self.ctx).reason() {
+                self.say(reason);
+                return;
+            }
+        }
         crate::diagnostics::record(format_args!("Редактор | сохранить | YouTube={} | GPU разрешён={}",clip.home()=="YouTube",crate::ff::GPU_ON.load(std::sync::atomic::Ordering::Relaxed)));
         self.player.stop();
-        self.save_desc();
+        let proof=self.active_source.clone();
         let root = self.store.lock().unwrap().cfg.edited_root();
         let first = clip.files.first().cloned().unwrap_or_else(|| self.e.path.clone());
         let stem = Path::new(&first).file_stem().map(|s| s.to_string_lossy().replace("_9x16", "")).unwrap_or("clip".into());
@@ -6019,12 +7746,7 @@ impl EditorUi {
         let tx = self.eng.tx.clone();
         let progress=Arc::new(crate::export_progress::Progress::default());
         self.exporting = Some(progress.clone());
-        // Ctrl+S доступен и в увеличенном превью, и со скрытыми инструментами.
-        if self.large_preview.is_some() { self.preview_mode(None); }
-        if self.tracks_expanded {
-            self.tracks_sidebar=true;
-            self.tracks_sidebar_tab=1;
-        }
+        self.export_error = None;
         self.saved_ok = false;
         self.remember_draft(true);
         self.export_stamp = draft_stamp(&self.e, &self.desc);
@@ -6037,6 +7759,7 @@ impl EditorUi {
                 let _ = say_tx.send(Event::Say(s));
             };
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard=draft_source::lock_source(Path::new(&e.path),proof.as_ref(),&progress.stop)?;
                 let out = store::new_edit_path(&root, &clip.login, &stem)?;
                 e.export_tracked(&out, &step,&progress).map(|duration| (duration, out))
             })).unwrap_or_else(|_| {
@@ -6044,7 +7767,6 @@ impl EditorUi {
             });
             let done = if progress.cancelled() && done.is_err() { Err("остановлено".into()) } else {done};
             crate::diagnostics::record(format_args!("Экспорт | {}", if done.is_ok() {"файл сохранён"} else if progress.cancelled() {"отменён"} else {"ошибка"}));
-            let mut description_error = None;
             let r = done.map(|(dur, out)| {
                 let stock_credits = e.stock.as_ref().filter(|_| e.has_sdvg())
                     .and_then(|path| std::fs::read_to_string(Path::new(path).with_extension("credits.txt")).ok());
@@ -6062,7 +7784,8 @@ impl EditorUi {
                         }
                     }
                 }
-                description_error = store::write_description(&out.with_extension("txt"), &description).err();
+                let description_path = out.with_extension("txt");
+                let description_error = store::write_description(&description_path, &description).err();
                 let mut rest = serde_json::Map::new();
                 for key in ["moment_offset", "moment_clock", "moment_trigger", "source_offset", "source_clock", "source_length", "source_path", "slice_batch", "chat_command", "voice_command", "clip_clock"] {
                     if let Some(value) = clip.rest.get(key) {
@@ -6078,7 +7801,7 @@ impl EditorUi {
                 } else if clip.home() == "YouTube" {
                     rest.insert("home".into(), "YouTube".into());
                 }
-                Clip {
+                let mut finished = Clip {
                     files: vec![out.to_string_lossy().to_string()],
                     // При удалении результата удаляется только экспорт, никогда пользовательский оригинал.
                     src: if clip.is_full_recording() { out.to_string_lossy().into_owned() } else { clip.src.clone() },
@@ -6092,12 +7815,20 @@ impl EditorUi {
                     url: clip.url.clone(),
                     rest,
                     ..Default::default()
+                };
+                let has_owned_output = finished.claim_created_file(&out).is_ok();
+                if description_error.is_none() {
+                    let _ = finished.claim_created_file(&description_path);
+                }
+                // Only an acknowledged receipt with verified output is
+                // advertised as recoverable. The catalog commit is separate.
+                let has_recovery_record = has_owned_output && finished.remember_publication().is_ok();
+                RenderedClip {
+                    clip: finished, has_recovery_record,
+                    description_warning: description_error.map(|error| store::disk_hint(&error)),
                 }
             });
             let _ = tx.send(Event::Edited(r));
-            if let Some(error) = description_error {
-                let _ = tx.send(Event::Say(format!("Видео сохранено. Описание не сохранилось. {}",store::disk_hint(&error))));
-            }
         });
     }
 
@@ -6217,7 +7948,9 @@ impl EditorUi {
     }
 
     pub fn preset_test(&mut self) -> String {
-        self.presets.put(self.e.to_preset("Вебка сверху"));
+        if let Err(err) = self.presets.put(self.e.to_preset("Вебка сверху")) {
+            return format!("Шаблон не сохранён. {}", store::disk_hint(&err));
+        }
         self.preset_pick = "Вебка сверху".into();
         let pr = self.presets.get("Вебка сверху").cloned().unwrap();
         self.e.mode = "fill".into();
@@ -6367,7 +8100,6 @@ impl EditorUi {
 
     pub fn tool_top_test(&mut self, tool: usize) {
         self.tool = tool;
-        self.tool_t0 = -10.0;
         self.scroll_tools = false;
     }
 
@@ -6387,7 +8119,6 @@ impl EditorUi {
 
     pub fn tool_test(&mut self, tool: usize, _scale: f32) {
         self.tool = tool;
-        self.tool_t0 = -10.0;
         self.scroll_tools = tool == 2;
     }
 }
@@ -6528,8 +8259,8 @@ fn mode_button(ui: &mut Ui, p: &Pal, text: &str, key: &str, on: bool, width: f32
     let s = ui.ctx().animate_bool_with_time(resp.id.with("s"), on, 0.2);
     let base = w::lerp(p.soft, p.soft_hover, h);
     let fill = w::lerp(base, p.accent, s);
-    ui.painter().rect_filled(r, CornerRadius::same(9), fill);
-    let fg = w::lerp(p.text, p.on_accent, s);
+    resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),on,text));
+    let fg = w::choice_face(ui, p, &resp, r, fill, w::lerp(p.text, p.on_accent, s), s);
     // схема: маленький вертикальный клип и что в нём окажется
     let pnt = ui.painter();
     let ph = Rect::from_min_size(pos2(r.left() + 12.0, r.center().y - 18.0), vec2(21.0, 36.0));
@@ -6557,14 +8288,42 @@ fn mode_button(ui: &mut Ui, p: &Pal, text: &str, key: &str, on: bool, width: f32
             }
         }
     }
-    // в узкой колонке длинное название пишется чуть мельче, чтобы не упираться в край кнопки
-    let room = r.right() - ph.right() - 16.0;
-    let wide = pnt.layout_no_wrap(text.to_string(), w::fb(w::T_TEXT), fg).size().x > room;
-    pnt.text(pos2(ph.right() + 9.0, r.center().y), Align2::LEFT_CENTER, text, w::fb(if wide { 12.0 } else { w::T_TEXT }), fg);
+    // Keep the entire name inside its own card, independently of adjacent
+    // controls. In narrow inspectors use balanced wrapped labels, not clipped
+    // one-line fragments or tooltips instead of readable text.
+    let x=ph.right()+9.;
+    let room=(r.right()-9.-x).max(25.);
+    let label=pnt.layout(text.to_owned(),w::fb(w::T_TEXT),fg,room);
+    let label=if label.size().y>36. {pnt.layout(text.to_owned(),w::fb(12.),fg,room)} else {label};
+    let text_pos=pos2(x,r.center().y-label.size().y/2.);
+    pnt.with_clip_rect(r.shrink(4.)).galley(text_pos,label,fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+#[test]
+fn clip_layout_cards_fit_complete_cyrillic_labels_at_compact_width() {
+    let ctx=egui::Context::default();
+    w::setup_fonts(&ctx);
+    let p=w::palette("dark");
+    w::apply_style(&ctx,&p);
+    for width in [110.,118.,146.,225.] {
+        let mut cards=Vec::new();
+        let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+            cards.clear();
+            for &(label,key) in MODES { cards.push((label,mode_button(ui,&p,label,key,false,width).rect)); }
+        });
+        output.textures_delta.clear();
+        for (label,card) in cards {
+            let item=output.shapes.iter().find_map(|clipped|if let egui::Shape::Text(text)=&clipped.shape
+                && text.galley.text()==label {Some(clipped)} else {None}).expect("full mode label painted");
+            let ink=item.shape.visual_bounding_rect();
+            assert!(card.shrink(2.).contains_rect(ink),"{label} width {width}: {ink:?} in {card:?}");
+            assert!(item.clip_rect.expand(0.5).contains_rect(ink),"{label} is clipped in its mode card");
+        }
+    }
 }
 
 /// Текстура из кэша или новая. Отдельная функция, чтобы не занимать весь редактор на время рисования.
@@ -6588,7 +8347,7 @@ fn tex_in(ctx: &egui::Context, cache: &mut HashMap<String, (TextureHandle, [usiz
 fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> bool {
     let mut changed = false;
     let fid = egui::Id::unique(("fontq", id));
-    egui::ComboBox::from_id_salt(id).selected_text(cur.clone()).width(width).height(420.0).truncate().show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text(cur.clone()).width(width).height(420.0).truncate().show_combo(ui, |ui| {
         let mut q: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
         let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text("поиск шрифта").desired_width(width.max(200.0)));
         if r.changed() {
@@ -6609,7 +8368,7 @@ fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> 
                 ui.label(egui::RichText::new(head).font(w::fb(w::T_HINT)).color(p.muted));
             }
             let label = if e.cyr { e.name.clone() } else { format!("{} · без кириллицы", e.name) };
-            if ui.selectable_label(*cur == e.name, label).clicked() && *cur != e.name {
+            if ui.fc_choice(*cur == e.name, label).clicked() && *cur != e.name {
                 *cur = e.name.clone();
                 changed = true;
                 ui.close();
@@ -6635,4 +8394,12 @@ fn font_buttons(ui: &mut Ui, p: &Pal) -> Option<String> {
     note
 }
 
+mod draft_source;
+pub(crate) use draft_source::{DraftGate,PreparedMedia};
+use draft_source::SourceId;
+mod analysis_scope;
+pub(crate) use analysis_scope::{SpeechOrigin, SpeechSignal, VisualCoverage};
 mod auto_blur;
+#[cfg(any(windows, test))]
+mod blur_focus;
+mod director;

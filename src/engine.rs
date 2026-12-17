@@ -19,8 +19,23 @@ pub enum RecordingSource {
     FileOrUrl(String),
 }
 
+/// Outcomes with a known severity must not be reclassified by their wording.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Success(String),
+    Warning(String),
+    Error(String),
+}
+
+pub(crate) struct RenderedClip {
+    pub clip: Clip,
+    pub has_recovery_record: bool,
+    pub description_warning: Option<String>,
+}
+
 pub enum Event {
     Say(String),
+    Notice(Notice),
     Log(String),
     Progress(String, f32),
     Busy(bool),
@@ -35,12 +50,17 @@ pub enum Event {
     Added(Result<UserInfo, String>, bool),
     YtFrame(Result<(PathBuf, u64), String>),
     Token(Result<Option<twitch::TokenInfo>, String>),
-    Stock(Result<PathBuf, String>),
+    Stock(Result<PathBuf, String>,u64,Option<String>),
     Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
     SubsStep(String, Arc<AtomicBool>),
-    Edited(Result<Clip, String>),
+    Edited(Result<RenderedClip, String>),
     EditorOpened(Clip),
     OpenEditor(Clip),
+    EditorPrepared {
+        clip: Clip,
+        scope: Arc<AtomicBool>,
+        media: Result<Box<crate::editor_ui::PreparedMedia>,String>,
+    },
     CinemaReady(Result<(Clip,Box<crate::cinema::Title>,crate::cinema::Number,String),String>),
     CinemaParts(Result<(Clip,Box<crate::cinema::Title>,crate::cinema::Number,String),String>),
     NeedRestore(Clip),
@@ -64,6 +84,8 @@ pub struct Engine {
     pub tx: Sender<Event>,
     pub stop: Arc<AtomicBool>,
     pub busy: Arc<AtomicUsize>,
+    shutdown:Arc<AtomicBool>,
+    finishing:Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub watchers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub status: Arc<Mutex<HashMap<String, LiveStatus>>>,
     /// разбудить опрос статусов раньше минуты (добавили стримера или выключили слежение)
@@ -162,7 +184,7 @@ impl Engine {
             store,
             tx,
             stop: Arc::new(AtomicBool::new(false)),
-            busy: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),
             watchers: Default::default(),
             status: Default::default(),
             poke: Arc::new(AtomicBool::new(false)),
@@ -181,7 +203,7 @@ impl Engine {
     }
 
     pub fn log(&self, text: impl AsRef<str>) {
-        self.emit(Event::Log(format!("{}  {}", chrono::Local::now().format("%H:%M:%S"), text.as_ref())));
+        self.emit(Event::Log(format!("{}  {}", chrono::Local::now().format("%H:%M:%S"), crate::diagnostics::redact(text.as_ref()))));
     }
 
     pub fn progress(&self, text: impl Into<String>, v: f64) {
@@ -228,6 +250,18 @@ impl Engine {
             self.stop.store(true, Ordering::SeqCst);
             self.log("Останавливаю текущую задачу…");
         }
+    }
+
+    /// Only call at producers that just published a new, application-created result.
+    fn add_owned_clip(&self, mut clip: Clip) {
+        let media = clip.files.iter().chain(std::iter::once(&clip.src))
+            .filter(|file| !file.is_empty()).map(PathBuf::from).collect::<std::collections::BTreeSet<_>>();
+        let descriptions = clip.files.iter().map(|name| Path::new(name).with_extension("txt")).collect::<std::collections::BTreeSet<_>>();
+        for path in media { let _ = clip.claim_created_file(&path); }
+        for path in descriptions {
+            if store::write_description(&path, &clip.desc).is_ok() { let _ = clip.claim_created_file(&path); }
+        }
+        self.add_clip(clip);
     }
 
     pub fn add_clip(&self, c: Clip) {
@@ -315,7 +349,9 @@ impl Engine {
             if k.desc.starts_with(&k.title) {
                 k.desc = format!("{title}{}", &k.desc[k.title.len()..]);
                 for f in &k.files {
-                    let _ = std::fs::write(Path::new(f).with_extension("txt"), &k.desc);
+                    let path = Path::new(f).with_extension("txt");
+                    // Preserve notes and older unknown sidecars rather than deriving ownership.
+                    let _ = store::write_description(&path, &k.desc);
                 }
             }
             k.title = title.clone();
@@ -333,12 +369,12 @@ impl Engine {
     pub(crate) fn output_base(cfg: &store::Config, cat: &str, login: &str, tag: &str) -> PathBuf {
         let folder = Path::new(&cfg.out_dir).join(cat).join(store::safe_name(login));
         let _ = std::fs::create_dir_all(&folder);
-        folder.join(format!("{}_{}", store::safe_name(login), tag))
+        folder.join(format!("{}_{}_{:016x}", store::safe_name(login), tag, rand::random::<u64>()))
     }
 
     /// Сохраняет клип в выбранном формате и исходник для редактора. Возвращает (файлы, исходник).
     pub fn save_clip(&self, src: &str, base: &Path, start: Option<f64>, dur: Option<f64>) -> Result<(Vec<String>, String), String> {
-        Self::save_clip_with_config(&self.cfg(), src, base, (start, dur), None)
+        Self::save_clip_with_config(&self.cfg(), src, base, (start, dur), Some(&self.stop))
     }
 
     pub(crate) fn save_clip_with_config(cfg: &store::Config, src: &str, base: &Path, trim: (Option<f64>, Option<f64>), stop: Option<&AtomicBool>) -> Result<(Vec<String>, String), String> {
@@ -349,7 +385,10 @@ impl Engine {
             let keep = base.parent().unwrap_or(Path::new(".")).join("исходники");
             let _ = std::fs::create_dir_all(&keep);
             let moved = keep.join(base.file_name().map(|n| format!("{}.mp4", n.to_string_lossy())).unwrap_or_default());
-            let source = if std::fs::rename(&horiz, &moved).is_ok() { moved.to_string_lossy().into_owned() } else { horiz.clone() };
+            let source = if std::fs::hard_link(&horiz, &moved).is_ok() {
+                let _ = std::fs::remove_file(&horiz);
+                moved.to_string_lossy().into_owned()
+            } else { horiz.clone() };
             return Ok((files.into_iter().filter(|f| *f != horiz).collect(), source));
         }
         Ok((files, horiz))
@@ -357,7 +396,9 @@ impl Engine {
 
     pub fn write_desc(files: &[String], desc: &str) {
         for f in files {
-            let _ = std::fs::write(Path::new(f).with_extension("txt"), desc);
+            if let Err(err) = store::write_description(&Path::new(f).with_extension("txt"), desc) {
+                crate::diagnostics::record(format_args!("Описание клипа не сохранено. {}", store::disk_hint(&err)));
+            }
         }
     }
 
@@ -412,6 +453,7 @@ impl Engine {
     }
 
     pub fn stop_all(&self) {
+        self.shutdown.store(true,Ordering::Release);
         self.stop.store(true, Ordering::SeqCst);
         for f in self.watchers.lock().unwrap().values() {
             f.store(true, Ordering::SeqCst);
@@ -423,6 +465,8 @@ impl Engine {
             ff::hide(&mut c);
             let _ = c.args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
+        let jobs=std::mem::take(&mut *self.finishing.lock().unwrap());
+        for job in jobs {let _=job.join();}
     }
 
     pub fn set_status(&self, login: &str, f: impl FnOnce(&mut LiveStatus)) {
@@ -554,7 +598,6 @@ impl Engine {
                 match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
                     Ok((files, src)) => {
                         let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
-                        Self::write_desc(&files, &desc);
                         let mut clip = Clip {
                             files,
                             src,
@@ -572,7 +615,7 @@ impl Engine {
                         add_viewer_time(&mut clip,&c);
                         clip.rest.insert("views".into(), c.views.into());
                         if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
-                        self.add_clip(clip);
+                        self.add_owned_clip(clip);
                         kept += 1;
                     }
                     Err(err) => self.log(format!("{login}: клип не сохранился ({err})")),
@@ -621,20 +664,22 @@ impl Engine {
         let (c, login) = info;
         let work = store::tmp_dir().join("cliplink");
         let _ = std::fs::create_dir_all(&work);
-        let path = work.join(format!("{}.mp4", store::safe_name(&c.slug.chars().take(40).collect::<String>())));
+        if self.stopped(){return;}
+        let path=work.join(format!("{:032x}.mp4",rand::random::<u128>()));
         self.progress(format!("Клип {site}: скачиваю"), 0.1);
         let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |p| self.progress(format!("Клип {site}: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)));
         if let Err(err) = dl {
+            let _=std::fs::remove_file(&path);
             self.log(format!("Клип {site}: не скачался ({err})"));
             self.progress(format!("Не скачался: {err}"), 0.0);
             return;
         }
+        if self.stopped(){let _=std::fs::remove_file(&path);return;}
         self.progress(format!("Клип {site}: сохраняю"), 0.85);
         let tag = crate::kick::file_tag(&c.created, &c.slug);
-        match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
+        match Self::save_clip_with_config(&self.cfg(),&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)),(None,None),Some(&self.stop)) {
             Ok((files, src)) => {
                 let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
-                Self::write_desc(&files, &desc);
                 // клип по ссылке оценивается так же, как собранные клипы зрителей: раньше у него стоял ноль
                 let lv = ff::levels(&src, None, None, Some(&self.stop), |_| {});
                 let age = chrono::DateTime::parse_from_rfc3339(&c.created)
@@ -658,7 +703,12 @@ impl Engine {
                 add_viewer_time(&mut clip,&c);
                 clip.rest.insert("views".into(), c.views.into());
                 if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
-                self.add_clip(clip);
+                if self.stopped(){
+                    for f in clip.files.iter().chain(std::iter::once(&clip.src)){let _=std::fs::remove_file(f);}
+                    let _=std::fs::remove_file(&path);
+                    return;
+                }
+                self.add_owned_clip(clip);
                 self.log(format!("{login}: клип «{}» добавлен по ссылке", c.title.chars().take(40).collect::<String>()));
                 self.progress("Клип добавлен, он в списке «Клипы»", 1.0);
             }
@@ -741,8 +791,7 @@ impl Engine {
                 match saved {
                     Ok((files, src)) => {
                         let desc = extra::describe(&who, if login.is_empty() { &info.channel } else { &login }, "", "", &format!("{}{start}", info.id));
-                        Self::write_desc(&files, &desc);
-                        self.add_clip(Clip {
+                        self.add_owned_clip(Clip {
                             files,
                             src,
                             desc,
@@ -883,8 +932,7 @@ impl Engine {
                 match saved {
                     Ok((files, srcf)) => {
                         let desc = extra::tagged_description(&title, ["#фильм", "#нарезка", "#моменты"].map(String::from));
-                        Self::write_desc(&files, &desc);
-                        self.add_clip(Clip {
+                        self.add_owned_clip(Clip {
                             files,
                             src: srcf,
                             desc,
@@ -1070,8 +1118,7 @@ impl Engine {
                     }
                     report(1.0);
                     let part_title = format!("Часть {number:0digits$}/{total} · {short_title}");
-                    Self::write_desc(&files, &part_title);
-                    self.add_clip(Clip {
+                    self.add_owned_clip(Clip {
                         files,
                         src,
                         login: login.clone(),
@@ -1308,8 +1355,7 @@ impl Engine {
                     Ok((files, src)) => {
                         saved += 1;
                         let desc = extra::describe(&login, &info.name, "", "", &tag);
-                        Self::write_desc(&files, &desc);
-                        self.add_clip(Clip {
+                        self.add_owned_clip(Clip {
                             files,
                             src,
                             desc,
@@ -1661,13 +1707,17 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
             let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log(format!("{login}: не удалось подготовить запись ({err})"));continue;} };
             let (e2,info2,snap2,audio2,keep)=(e.clone(),info.clone(),snap.clone(),audio.iter().copied().collect::<Vec<_>>(),dir.clone());
             let ended=end.is_some();
-            std::thread::spawn(move||{
+            let stop_session = Arc::clone(flag);
+            let mut jobs=e.finishing.lock().unwrap();
+            if e.shutdown.load(Ordering::Acquire){break;}
+            jobs.retain(|job|!job.is_finished());
+            jobs.push(std::thread::spawn(move||{
                 let _session=keep;
-                if let Err(why)=finish(&e2,m,&snap2,&audio2,&info2,&work,window,broadcast_start,ended) {
+                if let Err(why)=finish(&e2,m,&snap2,&audio2,&info2,&work,window,broadcast_start,ended,&stop_session) {
                     e2.log(format!("{}: не удалось сохранить момент ({why})",info2.login));
                 }
                 drop(work);
-            });
+            }));
         }
         segs.trim(buf,KEEP);
         if end.is_some(){break;}
@@ -1758,8 +1808,29 @@ fn audio_over(audio: &[(f64, f64)], event: f64) -> f64 {
     (near[0] + near[1]) / 2.0 - score::median(&hist)
 }
 
+fn permits_live_clip(previous: &store::Config, current: &store::Config, login: &str) -> bool {
+    current.twitch_clips && !current.token.is_empty()
+        && current.token == previous.token && current.token_client == previous.token_client
+        && current.streamers.iter().any(|entry| entry.login == login && entry.watch)
+}
+
+#[test]
+fn queued_publication_obeys_current_local_authorization() {
+    let c = store::Config { twitch_clips: true, token: "synthetic".into(), ..Default::default() };
+    let mut previous = c.clone();
+    previous.streamers.push(Streamer { login: "test".into(), watch: true, ..Default::default() });
+    assert!(permits_live_clip(&previous,&previous,"test"));
+    assert!(!permits_live_clip(&previous,&c,"test"));
+    let mut current = previous.clone();
+    current.twitch_clips = false;
+    assert!(!permits_live_clip(&previous,&current,"test"));
+    current.twitch_clips = true;
+    current.token.clear();
+    assert!(!permits_live_clip(&previous,&current,"test"));
+}
+
 fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&UserInfo,
-    work:&live::SessionDir, window:live::Window, broadcast_start:Option<u64>, ended:bool) -> Result<(),String> {
+    work:&live::SessionDir, window:live::Window, broadcast_start:Option<u64>, ended:bool, stop_session:&AtomicBool) -> Result<(),String> {
     let cfg=e.cfg();
     let login=&info.login;
     let opts=cfg.live_for(login);
@@ -1791,14 +1862,17 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     let want_tw=!ended && (m.word.is_none() || now()-m.event<57.0) && !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login) && !yt;
     let t_speech=Instant::now();
     let speech=if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
-        static NEVER:AtomicBool=AtomicBool::new(false);
         let at=(m.event-window.start-12.0).clamp(0.0,window.len);
-        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&NEVER).ok().and_then(|w|crate::subs::title_from(&w))
+        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&e.shutdown).ok().and_then(|w|crate::subs::title_from(&w))
     } else {None};
     let mut tw=None;
-    if want_tw {
+    // Speech recognition may take a long time. Check current consent just
+    // before contacting Twitch; the local clip does not depend on consent.
+    let current = e.cfg();
+    if want_tw && !stop_session.load(Ordering::Acquire) && !e.shutdown.load(Ordering::Acquire)
+        && permits_live_clip(&cfg, &current, login) {
         let duration=(m.pre+m.post).min(60);
-        match twitch::create_clip(&cfg.token,&cfg.token_client,&info.id,Some(duration),speech.as_deref(),voice_delay+t_speech.elapsed().as_secs_f64()) {
+        match twitch::create_clip(&current.token,&current.token_client,&info.id,Some(duration),speech.as_deref(),voice_delay+t_speech.elapsed().as_secs_f64()) {
             Ok(c)=>{e.log(format!("{login}: клип создан на Twitch"));tw=Some(c);}
             Err(x)=>e.log(format!("{login}: Twitch не создал клип ({x}). Сохраняю на компьютере.")),
         }
@@ -1816,7 +1890,7 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     let vertical=matches!(cfg.format.as_str(),"vertical"|"both");
     let mut gpu=cfg.gpu_encode;
     ff::slice_exact(&tmp.to_string_lossy(),(window.seek,window.len),&horiz,
-        vertical.then_some((&vert,cfg.vertical_mode.as_str())),&mut gpu,&AtomicBool::new(false),|_|{})?;
+        vertical.then_some((&vert,cfg.vertical_mode.as_str())),&mut gpu,&e.shutdown,|_|{})?;
     let src=horiz.to_string_lossy().into_owned();
     let dur=ff::video_duration(&src);
     if dur<=0.0 || (vertical && ff::video_duration(&vert.to_string_lossy())<=0.0) {
@@ -1828,7 +1902,6 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     if vertical {files.push(vert.to_string_lossy().into_owned());}
     if cfg.format!="vertical"{files.push(src.clone());}
     let desc=extra::describe(login,&info.name,&info.game,speech.as_deref().unwrap_or(""),&tag);
-    Engine::write_desc(&files,&desc);
     let mut rest=serde_json::Map::new();
     rest.insert("moment_clock".into(),when.format("%H:%M:%S").to_string().into());
     rest.insert("moment_trigger".into(),signal.into());
@@ -1844,7 +1917,7 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
         rest.insert("moment_offset".into(),(m.event as u64-zero).into());
     }
     let title=speech.unwrap_or_else(|| format!("{} · {}",info.title.chars().take(60).collect::<String>(),when.format("%H:%M")));
-    e.add_clip(Clip{ files,src,desc,login:login.clone(),source:"Эфир".into(),title,rest,duration:dur,score:sc,why,url,
+    e.add_owned_clip(Clip{ files,src,desc,login:login.clone(),source:"Эфир".into(),title,rest,duration:dur,score:sc,why,url,
         slug:tw.as_ref().map(|t|t.id.clone()).unwrap_or_default(),
         edit_url:tw.as_ref().map(|t|t.edit_url.clone()).unwrap_or_default(),..Default::default() });
     e.log(format!("{login}: момент сохранён, {dur:.1} с · {sc} баллов"));
@@ -1911,7 +1984,7 @@ mod live_tests {
         let engine = Engine::new(shared.clone(),crossbeam_channel::unbounded().0);
         let info = UserInfo{login:"replay".into(),title:"Replay".into(),..Default::default()};
         let save_started = std::time::Instant::now();
-        finish(&engine,m,&[],&[],&info,&work,win,Some(1000),true).unwrap();
+        finish(&engine,m,&[],&[],&info,&work,win,Some(1000),true,&AtomicBool::new(false)).unwrap();
         println!("save elapsed {:?}", save_started.elapsed());
         assert_eq!(shared.lock().unwrap().clips.len(), 1);
         let c = shared.lock().unwrap().clips[0].clone();
@@ -1949,7 +2022,7 @@ mod live_tests {
             let win=segs.window(&m).unwrap();
             let work=win.pin(buf).unwrap();
             if i==1 { segs.trim(buf,0.0); }
-            finish(&engine,m,&[],&[],&info,&work,win,None,true).unwrap();
+            finish(&engine,m,&[],&[],&info,&work,win,None,true,&AtomicBool::new(false)).unwrap();
             let c=shared.lock().unwrap().clips[0].clone();
             assert!(c.moment_label().unwrap().contains("клипаните"));
             assert!((c.duration-want).abs()<0.12,"{} vs {want}",c.duration);

@@ -186,9 +186,11 @@ impl EditorUi {
             } else {
                 egui::CursorIcon::PointingHand
             });
-            resp.clone().on_hover_text(
-                "Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок.",
-            );
+            {
+                resp.clone().on_hover_text(
+                    "Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок.",
+                );
+            }
         }
         if begin && self.line_drag.is_none() && self.scene_drag.is_none() {
             if let Some(pos) = origin.or(pointer) {

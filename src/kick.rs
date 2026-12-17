@@ -270,8 +270,10 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err("остановлено".into());
     }
-    let tmp = path.with_extension("part.mp4");
-    let out = crate::ff::run(&[
+    let tmp=path.with_extension(format!("{:032x}.part.mp4",rand::random::<u128>()));
+    let fallback=AtomicBool::new(false);
+    let stop=stop.unwrap_or(&fallback);
+    let out=crate::ff::run_stoppable(&[
         // сеть замерла на 20 с – ffmpeg сам прекращает, задача не висит вечно
         "-rw_timeout".as_ref(),
         "20000000".as_ref(),
@@ -286,7 +288,8 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
         "-movflags".as_ref(),
         "+faststart".as_ref(),
         tmp.as_os_str(),
-    ]);
+    ],stop,std::time::Duration::from_secs(600));
+    if stop.load(Ordering::Acquire){let _=std::fs::remove_file(&tmp);return Err("остановлено".into());}
     let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if !out.status.success() || size < 10_000 {
         let _ = std::fs::remove_file(&tmp);
@@ -431,6 +434,9 @@ fn chat_message(line: &str) -> Option<(String, String)> {
 
 fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn(&str, &str)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
+    if crate::proxy::configured() {
+        return Err(bad("чат Kick не поддерживает прокси; прямое соединение отключено"));
+    }
     let (host, path, token) = chat_access(channel_id).map_err(|e| bad(&e))?;
     let tcp = TcpStream::connect((host.as_str(), 443))?;
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -474,6 +480,9 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn
             last_in = Instant::now();
             match op {
                 0 | 1 => {
+                    if part.len().saturating_add(data.len()) > (1 << 20) {
+                        return Err(bad("сообщение чата Kick больше поддерживаемого размера"));
+                    }
                     part.extend_from_slice(&data);
                     if fin {
                         let text = String::from_utf8_lossy(&part).to_string();

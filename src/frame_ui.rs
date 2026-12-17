@@ -124,7 +124,12 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
     let color = if hot { p.text } else { p.muted };
     let painter = ui.painter_at(row);
     if hot { painter.rect_filled(row, 6., p.soft_hover); }
-    w::icon(ui, row.left_center() + vec2(10.,0.), if open { '\u{e136}' } else { '\u{e13a}' }, 14., color);
+    let icon_surface = if hot { p.soft_hover } else { p.card };
+    let tint = if response.enabled() {
+        w::accent_glyph_between(p, color, p.card, p.soft_hover, icon_surface, false)
+    } else { color };
+    w::icon_hover_for(ui, row.left_center() + vec2(10.,0.), if open { '\u{e136}' } else { '\u{e13a}' },
+        14., tint, response.id, response.enabled() && response.hovered());
     let label = painter.text(row.left_center()+vec2(23.,0.), egui::Align2::LEFT_CENTER, title, w::f(w::T_TEXT), color);
     let value = painter.layout_no_wrap(current.into(), w::f(w::T_HINT), p.muted);
     if row.right() - label.right() >= value.size().x + 14. {

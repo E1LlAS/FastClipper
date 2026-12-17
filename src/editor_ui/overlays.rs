@@ -222,9 +222,9 @@ impl EditorUi {
                 let mut index = selected;
                 egui::ComboBox::from_id_salt("blur_items")
                     .selected_text(index.map_or_else(||"Выбрать".into(),|i|format!("Область {}",i+1)))
-                    .width(112.).show_ui(ui,|ui| {
+                    .width(112.).show_combo(ui,|ui| {
                         for i in 0..self.e.blurs.len() {
-                            ui.selectable_value(&mut index,Some(i),format!("Область {}",i+1));
+                            ui.fc_value(&mut index,Some(i),format!("Область {}",i+1));
                         }
                     });
                 if let Some(i) = index.filter(|_| index != selected) {
@@ -236,9 +236,11 @@ impl EditorUi {
         });
         w::wrap(ui,p,"Обведи участок на превью результата. Тяни за середину, чтобы переместить, за края — чтобы изменить размер.", w::T_HINT,true);
         w::wrap(ui,p,"Размываются видео и дорожки ниже этой области. Перетащи надпись выше, чтобы она осталась чёткой.",w::T_HINT,true);
-        if self.large_preview == Some(0) || (self.large_preview.is_none() && self.tracks_expanded && self.tracks_preview == 0) {
+        if self.large_preview == Some(0)
+            || (self.large_preview.is_none() && self.tracks_expanded && self.tracks_preview == 0) {
             if w::button(ui,p,"Показать результат",Kind::Soft).clicked() {
-                if self.large_preview.is_some() { self.preview_mode(Some(1)); } else { self.tracks_preview = 1; }
+                if self.large_preview.is_some() { self.preview_mode(Some(1)); }
+                else { self.tracks_preview = 1; }
             }
         }
         if let Some(i) = selected {

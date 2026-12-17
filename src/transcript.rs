@@ -1,4 +1,5 @@
 //! Индекс речи записи и точная вырезка выбранного результата.
+use crate::w::{GlassCombo as _, GlassUi as _};
 use crate::audio::{Audio, Pos};
 use crate::engine::{Engine, Event};
 use crate::store::{self, Clip, Config};
@@ -361,9 +362,9 @@ impl Dialog {
                             w::seg(ui, p, "index_model", &model_names, &mut self.model);
                             if self.model != 0 {
                                 egui::ComboBox::from_id_salt("index_language").selected_text(LANGS[self.lang].0)
-                                    .width(112.0).show_ui(ui, |ui| {
+                                    .width(112.0).show_combo(ui, |ui| {
                                         for (i, (name, _)) in LANGS.iter().enumerate() {
-                                            ui.selectable_value(&mut self.lang, i, *name);
+                                            ui.fc_value(&mut self.lang, i, *name);
                                         }
                                     });
                             }

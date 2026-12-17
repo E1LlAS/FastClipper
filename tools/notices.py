@@ -42,6 +42,9 @@ out = ["THIRD-PARTY NOTICES", "",
        "the FastClipper Source-Available License does not apply to them.", "",
        "1. Fonts and models", "",
        "- Phosphor Icons (assets/Phosphor.ttf): MIT, see assets/Phosphor-LICENSE.txt",
+       '- VKUI gear_outline_24 (assets/VKUI-gear-outline-24.svg and derived .png): MIT, (c) VK LLC.',
+       '  https://github.com/VKCOM/icons/blob/0ce6ef6ecf5e5333fd7e4d8e8fa714c9651cfa08/packages/icons/src/svg/24/gear_outline_24.svg',
+       '  Licence: assets/VKUI-gear-LICENSE.txt; reproduced below for binary distributions.',
        "- SeetaFace face detection model (assets/seeta_fd_frontal_v1.0.bin, used through the rustface crate):",
        "  BSD-2-Clause, (c) 2016 VIPL group, ICT, Chinese Academy of Sciences; see assets/SeetaFace-LICENSE.txt",
        "- Default interface fonts shipped with the egui library (crate epaint_default_fonts):",
@@ -57,5 +60,7 @@ for n, v, lic, repo, found in rows:
 out += ["", "4. Licence texts", "", "Identical texts are printed once; the line before each text lists the crates it came from.", ""]
 for h, (t, who) in sorted(texts.items(), key=lambda x: -len(x[1][1])):
     out += ["=" * 78, f"[{h}] {len(who)} crate(s): " + ", ".join(who[:40]) + (" ..." if len(who) > 40 else ""), "=" * 78, t, ""]
+with open("assets/VKUI-gear-LICENSE.txt", encoding="utf-8") as gear_license:
+    out += ["", "VKUI gear_outline_24 — MIT licence", "", gear_license.read().strip(), ""]
 open("THIRD-PARTY-NOTICES.txt", "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
 print(len(rows), "crates,", len(texts), "texts,", sum(1 for r in rows if not r[4]), "without a licence file")

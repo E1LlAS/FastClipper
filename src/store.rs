@@ -5,20 +5,46 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod credential;
+
 /// Выставляется при удалении программы: после этого на диск ничего не сохраняется.
 pub static NO_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn portable_profile() -> io::Result<Option<PathBuf>> {
+    if let Some(value) = std::env::var_os("FC_PROFILE_DIR") {
+        let path = PathBuf::from(value);
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "FC_PROFILE_DIR должен указывать на отдельную папку полным путём."));
+        }
+        Ok(Some(path))
+    } else if let Some(output) = std::env::var_os("FC_TEST") {
+        if output.is_empty() { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
+        Ok(Some(std::path::absolute(output)?.join("FastClipperProfile")))
+    } else { Ok(None) }
+}
+
 pub fn app_dir() -> PathBuf {
+    if let Ok(Some(path)) = portable_profile() { return path; }
     let root = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home);
     root.join("FastClipper")
 }
 
 pub fn home() -> PathBuf {
+    if let Ok(Some(path)) = portable_profile() { return path.join("home"); }
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn tmp_dir() -> PathBuf {
-    std::env::temp_dir().join("FastClipper")
+    use std::hash::{Hash, Hasher};
+    // Different profiles may run at the same time: they must never share
+    // transient inputs, download parts, caches or uninstall cleanup.
+    static KEY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        path_key(&app_dir()).hash(&mut key);
+        key.finish()
+    });
+    std::env::temp_dir().join("FastClipper").join(format!("{key:016x}"))
 }
 
 /// Папка для скачанных инструментов (yt-dlp, распознавание речи) и моделей.
@@ -45,7 +71,18 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Only the Timeline layout remains opt-in. The retired `workspace` key used
+/// the classic editor and falls back to Classic, like unrecognized layout IDs.
+pub(crate) fn normalize_ui_layout(_: &str) -> &'static str {
+    "classic"
+}
+
+fn deserialize_ui_layout<'de, D>(de: D) -> Result<String, D::Error>
+where D: serde::Deserializer<'de> {
+    String::deserialize(de).map(|key| normalize_ui_layout(&key).into())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub streamers: Vec<Streamer>,
@@ -80,17 +117,30 @@ pub struct Config {
     pub ready_remember: bool,
     /// сохранять клипы на видеокарте, если она есть
     pub gpu_encode: bool,
+    /// Доверенная сборка FFmpeg для NVENC-экспорта; другие задачи используют основной файл.
+    pub export_ffmpeg: String,
     /// название клипа по тому, что в нём говорят
     pub speech_title: bool,
     /// версия значений по умолчанию для секунд до и после момента: у старых настроек её нет (0)
     #[serde(default)]
     pub margins_v: u32,
     pub vod_top: u32,
+    // Read compatibility only. The encoder can never put these values in JSON.
+    #[serde(skip_serializing)]
     pub token: String,
+    #[serde(skip_serializing)]
     pub token_login: String,
+    #[serde(skip_serializing)]
     pub token_client: String,
+    #[serde(skip)]
+    pub(crate) twitch_storage: credential::Status,
     pub twitch_clips: bool,
     pub theme: String,
+    #[serde(deserialize_with = "deserialize_ui_layout")]
+    pub ui_layout: String,
+    pub ui_font: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imported_ui_fonts: Vec<crate::w::ui_fonts::ImportedFont>,
     pub yt_chat: bool,
     pub yt_chat_rect: Option<[f32; 4]>,
     pub editor_scale: f32,
@@ -100,6 +150,8 @@ pub struct Config {
     pub setup_done: bool,
     /// Свой цвет акцента и лого, шесть знаков hex. Пусто — родной фиолетовый; пустой цвет лого — как акцент.
     pub accent: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub accent_preset: String,
     pub logo_color: String,
     pub helper_color: String,
     pub helper_eyes: usize,
@@ -108,13 +160,14 @@ pub struct Config {
     pub logo_nudge: bool,
     /// спокойное лого: без самолётика, танца и сердечка
     pub logo_calm: bool,
+    pub glass_opaque: bool,
     /// обновляться прямо из программы, без браузера (выключено по умолчанию: антивирус может ругаться)
     pub direct_update: bool,
     /// Когда программу запускали в прошлый раз, секунды Unix. 0 – ещё ни разу.
     pub last_seen: i64,
     #[serde(skip)]
     pub incompatible: Map<String, Value>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "credential::safe_rest")]
     pub rest: Map<String, Value>,
 }
 
@@ -149,32 +202,58 @@ impl Default for Config {
             ready_pick: vec![],
             ready_remember: true,
             gpu_encode: true,
+            export_ffmpeg: String::new(),
             speech_title: true,
             margins_v: 1,
             vod_top: 10,
             token: String::new(),
             token_login: String::new(),
             token_client: String::new(),
+            twitch_storage: Default::default(),
             twitch_clips: true,
             theme: "dark".into(),
+            ui_layout: "classic".into(),
+            ui_font: "auto".into(),
+            imported_ui_fonts: vec![],
             yt_chat: false,
             yt_chat_rect: None,
             editor_scale: 1.0,
             context: true,
             setup_done: false,
             accent: String::new(),
+            accent_preset: String::new(),
             logo_color: String::new(),
             helper_color: String::new(),
             helper_eyes: 0,
             scenes: ScenePrefs::default(),
-            logo_nudge: true,
+            logo_nudge: false,
             logo_calm: false,
+            glass_opaque: false,
             direct_update: false,
             last_seen: 0,
             incompatible: Map::new(),
             rest: Map::new(),
         }
     }
+}
+
+#[test]
+fn layout_config_migrates_workspace_and_unknown_to_classic_without_touching_other_values() {
+    for (saved, wanted) in [("workspace", "classic"), ("typo", "classic"), ("classic", "classic"), ("timeline", "classic")] {
+        let raw = serde_json::json!({"ui_layout": saved, "theme": "glass_light", "accent": "123456", "custom_key": "keep"});
+        let cfg = Config::decode(raw, Path::new("layout-test.json"));
+        assert_eq!(cfg.ui_layout, wanted);
+        assert_eq!(cfg.theme, "glass_light");
+        assert_eq!(cfg.accent, "123456");
+        assert_eq!(cfg.rest["custom_key"], "keep");
+        let round_trip: Config = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert_eq!(round_trip.ui_layout, wanted);
+    }
+    let missing: Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(missing.ui_layout, "classic");
+    let malformed = Config::decode(serde_json::json!({"ui_layout": 42}), Path::new("layout-test.json"));
+    assert_eq!(malformed.ui_layout, "classic");
+    assert_eq!(malformed.incompatible["ui_layout"], 42);
 }
 
 impl Config {
@@ -200,23 +279,59 @@ impl Config {
         cfg
     }
 
+    fn from_disk(mut raw: Value, path: &Path, protection: &impl credential::Protector) -> Self {
+        let (status, login) = credential::load(path, &mut raw, protection);
+        let mut cfg = Self::decode(raw, path);
+        cfg.twitch_storage = status;
+        if let Some(login) = login {
+            cfg.token = login.token;
+            cfg.token_login = login.login;
+            cfg.token_client = login.client;
+        }
+        cfg
+    }
+
     fn save_config(&self, path: &Path) -> io::Result<()> {
-        if self.incompatible.is_empty() { return write_json(path,self); }
+        // A runtime token can only be committed through set_twitch_at.
+        if !self.token.is_empty() && !matches!(self.twitch_storage, credential::Status::Saved(_)) {
+            return Err(credential::unavailable());
+        }
         // Сохраняем неизвестный формат до явной замены значения пользователем.
         let mut data = serde_json::to_value(self)?;
-        let defaults = serde_json::to_value(Self::default())?;
-        for (key,value) in &self.incompatible {
-            if data.get(key)==defaults.get(key) && !matches!(key.as_str(),"token"|"token_login"|"token_client") {
-                data[key]=value.clone();
+        if !self.incompatible.is_empty() {
+            let defaults = serde_json::to_value(Self::default())?;
+            for (key,value) in &self.incompatible {
+                if !credential::reserved(key) && data.get(key)==defaults.get(key) {
+                    data[key]=value.clone();
+                }
             }
         }
+        self.twitch_storage.insert(&mut data)?;
         write_json(path,&data)
     }
 
-    pub fn disconnect_twitch(&mut self) {
-        self.token.clear();
-        self.token_login.clear();
-        self.token_client.clear();
+    pub(crate) fn twitch_storage_notice(&self) -> Option<&'static str> { self.twitch_storage.account_notice() }
+    pub(crate) fn twitch_connect_available(&self) -> bool { self.twitch_storage.can_connect() }
+
+    fn set_twitch_at(&mut self, path: &Path, login: Option<credential::Login>, protection: &impl credential::Protector) -> io::Result<()> {
+        if matches!(self.twitch_storage, credential::Status::Blocked) { return Err(credential::unavailable()); }
+        let mut next = self.clone();
+        if let Some(login) = login {
+            let profile = path.parent().ok_or_else(credential::unavailable)?;
+            let envelope = credential::seal(protection, profile, &login)?;
+            next.twitch_storage = credential::Status::Saved(envelope);
+            next.token = login.token;
+            next.token_login = login.login;
+            next.token_client = login.client;
+        } else {
+            next.twitch_storage = credential::Status::Empty;
+            next.token.clear();
+            next.token_login.clear();
+            next.token_client.clear();
+        }
+        next.save_config(path)?;
+        *self = next;
+        Ok(())
     }
 
     pub fn live_for(&self, login: &str) -> &crate::live::Settings {
@@ -268,7 +383,125 @@ pub struct Clip {
     pub rest: Map<String, Value>,
 }
 
+const OWNED_MEDIA_KEY: &str = "fastclipper_created_files_v1";
+
+/// Ownership is explicit, never inferred from filenames, output folders,
+/// sidecar names, or a reference to the original recording.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct OwnedMedia {
+    pub path: String,
+    identity: (u64, u64),
+    size: u64,
+    modified: (u64, u32),
+}
+
+impl OwnedMedia {
+    fn inspect(path: &Path) -> io::Result<Self> {
+        if !path.symlink_metadata()?.file_type().is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let path = path.canonicalize()?;
+        let file = std::fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        let time = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        Ok(Self {
+            path: path.into_os_string().into_string().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
+            identity: media_identity(&file, &metadata)?,
+            size: metadata.len(),
+            modified: (time.as_secs(), time.subsec_nanos()),
+        })
+    }
+
+    pub(crate) fn still_owned(&self) -> io::Result<bool> {
+        match Self::inspect(Path::new(&self.path)) {
+            Ok(found) => Ok(found.identity == self.identity && found.size == self.size && found.modified == self.modified),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn media_identity(_: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn media_identity(file: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Identity {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume: u32,
+        size_hi: u32,
+        size_lo: u32,
+        links: u32,
+        index_hi: u32,
+        index_lo: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Identity) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.index_hi) << 32) | u64::from(info.index_lo);
+    if index == 0 { return Err(io::Error::from(io::ErrorKind::Unsupported)); }
+    Ok((u64::from(info.volume), index))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn media_identity(_: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+pub(crate) fn path_key(path: &Path) -> PathBuf {
+    let path = path.canonicalize().or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_owned());
+    #[cfg(windows)]
+    return PathBuf::from(path.to_string_lossy().to_lowercase());
+    #[cfg(not(windows))]
+    return path;
+}
+
 impl Clip {
+    /// Call only after a producer has successfully published a new file.
+    pub(crate) fn clear_ownership(&mut self){self.rest.remove(OWNED_MEDIA_KEY);}
+    pub(crate) fn claim_created_file(&mut self, path: &Path) -> io::Result<()> {
+        let media = OwnedMedia::inspect(path)?;
+        let mut list = self.owned_media();
+        if !list.iter().any(|entry| path_key(Path::new(&entry.path)) == path_key(Path::new(&media.path))) {
+            list.push(media);
+        }
+        self.rest.insert(OWNED_MEDIA_KEY.into(), serde_json::to_value(list)?);
+        Ok(())
+    }
+
+    pub(crate) fn owned_media(&self) -> Vec<OwnedMedia> {
+        self.rest.get(OWNED_MEDIA_KEY).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    }
+
+    /// The rendered media already exists. Persist a recovery record before
+    /// notifying the UI, so unexpected shutdown cannot lose the sole link.
+    pub(crate) fn remember_publication(&mut self) -> io::Result<()> {
+        if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
+        if self.id.is_empty() { self.id = format!("{:016x}", rand::random::<u64>()); }
+        create_publication(&app_dir(), self)
+    }
+
+    pub(crate) fn media_references(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(String::as_str).chain(std::iter::once(self.src.as_str()))
+            .chain(self.rest.get("source_path").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn is_full_recording(&self) -> bool {
         self.source == "Полная запись" && self.rest.get("full_recording").and_then(|v|v.as_bool())==Some(true)
     }
@@ -338,6 +571,158 @@ pub struct Store {
 
 pub type Shared = Arc<Mutex<Store>>;
 
+/// Exactly one writer for a profile, independent of which executable opened it.
+/// The OS drops the lock on exit or crash; we never unlink the lock inode.
+#[derive(Debug)]
+pub(crate) struct ProfileWriter {
+    _lock: std::fs::File,
+}
+
+impl ProfileWriter {
+    pub fn acquire() -> io::Result<Self> {
+        let portable = portable_profile()?;
+        let dir = portable.clone().unwrap_or_else(app_dir);
+        let guard = Self::acquire_at(&dir)?;
+        if portable.is_some() {
+            std::fs::create_dir_all(&dir)?;
+        } else {
+            prepare_profile(&legacy_dir(), &dir)?;
+        }
+        Ok(guard)
+    }
+
+    fn acquire_at(dir: &Path) -> io::Result<Self> {
+        let actual = if dir.exists() { dir.canonicalize()? } else {
+            let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            parent.canonicalize()?.join(dir.file_name().unwrap_or(std::ffi::OsStr::new("FastClipper")))
+        };
+        let parent = actual.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut name = actual.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?.to_os_string();
+        name.push(".writer.lock");
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(parent.join(name))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self { _lock: lock }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Err(std::fs::TryLockError::Error(err)) => Err(err),
+        }
+    }
+}
+
+/// Stage a legacy migration beside the destination; only mark the old copy
+/// after the complete new profile is visible. Failure never writes defaults.
+fn prepare_profile(old: &Path, dir: &Path) -> io::Result<()> {
+    prepare_profile_with(old, dir, &credential::System)
+}
+
+fn prepare_profile_with(old: &Path, dir: &Path, protection: &impl credential::Protector) -> io::Result<()> {
+    let source_mark = old.join(MIGRATED_MARK);
+    let imported_mark = ".fastclipper-legacy-import-v1";
+    if dir.exists() || !old.is_dir() || source_mark.exists() {
+        std::fs::create_dir_all(dir)?;
+        // Includes folders imported by a previous release. Never infer that an
+        // unrelated isolated profile is entitled to touch this old sibling.
+        if old.is_dir() && (source_mark.exists() || dir.join(imported_mark).is_file()) {
+            finish_legacy_credential_cleanup(old, protection);
+        }
+        return Ok(());
+    }
+    let stage = dir.with_file_name(format!(".fc-profile-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&stage)?;
+    let result = (|| {
+        credential::copy_legacy_config(old, &stage, dir, protection)?;
+        copy_profile_tree(old, &stage)?;
+        write_json(&stage.join(imported_mark), &1u8)?;
+        if dir.exists() { return Err(io::Error::from(io::ErrorKind::AlreadyExists)); }
+        move_file(&stage, dir)?;
+        sync_parent(dir)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_dir_all(&stage); }
+    result?;
+    // The completed destination was committed before we touch the old token.
+    finish_legacy_credential_cleanup(old, protection);
+    Ok(())
+}
+
+fn finish_legacy_credential_cleanup(old: &Path, protection: &impl credential::Protector) {
+    match credential::sanitize_legacy(old, protection) {
+        Ok(()) => { let _ = std::fs::write(old.join(MIGRATED_MARK), "1"); }
+        Err(_) => {
+            if let Ok(mut notice) = SAVE_ERROR.lock() {
+                *notice = Some("Не удалось обновить защиту токена в старом профиле TwitchClipper. Исходный файл не изменён.".into());
+            }
+        }
+    }
+}
+
+fn copy_profile_tree(from: &Path, into: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if credential::snapshot_name(&name) { continue; }
+        let path = into.join(name);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&path)?;
+            copy_profile_tree(&entry.path(), &path)?;
+        } else if kind.is_file() {
+            let mut input = std::fs::File::open(entry.path())?;
+            let mut output = std::fs::File::create_new(&path)?;
+            io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "В старом профиле есть нестандартные файлы. Исходная папка не изменена."));
+        }
+    }
+    sync_directory(into)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> { std::fs::File::open(path)?.sync_all() }
+
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> io::Result<()> { Ok(()) }
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    sync_directory(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+}
+
+#[cfg(windows)]
+fn windows_move(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32; }
+    let wide = |p: &Path| -> io::Result<Vec<u16>> {
+        let p = std::path::absolute(p)?;
+        let out: Vec<_> = p.as_os_str().encode_wide().map(|c| if c == 47 { 92 } else { c }).collect();
+        if out.contains(&0) { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
+        // The verbatim Win32 prefix removes an artificial path length limit.
+        let mut out = if out.starts_with(&[92, 92, 63, 92]) || out.starts_with(&[92, 92, 46, 92]) { out }
+        else if out.starts_with(&[92, 92]) { [92, 92, 63, 92, 85, 78, 67, 92].into_iter().chain(out.into_iter().skip(2)).collect() }
+        else { [92, 92, 63, 92].into_iter().chain(out).collect() };
+        out.push(0);
+        Ok(out)
+    };
+    let from = wide(from)?;
+    let to = wide(to)?;
+    let flags = 0x8 | u32::from(replace); // WRITE_THROUGH and (optionally) REPLACE_EXISTING.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(windows)]
+fn move_file(from: &Path, to: &Path) -> io::Result<()> { windows_move(from, to, false) }
+#[cfg(not(windows))]
+fn move_file(from: &Path, to: &Path) -> io::Result<()> { std::fs::rename(from, to) }
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> { windows_move(from, to, true) }
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> { std::fs::rename(from, to) }
+
+
+
 // Если файл не прочитался, нельзя записывать поверх него пустую коллекцию при выходе.
 static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 fn protect_unread(path:&Path) {
@@ -387,17 +772,19 @@ impl PendingFile {
 
     /// Для видео и описания публикация не должна заменить существующий файл.
     pub fn publish_new(self, target: &Path) -> io::Result<()> {
-        // На NTFS готовый файл появляется сразу. FAT/exFAT не поддерживают жёсткие ссылки.
-        if std::fs::hard_link(&self.0, target).is_ok() { return Ok(()); }
-        drop(std::fs::File::create_new(target)?);
-        if let Err(err) = std::fs::rename(&self.0, target) {
-            if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                let _ = std::fs::remove_file(target);
-            }
-            return Err(err);
-        }
-        Ok(())
+        publish_created(&self.0, target)
     }
+}
+
+/// Flush and publish a staged regular file without replacing an existing path.
+/// Unix may retain the staging name; its private workspace owns cleanup.
+pub(crate) fn publish_created(staged: &Path, target: &Path) -> io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(staged)?.sync_all()?;
+    #[cfg(windows)]
+    move_file(staged, target)?;
+    #[cfg(not(windows))]
+    std::fs::hard_link(staged, target)?;
+    sync_parent(target)
 }
 
 impl Drop for PendingFile {
@@ -411,8 +798,10 @@ pub(crate) fn write_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
     let text = serde_json::to_vec_pretty(v)?;
     let (tmp, mut file) = PendingFile::create(p, "tmp")?;
     file.write_all(&text)?;
+    file.sync_all()?;
     drop(file);
-    std::fs::rename(tmp.path(), p)
+    replace_file(tmp.path(), p)?;
+    sync_parent(p)
 }
 
 pub(crate) fn write_description(path: &Path, text: &str) -> io::Result<()> {
@@ -420,6 +809,49 @@ pub(crate) fn write_description(path: &Path, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     drop(file);
     tmp.publish_new(path)
+}
+
+/// Import into the managed media library without changing files already
+/// referenced by an edit. Same bytes and extension reuse the stable copy.
+pub(crate) fn import_asset(source: &Path, folder: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let ext = source.extension().and_then(|v| v.to_str())
+        .filter(|ext| (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?.to_ascii_lowercase();
+    let mut input = std::fs::File::open(source)?;
+    if !input.metadata()?.is_file() { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
+    std::fs::create_dir_all(folder)?;
+    let (staged, mut output) = PendingFile::create(&folder.join("asset"), "asset")?;
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut sha = Sha256::new();
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        sha.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+    }
+    drop(output);
+    let digest = sha.finalize();
+    let stem = shortened(&source.file_stem().unwrap_or_default().to_string_lossy(), 38);
+    let target = folder.join(format!("{stem}-{digest:x}.{ext}"));
+    match staged.publish_new(&target) {
+        Ok(()) => Ok(target),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if !target.symlink_metadata()?.file_type().is_file() {
+                return Err(err);
+            }
+            let mut found = std::fs::File::open(&target)?;
+            let mut verify = Sha256::new();
+            loop {
+                let n = found.read(&mut buf)?;
+                if n == 0 { break; }
+                verify.update(&buf[..n]);
+            }
+            if verify.finalize() == digest { Ok(target) } else { Err(err) }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Сообщение не включает полный путь, содержимое файла или строку запуска.
@@ -441,6 +873,63 @@ pub(crate) fn disk_hint(err: &io::Error) -> String {
     }
 }
 
+fn receipt_path(dir: &Path, id: &str) -> Option<PathBuf> {
+    (id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| dir.join("published").join(format!("{id}.json")))
+}
+
+fn create_publication(dir: &Path, clip: &Clip) -> io::Result<()> {
+    let path = receipt_path(dir, &clip.id).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    sync_directory(dir)?;
+    write_description(&path, &serde_json::to_string(clip)?)
+}
+
+fn retire_publication(dir: &Path, id: &str) -> io::Result<()> {
+    let Some(path) = receipt_path(dir, id) else { return Ok(()); };
+    match std::fs::remove_file(&path) {
+        Ok(()) => sync_parent(&path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn recover_publications(dir: &Path, clips: &mut Vec<Clip>) -> io::Result<()> {
+    let receipts = match std::fs::read_dir(dir.join("published")) {
+        Ok(receipts) => receipts,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut verified = Vec::<Clip>::new();
+    let mut obsolete = Vec::<String>::new();
+    for entry in receipts {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() { continue; }
+        let Some(clip) = read_json::<Clip>(&entry.path()) else { continue; };
+        if !clip.edited() || receipt_path(dir, &clip.id).as_ref() != Some(&entry.path()) { continue; }
+        if clips.iter().any(|c| c.id == clip.id) {
+            obsolete.push(clip.id);
+            continue;
+        }
+        let Some(output) = clip.files.first() else { continue; };
+        let output = path_key(Path::new(output));
+        let own = clip.owned_media();
+        if own.iter().any(|a| path_key(Path::new(&a.path)) == output && a.still_owned().unwrap_or(false)) {
+            verified.push(clip);
+        }
+    }
+    if !verified.is_empty() {
+        let mut next = verified.clone();
+        next.extend(clips.iter().cloned());
+        write_json(&dir.join("clips.json"), &next)?;
+        *clips = next;
+    }
+    for id in obsolete.into_iter().chain(verified.into_iter().map(|c| c.id)) {
+        let _ = retire_publication(dir, &id);
+    }
+    Ok(())
+}
+
 static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn take_save_error() -> Option<String> { SAVE_ERROR.lock().ok()?.take() }
@@ -448,21 +937,17 @@ pub fn take_save_error() -> Option<String> { SAVE_ERROR.lock().ok()?.take() }
 impl Store {
     pub fn load() -> Self {
         let dir = app_dir();
-        let old = legacy_dir();
-        // Так приложение называлось раньше: переносим копией, старая папка остаётся. Перенос делается один раз:
-        // после него в старой папке остаётся метка. Без неё настройки «оживали» после удаления программы,
-        // и приветственное окно на чистом запуске не появлялось.
-        if !dir.exists() && old.is_dir() && !old.join(MIGRATED_MARK).exists() {
-            let _ = copy_dir(&old, &dir);
-            mark_legacy_migrated();
-        }
+        // The entry point holds ProfileWriter and has prepared/migrated this directory.
         let _ = std::fs::create_dir_all(&dir);
         // У кого программа стояла до появления приветственного окна, тот папку давно выбрал: в его настройках
         // ещё нет самого ключа setup_done. Если ключ есть и он false, окно просто не прошли до конца: покажем снова.
-        let raw: Option<Value> = read_user_json(&dir.join("config.json"));
+        let path = dir.join("config.json");
+        let raw: Option<Value> = read_user_json(&path);
         let old_cfg = raw.as_ref().is_some_and(|v| v.get("setup_done").is_none());
         let migrate_live = raw.as_ref().is_some_and(|v| !v.get("live").is_some_and(Value::is_object));
-        let mut cfg: Config = raw.map(|v| Config::decode(v,&dir.join("config.json"))).unwrap_or_default();
+        let config_unread = UNREAD.lock().unwrap_or_else(|e|e.into_inner()).contains(&path);
+        let mut cfg: Config = raw.map(|v| Config::from_disk(v, &path, &credential::System)).unwrap_or_default();
+        if config_unread { cfg.twitch_storage = credential::Status::Blocked; }
         if old_cfg {
             cfg.setup_done = true;
         }
@@ -481,7 +966,12 @@ impl Store {
         if cfg.out_dir.trim().is_empty() {
             cfg.out_dir = Config::default().out_dir;
         }
-        let clips: Vec<Clip> = read_user_json(&dir.join("clips.json")).unwrap_or_default();
+        let mut clips: Vec<Clip> = read_user_json(&dir.join("clips.json")).unwrap_or_default();
+        if let Err(err) = recover_publications(&dir, &mut clips) {
+            if let Ok(mut notice) = SAVE_ERROR.lock() {
+                *notice = Some(format!("Восстановление списка готовых клипов отложено. {}", disk_hint(&err)));
+            }
+        }
         Self { cfg, clips }
     }
 
@@ -500,12 +990,14 @@ impl Store {
                 _ => None,
             },
         };
-        if let Ok(mut notice) = SAVE_ERROR.lock() {
-            *notice = failed.map(|(msg, err)| format!("{msg} {}", disk_hint(&err)));
+        if let Some((msg, err)) = failed {
+            if let Ok(mut notice) = SAVE_ERROR.lock() {
+                *notice = Some(format!("{msg} {}", disk_hint(&err)));
+            }
         }
     }
 
-    pub fn add_clip(&mut self, mut c: Clip) -> Clip {
+    fn prepared_clip(&self, mut c: Clip) -> (usize, Clip) {
         if c.id.is_empty() {
             c.id = format!("{:010x}", rand::random::<u64>() & 0xff_ffff_ffff);
         }
@@ -516,10 +1008,112 @@ impl Store {
         let after = (!c.edited()).then(|| c.rest.get("slice_batch")).flatten().and_then(|batch| {
             self.clips.iter().rposition(|clip| !clip.edited() && clip.rest.get("slice_batch") == Some(batch))
         });
-        self.clips.insert(after.map_or(0, |i| i + 1), c.clone());
+        (after.map_or(0, |i| i + 1), c)
+    }
+
+    pub fn add_clip(&mut self, c: Clip) -> Clip {
+        let (at, c) = self.prepared_clip(c);
+        self.clips.insert(at, c.clone());
         self.save();
         c
     }
+
+    /// The editor must only retire a draft after this confirms the catalog write.
+    pub(crate) fn add_clip_checked(&mut self, c: Clip) -> io::Result<Clip> {
+        self.ensure_saving()?;
+        let dir = app_dir();
+        let clip = self.add_clip_checked_at(c, &dir.join("clips.json"))?;
+        let _ = retire_publication(&dir, &clip.id);
+        Ok(clip)
+    }
+
+    fn add_clip_checked_at(&mut self, c: Clip, catalog: &Path) -> io::Result<Clip> {
+        let (at, c) = self.prepared_clip(c);
+        self.clips.insert(at, c.clone());
+        if let Err(err) = write_json(catalog, &self.clips) {
+            self.clips.remove(at);
+            return Err(err);
+        }
+        Ok(c)
+    }
+
+    pub(crate) fn ensure_catalog_removal(&self) -> io::Result<()> {
+        self.ensure_saving()?;
+        if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).contains(&app_dir().join("clips.json")) {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_catalog_clips(&mut self, ids: &std::collections::HashSet<String>) -> io::Result<Vec<Clip>> {
+        self.ensure_catalog_removal()?;
+        self.remove_catalog_clips_at(ids, &app_dir())
+    }
+
+    pub(crate) fn remove_catalog_clips_at(&mut self, ids: &std::collections::HashSet<String>, dir: &Path) -> io::Result<Vec<Clip>> {
+        let (kept, removed): (Vec<_>, Vec<_>) = self.clips.iter().cloned().partition(|c| !ids.contains(&c.id));
+        if removed.is_empty() { return Ok(removed); }
+        let mut staged = Vec::<(PathBuf,PathBuf)>::new();
+        let commit = (|| {
+            for clip in &removed {
+                let Some(receipt) = receipt_path(dir,&clip.id) else { continue; };
+                match receipt.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                    Ok(m) if !m.is_file() => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+                    Ok(_) => {}
+                }
+                // A coincidentally named file is not a publication receipt.
+                if !read_json::<Clip>(&receipt).is_some_and(|entry| entry.id == clip.id) { continue; }
+                // Suppress recovery before committing the catalog, but keep
+                // the receipt bytes until the commit succeeds. On a crash
+                // before commit the old catalog row itself is still present.
+                let backup = receipt.with_file_name(format!(".deleting-{}-{:016x}.receipt",clip.id,rand::random::<u64>()));
+                move_file(&receipt,&backup)?;
+                staged.push((receipt,backup));
+                sync_parent(&staged.last().unwrap().1)?;
+            }
+            write_json(&dir.join("clips.json"), &kept)
+        })();
+        if let Err(error) = commit {
+            for (receipt, backup) in staged.into_iter().rev() {
+                if receipt.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound) {
+                    if move_file(&backup,&receipt).is_ok() { let _ = sync_parent(&receipt); }
+                }
+            }
+            return Err(error);
+        }
+        self.clips = kept;
+        // These private backups no longer participate in recovery. A cleanup
+        // error must not roll back a completed catalog transaction.
+        for (_, backup) in staged { let _ = std::fs::remove_file(&backup); }
+        Ok(removed)
+    }
+
+    pub(crate) fn save_preferences(&self) -> io::Result<()> {
+        self.ensure_saving()?;
+        self.cfg.save_config(&app_dir().join("config.json"))
+    }
+
+    pub(crate) fn connect_twitch(&mut self, info: crate::twitch::TokenInfo) -> io::Result<()> {
+        self.ensure_saving()?;
+        self.cfg.set_twitch_at(&app_dir().join("config.json"), Some(credential::Login {
+            token: info.token, login: info.login, client: info.client_id,
+        }), &credential::System)
+    }
+
+    pub(crate) fn disconnect_twitch(&mut self) -> io::Result<()> {
+        self.ensure_saving()?;
+        self.cfg.set_twitch_at(&app_dir().join("config.json"), None, &credential::System)
+    }
+
+    fn ensure_saving(&self) -> io::Result<()> {
+        if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        std::fs::create_dir_all(app_dir())
+    }
+
 }
 
 pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
@@ -548,6 +1142,7 @@ const MIGRATED_MARK: &str = ".migrated_to_fastclipper";
 
 /// Помечает старую папку настроек как уже перенесённую: больше её содержимое в новую папку не копируется.
 pub fn mark_legacy_migrated() {
+    if portable_profile().ok().flatten().is_some() { return; }
     let old = legacy_dir();
     if old.is_dir() {
         let _ = std::fs::write(old.join(MIGRATED_MARK), "1");
@@ -614,13 +1209,18 @@ pub fn safe_name(s: &str) -> String {
 /// длину в UTF-16, эмодзи могут занимать больше одной позиции.
 fn shortened(s: &str, max: usize) -> String {
     let s = safe_name(s);
-    if s.encode_utf16().count() <= max { return s; }
+    // Export names also need room for "_edit99999.mp4". Unix caps one
+    // path component in bytes, unlike the Windows UTF-16 whole path budget.
+    let bytes = if cfg!(unix) {239} else {usize::MAX};
+    if s.encode_utf16().count() <= max && s.len() <= bytes { return s; }
     let mut budget = max.saturating_sub(9);
+    let mut byte_budget = bytes.saturating_sub(9);
     let mut short = String::new();
     for c in s.chars() {
-        if c.len_utf16() > budget { break; }
+        if c.len_utf16() > budget || c.len_utf8() > byte_budget { break; }
         short.push(c);
         budget -= c.len_utf16();
+        byte_budget -= c.len_utf8();
     }
     safe_name(&format!("{short}_{:08x}", crc32fast::hash(s.as_bytes())))
 }
@@ -717,30 +1317,6 @@ mod save_tests {
     }
 }
 
-#[test]
-fn update_keeps_twitch_until_explicit_disconnect() {
-    let (tmp,file)=PendingFile::create(&std::env::temp_dir().join("config.json"),"json").unwrap();
-    drop(file);
-    let path=tmp.path();
-    let raw=serde_json::json!({"token":"fake-test","token_client":"example","token_login":"tester",
-        "streamer_sort":"legacy","theme":"light","twitch_clips":false});
-    write_json(path,&raw).unwrap();
-    let load=||Config::decode(read_user_json(path).unwrap(),path);
-    let mut cfg=load();
-    cfg.last_seen=123;
-    cfg.save_config(path).unwrap();
-    let mut restored=load();
-    assert_eq!(restored.token,"fake-test");
-    assert_eq!(restored.token_login,"tester");
-    assert_eq!(restored.token_client,"example");
-    assert!(!restored.twitch_clips);
-    assert_eq!(restored.theme,"light");
-    assert_eq!(restored.incompatible["streamer_sort"],"legacy");
-    restored.disconnect_twitch();
-    restored.save_config(path).unwrap();
-    let cfg=load();
-    assert!(cfg.token.is_empty() && cfg.token_login.is_empty() && cfg.token_client.is_empty());
-}
 
 impl Config {
     pub fn color(&self, target: usize) -> &String {
@@ -755,7 +1331,7 @@ impl Config {
         match target {
             1 => self.logo_color = value,
             2 => self.helper_color = value,
-            _ => self.accent = value,
+            _ => { self.accent = value; self.accent_preset.clear(); }
         }
     }
 }
@@ -770,6 +1346,8 @@ pub struct ScenePrefs {
     pub ball: bool,
     pub code: bool,
     pub clap: bool,
+    pub shield: bool,
+    pub screening: bool,
     pub helper: bool,
     pub share: bool,
     pub tuck: bool,
@@ -782,8 +1360,151 @@ impl Default for ScenePrefs {
     fn default() -> Self {
         Self {
             phone: true, movie: true, book: true, tea: true, ball: true,
-            code: true, clap: true, helper: true, share: true, tuck: true,
+            code: true, clap: true,
+            shield: true, screening: true, helper: true, share: true, tuck: true,
             peek: true, sweep: true, short: false,
         }
     }
 }
+
+
+#[test]
+fn catalog_delete_retains_publication_receipt_when_catalog_write_fails() {
+    let tmp = crate::live::SessionDir::new("catalog-delete-receipt").unwrap();
+    let clip = Clip { id:"9876543210abcdef".into(), ..Default::default() };
+    let mut catalog = Store { cfg: Default::default(), clips: vec![clip.clone()] };
+    let ids = [clip.id.clone()].into_iter().collect();
+    create_publication(&tmp.0,&clip).unwrap();
+    let receipt = receipt_path(&tmp.0,&clip.id).unwrap();
+    let bytes = std::fs::read(&receipt).unwrap();
+    let target = tmp.0.join("clips.json");
+    std::fs::create_dir(&target).unwrap(); // regular-file replacement must fail
+    assert!(catalog.remove_catalog_clips_at(&ids,&tmp.0).is_err());
+    assert_eq!(catalog.clips.len(),1);
+    assert_eq!(std::fs::read(&receipt).unwrap(),bytes);
+    assert_eq!(std::fs::read_dir(receipt.parent().unwrap()).unwrap().count(),1);
+    std::fs::remove_dir(&target).unwrap();
+    catalog.remove_catalog_clips_at(&ids,&tmp.0).unwrap();
+    assert!(catalog.clips.is_empty() && !receipt.exists());
+    let saved:Vec<Clip> = read_json(&target).unwrap();
+    assert!(saved.is_empty());
+}
+
+#[cfg(test)]
+mod profile_integrity_tests {
+    use super::*;
+    fn case() -> PathBuf {
+        let path = std::env::temp_dir().join(format!("fc-profile-fixture-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn one_writer_per_profile_different_profiles_independent_and_reopen_uses_fresh_data() {
+        let root = case();
+        let profile = root.join("one");
+        let other_profile = root.join("two");
+        let first = ProfileWriter::acquire_at(&profile).unwrap();
+        assert_eq!(ProfileWriter::acquire_at(&profile).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let other = ProfileWriter::acquire_at(&other_profile).unwrap();
+        std::fs::create_dir(&profile).unwrap();
+        let path = profile.join("clips.json");
+        write_json(&path, &vec![Clip { id: "first".into(), ..Default::default() }]).unwrap();
+        drop(first);
+        let reopened = ProfileWriter::acquire_at(&profile).unwrap();
+        assert_eq!(read_user_json::<Vec<Clip>>(&path).unwrap()[0].id, "first");
+        drop(reopened);
+        drop(other);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_preserves_old_tree_and_marks_only_complete_copy() {
+        let root = case();
+        let old = root.join("TwitchClipper");
+        let dir = root.join("FastClipper");
+        std::fs::create_dir_all(old.join("drafts")).unwrap();
+        std::fs::write(old.join("drafts/example.json"), "example draft").unwrap();
+        std::fs::write(old.join("config.json"), r#"{"theme":"light"}"#).unwrap();
+        let bad_parent = root.join("ordinary-file");
+        std::fs::write(&bad_parent, b"cannot create child here").unwrap();
+        assert!(prepare_profile(&old, &bad_parent.join("FastClipper")).is_err());
+        assert!(!old.join(MIGRATED_MARK).exists());
+        prepare_profile(&old, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("drafts/example.json")).unwrap(), b"example draft");
+        assert_eq!(std::fs::read(old.join("config.json")).unwrap(), br#"{"theme":"light"}"#);
+        assert_eq!(read_user_json::<Value>(&dir.join("config.json")).unwrap()["theme"], "light");
+        assert!(old.join(MIGRATED_MARK).is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_assets_with_same_display_name_keep_both_original_versions() {
+        let root = case();
+        let a = root.join("first");
+        let b = root.join("second");
+        let out = root.join("managed");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let a = a.join("video.mp4");
+        let b = b.join("video.mp4");
+        std::fs::write(&a, b"old edit uses this file").unwrap();
+        std::fs::write(&b, b"new edit uses the other copy").unwrap();
+        let old = import_asset(&a, &out).unwrap();
+        let new = import_asset(&b, &out).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old edit uses this file");
+        assert_eq!(std::fs::read(&new).unwrap(), b"new edit uses the other copy");
+        assert_eq!(import_asset(&b, &out).unwrap(), new);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn published_media_is_recovered_once_without_consuming_a_draft() {
+        let root = case();
+        let file = root.join("output.mp4");
+        let draft = root.join("draft.json");
+        std::fs::write(&file, b"record of completed synthetic export").unwrap();
+        std::fs::write(&draft, b"unsaved project").unwrap();
+        let mut c = Clip {
+            id: "0123456789abcdef".into(),
+            source: "Редактор".into(),
+            files: vec![file.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        c.claim_created_file(&file).unwrap();
+        create_publication(&root, &c).unwrap();
+        let mut clips = Vec::new();
+        recover_publications(&root, &mut clips).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert!(read_json::<Vec<Clip>>(&root.join("clips.json")).is_some());
+        assert_eq!(std::fs::read(&draft).unwrap(), b"unsaved project");
+        // Even a receipt left behind at the end of the last process is harmless.
+        create_publication(&root, &c).unwrap();
+        recover_publications(&root, &mut clips).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert!(!receipt_path(&root, &c.id).unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checked_publication_rolls_back_catalog_on_failure_then_writes_retry() {
+        let root = case();
+        let blocked = root.join("not-a-directory");
+        std::fs::write(&blocked, b"existing content").unwrap();
+        let clip = || Clip { id: "new".into(), ..Default::default() };
+        let mut store = Store { cfg: Config::default(), clips: vec![Clip { id: "old".into(), ..Default::default() }] };
+        assert!(store.add_clip_checked_at(clip(), &blocked.join("clips.json")).is_err());
+        assert_eq!(store.clips.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["old"]);
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"existing content");
+        let catalog = root.join("clips.json");
+        store.add_clip_checked_at(clip(), &catalog).unwrap();
+        let on_disk: Vec<Clip> = read_user_json(&catalog).unwrap();
+        assert_eq!(on_disk.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod credential_tests;

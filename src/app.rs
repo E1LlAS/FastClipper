@@ -1,6 +1,7 @@
 //! Главное окно: стримеры слева, вкладки с плавными переходами, список клипов, записи, YouTube, настройки.
+use crate::w::{GlassCombo as _, GlassUi as _};
 use crate::editor_ui::EditorUi;
-use crate::engine::{Engine, Event, RecordingSource};
+use crate::engine::{Engine, Event, Notice, RecordingSource};
 use crate::extra;
 use crate::yt_preview::{self, Preview};
 use crate::history::{self, History};
@@ -17,8 +18,30 @@ use std::sync::{Arc, Mutex};
 pub(crate) const VIDEO_TAB: usize = 3;
 pub(crate) const DESKTOP_TAB: usize = 4;
 const SETTINGS_TAB: usize = 5;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SettingsAnchor { #[default] Gpu, SubtitleSearch, Upscale }
+
+impl SettingsAnchor {
+    fn page(self) -> usize {
+        match self { Self::Gpu => 0, Self::SubtitleSearch | Self::Upscale => 3 }
+    }
+}
+
+pub(crate) fn request_dependency_settings(ctx: &egui::Context, anchor: SettingsAnchor) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("dependency_settings_link"),anchor));
+    ctx.request_repaint();
+}
+
+pub(crate) fn request_gpu_settings(ctx: &egui::Context) {
+    request_dependency_settings(ctx, SettingsAnchor::Gpu);
+}
+pub(crate) fn request_video_sources(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("video_sources_link"),true));
+    ctx.request_repaint();
+}
+
 const HISTORY_TAB: usize = 6;
-const VIDEO_LIST: usize = 2;
+pub(crate) const VIDEO_LIST: usize = 2;
 pub const TABS: &[&str] = &["Клипы", "Редактор", "Записи", "Видео", "Рабочий стол", "Настройки", "История"];
 const TAB_ORDER: &[usize] = &[0, 2, DESKTOP_TAB, VIDEO_TAB, 1, HISTORY_TAB];
 
@@ -27,7 +50,19 @@ pub(crate) fn library_tab(home: &str) -> usize {
 }
 
 /// Страницы настроек в переключателе. Журнал (страница 2) открывается кнопкой внизу настроек.
-const PAGES: &[&str] = &["Сохранение","Эфиры","Внешний вид","База стримеров","Программа"];
+const PAGES: &[&str] = &["Сохранение", "Эфир", "Внешний вид", "База стримеров", "Программа"];
+
+#[test]
+fn settings_tabs_have_distinct_bundled_icons() {
+    use ab_glyph::{Font, FontRef};
+
+    let font = FontRef::try_from_slice(include_bytes!("../assets/Phosphor.ttf")).unwrap();
+    let mut matched = HashSet::new();
+    for &title in PAGES {
+        let icon = w::icon_for(title).expect(title);
+        assert!(matched.insert(icon) && font.glyph_id(icon).0 != 0, "{title}: {icon}");
+    }
+}
 const PAGE_LOG: usize = 2;
 const KINDS: [&str; 4] = ["Исходные", "В работе", "Готовые", "Все"];
 const ORIGINAL: usize = 0;
@@ -289,6 +324,18 @@ fn friendly(t: String) -> String {
     t.replace("yt-dlp", "помощник для YouTube").replace("ffmpeg", "помощник для видео")
 }
 
+fn startup_video_notice(result: Result<std::path::PathBuf, String>) -> Option<Notice> {
+    result.err().map(Notice::Warning)
+}
+
+#[test]
+fn unavailable_ffmpeg_never_uses_success_dialog() {
+    // Includes words that the generic notice heuristic treats as successes.
+    let diagnostic = "FFmpeg не установлен: нужна доверенная копия ffmpeg.exe. Старые автоматически скачанные копии не запускаются.";
+    assert_eq!(startup_video_notice(Err(diagnostic.into())), Some(Notice::Warning(diagnostic.into())));
+    assert_eq!(startup_video_notice(Ok("ffmpeg.exe".into())), None);
+}
+
 /// Тон сообщения, пришедшего из фоновой работы: по словам видно, получилось или нет.
 fn tone(t: &str) -> Option<u8> {
     let l = t.to_lowercase();
@@ -335,6 +382,12 @@ use update_ui::UpdateState;
 mod video;
 mod cinema_ui;
 
+struct DraftOpenChoice {
+    clip:Clip,
+    media:Option<crate::editor_ui::PreparedMedia>,
+    gate:Option<crate::editor_ui::DraftGate>,
+}
+
 pub struct App {
     live_dialogs: std::collections::VecDeque<live_options::Dialog>,
     pub store: Shared,
@@ -344,7 +397,6 @@ pub struct App {
     theme: String,
     tab: usize,
     desk:desktop::State,
-    tab_from: usize,
     tab_t0: f64,
     page: usize,
     page_from: usize,
@@ -380,12 +432,16 @@ pub struct App {
     /// Новая версия из GitHub, если она вышла.
     update: Option<crate::update::Release>,
     update_state: UpdateState,
+    opening_editor: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    draft_open_choice: Option<DraftOpenChoice>,
     /// Открыто окно палитры: что красим, 0 — акцент, 1 — лого.
     palette_open: Option<usize>,
     /// Папка, которую пользователь выбирает при первом запуске; None — уже выбрана.
     setup_dir: Option<String>,
     /// Верх и низ карточки вкладки с прошлого кадра: по ним выравнивается левая панель.
     card_y: (f32, f32),
+    compact_streamers_open: bool,
+    compact_streamers_refocus: bool,
     youtube: Preview,
     history: History,
     restore: Option<history::Confirm>,
@@ -394,6 +450,7 @@ pub struct App {
     base_sel: Option<String>,
     token_input: String,
     token_state: (String, bool),
+    token_checking: bool,
     pub editor: EditorUi,
     t_start: std::time::Instant,
     /// Плашка с итогом последнего действия.
@@ -411,6 +468,7 @@ pub struct App {
     /// Чьи записи сейчас в списке и идёт ли загрузка: список грузится сам при выборе стримера.
     vods_for: String,
     vods_loading: bool,
+    vods_failed: bool,
     /// Идёт фоновая работа: вкладка, где появятся клипы, и сколько клипов было до неё.
     job: Option<(usize, usize)>,
     /// Кадры клипов для полосы просмотра: по номеру клипа.
@@ -421,6 +479,8 @@ pub struct App {
     yt_more: bool,
     /// Для самопроверки: прокрутить настройки на столько точек.
     test_scroll: Option<f32>,
+    settings_anchor: Option<SettingsAnchor>,
+
     /// Для самопроверки: нажать «Начать» в приветственном окне.
     test_setup_go: bool,
 }
@@ -441,30 +501,18 @@ impl App {
             eng.sync_watchers();
             eng.status_poller();
         }
-        // ffmpeg и yt-dlp программа ставит себе сама при первом запуске, руками ничего ставить не нужно
-        {
-            let e = eng.clone();
-            std::thread::spawn(move || {
-                let say = |t: String| e.emit(Event::Say(t));
-                if crate::ff::ffmpeg().is_none() {
-                    if let Err(err) = crate::ff::ensure_ffmpeg(&say) {
-                        say(err);
-                        return;
-                    }
-                    say("Всё готово, можно работать.".into());
-                }
-                if !extra::ytdlp_path().is_file() {
-                    // Подготовка идёт в фоне, её сообщения не должны замещать текущую задачу.
-                    if let Err(err) = extra::ensure_ytdlp(&|t| e.log(t)) {
-                        e.log(format!("Не удалось подготовить YouTube. {err}"));
-                    }
-                }
-            });
+        // Help first launch find intentionally installed tools; do not make
+        // downloads or launch vendor code from mutable release feeds.
+        if crate::ff::ffmpeg().is_none() {
+            if let Some(notice) = startup_video_notice(crate::ff::ensure_ffmpeg(&|_| {})) {
+                eng.emit(Event::Notice(notice));
+            }
         }
-        w::setup_fonts(&cc.egui_ctx);
+        w::ui_fonts::setup_config(&cc.egui_ctx,&store.lock().unwrap().cfg);
         let pal = { let c = &store.lock().unwrap().cfg; w::configured(&theme, c) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
         crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
+        crate::ff::set_export_ffmpeg_path(&store.lock().unwrap().cfg.export_ffmpeg);
         crate::diagnostics::start();
         // видеокарту проверяем заранее в фоне, чтобы первое сохранение и настройки не ждали
         std::thread::spawn(|| {
@@ -509,7 +557,6 @@ impl App {
             theme,
             tab: 0,
             desk:Default::default(),
-            tab_from: 0,
             tab_t0: -10.0,
             page: 0,
             page_from: 0,
@@ -543,9 +590,13 @@ impl App {
             clip_slug: None,
             update: None,
             update_state: UpdateState::Idle,
+            opening_editor: None,
+            draft_open_choice:None,
             palette_open: std::env::var("FC_PALETTE").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| 0),
             setup_dir,
             card_y: (0.0, 0.0),
+            compact_streamers_open: false,
+            compact_streamers_refocus: false,
             youtube: Preview::default(),
             history: History::load(),
             restore: None,
@@ -554,6 +605,7 @@ impl App {
             base_sel: None,
             token_input: String::new(),
             token_state: (String::new(), has_token),
+            token_checking: false,
             editor,
             t_start: std::time::Instant::now(),
             toast: None,
@@ -565,12 +617,15 @@ impl App {
             focus_clip_link: false,
             vods_for: String::new(),
             vods_loading: false,
+            vods_failed: false,
             job: None,
             thumbs: Default::default(),
             thumb_tx,
             thumb_rx,
             yt_more: false,
             test_scroll: None,
+            settings_anchor: None,
+
             test_setup_go: false,
         };
         app.token_state.0 = app.token_text();
@@ -615,6 +670,14 @@ impl App {
         let t = t.into();
         self.pop(t.clone(), 0, None);
         self.status = t;
+    }
+
+    fn show_notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Success(text) => self.say_ok(text),
+            Notice::Warning(text) => self.say_hint(text),
+            Notice::Error(text) => self.say_err(text),
+        }
     }
 
     fn pop(&mut self, text: String, kind: u8, action: Option<(&'static str, usize)>) {
@@ -792,7 +855,7 @@ impl App {
     /// Собрать клипы зрителей у этих стримеров.
     fn collect_ready(&mut self, logins: Vec<String>) {
         if logins.is_empty() {
-            self.say_hint("Сначала добавь стримера: впиши ник слева.");
+            self.say_hint("Сначала добавь канал в панели «Стримеры».");
             return;
         }
         self.say(if logins.len() == 1 { format!("Собираю клипы зрителей · {}", crate::kick::show(&logins[0])) } else { "Собираю клипы зрителей на выбранных каналах…".to_string() });
@@ -816,9 +879,10 @@ impl App {
         } else {
             None
         };
+        let mode = if matches!(&source, RecordingSource::FileOrUrl(path) if !path.starts_with("http")) { 3 } else { 0 };
         self.recording_dlg = Some(RecordingDlg {
             source, title, duration: duration.filter(|n| *n > 0.0), probe,
-            cfg: self.eng.cfg(), mode: 0, seconds: 60, advanced: false, transfer: None,
+            cfg: self.eng.cfg(), mode, seconds: 60, advanced: false, transfer: None,
         });
     }
 
@@ -1029,25 +1093,30 @@ impl App {
 
     pub fn go_tab(&mut self, i: usize, now: f64) {
         if i != self.tab {
+            self.cancel_editor_open();
             if TABS[self.tab] == "Редактор" {
                 self.editor.leave();
                 self.cinema.leaving_editor(&self.editor);
                 if self.editor.is_layout_status(&self.status) { self.status.clear(); }
             }
-            if i==1 {self.editor.from_desktop=self.tab==DESKTOP_TAB;}
-            self.tab_from = self.tab;
+
             self.tab = i;
             self.tab_t0 = now;
         }
     }
 
     fn token_text(&self) -> String {
-        let (t, login) = self.cfg(|c| (c.token.clone(), c.token_login.clone()));
-        if !t.is_empty() {
-            format!("Подключён аккаунт {login}. Токен сохранён на этом компьютере. Повторно вводить его после обновления не нужно.")
-        } else {
-            "Аккаунт не подключён. Токен вставляй только сюда. Он хранится на этом компьютере и нужен, чтобы создавать клипы на Twitch от твоего имени во время эфира.".into()
-        }
+        self.cfg(|cfg| {
+            if let Some(notice) = cfg.twitch_storage_notice() {
+                notice.into()
+            } else if !cfg.token.is_empty() {
+                format!("Подключён аккаунт {}. Токен защищён для этого пользователя Windows и этого профиля FastClipper.", cfg.token_login)
+            } else if cfg.twitch_connect_available() {
+                "Аккаунт не подключён. Windows защитит токен в этом профиле. Он нужен только для создания клипов на Twitch.".into()
+            } else {
+                "Для сохранения токена Twitch нужен защищённый профиль Windows. Локальные клипы работают без аккаунта.".into()
+            }
+        })
     }
 
     // ---------- события ----------
@@ -1066,6 +1135,7 @@ impl App {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 Event::Say(t) => self.say(friendly(t)),
+                Event::Notice(notice) => self.show_notice(notice),
                 Event::Log(t) => {
                     self.logs.push(friendly(t));
                     if self.logs.len() > 500 {
@@ -1118,6 +1188,15 @@ impl App {
                 Event::ClipAdded => self.last_clip_at = Some(now),
                 Event::Clips | Event::Status => {}
                 Event::OpenEditor(c) => self.open_editor(Some(c),now),
+                Event::EditorPrepared { clip, scope, media } => {
+                    if self.opening_editor.as_ref().is_some_and(|job| std::sync::Arc::ptr_eq(&scope, job)) {
+                        self.opening_editor.take();
+                        match media {
+                            Ok(media)=>self.finish_editor_open(clip,now,*media),
+                            Err(err)=>self.say_err(err),
+                        }
+                    }
+                }
                 Event::CinemaParts(result) => {
                     self.job_started(VIDEO_TAB);
                     if let Ok((c,t,n,source)) = result {
@@ -1138,7 +1217,7 @@ impl App {
                         self.say_err(format!("История не сохранилась на диске. {e}"));
                     }
                 }
-                Event::NeedRestore(c) => self.ask_restore(c),
+                Event::NeedRestore(c) => self.open_editor(Some(c),now),
                 Event::Restored(result) => match result {
                     Ok(c) => {
                         if !c.is_full_recording() {
@@ -1184,6 +1263,7 @@ impl App {
                         continue;
                     }
                     self.vods_loading = false;
+                    self.vods_failed = r.is_err();
                     self.vods_for = login.clone();
                     self.vod_sel = None;
                     match r {
@@ -1251,27 +1331,33 @@ impl App {
                     }
                 },
                 Event::Token(r) => {
+                    self.token_checking = false;
                     self.token_state = match r {
-                        Err(e) => (format!("Twitch не ответил: {e}"), false),
+                        Err(e) => (e, false),
                         Ok(None) => ("Twitch не принял этот токен. Проверь, что он скопирован целиком и не истёк.".into(), false),
-                        Ok(Some(i)) if !i.scopes.is_empty() && !i.scopes.iter().any(|s| s == "clips:edit") => {
+                        Ok(Some(i)) if !i.scopes.iter().any(|s| s == "clips:edit") => {
                             ("У токена нет права clips:edit. Создай токен с этим правом и вставь его снова.".into(), false)
                         }
                         Ok(Some(i)) => {
-                            self.set_cfg(|c| {
-                                c.token = i.token.clone();
-                                c.token_login = i.login.clone();
-                                c.token_client = i.client_id.clone();
-                            });
+                            let saved = self.store.lock().unwrap().connect_twitch(i);
                             self.token_input.clear();
-                            (self.token_text(), true)
+                            match saved {
+                                Ok(()) => (self.token_text(), true),
+                                Err(err) if err.kind() == std::io::ErrorKind::Unsupported =>
+                                    ("Windows не смогла защитить токен. Аккаунт не подключён. Проверь доступ к профилю Windows и попробуй снова.".into(), false),
+                                Err(err) => (format!("Подключение не сохранено. {}", store::disk_hint(&err)), false),
+                            }
                         }
                     }
                 }
-                ev @ (Event::Stock(_) | Event::Subs(..) | Event::SubsStep(..) | Event::Edited(_)) => {
+                ev @ (Event::Stock(..) | Event::Subs(..) | Event::SubsStep(..)) => {
                     if let Some(msg) = self.editor.event(ev) {
                         self.say(msg);
                     }
+                }
+                Event::Edited(result) => {
+                    let notice = self.editor.finish_export(result);
+                    self.show_notice(notice);
                     if self.editor.saved_now {
                         self.editor.saved_now = false;
                         if library_tab(self.editor.clip_home()) == VIDEO_TAB {
@@ -1306,84 +1392,48 @@ impl App {
     // ---------- окно ----------
 
     pub fn frame(&mut self, ui: &mut Ui) {
+        self.cfg(|cfg| w::sync_icon_skin(ui.ctx(), cfg));
         ui.ctx().options_mut(|opts| opts.zoom_with_keyboard = self.tab != 1);
         let now = self.t_start.elapsed().as_secs_f64();
         self.events(now);
+        if let Some(anchor)=ui.ctx().data_mut(|d| d.remove_temp::<SettingsAnchor>(egui::Id::unique("dependency_settings_link"))) {
+            self.page=0;
+            self.page_from=0;
+            self.desk.settings=anchor.page();
+            self.page_t0=now-TRANS;
+            self.settings_anchor=Some(anchor);
+            self.go_tab(SETTINGS_TAB,now);
+        } else if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("video_sources_link"))).unwrap_or(false) {
+            self.go_tab(VIDEO_TAB,now);
+        }
         if let Some(error) = store::take_save_error() { self.say_err(error); }
         let p = self.pal;
         let minimal=self.first_home()||matches!(self.tab,DESKTOP_TAB|VIDEO_TAB|SETTINGS_TAB|HISTORY_TAB);
-        let hide = minimal || TABS[self.tab] == "Редактор";
+        let viewport=ui.available_size();
+        let streamer_overlay=!minimal && matches!(self.tab,0|2) && streamers_use_overlay(viewport.x);
+        if !streamer_overlay {
+            self.compact_streamers_open=false;
+            self.compact_streamers_refocus=false;
+        }
+        let hide = minimal || streamer_overlay || TABS[self.tab] == "Редактор";
         let compactness = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), hide, 0.3));
-        let origin = ui.available_rect_before_wrap().min;
-        self.sidebar(ui, &p, now, compactness);
+        // Reserve the header before laying out the streamer drawer.
+        self.main_navigation(ui,&p,now,streamer_overlay);
+        self.sidebar(ui,&p,now,compactness);
         self.statusbar(ui, &p, minimal || self.tab==1);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 6 })).show(ui, |ui| {
-            // Сохраняем полные названия вкладок и при увеличенном масштабе окна.
-            ui.horizontal(|ui| {
-                let avail = ui.available_width();
-                // ряд идёт в своём порядке (редактор последним), а номера вкладок прежние
-                let row: Vec<&str> = TAB_ORDER.iter().map(|i| TABS[*i]).collect();
-                let row = &row[..];
-                let mut t = TAB_ORDER.iter().position(|i| *i == self.tab).unwrap_or(TAB_ORDER.len());
-                let tw = w::seg_width(ui, row);
-                // боковая панель спрятана (редактор): лого и канал переезжают сюда, чтобы быть на виду всегда
-                let left0 = ui.cursor().left();
-                let k = compactness;
-                if k > 0.01 {
-                    ui.scope(|ui| {
-                        ui.multiply_opacity(k);
-                        ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
-                        ui.add_space(10.0); // место для рук, телефона и помощника
-                        if w::tg_button(ui, &p, 32.0).clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
-                        }
-                    });
-                }
-                let used = ui.cursor().left() - left0;
-                let full_right = w::button_width(ui, "Настройки") + 12.0;
-                let compact = used + tw + full_right > avail;
-                let right = if compact { w::CTL_H + 16.0 } else { full_right };
-                let budget = avail - used - right;
-                let padding = (12.0 - (tw - budget).max(0.0) / (2 * row.len()) as f32).floor();
-                if padding >= 5.0 {
-                    let width = tw - (12.0 - padding) * (2 * row.len()) as f32;
-                    let offset = ((ui.ctx().content_rect().center().x - left0) - width / 2.).min(avail - width - right);
-                    ui.add_space((offset - used).max(0.0));
-                    if w::seg_padded(ui, &p, "tabs", row, &mut t, padding) {
-                        self.go_tab(TAB_ORDER[t], now);
-                    }
-                } else {
-                    egui::ComboBox::from_id_salt("narrow_tabs").selected_text(TABS[self.tab])
-                        .width(budget.clamp(105.0, 230.0)).show_ui(ui, |ui| {
-                            for &tab in TAB_ORDER {
-                                if ui.selectable_label(self.tab == tab, w::with_icon(TABS[tab])).clicked() {
-                                    self.go_tab(tab, now);
-                                }
-                            }
-                        });
-                }
-                // настройки стоят отдельно, в правом верхнем углу
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let on = self.tab == SETTINGS_TAB;
-                    if w::button_compact(ui, &p, "Настройки", if on { Kind::Accent } else { Kind::Soft }, compact).clicked() && !on {
-                        self.go_tab(SETTINGS_TAB, now);
-                    }
-                });
-            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 6 })).show(ui, |ui| {
+            if p.glass {
+                w::paint_glass_backdrop(ui.painter(), ui.max_rect().expand2(vec2(16.,12.)), &p);
+            }
             ui.add_space(8.0);
             let rect = ui.available_rect_before_wrap();
             self.card_y = (rect.top(), rect.bottom());
             self.card_x = (rect.left(), rect.right());
-            ui.painter().rect_filled(rect, CornerRadius::same(16), p.card);
-            ui.painter().rect_stroke(rect, CornerRadius::same(16), Stroke::new(1.0, p.border), StrokeKind::Inside);
+            w::paint_main_surface(ui.painter(), rect, &p, 16);
             let k = ((now - self.tab_t0) / TRANS).clamp(0.0, 1.0) as f32;
             let e = w::ease_out(k);
-            // вкладка въезжает с той стороны, где она стоит в ряду; настройки стоят правее всех
-            let place = |t: usize| TAB_ORDER.iter().position(|i| *i == t).unwrap_or(TAB_ORDER.len());
-            let dir = if place(self.tab) >= place(self.tab_from) { 1.0 } else { -1.0 };
             let inner = rect.shrink(w::GAP_L);
-            let shifted = inner.translate(vec2(dir * (1.0 - e) * 46.0, 0.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shifted).id_salt(("tab", self.tab)).layout(egui::Layout::top_down(egui::Align::Min)));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt(("tab", self.tab)).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(rect.shrink(1.0));
             child.multiply_opacity(e.max(0.02));
             let tab = TABS[self.tab];
@@ -1395,7 +1445,27 @@ impl App {
                     if self.editor.queue.len() > 1 && !self.editor.e.path.is_empty() {
                         self.queue_strip(child, &p);
                     }
-                    self.editor.show(child, &p, self.cinema.modal);
+                    if self.editor.e.path.is_empty() {
+                        child.add_space(44.);
+                        child.vertical_centered(|ui| {
+                            w::title(ui, &p, "Открой видео для монтажа", w::T_TITLE);
+                            ui.add_space(w::GAP_S);
+                            if w::button(ui, &p, "Выбрать видео…", Kind::Accent).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Видео", crate::edit::VID_EXT).pick_file()
+                                {
+                                    self.say("Открываю видео в редакторе…");
+                                    crate::full_recording::open(&self.eng,
+                                        RecordingSource::FileOrUrl(path.to_string_lossy().into_owned()), self.eng.cfg());
+                                }
+                            }
+                            if w::button(ui, &p, "К списку клипов", Kind::Soft).clicked() {
+                                if let Some(clips) = TABS.iter().position(|tab| *tab == "Клипы") { self.go_tab(clips, now); }
+                            }
+                        });
+                    } else {
+                        self.editor.show(child, &p, self.cinema.modal);
+                    }
                     if let Some(clip) = self.editor.extend_request.take() {
                         self.extend_dlg = crate::extend::Dialog::new(clip, self.eng.cfg());
                     }
@@ -1410,12 +1480,13 @@ impl App {
             if tab != "Редактор" {
                 crate::frame_ui::scroll_hint(&mut child);
             }
-            let narrow = inner.width() < 620.0;
+            let min_body = if matches!(tab, "Клипы" | "Записи" | "Видео") { 590.0 } else { 620.0 };
+            let narrow = inner.width() < min_body;
             let short = inner.height() < 386.0;
             if tab != "Редактор" && (narrow || short) {
                 egui::ScrollArea::new([narrow, short]).id_salt(("narrow_page",tab))
                     .auto_shrink([false,false]).show(&mut child, |ui| {
-                        ui.set_width(inner.width().max(620.0));
+                        ui.set_width(inner.width().max(min_body));
                         ui.set_height(inner.height().max(386.0));
                         draw(ui);
                     });
@@ -1427,13 +1498,7 @@ impl App {
                 ui.ctx().request_repaint();
             }
         });
-        // Один неподвижный центр взаимодействия для обоих вариантов шапки.
-        let size = 38. - 6. * compactness;
-        let y = 12. + if p.festive { 6. * (1. - compactness) } else { 0. };
-        let rect = Rect::from_min_size(origin + vec2(16., y), Vec2::splat(size));
-        let mut mascot = ui.new_child(egui::UiBuilder::new().id_salt("main_mascot")
-            .max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-        crate::logo::active_logo(&mut mascot, &p, size, now, self.busy, self.last_clip_at);
+        if self.compact_streamers_open { self.compact_streamers(ui,&p,now); }
         self.modals(ui, &p);
         self.desktop_dialog(ui,&p);
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
@@ -1459,6 +1524,79 @@ impl App {
             self.go_tab(1, now);
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if self.busy { 100 } else { 400 }));
+    }
+
+    /// One global navigation row; its rectangle, slot order and presentation
+    /// are functions of viewport and font only, never of the chosen route.
+    fn main_navigation(&mut self, root:&mut Ui,p:&Pal,now:f64,streams:bool) {
+        egui::Panel::top("global_main_navigation").exact_size(54.).show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {left:16,right:16,top:11,bottom:9}))
+            .show(root,|ui|{
+                if p.glass {
+                    let chrome=ui.max_rect().expand2(vec2(5.,4.));
+                    w::paint_glass_backdrop(ui.painter(),chrome,p);
+                    w::paint_control_surface(ui.painter(),chrome,p,14);
+                }
+                w::fixed_route_icons(ui,|ui|ui.horizontal(|ui|{
+                    let width=ui.available_width();
+                    let origin=ui.next_widget_position();
+                    let (logo_box,_)=ui.allocate_exact_size(Vec2::splat(32.),Sense::hover());
+                    let mut mascot=ui.new_child(egui::UiBuilder::new().id(Id::unique("main_mascot_fixed"))
+                        .max_rect(logo_box).layout(egui::Layout::top_down(egui::Align::Min)));
+                    // Leave room for his hands/props just as on the body overlay.
+                    mascot.set_clip_rect(ui.ctx().content_rect());
+                    crate::logo::active_logo(&mut mascot,p,32.,now,self.busy,self.last_clip_at);
+                    ui.add_space(10.);
+                    if w::tg_button(ui,p,32.).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
+                    }
+
+                    // Reserve the optional streamer button in-place. The
+                    // inactive slot is not a disabled/focusable control.
+                    let stream_width=w::button_width(ui,"Стримеры").max(87.);
+                    let (stream_slot,_)=ui.allocate_exact_size(vec2(stream_width,w::CTL_H),Sense::hover());
+                    if streams {
+                        let mut stream=ui.new_child(egui::UiBuilder::new().id(Id::unique("header_streamers_button"))
+                            .max_rect(stream_slot).layout(egui::Layout::top_down(egui::Align::Min)));
+                        let r=w::button_exact(&mut stream,p,"Стримеры",Kind::Soft,stream_width)
+                            .on_hover_text("Открыть список стримеров, не сжимая рабочую область");
+                        if std::mem::take(&mut self.compact_streamers_refocus) {r.request_focus();}
+                        if r.clicked(){self.compact_streamers_open=true;}
+                    }
+                    let row:Vec<&str>=TAB_ORDER.iter().map(|&i|TABS[i]).collect();
+                    let native=w::seg_width(ui,&row);
+                    let begin=ui.next_widget_position().x;
+                    let space=(origin.x+width-begin).max(0.);
+                    let settings_width=w::button_width(ui,"Настройки");
+                    let settings_compact=space<native+settings_width+12.;
+                    let settings_width=if settings_compact {w::CTL_H+4.} else {settings_width};
+                    let room=(space-settings_width-12.).max(0.);
+                    let pad=(12.-(native-room).max(0.)/(2*row.len()) as f32).floor();
+                    let mut next=TAB_ORDER.iter().position(|&i|i==self.tab).unwrap_or(TAB_ORDER.len());
+                    if pad>=5. {
+                        let row_width=native-(12.-pad)*(2*row.len()) as f32;
+                        let start=(origin.x+width/2.-row_width/2.).min(begin+room-row_width);
+                        ui.add_space((start-begin).max(0.));
+                        if w::seg_stationary(ui,p,"tabs",&row,&mut next,pad) { self.go_tab(TAB_ORDER[next],now); }
+                    } else {
+                        let before=self.tab;
+                        let combo=egui::ComboBox::from_id_salt("narrow_tabs").selected_text(TABS[before])
+                            .width((room-7.).clamp(74.,230.))
+                            .show_combo(ui,|ui|{
+                                for &tab in TAB_ORDER {
+                                    if w::menu_icon_label(ui,p,before==tab,TABS[tab]).clicked() { self.go_tab(tab,now); }
+                                }
+                            }).response;
+                        combo.widget_info(||egui::WidgetInfo::labeled(egui::Role::ComboBox,true,format!("Раздел: {}",TABS[before])));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        let on=self.tab==SETTINGS_TAB;
+                        if w::button_compact(ui,p,"Настройки",if on {Kind::Accent} else {Kind::Soft},settings_compact).clicked() && !on {
+                            self.go_tab(SETTINGS_TAB,now);
+                        }
+                    });
+                }));
+            });
     }
 
     /// Плашка с итогом действия: по центру под карточкой вкладки, сама гаснет через несколько секунд.
@@ -1498,6 +1636,7 @@ impl App {
 
     fn statusbar(&mut self, ui: &mut Ui, p: &Pal, quiet:bool) {
         egui::Panel::bottom("status").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 18, right: 18, top: 4, bottom: 10 })).show_separator_line(false).show(ui, |ui| {
+            w::paint_glass_backdrop(ui.painter(), ui.max_rect().expand2(vec2(18.,10.)), p);
             ui.horizontal(|ui| {
                 let busy = self.busy || (self.progress > 0.001 && self.progress < 0.999);
                 let t = ui.ctx().animate_bool_with_time(Id::unique("busy"), busy, 0.25);
@@ -1516,7 +1655,7 @@ impl App {
                     } else {
                         let (all, on) = self.cfg(|c| (c.streamers.len(), c.streamers.iter().filter(|s| s.watch).count()));
                         match (all, on) {
-                            (0, _) => "Чтобы следить за эфиром, добавь канал слева.".to_string(),
+                            (0, _) => "Чтобы следить за эфиром, добавь канал в панели «Стримеры».".to_string(),
                             (_, 0) => "Слежение отключено.".to_string(),
                             _ => format!("Слежу за каналами · {on}"),
                         }
@@ -1550,6 +1689,7 @@ impl App {
             return;
         }
         egui::Panel::left("side").exact_size(width).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(p.side)).show(ui, |ui| {
+            w::paint_glass_backdrop(ui.painter(), ui.max_rect(), p);
             // содержимое не сжимается, а уезжает влево вместе с краем панели
             let full = ui.max_rect();
             // низ панели стоит на одной линии с низом карточки вкладки, верх кнопки канала — с её верхом
@@ -1559,23 +1699,6 @@ impl App {
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             ui.set_clip_rect(full);
             let ui = &mut ui;
-            ui.horizontal(|ui| {
-                ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
-                let mut clip = ui.clip_rect();
-                clip.min.x = (full.left() + 66.).min(clip.max.x);
-                ui.set_clip_rect(clip);
-                ui.add_space(12.0); // место для рук, телефона и помощника
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    w::title(ui, p, "FastClipper", w::T_TITLE);
-                    ui.label(egui::RichText::new("Удобно · Просто · Быстро").font(w::f(w::T_HINT)).color(p.muted));
-                });
-                // канал программы: кнопка того же размера, что лого, сразу за названием и на одной линии с лого
-                ui.add_space(6.0);
-                if w::tg_button(ui, p, 38.0).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
-                }
-            });
             // первый блок под шапкой встаёт вровень с верхом карточки вкладки
             let gap = card_top - ui.cursor().top();
             ui.add_space(if card_top > 0.0 { gap.max(8.0) } else { 8.0 });
@@ -1586,6 +1709,35 @@ impl App {
             }
             let count=self.cfg(|c|c.streamers.len());
             if count>1 {self.streamer_header(ui,p);}else{w::label(ui,p,"Стримеры",w::T_TEXT,true);}
+            self.streamer_controls(ui,p,now,count);
+        });
+    }
+
+    fn compact_streamers(&mut self, ui:&mut Ui, p:&Pal, now:f64) {
+        let viewport=ui.ctx().content_rect().size();
+        let response=egui::Modal::new(Id::unique("compact_streamers"))
+            .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(16))
+            .show(ui.ctx(),|ui| {
+                let count=self.cfg(|c|c.streamers.len());
+                ui.set_width((viewport.x-42.0).clamp(200.0,398.0));
+                ui.set_height((viewport.y-54.0).clamp(210.0,if count==0 {236.0}else{386.0}));
+                let close=ui.horizontal(|ui|{
+                    w::title(ui,p,"Стримеры",w::T_TITLE);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|
+                        w::button(ui,p,"Закрыть",Kind::Soft).clicked()).inner
+                }).inner;
+                if count>1 { self.streamer_header(ui,p); }
+                self.streamer_controls(ui,p,now,count);
+                close
+            });
+        if response.inner || response.should_close() {
+            self.compact_streamers_open=false;
+            self.compact_streamers_refocus=true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn streamer_controls(&mut self, ui:&mut Ui, p:&Pal, now:f64, count:usize) {
             if std::mem::take(&mut self.desk.focus){ui.ctx().data_mut(|d|d.insert_temp(Id::unique("focus_first_login"),true));}
             self.pick_channels(ui, p, false);
             if w::button_sized(ui, p, "Выбрать из базы", Kind::Soft, ui.available_width()).on_hover_text("Найти стримера в базе").clicked() {
@@ -1616,7 +1768,6 @@ impl App {
                 let have = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
                 self.eng.add_live(have);
             }
-        });
     }
 
     fn streamer_cards(&mut self, ui: &mut Ui, p: &Pal) {
@@ -1668,7 +1819,7 @@ impl App {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(format!("{name} · {}",if closed{"Развернуть"}else{"Свернуть"}));
                     hit.context_menu(|ui|{
-                        if ui.button("На рабочий стол…").clicked(){self.pin_channel(&s.login);ui.close();}
+                        if ui.fc_button("На рабочий стол…").clicked(){self.pin_channel(&s.login);ui.close();}
                     });
                     if hit.clicked() {
                         self.remove_ask=None;
@@ -2005,7 +2156,7 @@ impl App {
         let compact = ui.available_width() < if sel.len() > 1 || extend { 1250.0 } else { 1060.0 };
         // кнопкам ниже нужен выбранный клип: без него они тусклые, а нажатие подсказывает, что сделать
         let has = !sel.is_empty();
-        ui.horizontal(|ui| {
+        w::static_editor_icons(ui,|ui|ui.horizontal(|ui| {
             let one = sel.first().cloned();
             if w::button_dim(ui, p, if drafts { "Продолжить" } else { "Редактор" }, Kind::Accent, has, false).on_hover_text("Открыть клип в редакторе").clicked() {
                 match &one {
@@ -2066,16 +2217,12 @@ impl App {
                     None => self.say_hint("Выбери клип, чтобы открыть источник."),
                 }
             }
-            if w::button_dim(ui, p, "Скопировать описание", Kind::Soft, has, compact).on_hover_text("Скопировать название и хештеги клипа, чтобы вставить при публикации").clicked() {
-                match &one {
-                    Some(c) if c.desc.trim().is_empty() => self.say_hint("У этого клипа нет описания."),
-                    Some(c) => {
-                        ui.ctx().copy_text(c.desc.clone());
-                        self.say_ok("Описание скопировано: название и хештеги.");
-                    }
-                    None => self.say_hint("Сначала выбери клип в списке: кнопка скопирует его название и хештеги."),
-                }
-            }
+            let clip_id=one.as_ref().map(|c|c.id.as_str()).unwrap_or_default();
+            let (copy,queued)=ui.push_id(("catalog_copy_clip",clip_id),|ui|
+                w::clipboard_button(ui,p,"Скопировать описание",has,compact,||one.as_ref().map(|c|c.desc.clone()))).inner;
+            let copy=copy.on_hover_text("Скопировать название и хештеги клипа, чтобы вставить при публикации");
+            if queued {self.say_ok("Описание скопировано: название и хештеги.");}
+            else if copy.clicked() && one.is_some() {self.say_hint("У этого клипа нет описания.");}
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w::button_dim(ui, p, if drafts { "Сбросить правки" } else { "Удалить" }, Kind::Danger, has, false).clicked() {
                     self.ask_delete(&sel, drafts);
@@ -2084,7 +2231,7 @@ impl App {
                     self.lists[li].sel = clips.iter().map(|c| c.id.clone()).collect();
                 }
             });
-        });
+        }));
         if ui.ui_contains_pointer() && !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
                 self.lists[li].sel = clips.iter().map(|c| c.id.clone()).collect();
@@ -2350,7 +2497,7 @@ impl App {
             let tr = inner.painter().text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, format!("{}{arrow}", c.1), w::fb(w::T_HINT), if resp.hovered() { p.text } else { p.muted });
             // у оценки рядом знак вопроса: наведи на заголовок, и подсказка покажет шкалу и за что даются баллы
             let resp = if c.0 == Col::Score {
-                w::help_at(&inner, p, pos2(tr.right() + 13.0, r.center().y), resp.hovered());
+                w::help_at(&inner, p, pos2(tr.right() + 13.0, r.center().y), resp.id, resp.hovered());
                 resp.on_hover_text(format!("Оценка клипа от 0 до 100.\n{SCALE_TEXT}\n\nНажми на заголовок для сортировки."))
             } else {
                 resp
@@ -2489,7 +2636,7 @@ impl App {
                     clicked = Some((i, false));
                 }
                 resp.context_menu(|ui|{
-                    if ui.button("На рабочий стол…").clicked(){self.pin_videos(std::slice::from_ref(&clips[i]));ui.close();}
+                    if ui.fc_button("На рабочий стол…").clicked(){self.pin_videos(std::slice::from_ref(&clips[i]));ui.close();}
                 });
                 if resp.double_clicked() {
                     clicked = Some((i, true));
@@ -2665,7 +2812,7 @@ impl App {
             let note = if d.clip.edited() {
                 "Сохранилась ссылка на исходник. Экспортированные правки по ней восстановить нельзя."
             } else if self.editor.has_draft(&d.clip.id) {
-                "После восстановления откроется черновик со всеми правками."
+                "Черновик сохранён. После восстановления FastClipper проверит, тот ли это исходник."
             } else { "После восстановления клип откроется в редакторе." };
             w::wrap(ui, p, note, w::T_HINT, true);
             if d.waiting { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
@@ -2697,30 +2844,154 @@ impl App {
         self.editor.shelf.update(title);
     }
 
-    pub fn open_editor(&mut self, c: Option<Clip>, now: f64) {
-        let Some(c) = c else {
-            self.say_hint("Сначала выбери клип в списке.");
+    fn cancel_editor_open(&mut self) {
+        self.draft_open_choice=None;
+        if let Some(job) = self.opening_editor.take() {
+            job.store(true, std::sync::atomic::Ordering::Release);
+            if self.status=="Проверяю исходник…" {self.status.clear();}
+        }
+    }
+
+    pub fn open_editor(&mut self,c:Option<Clip>,now:f64) {
+        self.cancel_editor_open();
+        let Some(c)=c else {self.say_hint("Сначала выбери клип в списке.");return;};
+        let Some(path)=self.editor.editor_path(&c).map(str::to_owned) else {
+            if self.editor.has_draft(&c.id) {
+                self.draft_open_choice=Some(DraftOpenChoice {clip:c,media:None,gate:None});
+            } else {
+                self.ask_restore(c);
+            }
             return;
         };
-        if self.editor.editor_path(&c).is_none() {
-            self.ask_restore(c);
+        self.open_editor_at(c,path,false,now);
+    }
+
+    fn open_editor_at(&mut self,c:Clip,path:String,chosen:bool,now:f64) {
+        self.cancel_editor_open();
+        // Scripted fixtures intentionally step in a deterministic order.
+        let scope=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if std::env::var_os("FC_TEST").is_some() {
+            match crate::editor_ui::PreparedMedia::read(&path,chosen,&scope) {
+                Ok(media)=>self.finish_editor_open(c,now,media),
+                Err(error)=>self.say_err(error),
+            }
             return;
         }
-        // один клип: если он из уже открытой пачки, пачка остаётся, иначе очередь из него одного
-        if let Some(slot) = self.editor.queue.iter_mut().find(|k| k.id == c.id) {
-            *slot = c.clone();
-        } else {
-            self.editor.queue = vec![c.clone()];
-        }
-        match self.editor.load(&c) {
-            Ok(msg) => {
-                self.cinema.editor_opened(&self.editor);
-                if let Some(m) = msg {
-                    self.say(m);
-                }
-                self.go_tab(1, now);
+        self.opening_editor=Some(scope.clone());
+        self.say("Проверяю исходник…");
+        let tx=self.eng.tx.clone();
+        let ctx=self.editor.ctx().clone();
+        std::thread::spawn(move || {
+            let media=crate::editor_ui::PreparedMedia::read(&path,chosen,&scope).map(Box::new);
+            if !scope.load(std::sync::atomic::Ordering::Acquire) {
+                let _=tx.send(Event::EditorPrepared {clip:c,scope,media});
+                ctx.request_repaint();
             }
-            Err(e) => self.say_err(e),
+        });
+    }
+
+    fn finish_editor_open(&mut self,c:Clip,now:f64,media:crate::editor_ui::PreparedMedia) {
+        use crate::editor_ui::DraftGate;
+        match self.editor.draft_gate(&c,&media) {
+            Ok(DraftGate::Ready)=>self.accept_editor_open(c,now,media,false),
+            Ok(gate)=>{
+                self.status.clear();
+                self.draft_open_choice=Some(DraftOpenChoice {clip:c,media:Some(media),gate:Some(gate)});
+            }
+            Err(error)=>self.say_err(error),
+        }
+    }
+
+    fn accept_editor_open(&mut self,mut c:Clip,now:f64,media:crate::editor_ui::PreparedMedia,confirm_legacy:bool) {
+        let previous_queue=self.editor.queue.clone();
+        if media.was_chosen() && c.src!=media.path() {
+            c.src=media.path().to_owned();
+            c.rest.insert("source_path".into(),c.src.clone().into());
+        }
+        if let Some(slot)=self.editor.queue.iter_mut().find(|k|k.id==c.id) {
+            *slot=c.clone();
+        } else {
+            self.editor.queue=vec![c.clone()];
+        }
+        match self.editor.load_prepared(&c,media,confirm_legacy) {
+            Ok(msg)=>{
+                self.editor.from_desktop=self.tab==DESKTOP_TAB;
+                self.cinema.editor_opened(&self.editor);
+                if let Some(msg)=msg {self.say(msg);}
+                else if self.status=="Проверяю исходник…" {self.status.clear();}
+                self.go_tab(1,now);
+            }
+            Err(error)=>{self.editor.queue=previous_queue;self.say_err(error);}
+        }
+    }
+
+    fn draft_source_window(&mut self,ui:&mut Ui,p:&Pal) {
+        use crate::editor_ui::DraftGate;
+        let Some(mut choice)=self.draft_open_choice.take() else {return;};
+        let (mut cancel,mut accept,mut choose,mut clean,mut recover)=(false,false,false,false,false);
+        let modal=egui::Modal::new(Id::unique("draft_source_confirmation")).backdrop_color(w::backdrop(p))
+            .frame(w::card(p).inner_margin(22)).show(ui.ctx(),|ui| {
+                ui.set_width(444.);
+                let (title,body)=match choice.gate {
+                    Some(DraftGate::Unread)=>("Не удалось прочитать черновик",
+                        "Старый файл останется на диске. Можно закрыть это окно и повторить попытку или начать отдельный проект."),
+                    Some(DraftGate::Legacy)=>("Подтвердить исходник старого черновика?",
+                        "Этот черновик создан до проверки исходников. Длина и пропорции совпадают, но этого недостаточно. Если это точно тот же ролик, можно продолжить. Субтитры и области останутся; автоматические проверки нужно выполнить заново."),
+                    Some(DraftGate::Geometry)=>("Этот файл не подходит черновику",
+                        "Длина или пропорции изменились. Черновик остался без изменений. Найди оригинал или открой этот файл как отдельный проект без старых правок."),
+                    None=>("Исходник черновика не найден",
+                        "Черновик остался без изменений. Если файл перенесли или переименовали, укажи, где он находится."),
+                    _=>("Это не исходник черновика",
+                        "Содержимое файла отличается. Старые правки и маски не будут применены к этому видео. Найди оригинал или открой отдельный проект без старых правок."),
+                };
+                w::title(ui,p,title,w::T_TITLE);
+                w::wrap(ui,p,body,w::T_TEXT,false);
+                if let Some(old)=self.editor.draft_source_name(&choice.clip.id) {
+                    w::wrap(ui,p,&format!("В черновике: {old}"),w::T_HINT,true);
+                }
+                if let Some(new)=choice.media.as_ref().and_then(|media|Path::new(media.path()).file_name()) {
+                    w::wrap(ui,p,&format!("Выбран: {}",new.to_string_lossy()),w::T_HINT,true);
+                }
+                ui.add_space(w::GAP_S);
+                ui.horizontal_wrapped(|ui| {
+                    accept=choice.gate==Some(DraftGate::Legacy)
+                        && w::button(ui,p,"Это тот же ролик",Kind::Accent).clicked();
+                    choose=w::button(ui,p,"Выбрать исходник…",Kind::Soft).clicked();
+                    clean=choice.media.is_some() && w::button(ui,p,"Новый проект без правок",Kind::Soft).clicked();
+                    recover=choice.media.is_none() && history::Source::from_clip(&choice.clip).is_some()
+                        && w::button(ui,p,"Восстановить…",Kind::Soft).clicked();
+                    cancel=w::button(ui,p,"Отмена",Kind::Soft).clicked();
+                });
+            });
+        if accept {
+            if let Some(media)=choice.media.take() {self.accept_editor_open(choice.clip,self.now(),media,true);}
+        } else if choose {
+            if let Some(path)=rfd::FileDialog::new().add_filter("Видео",crate::edit::VID_EXT).pick_file() {
+                if let Some(path)=path.to_str() {
+                    self.open_editor_at(choice.clip,path.to_owned(),true,self.now());
+                } else {
+                    self.say_err("Имя выбранного файла не удалось прочитать. Черновик сохранён.");
+                    self.draft_open_choice=Some(choice);
+                }
+            } else {self.draft_open_choice=Some(choice);}
+        } else if recover {
+            self.ask_restore(choice.clip);
+        } else if clean {
+            let Some(mut media)=choice.media.take() else {return;};
+            let file=media.path().to_owned();
+            let mut new=Clip {
+                id:format!("local-project-{:032x}",rand::random::<u128>()),
+                source:"Файл".into(),src:file.clone(),files:vec![file.clone()],
+                duration:media.duration(),
+                title:format!("{} · новый проект",choice.clip.title),
+                created:chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                ..Default::default()
+            };
+            new.rest.insert("source_path".into(),file.into());
+            media.use_as_clean_project();
+            self.accept_editor_open(new,self.now(),media,false);
+        } else if !cancel && !modal.should_close() {
+            self.draft_open_choice=Some(choice);
         }
     }
 
@@ -2733,86 +3004,131 @@ impl App {
     }
 
     fn do_delete(&mut self, ids: Vec<String>) {
-        let gone: HashSet<String> = ids.into_iter().collect();
-        let n;
-        {
+        let requested: HashSet<String> = ids.into_iter().collect();
+        let mut keep = self.history.entries.iter().flat_map(|entry| entry.clip.media_references())
+            .chain(self.editor.queue.iter().flat_map(Clip::media_references))
+            .map(|path| store::path_key(Path::new(path))).collect::<HashSet<_>>();
+        // A selected draft can survive if a different file cannot be deleted.
+        // Leave its active assets alone as well as assets of unselected drafts.
+        keep.extend(self.editor.retained_media_paths(&HashSet::new()).iter()
+            .map(|path| store::path_key(Path::new(path))));
+        let attempted = {
             let mut s = self.store.lock().unwrap();
-            let norm = |f: &str| f.replace('/', "\\").to_lowercase();
-            let mut keep = HashSet::new();
-            for c in s.clips.iter().filter(|c| !gone.contains(&c.id)) {
-                for f in c.files.iter().chain(std::iter::once(&c.src)).filter(|f| !f.is_empty()) {
-                    keep.insert(norm(f));
-                }
+            s.ensure_catalog_removal().map(|()| {
+                let (ready, files) = remove_requested_media(&s.clips, &requested, &keep, |p| std::fs::remove_file(p));
+                let removed = s.remove_catalog_clips(&ready).map(|removed| {
+                    s.cfg.desktop.remove_videos(&ready);
+                    (removed.len(), s.save_preferences())
+                });
+                (ready, removed, files)
+            })
+        };
+        let (ready, removed, files) = match attempted {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.say_err(format!("Удаление не начато. Записи и файлы сохранены. {}", store::disk_hint(&error)));
+                return;
             }
-            for c in s.clips.iter().filter(|c| gone.contains(&c.id)) {
-                remove_clip_files(c, |path|keep.contains(&norm(path)));
+        };
+        let (removed, saved_prefs) = match removed {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.say_err(format!("Не удалось обновить библиотеку. Записи и черновики оставлены для повтора. Уже удалено файлов: {}. {}", files.deleted, store::disk_hint(&error)));
+                return;
             }
-            let before = s.clips.len();
-            s.clips.retain(|c| !gone.contains(&c.id));
-            s.cfg.desktop.remove_videos(&gone);
-            n = before - s.clips.len() + self.editor.recording_drafts().filter(|c|gone.contains(&c.id)).count();
-            s.save();
-        }
+        };
+        let n = removed + self.editor.recording_drafts().filter(|c| ready.contains(&c.id)).count();
         for l in self.lists.iter_mut() {
-            l.sel.retain(|x| !gone.contains(x));
+            l.sel.retain(|x| !ready.contains(x));
         }
-        self.editor.forget_clips(&gone);
-        for id in &gone {
+        let drafts_removed = self.editor.forget_clips(&ready);
+        for id in &ready {
             if self.history.entries.iter().any(|entry| &entry.clip.id == id) { continue; }
             self.thumbs.remove(id);
             let _ = std::fs::remove_file(store::app_dir().join("thumbs").join(format!("{}.jpg", store::safe_name(id))));
         }
-        self.say_ok(format!("Удалено клипов: {n}."));
+        let summary = format!("Удалено записей: {n}. Файлов с диска: {}.", files.deleted);
+        let mut notes = Vec::new();
+        if files.kept > 0 {
+            notes.push(format!("Связанные файлы, исходники или файлы без подтверждённого происхождения оставлены на диске: {}.", files.kept));
+        }
+        if let Some(error) = files.first_error {
+            notes.push(format!("Не удалось удалить файлов: {}. Их записи и черновики оставлены для повтора. {}", files.failed, store::disk_hint(&error)));
+        }
+        if !drafts_removed {
+            notes.push("Часть завершённых черновиков пока осталась на диске.".into());
+        }
+        if let Err(error) = saved_prefs {
+            notes.push(format!("Ярлыки рабочего стола не обновились на диске. {}", store::disk_hint(&error)));
+        }
+        if notes.is_empty() { self.say_ok(summary); }
+        else { self.say_hint(format!("{summary} {}", notes.join(" "))); }
     }
 
     /// Удаляет отмеченное (настройки, инструменты, клипы) и закрывает программу. Вызывается только после подтверждения.
     fn uninstall(&mut self, pick: [bool; 3]) {
         let [settings, tools, clips_too] = pick;
-        // остановить слежение, запись и просмотр в редакторе, чтобы файлы не были заняты
+        if self.editor.is_exporting() || self.eng.is_busy() {
+            self.say_hint("Дождись завершения экспорта или другой задачи либо останови её перед удалением.");
+            return;
+        }
+        if self.update_blocks_shutdown() { return; }
+        self.cancel_editor_open();
+        // Stop the owned recorder before touching files. Do not interrupt a
+        // tracked export/download or mistake elapsed time for completion.
         self.eng.stop_all();
         self.editor.stop_player();
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let (out, clips) = { let st = self.store.lock().unwrap(); (st.cfg.out_dir.clone(), st.clips.clone()) };
+        let (out, edited, clips) = {
+            let st = self.store.lock().unwrap();
+            (st.cfg.out_dir.clone(), st.cfg.edited_root(), st.clips.clone())
+        };
         let app = store::app_dir();
-        let originals = UninstallOriginals::from_clips(clips.iter()
-            .chain(self.history.entries.iter().map(|entry| &entry.clip))
-            .chain(self.editor.recording_drafts())
-            .chain(self.editor.queue.iter()));
+        let referenced_elsewhere = self.history.entries.iter().map(|entry| &entry.clip)
+            .chain(self.editor.recording_drafts()).chain(self.editor.queue.iter()).collect::<Vec<_>>();
+        let mut originals = UninstallOriginals::from_clips(clips.iter().chain(referenced_elsewhere.iter().copied()));
+        for clip in referenced_elsewhere { originals.protect_clip_media(clip); }
+        for path in self.editor.retained_media_paths(&HashSet::new()) { originals.protect_file(Path::new(&path)); }
+        for path in shared_catalog_media(&clips) { originals.protect_file(&path); }
         if clips_too {
-            uninstall_clip_outputs(&out, &clips, &originals);
-            // настройки остаются: список клипов и кадры к ним должны опустеть вместе с файлами
-            if !settings {
+            let checked = self.store.lock().unwrap().ensure_catalog_removal();
+            if let Err(error) = checked {
+                self.say_err(format!("Файлы клипов оставлены на диске. {}", store::disk_hint(&error)));
+                return;
+            }
+            // Keep the entire batch in the catalog if any media could not be
+            // removed. On retry, already-missing files are a no-op.
+            let result = uninstall_clip_outputs(&out, &clips, &originals);
+            if let Some(error) = result.first_error {
+                self.say_err(format!("Не удалось удалить файлов: {}. Записи, черновики, настройки и инструменты оставлены для повтора. Уже удалено файлов: {}. {}", result.failed, result.deleted, store::disk_hint(&error)));
+                return;
+            }
+            let ids = clips.iter().map(|c| c.id.clone()).collect::<HashSet<_>>();
+            let result = {
                 let mut st = self.store.lock().unwrap();
-                st.clips.clear();
-                st.save();
-                originals.remove_dir(&app.join("thumbs"));
+                st.remove_catalog_clips(&ids).and_then(|_| {
+                    st.cfg.desktop.remove_videos(&ids);
+                    if settings { Ok(()) } else { st.save_preferences() }
+                })
+            };
+            if let Err(error) = result {
+                self.say_err(format!("Файлы клипов обработаны, но не удалось обновить библиотеку или ярлыки. Остальные настройки и инструменты оставлены. {}", store::disk_hint(&error)));
+                return;
             }
         }
-        let tmp = store::tmp_dir();
-        if tmp != app {
-            originals.remove_dir(&tmp);
+        // These protections apply to settings/tools cleanup even when the
+        // user selected clip removal; that option removed only proven outputs.
+        for clip in &clips { originals.protect_clip_media(clip); }
+        if !out.trim().is_empty() { originals.protect_tree(Path::new(&out)); }
+        if !edited.as_os_str().is_empty() { originals.protect_tree(&edited); }
+        let cleanup = uninstall_profile_entries(&app, settings, tools, &originals, crate::subs::verified_cached_model);
+        if let Some(error) = cleanup.first_error {
+            self.say_err(format!("Часть выбранных файлов не удалена: {}. Проверь доступ и повтори. {}", cleanup.failed, store::disk_hint(&error)));
+            return;
         }
         if settings {
-            // дальше на диск ничего не пишем, иначе папка настроек появилась бы снова
+            // Do not write the removed settings back on shutdown.
             store::NO_SAVE.store(true, std::sync::atomic::Ordering::Relaxed);
-            // настройки прежней версии не должны вернуться при следующем запуске
             store::mark_legacy_migrated();
-            if tools && !originals.contains_under(&app) {
-                originals.remove_dir(&app);
-            } else if let Ok(rd) = std::fs::read_dir(&app) {
-                for e in rd.flatten() {
-                    if tools || e.file_name() != "tools" {
-                        let pth = e.path();
-                        if pth.is_dir() {
-                            originals.remove_dir(&pth);
-                        } else {
-                            originals.remove_file(&pth);
-                        }
-                    }
-                }
-            }
-        } else if tools {
-            originals.remove_dir(&app.join("tools"));
         }
         if let Ok(me) = std::env::current_exe() {
             reveal(&me.to_string_lossy());
@@ -2833,7 +3149,16 @@ impl App {
             self.restore_window(ui, p);
             return;
         }
+        if self.draft_open_choice.is_some() {
+            self.draft_source_window(ui,p);
+            return;
+        }
         if let Some(mut target) = self.palette_open {
+            let fixed = w::accent_ui::locked(&self.theme);
+            if fixed && target == 0 {
+                self.palette_open = None;
+                return;
+            }
             let mut close = false;
             let resp = egui::Modal::new(Id::unique("palette")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
                 ui.set_width(760.0);
@@ -2842,7 +3167,13 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(380.0);
-                        w::seg(ui, p, "palette_target", &["Акцент", "Фастик", "Помощник"], &mut target);
+                        if fixed {
+                            let mut mascot = usize::from(target == 2);
+                            w::seg(ui, p, "palette_mascot", &["Фастик", "Помощник"], &mut mascot);
+                            target = mascot + 1;
+                        } else {
+                            w::seg(ui, p, "palette_target", &["Акцент", "Фастик", "Помощник"], &mut target);
+                        }
                         ui.add_space(8.0);
                         let cur = self.cfg(|c| c.color(target).clone());
                         let mut c = w::parse_hex(&cur).unwrap_or(match target {
@@ -2885,7 +3216,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if w::button(ui, p, "Вернуть родные цвета", Kind::Soft).clicked() {
                         self.set_cfg(|c| {
-                            c.accent = String::new();
+                            if !fixed { c.set_color(0, String::new()); }
                             c.logo_color = String::new();
                             c.helper_color.clear();
                             c.helper_eyes = 0;
@@ -2946,22 +3277,25 @@ impl App {
                 w::title(ui, p, "Тема", w::T_TEXT);
                 let th = w::themes();
                 let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
-                let mut i = keys.iter().position(|k| *k == self.theme).unwrap_or(1);
-                if w::seg(ui, p, "setup_theme", &names, &mut i) {
-                    self.theme = keys[i].into();
+                let mut i = keys.iter().position(|k| *k == w::theme_picker_key(&self.theme)).unwrap_or(1);
+                if w::theme_picker(ui, p, "setup_theme", &names, &mut i) {
+                    self.theme = w::pick_theme(keys[i],&self.theme).into();
                     let t = self.theme.clone();
                     self.set_cfg(|c| c.theme = t);
                     self.repal(ui.ctx());
                 }
                 ui.add_space(w::GAP_M);
                 w::title(ui, p, "Цвет", w::T_TEXT);
+                if w::accent_ui::locked(&self.theme) {
+                    w::accent_ui::fixed_controls(ui, &self.pal);
+                } else {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let cur = self.cfg(|c| c.accent.clone());
                     let theme_col = w::palette(&self.theme).accent;
                     let theme_hex = w::to_hex(theme_col);
                     if w::swatch(ui, p, theme_col, cur.is_empty() || cur == theme_hex, "Цвет темы").clicked() {
-                        self.set_cfg(|c| c.accent = String::new());
+                        self.set_cfg(|c| c.set_color(0, String::new()));
                         self.repal(ui.ctx());
                     }
                     for (name, v) in w::ACCENTS.iter() {
@@ -2970,7 +3304,7 @@ impl App {
                             continue;
                         }
                         if w::swatch(ui, p, w::parse_hex(&hx).unwrap(), cur == hx, name).clicked() {
-                            self.set_cfg(|c| c.accent = hx);
+                            self.set_cfg(|c| c.set_color(0, hx));
                             self.repal(ui.ctx());
                         }
                     }
@@ -2981,6 +3315,7 @@ impl App {
                         self.palette_open = Some(0);
                     }
                 });
+                }
                 ui.add_space(w::GAP_M);
                 w::title(ui, p, "Качество видео", w::T_TEXT);
                 w::label(ui, p, "Чем выше разрешение, тем больше файл. Качество зависит от исходного видео.", w::T_HINT, true);
@@ -3072,11 +3407,11 @@ impl App {
                 w::wrap(ui, p, "Отметь, что удалить. Вернуть удалённое будет нельзя.".to_string(), w::T_TEXT, true);
                 ui.add_space(w::GAP_S);
                 let app = store::app_dir().to_string_lossy().to_string();
-                let clips_hint = format!("Файлы клипов из списка ({n_clips} шт.). Пользовательские исходники, медиа и фоновые видео сохранятся.");
+                let clips_hint = format!("Записи из списка ({n_clips} шт.) и их собственные файлы. Исходники, общие и неопознанные файлы останутся.");
                 // (название, пояснение, путь)
                 let rows = [
-                    ("Настройки, список клипов, шаблоны и шрифты", String::new(), app.clone()),
-                    ("Скачанные инструменты", "ffmpeg, работа с YouTube, распознавание речи.".to_string(), format!("{app}\\tools")),
+                    ("Настройки и шаблоны", "Библиотека (если не отмечена ниже), черновики, шрифты и личные файлы останутся.".to_string(), app.clone()),
+                    ("Проверенные модели распознавания", "Удалятся только совпавшие с контрольной суммой модели. Ручные инструменты, кэш и другие файлы останутся.".to_string(), format!("{app}\\tools\\whisper")),
                     ("Клипы из списка", clips_hint, out.clone()),
                 ];
                 for (i, (title, hint, path)) in rows.iter().enumerate() {
@@ -3160,7 +3495,9 @@ impl App {
                 w::wrap(ui, p, if drafts {
                     if n == 1 { "Клип вернётся в прежний список. Исходный файл останется на диске.".to_string() }
                     else { format!("Клипы ({n}) вернутся в прежние списки. Исходные файлы останутся на диске.") }
-                } else if n == 1 { "Клип будет удалён с диска. Вернуть его будет нельзя.".to_string() } else { format!("Выбранные клипы ({n} шт.) будут удалены с диска. Вернуть их будет нельзя.") }, w::T_TEXT, false);
+                 } else {
+                    format!("Записи ({n} шт.) исчезнут из библиотеки. С диска удалятся только файлы, созданные FastClipper и не используемые другими проектами. Исходники и файлы без подтверждённого происхождения останутся.")
+                }, w::T_TEXT, false);
                 ui.add_space(w::GAP_L);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::button(ui, p, if drafts { "Сбросить правки" } else { "Удалить" }, Kind::Danger).clicked() {
@@ -3242,11 +3579,12 @@ impl App {
     fn load_vods(&mut self) {
         let login = self.vod_login.clone();
         if login.is_empty() {
-            self.say_hint("Сначала добавь стримера: впиши ник слева.");
+            self.say_hint("Сначала добавь канал в панели «Стримеры».");
             return;
         }
         self.vods_for = login.clone();
         self.vods_loading = true;
+        self.vods_failed = false;
         self.vods.clear();
         self.vod_sel = None;
         self.say(format!("{login}: загружаю список записей…"));
@@ -3274,12 +3612,13 @@ impl App {
         if !logins.is_empty(){
         ui.horizontal(|ui| {
             w::label(ui, p, "Стример", w::T_TEXT, false);
-            egui::ComboBox::from_id_salt("vodwho").selected_text(if self.vod_login.is_empty() { "нет стримеров".to_string() } else { crate::kick::show(&self.vod_login) }).width(200.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("vodwho").selected_text(if self.vod_login.is_empty() { "нет стримеров".to_string() } else { crate::kick::show(&self.vod_login) }).width(200.0).show_combo(ui, |ui| {
                 for l in &logins {
-                    ui.selectable_value(&mut self.vod_login, l.clone(), crate::kick::show(l));
+                    ui.fc_value(&mut self.vod_login, l.clone(), crate::kick::show(l));
                 }
             });
-            if w::button(ui, p, "Обновить", Kind::Soft).on_hover_text("Загрузить список записей заново").clicked() {
+            let refresh = if self.vods_failed { "Повторить" } else { "Обновить" };
+            if w::button(ui, p, refresh, Kind::Soft).on_hover_text("Загрузить список записей заново").clicked() {
                 self.load_vods();
             }
 
@@ -3296,6 +3635,8 @@ impl App {
             "Вставь ссылку на запись или выбери стримера"
         } else if self.vods_loading {
             "Загружаю список записей…"
+        } else if self.vods_failed {
+            "Не удалось загрузить записи. Нажми «Повторить»."
         } else {
             "У этого стримера нет сохранённых записей"
         };
@@ -3412,7 +3753,7 @@ impl App {
     fn tab_settings(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         // Внутренний индекс «Программы» остаётся прежним для сохранённых настроек.
         let mut pg=match self.page{0 if self.desk.settings==3=>4,0=>self.desk.settings,1=>3,_=>PAGES.len()};
-        if w::seg(ui,p,"pages",PAGES,&mut pg){
+        if w::seg_fit(ui, p, "pages", PAGES, &mut pg) {
             self.page_from=self.page;
             self.page=if pg==3 {1}else{self.desk.settings=pg.min(3);0};
             self.page_t0=now;
@@ -3466,6 +3807,7 @@ impl App {
             ui.set_width(ui.available_width() - 8.0);
             let mut cfg = self.cfg(|c| c.clone());
             let before = serde_json::to_string(&cfg).unwrap_or_default();
+            let mut disconnect_twitch = false;
             let mut open_log = false;
             let color_row = |ui: &mut Ui, app: &mut App, cfg: &mut store::Config, title: &str, target: usize| {
                     ui.horizontal(|ui| {
@@ -3475,7 +3817,7 @@ impl App {
                         let mut pick: Option<String> = None;
                         // первый кружок – «как задумано темой»: у лого в праздничной теме это его родной цвет, иначе цвет акцента
                         // тема берётся та, что сейчас на экране: кружки должны совпадать с тем, что видит человек
-                        let base = w::palette_with(&app.theme, &cfg.accent, "");
+                        let base = w::palette_with(&app.theme, &w::accent_ui::effective_hex(&app.theme, cfg), "");
                         // первый кружок ряда – цвет по умолчанию: у акцента это цвет темы, у лого – его родной цвет
                         // (в праздничной теме) или цвет акцента. Дальше все готовые цвета, кроме совпавшего с первым:
                         // два одинаковых кружка путали.
@@ -3507,7 +3849,7 @@ impl App {
                     });
             };
             // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
-            let groups=[["clips","folder","find"],["live","twitch",""],["look","fastik",""],["update","",""]];
+            let groups=[["clips","gpu","folder","find"],["live","twitch","",""],["look","fastik","",""],["dependencies","update","",""]];
             for sec in groups[self.desk.settings] {
             match sec {
             "look" => section(ui, p, "Оформление", |ui| {
@@ -3515,15 +3857,38 @@ impl App {
                     w::form_label(ui, p, "Тема", 140.0, false);
                     let th = w::themes();
                     let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
-                    let mut i = keys.iter().position(|k| *k == self.theme).unwrap_or(1);
-                    if w::seg(ui, p, "theme", &names, &mut i) {
-                        self.theme = keys[i].into();
+                    let mut i = keys.iter().position(|k| *k == w::theme_picker_key(&self.theme)).unwrap_or(1);
+                    if w::theme_picker(ui, p, "theme", &names, &mut i) {
+                        self.theme = w::pick_theme(keys[i],&self.theme).into();
                         cfg.theme = self.theme.clone();
                         self.pal = w::configured(&self.theme, &cfg);
                         w::apply_style(ui.ctx(), &self.pal);
                     }
                 });
-                color_row(ui, self, &mut cfg, "Цвет акцента", 0);
+                if matches!(self.theme.as_str(),"glass_light"|"glass_dark") {
+                    ui.horizontal_wrapped(|ui| {
+                        w::form_label(ui,p,"Вид стекла",140.,false);
+                        let mut dark=usize::from(self.theme=="glass_dark");
+                        if w::seg(ui,p,"glass_tone",&["Светлый","Тёмный"],&mut dark) {
+                            self.theme=(if dark==0 {"glass_light"} else {"glass_dark"}).into();
+                            cfg.theme=self.theme.clone();
+                            self.pal=w::configured(&self.theme,&cfg);
+                            w::apply_style(ui.ctx(),&self.pal);
+                        }
+                    });
+                    if w::check(ui,p,&mut cfg.glass_opaque,"Уменьшить прозрачность").on_hover_text(
+                        "Оставляет цвета темы, но отключает прозрачность, преломление и блики на кнопках. Видео не меняется."
+                    ).changed() {
+                        self.pal=w::configured(&self.theme,&cfg);
+                        w::apply_style(ui.ctx(),&self.pal);
+                    }
+                }
+                if w::accent_ui::settings(ui, p, &self.theme, &mut cfg) {
+                    self.pal = w::configured(&self.theme, &cfg);
+                    w::apply_style(ui.ctx(), &self.pal);
+                }
+                ui.add_space(w::GAP_S);
+                w::ui_fonts::settings(ui,p,&mut cfg);
             }),
             "fastik" => section(ui, p, "Фастик", |ui| {
                 crate::logo::preview(ui, p);
@@ -3536,7 +3901,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     row(ui, "Поведение");
                     w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим")
-                        .on_hover_text("Отключить автоматические сценки и полёты самолётика");
+                        .on_hover_text("Отключить автоматические сценки, полёты самолётика и реакции значков на наведение");
                     ui.add_enabled_ui(!cfg.logo_calm, |ui| {
                         w::check(ui,p,&mut cfg.logo_nudge,"Самолётик двигает курсор")
                             .on_hover_text("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей.");
@@ -3591,9 +3956,74 @@ impl App {
                         w::check(ui,p,&mut s.sweep,"Подметать");
                     });
                 }
+                w::label(ui,p,"Вместе с помощником",w::T_HEAD,false);
+                if !cfg.scenes.helper {
+                    w::label(ui,p,"Включи помощника, чтобы показать совместные сценки.",w::T_HINT,true);
+                }
+                crate::logo::job_scenes::settings(ui,p,&mut cfg.scenes,&crate::logo::job_scenes::TOGETHER);
                 self.pal.scenes = cfg.scenes;
                 crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
                 crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
+            }),
+            "dependencies" => section(ui, p, "Дополнительные модели", |ui| {
+                if self.settings_anchor == Some(SettingsAnchor::SubtitleSearch) {
+                    self.settings_anchor=None;
+                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                }
+                w::title(ui,p,"Поиск по смыслу",w::T_TEXT);
+                let semantic=self.editor.semantic_probe.poll(ui.ctx(),true);
+                if matches!(semantic,Some(crate::edit::clip_review::SemanticAvailability::Offline)) {
+                    w::setup_hyperlink(ui,p,"Установить Ollama","https://ollama.com/download/windows");
+                }
+                let message=match semantic {
+                    Some(crate::edit::clip_review::SemanticAvailability::Ready) => "Ollama и модель bge-m3 готовы. Поиск работает на этом компьютере.",
+                    Some(status) => status.reason().unwrap_or("Проверяю Ollama и модель bge-m3."),
+                    None => "Проверяю Ollama и модель bge-m3.",
+                };
+                w::wrap(ui,p,message,w::T_HINT,true);
+                w::label(ui,p,"Поиск по словам доступен без модели.",w::T_HINT,true);
+                ui.horizontal_wrapped(|ui| {
+                    if semantic.is_some_and(|s|s.offers_install()) {
+                        w::setup_hyperlink(ui,p,"Страница bge-m3",crate::edit::clip_review::BGE_SETUP);
+                        if w::setup_link(ui,p,"Скопировать команду установки модели").clicked() {
+                            ui.ctx().copy_text("ollama pull bge-m3".into());
+                        }
+                    }
+                    if semantic.is_some_and(|s|s.reason().is_some())
+                        && w::setup_link(ui,p,"Проверить снова").clicked() {
+                        self.editor.semantic_probe.retry();
+                        ui.ctx().request_repaint();
+                    }
+                });
+                ui.add_space(w::GAP_S);
+                if self.settings_anchor == Some(SettingsAnchor::Upscale) {
+                    self.settings_anchor=None;
+                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                }
+                w::title(ui,p,"Чётче нейросетью",w::T_TEXT);
+                let upscale=crate::upscale::capability_status(ui.ctx());
+                let message=if upscale.offers_install() {
+                    "Нужны Real-ESRGAN и Vulkan. В папке установки файл .exe и папка models должны быть рядом."
+                } else if let Some(reason)=upscale.state.reason() { reason }
+                else { "Real-ESRGAN и Vulkan готовы." };
+                w::wrap(ui,p,message,w::T_HINT,true);
+                w::label(ui,p,"Обычный экспорт работает без модели.",w::T_HINT,true);
+                ui.horizontal_wrapped(|ui| {
+                    use crate::upscale::Availability;
+                    if upscale.offers_install() {
+                        w::setup_hyperlink(ui,p,"Архив Real-ESRGAN",crate::upscale::SETUP_URL);
+                        if w::setup_link(ui,p,"Скопировать путь установки").clicked() {
+                            ui.ctx().copy_text(crate::upscale::dir().to_string_lossy().into_owned());
+                        }
+                    } else if upscale.state==Availability::NoDevice {
+                        w::setup_hyperlink(ui,p,"О Vulkan",crate::upscale::DRIVER_URL);
+                    }
+                    if matches!(upscale.state, Availability::Missing | Availability::NoDevice | Availability::Unknown | Availability::Ready)
+                        && w::setup_link(ui,p,"Проверить снова").clicked() {
+                        crate::upscale::refresh_capability();
+                        ui.ctx().request_repaint();
+                    }
+                });
             }),
             "update" => section(ui, p, "Обновления", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -3686,27 +4116,68 @@ impl App {
                         w::wrap(ui, p, note, w::T_HINT, true);
                     });
                     ui.end_row();
-                    w::form_label(ui, p, "Ускорять обработку на видеокарте", w::FORM_LABEL, false);
-                    ui.horizontal(|ui| {
-                        w::toggle(ui, p, &mut cfg.gpu_encode);
+                });
+            }),
+            "gpu" => section(ui,p,"Ускорение и совместимость",|ui| {
+                    let focus_gpu=self.settings_anchor==Some(SettingsAnchor::Gpu);
+                    if focus_gpu {
+                        self.settings_anchor=None;
+                        ui.scroll_to_cursor(Some(egui::Align::Center));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let gpu=w::toggle(ui, p, &mut cfg.gpu_encode);
+                        if focus_gpu { gpu.request_focus(); }
+                        gpu.on_hover_text("Ускорение нужно для аппаратного кодировщика. Для авторазмытия программа отдельно сравнивает CPU и GPU.");
+                        w::title(ui,p,"Ускорять обработку на видеокарте",w::T_TEXT);
+                    });
                         crate::ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
                         let note = if !cfg.gpu_encode { "Обработка на процессоре".to_string() } else { match crate::ff::gpu_known() {
                             Some(Some(e)) => format!("Доступен кодировщик · {}", crate::ff::gpu_name(e)),
                             Some(None) => {
-                                let why = crate::ff::gpu_why();
-                                if why.is_empty() { "Экспорт на процессоре".to_string() } else { format!("{why}, пока сохраняю на процессоре") }
+                                crate::ff::editor_gpu_notice().unwrap_or_else(||"Экспорт на процессоре.".into())
                             }
                             None => "Проверяю кодировщик…".to_string(),
                         }};
-                        ui.vertical(|ui| {
-                            w::wrap(ui, p, &note, w::T_HINT, true);
-                            if cfg.gpu_encode {
-                                w::wrap(ui, p, "Для авторазмытия программа сравнит скорость CPU и GPU. При сбое продолжит на процессоре.", w::T_HINT, true);
+                    w::wrap(ui,p,note,w::T_HINT,true);
+                    ui.add_space(w::GAP_S);
+                    w::title(ui,p,"Совместимый FFmpeg",w::T_TEXT);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let disabled=(!cfg.gpu_encode).then_some(("Сначала включи ускорение на видеокарте. При отключённом ускорении выбирается CPU.","К переключателю"));
+                            let (pick,help)=w::feature_button_help(ui,p,"Выбрать FFmpeg…",Kind::Soft,disabled);
+                            if help { self.settings_anchor=Some(SettingsAnchor::Gpu); ui.ctx().request_repaint(); }
+                            let pick=if cfg.gpu_encode {
+                                pick.on_hover_text("Выбирай только доверенную копию ffmpeg.exe. Она будет проверена перед NVENC-экспортом; основной FFmpeg не заменится.").clicked()
+                            } else { false };
+                            if pick && cfg.gpu_encode
+                                && let Some(file)=rfd::FileDialog::new().set_title("Совместимый FFmpeg для экспорта")
+                                    .add_filter("FFmpeg", &["exe"]).pick_file()
+                            {
+                                if crate::ff::valid_export_ffmpeg_path(&file) {
+                                    cfg.export_ffmpeg=file.to_string_lossy().into_owned();
+                                    crate::ff::set_export_ffmpeg_path(&cfg.export_ffmpeg);
+                                } else {
+                                    self.say_err("Нужен исполняемый файл FFmpeg на локальном диске.");
+                                }
+                            }
+                            if !cfg.export_ffmpeg.is_empty() && w::button(ui,p,"Сбросить",Kind::Soft).clicked() {
+                                cfg.export_ffmpeg.clear();
+                                crate::ff::set_export_ffmpeg_path("");
                             }
                         });
+                        w::setup_hyperlink(ui,p,"Где скачать FFmpeg","https://ffmpeg.org/download.html#build-windows")
+                            .on_hover_text("Список поставщиков сборок Windows. Ссылка не устанавливает программу.");
+                        if !crate::ff::gpu_why().is_empty() {
+                            w::setup_hyperlink(ui,p,"Драйверы NVIDIA","https://www.nvidia.com/en-us/drivers/")
+                                .on_hover_text("Открыть официальный выбор драйвера. Обновлять его для экспорта на CPU не нужно.");
+                        }
+                        if cfg.export_ffmpeg.is_empty() {
+                            w::wrap(ui,p,"Обычно не нужно. Если текущий FFmpeg требует более новый драйвер, можно выбрать совместимую сборку только для экспорта.",w::T_HINT,true);
+                        } else {
+                            let name=std::path::Path::new(&cfg.export_ffmpeg).file_name().and_then(|v|v.to_str()).unwrap_or("FFmpeg");
+                            w::wrap(ui,p,&format!("Выбран {name}. NVENC проверится при экспорте."),w::T_HINT,true);
+                        }
                     });
-                    ui.end_row();
-                });
             }),
             "live" => section(ui, p, "Клипы во время эфира", |ui| {
                 w::check(ui,p,&mut cfg.shared_live,"Общие настройки эфира для всех стримеров");
@@ -3751,7 +4222,7 @@ impl App {
                 });
             }),
             "twitch" => section(ui, p, "Аккаунт Twitch", |ui| {
-                if cfg.token.is_empty() {
+                if cfg.token.is_empty() && cfg.twitch_connect_available() {
                     w::label(ui, p, "Для сохранения клипов на компьютере подключать Twitch не нужно.", w::T_HINT, true);
                     ui.scope(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -3774,7 +4245,7 @@ impl App {
                     {
                         let (mut paste, mut on) = (false, false);
                         w::secret_row(ui, p, &mut self.token_input, "вставь токен с правом clips:edit", |ui| {
-                            on = w::button(ui, p, "Подключить", Kind::Accent).clicked();
+                            on = ui.add_enabled_ui(!self.token_checking, |ui| w::button(ui, p, "Подключить", Kind::Accent)).inner.clicked();
                             paste = w::button(ui, p, "Вставить", Kind::Soft).on_hover_text("Вставить токен из буфера обмена").clicked();
                         });
                         if paste {
@@ -3788,6 +4259,7 @@ impl App {
                             if raw.is_empty() {
                                 self.token_state = ("Вставь токен в поле выше.".into(), false);
                             } else {
+                                self.token_checking = true;
                                 self.token_state = ("Проверяю токен…".into(), false);
                                 let tx = self.eng.tx.clone();
                                 std::thread::spawn(move || {
@@ -3796,10 +4268,8 @@ impl App {
                             }
                         }
                     }
-                } else if w::button(ui, p, "Отключить Twitch", Kind::Soft).clicked() {
-                    cfg.disconnect_twitch();
-                    self.token_input.clear();
-                    self.token_state = ("Аккаунт отключён.".into(), false);
+                } else if !cfg.token.is_empty() && w::button(ui, p, "Отключить Twitch", Kind::Soft).clicked() {
+                    disconnect_twitch = true;
                 }
                 ui.label(egui::RichText::new(&self.token_state.0).font(w::f(w::T_HINT)).color(if self.token_state.1 { p.ok } else { p.muted }));
                 if !cfg.token.is_empty() {
@@ -3828,7 +4298,7 @@ impl App {
                     if w::button(ui, p, "Удалить FastClipper", Kind::Danger).clicked() {
                         self.confirm_uninstall = Some([true, true, false]);
                     }
-                    w::wrap(ui, p, "Сотрёт настройки, скачанные инструменты и клипы. Сначала покажет, что именно удалится.", w::T_HINT, true);
+                    w::wrap(ui, p, "Можно удалить настройки, проверенные модели и записи клипов по отдельности. Личные и общие файлы сохранятся.", w::T_HINT, true);
                 });
             });
             ui.add_space(w::GAP_S);
@@ -3844,6 +4314,16 @@ impl App {
                 s.cfg = cfg;
                 s.cfg.streamers = streamers;
                 s.save();
+            }
+            if disconnect_twitch {
+                let saved = self.store.lock().unwrap().disconnect_twitch();
+                self.token_state = match saved {
+                    Ok(()) => {
+                        self.token_input.clear();
+                        ("Аккаунт отключён.".into(), false)
+                    }
+                    Err(err) => (format!("Аккаунт не отключён. {}", store::disk_hint(&err)), false),
+                };
             }
         });
     }
@@ -3931,10 +4411,23 @@ pub(crate) fn fit_text(pnt: &egui::Painter, text: &str, font: egui::FontId, max_
     "…".into()
 }
 
+// Preserve the width of the table rather than permanently spending 300 logical
+// pixels on channels when the viewport is narrow or highly zoomed.
+fn streamers_use_overlay(width: f32) -> bool {
+    width < 300.0 + 620.0 + 32.0 + 2.0 * w::GAP_L
+}
+
+#[test]
+fn channels_move_to_overlay_before_squeezing_the_tables() {
+    assert!(streamers_use_overlay(675.0));
+    assert!(streamers_use_overlay(900.0));
+    assert!(!streamers_use_overlay(1100.0));
+}
+
 fn section(ui: &mut Ui, p: &Pal, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(w::GAP_S);
     ui.label(egui::RichText::new(title).font(w::fb(w::T_TEXT)).color(p.muted));
-    w::card(p).show(ui, |ui| {
+    w::section_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         body(ui);
     });
@@ -4013,14 +4506,168 @@ fn slice_summary(duration: Option<f64>, seconds: u32) -> String {
     }
 }
 
-pub(crate) fn remove_clip_files(c:&Clip, keep:impl Fn(&str)->bool) {
-    if c.is_full_recording() {return;}
-    let original=c.rest.get("source_path").and_then(|v|v.as_str()).filter(|s|!s.is_empty());
-    for path in c.files.iter().chain(std::iter::once(&c.src)).filter(|p|!p.is_empty()) {
-        if keep(path) || original.is_some_and(|s|s.replace('/',"\\").eq_ignore_ascii_case(&path.replace('/',"\\"))) {continue;}
-        let _=std::fs::remove_file(path);
-        let _=std::fs::remove_file(Path::new(path).with_extension("txt"));
+#[derive(Default)]
+pub(crate) struct RemovedFiles {
+    deleted: usize,
+    kept: usize,
+    failed: usize,
+    first_error: Option<std::io::Error>,
+}
+impl RemovedFiles {
+    fn error(&mut self, err: std::io::Error) {
+        self.failed += 1;
+        if self.first_error.is_none() { self.first_error = Some(err); }
     }
+    fn merge(&mut self, other: Self) {
+        self.deleted += other.deleted;
+        self.kept += other.kept;
+        self.failed += other.failed;
+        if self.first_error.is_none() { self.first_error = other.first_error; }
+    }
+}
+
+/// Shared paths are kept even when both rows are selected: another row
+/// can remain live after a partial failure of its own.
+fn shared_catalog_media(clips: &[Clip]) -> HashSet<std::path::PathBuf> {
+    let mut owners = std::collections::HashMap::<std::path::PathBuf, Option<&str>>::new();
+    for clip in clips {
+        let mut reference = |path: &str| {
+            let key = store::path_key(Path::new(path));
+            let owner = owners.entry(key).or_insert(Some(clip.id.as_str()));
+            if *owner != Some(clip.id.as_str()) { *owner = None; }
+        };
+        for path in clip.media_references() { reference(path); }
+        for asset in clip.owned_media() { reference(&asset.path); }
+    }
+    owners.into_iter().filter_map(|(path, owner)| owner.is_none().then_some(path)).collect()
+}
+
+fn remove_requested_media(
+    clips: &[Clip],
+    requested: &HashSet<String>,
+    keep: &HashSet<std::path::PathBuf>,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> (HashSet<String>, RemovedFiles) {
+    let shared = shared_catalog_media(clips);
+    let mut ready = requested.clone();
+    let mut total = RemovedFiles::default();
+    for clip in clips.iter().filter(|c| requested.contains(&c.id)) {
+        let result = remove_clip_files_with(clip, |path| {
+            let key = store::path_key(Path::new(path));
+            keep.contains(&key) || shared.contains(&key)
+        }, &mut remove);
+        if result.failed != 0 { ready.remove(&clip.id); }
+        total.merge(result);
+    }
+    (ready, total)
+}
+
+pub(crate) fn remove_clip_files(c: &Clip, keep: impl Fn(&str) -> bool) -> RemovedFiles {
+    remove_clip_files_with(c, keep, |path| std::fs::remove_file(path))
+}
+
+fn remove_clip_files_with(
+    c: &Clip,
+    keep: impl Fn(&str) -> bool,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> RemovedFiles {
+    let owned = c.owned_media();
+    let paths = owned.iter().map(|asset| store::path_key(Path::new(&asset.path))).collect::<HashSet<_>>();
+    let mut result = RemovedFiles::default();
+    let original = c.rest.get("source_path").and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty()).map(|s| store::path_key(Path::new(s)));
+    for path in c.files.iter().map(Path::new).filter(|path| path.is_file()) {
+        if !paths.contains(&store::path_key(path)) { result.kept += 1; }
+    }
+    for asset in owned {
+        let path = Path::new(&asset.path);
+        let key = store::path_key(path);
+        if c.is_full_recording() || keep(&asset.path) || original.as_ref() == Some(&key) {
+            result.kept += usize::from(path.is_file());
+            continue;
+        }
+        match asset.still_owned() {
+            Ok(true) => match remove(path) {
+                Ok(()) => result.deleted += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => result.error(err),
+            },
+            Ok(false) => result.kept += usize::from(path.is_file()),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => result.kept += 1,
+            Err(err) => result.error(err),
+        }
+    }
+    result
+}
+
+#[test]
+fn clip_removal_keeps_failed_rows_for_retry_without_losing_shared_files() {
+    let tmp = crate::live::SessionDir::new("clip-partial-delete").unwrap();
+    let mk = |name| {
+        let p = tmp.0.join(name);
+        std::fs::write(&p, name).unwrap();
+        p
+    };
+    let blocked = mk("busy.mp4");
+    let partial = mk("own-description.txt");
+    let shared = mk("used-by-two-clips.mp4");
+    let unrelated = mk("unrelated.txt");
+    let mut a = Clip { id:"failed".into(), files:vec![blocked.display().to_string(),shared.display().to_string()], ..Default::default() };
+    let b = Clip { id:"shared-catalog-entry".into(), files:vec![shared.display().to_string(),unrelated.display().to_string()], ..Default::default() };
+    for p in [&blocked,&shared,&partial] { a.claim_created_file(p).unwrap(); }
+    let mut catalog = Store { cfg: Default::default(), clips:vec![a,b] };
+    store::write_json(&tmp.0.join("clips.json"),&catalog.clips).unwrap();
+    let requests = ["failed".to_owned(),"shared-catalog-entry".to_owned()].into_iter().collect::<HashSet<_>>();
+    let (ready, out) = remove_requested_media(&catalog.clips,&requests,&HashSet::new(),|p| {
+        if store::path_key(p) == store::path_key(&blocked) { return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)); }
+        std::fs::remove_file(p)
+    });
+    assert_eq!(ready, ["shared-catalog-entry".to_owned()].into_iter().collect());
+    assert_eq!((out.deleted,out.failed), (1,1));
+    catalog.remove_catalog_clips_at(&ready,&tmp.0).unwrap();
+    let saved:Vec<Clip> = store::read_json(&tmp.0.join("clips.json")).unwrap();
+    assert_eq!(saved.iter().map(|clip| clip.id.as_str()).collect::<Vec<_>>(),["failed"]);
+    assert!(blocked.is_file() && shared.is_file() && unrelated.is_file() && !partial.exists());
+
+    // The failed row is still actionable; an already missing sidecar is a
+    // no-op. A draft can still deliberately protect a shared file on retry.
+    let protected = [store::path_key(&shared)].into_iter().collect();
+    let (ready, out) = remove_requested_media(&catalog.clips,&requests,&protected,|p| std::fs::remove_file(p));
+    assert!(ready.contains("failed"));
+    assert_eq!((out.deleted,out.failed), (1,0));
+    catalog.remove_catalog_clips_at(&ready,&tmp.0).unwrap();
+    assert!(catalog.clips.is_empty() && !blocked.exists());
+    assert!(shared.is_file() && unrelated.is_file());
+}
+
+#[test]
+fn clip_removal_deletes_only_explicitly_owned_unchanged_files_not_sources_or_neighbor_notes() {
+    let work = crate::live::SessionDir::new("owned-clip-fixture").unwrap();
+    let source = work.0.join("camera.mp4");
+    let output = work.0.join("edit.mp4");
+    let other_notes = output.with_extension("txt");
+    let own_note = work.0.join("generated-note.txt");
+    let relinked = work.0.join("moved-to-new-source.mp4");
+    for path in [&source, &output, &other_notes, &own_note, &relinked] {
+        std::fs::write(path, b"synthetic fixture").unwrap();
+    }
+    let mut clip = Clip {
+        src: source.to_string_lossy().into_owned(),
+        files: vec![output.to_string_lossy().into_owned(), relinked.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    for owned in [&output, &own_note, &relinked] {
+        clip.claim_created_file(owned).unwrap();
+    }
+    std::fs::write(&relinked, b"user edited and replaced this file").unwrap();
+    let guarded = remove_clip_files(&clip, |path| store::path_key(Path::new(path)) == store::path_key(&own_note));
+    assert_eq!((guarded.deleted, guarded.failed), (1, 0));
+    assert!(!output.exists());
+    assert!(source.exists() && other_notes.exists() && own_note.exists() && relinked.exists());
+    let free = remove_clip_files(&clip, |_| false);
+    assert_eq!((free.deleted, free.failed), (1, 0));
+    assert!(!own_note.exists());
+    assert_eq!(std::fs::read(&relinked).unwrap(), b"user edited and replaced this file");
 }
 
 pub fn fmt_len(sec: f64) -> String {
@@ -4051,6 +4698,7 @@ pub const TG_CHANNEL: &str = "https://t.me/FastClipperApp";
 
 struct UninstallOriginals {
     paths: HashSet<String>,
+    roots: HashSet<String>,
 }
 
 impl UninstallOriginals {
@@ -4062,7 +4710,20 @@ impl UninstallOriginals {
             let path = Path::new(source);
             [Self::key(path), Self::key(&path.with_extension("txt"))]
         }).collect();
-        Self { paths }
+        Self { paths, roots: HashSet::new() }
+    }
+
+    fn protect_file(&mut self, path: &Path) {
+        self.paths.insert(Self::key(path));
+    }
+
+    fn protect_tree(&mut self, path: &Path) {
+        self.roots.insert(Self::key(path).trim_end_matches('\\').to_owned());
+    }
+
+    fn protect_clip_media(&mut self, clip: &Clip) {
+        for name in clip.media_references() { self.protect_file(Path::new(name)); }
+        for asset in clip.owned_media() { self.protect_file(Path::new(&asset.path)); }
     }
 
     fn key(path: &Path) -> String {
@@ -4070,55 +4731,121 @@ impl UninstallOriginals {
             .to_string_lossy().to_lowercase().replace('/', "\\")
     }
 
-    fn contains_under(&self, dir: &Path) -> bool {
-        let key = Self::key(dir);
-        let dir = key.trim_end_matches('\\');
-        let prefix = format!("{dir}\\");
-        self.paths.iter().any(|path| path == dir || path.starts_with(&prefix))
-    }
-
-    fn remove_file(&self, path: &Path) {
-        if !self.paths.contains(&Self::key(path)) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    fn remove_dir(&self, path: &Path) {
-        if !self.contains_under(path) {
-            let _ = std::fs::remove_dir_all(path);
-        }
+    fn protects(&self, path: &Path) -> bool {
+        let key = Self::key(path);
+        self.paths.contains(&key) || self.roots.iter().any(|root| {
+            key == *root || key.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\'))
+        })
     }
 }
 
-fn uninstall_clip_outputs(out: &str, clips: &[Clip], originals: &UninstallOriginals) {
-    for clip in clips.iter().filter(|clip| !clip.is_full_recording()) {
-        for file in clip.files.iter().chain(std::iter::once(&clip.src)) {
-            let path = Path::new(file);
-            let video = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
-                ["mp4", "mkv", "mov", "webm"].iter().any(|format| ext.eq_ignore_ascii_case(format)));
-            if video && path.is_file() {
-                originals.remove_file(path);
-                originals.remove_file(&path.with_extension("txt"));
+/// Do not walk the profile, cache, tools or output trees. Names that are
+/// not defined by the app never become eligible just because of location.
+fn uninstall_profile_entries(
+    app: &Path, settings: bool, tools: bool, protected: &UninstallOriginals,
+    verified_model: impl Fn(&Path) -> bool,
+) -> RemovedFiles {
+    let mut result = RemovedFiles::default();
+    if !uninstall_plain_dir(app) { return result; }
+    let mut remove_entry = |path: &Path, verify: &dyn Fn(&Path) -> bool| {
+        if protected.protects(path) {
+            result.kept += usize::from(path.is_file());
+            return;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !uninstall_regular_file(&meta) => { result.kept += 1; return; }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => { result.error(error); return; }
+        }
+        if !verify(path) { result.kept += 1; return; }
+        match std::fs::remove_file(path) {
+            Ok(()) => result.deleted += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => result.error(error),
+        }
+    };
+    if settings {
+        // Explicit settings formats only. Damaged/unknown data is left on
+        // disk rather than trusted based on a matching filename.
+        for name in ["config.json","base.json","presets.json","censor-words.json"] {
+            remove_entry(&app.join(name), &|p| {
+                use serde_json::Value;
+                if !p.metadata().is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024) { return false; }
+                store::read_json::<Value>(p).is_some_and(|value| match name {
+                    "config.json" => value["theme"].is_string() && value["out_dir"].is_string()
+                        && value["streamers"].is_array(),
+                    "base.json" => value.as_array().is_some_and(|rows| rows.iter().all(|row| row["login"].is_string())),
+                    "presets.json" => value["list"].is_array(),
+                    "censor-words.json" => value.as_array().is_some_and(|words| words.iter().all(Value::is_string)),
+                    _ => false,
+                })
+            });
+        }
+    }
+    if tools {
+        let models = app.join("tools").join("whisper");
+        if uninstall_plain_dir(&app.join("tools")) && uninstall_plain_dir(&models) {
+            for (_,name,_,_) in crate::subs::MODELS {
+                remove_entry(&models.join(name), &verified_model);
             }
         }
     }
+    result
+}
+
+fn uninstall_regular_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Do not follow symlinks, junctions or other reparse entries.
+        if metadata.file_attributes() & 0x400 != 0 { return false; }
+    }
+    metadata.file_type().is_file()
+}
+
+fn uninstall_clip_outputs(out: &str, clips: &[Clip], originals: &UninstallOriginals) -> RemovedFiles {
+    uninstall_clip_outputs_with(out, clips, originals, |path| std::fs::remove_file(path))
+}
+
+fn uninstall_clip_outputs_with(
+    out: &str, clips: &[Clip], originals: &UninstallOriginals,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> RemovedFiles {
+    let mut result = RemovedFiles::default();
+    let shared = shared_catalog_media(clips);
+    for clip in clips {
+        result.merge(remove_clip_files_with(clip, |path| {
+            let path = Path::new(path);
+            originals.protects(path) || shared.contains(&store::path_key(path))
+        }, &mut remove));
+    }
+    if result.failed != 0 { return result; }
     let root = Path::new(out);
     if !root.is_absolute() || root.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !uninstall_plain_dir(root) {
-        return;
+        return result;
     }
     for category in &store::CATEGORIES[..5] {
-        prune_empty(&root.join(category));
+        let dir = root.join(category);
+        if !originals.protects(&dir) && uninstall_plain_dir(&dir) { let _ = std::fs::remove_dir(dir); }
     }
     for clip in clips.iter().filter(|clip| !clip.login.is_empty()) {
-        prune_empty(&root.join(store::safe_name(&clip.login)));
+        let dir = root.join(store::safe_name(&clip.login));
+        if !originals.protects(&dir) && uninstall_plain_dir(&dir) { let _ = std::fs::remove_dir(dir); }
     }
     // Метка подтверждает происхождение папки. Удаляем её только после того, как в папке не осталось других файлов.
     if uninstall_may_remove_root(out) && std::fs::read_dir(root).is_ok_and(|children| {
         children.into_iter().all(|entry| entry.is_ok_and(|entry| entry.file_name() == store::OWN_MARK))
     }) {
-        originals.remove_file(&root.join(store::OWN_MARK));
-        let _ = std::fs::remove_dir(root);
+        let marker = root.join(store::OWN_MARK);
+        if !originals.protects(&marker) && marker.symlink_metadata().is_ok_and(|meta| uninstall_regular_file(&meta) && meta.len() == 11)
+            && std::fs::read(&marker).is_ok_and(|bytes| bytes == b"FastClipper")
+        {
+            let _ = std::fs::remove_file(marker);
+            let _ = std::fs::remove_dir(root);
+        }
     }
+    result
 }
 
 /// Проверки корневой папки клипов перед удалением пустого каталога.
@@ -4154,19 +4881,6 @@ fn uninstall_plain_dir(path: &Path) -> bool {
         }
         metadata.is_dir()
     })
-}
-
-/// Убирает папку и её подпапки, только если в них не осталось файлов.
-fn prune_empty(d: &std::path::Path) {
-    if !uninstall_plain_dir(d) { return; }
-    if let Ok(rd) = std::fs::read_dir(d) {
-        for e in rd.flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                prune_empty(&e.path());
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(d);
 }
 
 #[cfg(test)]
@@ -4303,7 +5017,10 @@ mod uninstall_tests {
         fs::write(clip_path.with_extension("txt"), "description").unwrap();
         fs::write(&source, "original").unwrap();
         fs::write(source.with_extension("txt"), "notes").unwrap();
-        let clips = [Clip { files: vec![clip_path.to_string_lossy().into_owned()], ..Default::default() }];
+        let mut clip = Clip { files: vec![clip_path.to_string_lossy().into_owned()], ..Default::default() };
+        clip.claim_created_file(&clip_path).unwrap();
+        clip.claim_created_file(&clip_path.with_extension("txt")).unwrap();
+        let clips = [clip];
         let originals = UninstallOriginals::from_clips(&clips);
 
         uninstall_clip_outputs(root.to_str().unwrap(), &clips, &originals);
@@ -4313,6 +5030,115 @@ mod uninstall_tests {
         assert_eq!(fs::read_to_string(&source).unwrap(), "original");
         assert_eq!(fs::read_to_string(source.with_extension("txt")).unwrap(), "notes");
         assert!(root.join(store::OWN_MARK).is_file());
+    }
+
+    #[test]
+    fn uninstall_media_failure_preserves_root_and_leaves_retryable_files() {
+        let tmp = crate::live::SessionDir::new("uninstall-retry").unwrap();
+        let root = tmp.0.join("FastClipper");
+        fs::create_dir(&root).unwrap();
+        store::mark_own(&root);
+        let folder = root.join("Клипы");
+        fs::create_dir(&folder).unwrap();
+        let keep = folder.join("busy.mp4");
+        let gone = folder.join("ready.mp4");
+        fs::write(&keep,b"busy synthetic").unwrap();
+        fs::write(&gone,b"ready synthetic").unwrap();
+        let mut clip = Clip { files:vec![keep.display().to_string(),gone.display().to_string()], ..Default::default() };
+        for path in [&keep,&gone] { clip.claim_created_file(path).unwrap(); }
+        let clips = [clip];
+        let originals = UninstallOriginals::from_clips(&clips);
+        let attempt = uninstall_clip_outputs_with(root.to_str().unwrap(), &clips, &originals, |p| {
+            if store::path_key(p) == store::path_key(&keep) { return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)); }
+            fs::remove_file(p)
+        });
+        assert_eq!((attempt.deleted,attempt.failed),(1,1));
+        assert!(root.join(store::OWN_MARK).is_file() && keep.is_file() && !gone.exists());
+        let retry = uninstall_clip_outputs(root.to_str().unwrap(), &clips, &originals);
+        assert_eq!((retry.deleted,retry.failed),(1,0));
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn uninstall_partial_failure_and_retry_keep_shared_catalog_media() {
+        let tmp = crate::live::SessionDir::new("uninstall-shared-and-busy").unwrap();
+        let root = tmp.0.join("FastClipper");
+        fs::create_dir(&root).unwrap();
+        store::mark_own(&root);
+        let write = |name| {
+            let path = root.join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let shared = write("shared.mp4");
+        let removed = write("private.mp4");
+        let busy = write("busy.mp4");
+        let other = write("unregistered.txt");
+        let mut a = Clip { id:"creator".into(), files:vec![shared.display().to_string(),removed.display().to_string()], ..Default::default() };
+        let mut b = Clip { id:"dependent".into(), src: shared.display().to_string(), files:vec![busy.display().to_string()], ..Default::default() };
+        for path in [&shared,&removed] { a.claim_created_file(path).unwrap(); }
+        b.claim_created_file(&busy).unwrap();
+        let clips = [a,b];
+        let keep = UninstallOriginals::from_clips(&clips);
+        let first = uninstall_clip_outputs_with(root.to_str().unwrap(), &clips, &keep, |path| {
+            if store::path_key(path) == store::path_key(&busy) {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            fs::remove_file(path)
+        });
+        assert_eq!((first.deleted,first.failed),(1,1));
+        assert!(shared.is_file() && busy.is_file() && other.is_file() && !removed.exists());
+        let retry = uninstall_clip_outputs(root.to_str().unwrap(), &clips, &keep);
+        assert_eq!((retry.deleted,retry.failed),(1,0));
+        assert!(shared.is_file() && other.is_file() && !busy.exists());
+    }
+
+    #[test]
+    fn uninstall_settings_and_models_keep_portable_outputs_and_unknown_files() {
+        let tmp = crate::live::SessionDir::new("uninstall-portable").unwrap();
+        let profile = tmp.0.join("profile");
+        let portable = profile.join("home/Videos/FastClipper");
+        let models = profile.join("tools/whisper");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&models).unwrap();
+        let config = profile.join("config.json");
+        let templates = profile.join("presets.json");
+        let catalog = profile.join("clips.json");
+        let keep_movie = portable.join("created.mp4");
+        let keep_note = portable.join("created.txt");
+        let unregistered = profile.join("personal.txt");
+        let manual_tool = profile.join("tools/ffmpeg.exe");
+        let known_model = models.join(crate::subs::MODELS[0].1);
+        let locked_model = models.join(crate::subs::MODELS[1].1);
+        for (file,bytes) in [(&config,r#"{"theme":"dark","out_dir":"fixture","streamers":[]}"#),(&templates,r#"{"list":[]}"#),
+            (&catalog,"[]"),(&keep_movie,"movie"),(&keep_note,"note"),
+            (&unregistered,"personal"),(&manual_tool,"manual"),(&known_model,"verified"),(&locked_model,"clip asset")] {
+            fs::write(file,bytes).unwrap();
+        }
+        let mut clip = Clip { id:"portable".into(), files:vec![keep_movie.display().to_string(),locked_model.display().to_string()], ..Default::default() };
+        clip.claim_created_file(&keep_movie).unwrap();
+        clip.claim_created_file(&keep_note).unwrap();
+        let mut keep = UninstallOriginals::from_clips([&clip]);
+        keep.protect_clip_media(&clip);
+        keep.protect_tree(&portable);
+        // Settings + models, no clips selected. The verifier is injected so
+        // this only uses tiny local files, not downloaded model weights.
+        let result = uninstall_profile_entries(&profile,true,true,&keep,|_| true);
+        assert_eq!((result.deleted, result.failed),(3,0));
+        assert!(!config.exists() && !templates.exists() && !known_model.exists());
+        for path in [&catalog,&keep_movie,&keep_note,&unregistered,&manual_tool,&locked_model] {
+            assert!(path.is_file(), "{path:?}");
+        }
+
+        // A custom output directory inside the tools area and unknown
+        // content at a reserved name are both deliberately left untouched.
+        fs::write(&known_model,b"custom output").unwrap();
+        fs::write(&config,br#"{"personal":"not a FastClipper config"}"#).unwrap();
+        keep.protect_tree(&models);
+        let result = uninstall_profile_entries(&profile,true,true,&keep,|_| true);
+        assert_eq!((result.deleted, result.failed),(0,0));
+        assert_eq!(fs::read(&known_model).unwrap(), b"custom output");
+        assert!(config.is_file());
     }
 
     #[test]
@@ -4330,8 +5156,6 @@ mod uninstall_tests {
         let originals = UninstallOriginals::from_clips([&clip, &history_clip]);
 
         uninstall_clip_outputs(root.to_str().unwrap(), &[clip], &originals);
-        originals.remove_dir(&tmp.0);
-
         assert!(!root.exists());
         assert_eq!(fs::read_to_string(&source).unwrap(), "original");
         assert_eq!(fs::read_to_string(source.with_extension("txt")).unwrap(), "notes");

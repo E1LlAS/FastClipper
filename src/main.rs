@@ -71,10 +71,19 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba: px, width: s, height: s }
 }
 
-struct Root(app::App, Option<selftest::Test>, Option<scroll::AutoScroll>);
+struct Root(app::App, Option<selftest::Test>, Option<scroll::AutoScroll>, Option<std::path::PathBuf>);
 
 impl eframe::App for Root {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        let closing = ui.ctx().input(|i| i.viewport().close_requested());
+        if closing {
+            if self.0.editor.is_exporting() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.0.notice_export_before_exit();
+            } else if self.0.update_blocks_shutdown() || !self.0.editor.prepare_close() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
         if let Some(t) = self.1.as_mut().filter(|t| t.emoji) {
             if selftest::emoji(ui, t) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -83,6 +92,12 @@ impl eframe::App for Root {
         }
         if let Some(scroll) = &self.2 { scroll.apply(ui.ctx()); }
         self.0.frame(ui);
+        self.0.editor.close_dialog(ui.ctx());
+        if let Some(marker) = self.3.take() {
+            if let Err(message) = update::acknowledge_ready(&marker) {
+                diagnostics::record(format_args!("Не удалось подтвердить запуск после обновления: {message}"));
+            }
+        }
         if let Some(scroll) = &self.2 { scroll.draw(ui.ctx()); }
         if let Some(t) = self.1.as_mut() {
             ui.ctx().request_repaint();
@@ -108,7 +123,30 @@ impl eframe::App for Root {
     }
 }
 
+fn startup_error(text: &str) {
+    #[cfg(windows)]
+    rfd::MessageDialog::new().set_title("FastClipper").set_description(text)
+        .set_level(rfd::MessageLevel::Warning).show();
+    eprintln!("{text}");
+}
+
+fn open_profile_writer() -> Option<store::ProfileWriter> {
+    match store::ProfileWriter::acquire() {
+        Ok(writer) => Some(writer),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            startup_error("Этот профиль FastClipper уже открыт. Закрой другое окно или используй отдельный профиль.");
+            None
+        }
+        Err(err) => { startup_error(&format!("Не удалось открыть профиль FastClipper: {err}")); None }
+    }
+}
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(upscale::VULKAN_PROBE_ARG)) {
+        // This process only queries Vulkan; never opens a profile, app window or network.
+        upscale::run_vulkan_probe_worker();
+    }
     // FC_NO_GPU: проверка сохранения на процессоре
     if std::env::var_os("FC_NO_GPU").is_some() {
         ff::GPU_ON.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -178,6 +216,7 @@ fn main() -> eframe::Result {
     }
     // --titleflow отчёт.txt файл: клип добавляется как обычно, в отчёт пишется, когда и на что менялось название
     if args.len() > 3 && args[1] == "--titleflow" {
+        let Some(_profile) = open_profile_writer() else { return Ok(()); };
         let store: store::Shared = std::sync::Arc::new(std::sync::Mutex::new(store::Store::load()));
         let (tx, _rx) = crossbeam_channel::unbounded();
         let eng = engine::Engine::new(store.clone(), tx);
@@ -280,6 +319,7 @@ fn main() -> eframe::Result {
     }
     // --movierun / --ytrun источник отчёт; --slicerun источник отчёт секунд_в_части.
     if args.len() > 3 && matches!(args[1].as_str(), "--movierun" | "--ytrun" | "--slicerun") {
+        let Some(_profile) = open_profile_writer() else { return Ok(()); };
         let seconds = if args[1] == "--slicerun" {
             let Some(seconds) = args.get(4).and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0) else {
                 let _ = std::fs::write(&args[3], "Нужна длительность части в секундах.");
@@ -375,7 +415,7 @@ fn main() -> eframe::Result {
         let r = twitch::download(&args[2], &out, None, |_| {});
         let n = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         let _ = std::fs::remove_file(&out);
-        let _ = std::fs::write(&args[3], format!("{:?} {} байт за {:.1} с, прокси {:?}", r, n, t0.elapsed().as_secs_f64(), proxy));
+        let _ = std::fs::write(&args[3], format!("скачано={} {} байт за {:.1} с, прокси={}", r.is_ok(), n, t0.elapsed().as_secs_f64(), proxy.is_some()));
         return Ok(());
     }
     // --ffmpegtest файл_отчёта: поставить ffmpeg, если его нет
@@ -393,16 +433,21 @@ fn main() -> eframe::Result {
         let _ = std::fs::write(&args[4], format!("{:?} за {:.0} с", r, t0.elapsed().as_secs_f64()));
         return Ok(());
     }
-    update::cleanup();
+    let Some(profile) = open_profile_writer() else { return Ok(()); };
     // FC_TEST=папка: проверка по сценарию, окно за краем экрана, снимки и журнал в эту папку
     let test = std::env::var("FC_TEST").ok().map(selftest::Test::new);
+    let update_marker = update::ready_marker(&args);
     let mut vb = egui::ViewportBuilder::default().with_title("FastClipper").with_inner_size([1360.0, 820.0]).with_min_inner_size([1100.0, 680.0]).with_icon(icon());
     if test.is_some() {
         vb = vb.with_position([-4000.0, -4000.0]).with_taskbar(false);
     }
     let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
-    let result = eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None)))));
+    let result = eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None, update_marker)))));
     diagnostics::record(format_args!("Закрытие окна | штатно={}", result.is_ok()));
+    drop(profile);
+    if result.is_ok() && update::RESTART_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+        if let Err(message) = update::restart() { startup_error(&message); }
+    }
     result
 }
 
@@ -610,25 +655,29 @@ pub fn nettest() -> String {
             std::thread::spawn(move || {
                 let h = host(&url);
                 let mut out = String::new();
-                let t0 = Instant::now();
-                let addrs: Vec<std::net::SocketAddr> = (h.as_str(), 443).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
-                out += &format!("  адреса ({:.1} с): {}\n", t0.elapsed().as_secs_f64(), if addrs.is_empty() { "не нашлись".into() } else { addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", ") });
-                for a in addrs.iter().take(4) {
-                    let t = Instant::now();
-                    let r = std::net::TcpStream::connect_timeout(a, Duration::from_secs(6));
-                    out += &format!("  напрямую {}: {}\n", a.ip(), match r { Ok(_) => format!("соединился за {} мс", t.elapsed().as_millis()), Err(e) => format!("нет ({e})") });
+                if !proxy::configured() {
+                    let t0 = Instant::now();
+                    let addrs: Vec<std::net::SocketAddr> = (h.as_str(), 443).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+                    out += &format!("  прямой маршрут: {} адресов за {:.1} с\n", addrs.len(), t0.elapsed().as_secs_f64());
+                    for a in addrs.iter().take(4) {
+                        let t = Instant::now();
+                        let r = std::net::TcpStream::connect_timeout(a, Duration::from_secs(6));
+                        out += &format!("  напрямую: {} за {} мс\n", if r.is_ok() { "есть связь" } else { "нет связи" }, t.elapsed().as_millis());
+                    }
+                } else {
+                    out += "  Прямой маршрут не проверялся: настроен прокси.\n";
                 }
                 let t = Instant::now();
                 let r = twitch::agent_long().get(&url).header("Range", "bytes=0-65535").call();
                 // любой ответ сервера, даже отказ с кодом 400 или 403, значит, что связь с ним есть
                 let own_ok = r.is_ok();
-                out += &format!("  программа: {} за {:.1} с\n", match r { Ok(mut r) => { let code = r.status().as_u16(); let n = r.body_mut().read_to_vec().map(|v| v.len()).unwrap_or(0); format!("сервер ответил (код {code}, {n} байт)") } Err(e) => format!("нет ({e})") }, t.elapsed().as_secs_f64());
+                out += &format!("  программа: {} за {:.1} с\n", match r { Ok(mut r) => { let code = r.status().as_u16(); let n = r.body_mut().read_to_vec().map(|v| v.len()).unwrap_or(0); format!("сервер ответил (код {code}, {n} байт)") } Err(_) => "нет связи".into() }, t.elapsed().as_secs_f64());
                 let t = Instant::now();
                 let mut c = std::process::Command::new(kick::curl_exe());
                 c.args(["-sS", "-L", "-o", "NUL", "-r", "0-65535", "--connect-timeout", "15", "-m", "30", "-w", "код %{http_code}, %{size_download} байт, адрес %{remote_ip}", &url]);
                 let r = ff::hide(&mut c).output();
                 let curl_ok = r.as_ref().is_ok_and(|o| { let s = String::from_utf8_lossy(&o.stdout); s.contains("код ") && !s.contains("код 000") });
-                out += &format!("  curl: {} за {:.1} с\n", match r { Ok(o) => format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()), Err(e) => format!("не запустился ({e})") }, t.elapsed().as_secs_f64());
+                out += &format!("  curl: {} за {:.1} с\n", match r { Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(), Err(e) => format!("не запустился ({e})") }, t.elapsed().as_secs_f64());
                 let verdict = match (own_ok, curl_ok) {
                     (true, _) => "РАБОТАЕТ",
                     (false, true) => "РАБОТАЕТ ТОЛЬКО ЗАПАСНЫМ ПУТЁМ (curl)",
@@ -640,7 +689,7 @@ pub fn nettest() -> String {
         .collect();
     let mut text = format!("FastClipper {} — проверка сети, {}\n", update::VERSION, chrono::Local::now().format("%d.%m.%Y %H:%M"));
     // в адресе прокси могут быть логин и пароль: в отчёт только то, что после «@»
-    text += &format!("Прокси: {}\n", proxy.as_ref().map(|p| p.rsplit('@').next().unwrap_or("").to_string()).unwrap_or_else(|| "нет, программа ходит в сеть напрямую".into()));
+    text += &format!("Прокси: {}\n", if proxy.is_some() { "включён" } else { "не настроен" });
     let parts: Vec<String> = jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| "== проверка сорвалась\n".into())).collect();
     let bad = parts.iter().filter(|p| p.lines().next().is_some_and(|l| l.ends_with("НЕТ СВЯЗИ"))).count();
     // итог одной строкой: остальное нужно только тому, кто будет разбираться

@@ -105,27 +105,18 @@ mod description_tests {
 // ---------- скачиваемые инструменты ----------
 
 pub fn ytdlp_path() -> PathBuf {
-    tools_dir().join("yt-dlp.exe")
+    let path = tools_dir().join("manual").join("yt-dlp.exe");
+    [ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
+        .or_else(||ff::which("yt-dlp.exe")).unwrap_or(path)
 }
 
-static TOOL_LOCK: Mutex<()> = Mutex::new(());
-
-/// yt-dlp.exe скачивается при первом обращении к YouTube.
-pub fn ensure_ytdlp(say: &dyn Fn(String)) -> R<PathBuf> {
-    let _g = TOOL_LOCK.lock().unwrap();
+/// Explicitly installed or bundled tools; no automatic execution from an
+/// unpinned feed and no fallback to previous unverified downloads.
+pub fn ensure_ytdlp(_say: &dyn Fn(String)) -> R<PathBuf> {
     let p = ytdlp_path();
-    if p.is_file() {
-        return Ok(p);
+    if p.is_file() { Ok(p) } else {
+        Err(format!("Для YouTube установи официальный yt-dlp.exe рядом с FastClipper, в PATH или в {}.", tools_dir().join("manual").display()))
     }
-    std::fs::create_dir_all(tools_dir()).map_err(|e| e.to_string())?;
-    say("Скачиваю yt-dlp для работы с YouTube, один раз…".into());
-    twitch::download("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", &p, None, |f| {
-        say(format!("Скачиваю yt-dlp для работы с YouTube, один раз… {:.0}%", f * 100.0))
-    })
-    .map_err(|e| format!("yt-dlp не скачался: {e}"))?;
-    // без этого в строке состояния навсегда оставалось «…100%», будто скачивание ещё идёт
-    say("yt-dlp скачан, YouTube готов к работе".into());
-    Ok(p)
 }
 
 /// Останавливает процесс вместе с его потомками: yt-dlp.exe сам запускает настоящий процесс и ffmpeg,
@@ -568,7 +559,7 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let Some((url, out)) = urls.iter().enumerate().find_map(|(i, url)| {
         let path = folder.join(format!("{name} {:02}.mp4", i + 1));
-        (!path.exists()).then_some((url, path))
+        (!path.exists() && !path.with_extension("credits.txt").exists()).then_some((url,path))
     }) else {
         return Err("Все видео этой темы уже скачаны.".into());
     };
@@ -596,8 +587,15 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
         if stop.load(Ordering::Relaxed) {
             return Err("остановлено".into());
         }
-        std::fs::rename(&converted, &out).map_err(|e| e.to_string())?;
-        let _ = std::fs::write(out.with_extension("credits.txt"), attribution.replace(" | ", "\n"));
+        use std::io::Write;
+        let credits=out.with_extension("credits.txt");
+        let mut f=std::fs::File::create_new(&credits).map_err(|e|format!("Не удалось сохранить сведения об авторе: {e}"))?;
+        let written=f.write_all(attribution.replace(" | ","\n").as_bytes()).and_then(|_|f.sync_all());
+        drop(f);
+        if let Err(err)=written.and_then(|_|crate::store::publish_created(&converted,&out)){
+            let _=std::fs::remove_file(&credits);
+            return Err(format!("Не удалось сохранить фон и сведения об авторе: {err}"));
+        }
         progress(1.0);
         Ok(out)
     })();

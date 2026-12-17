@@ -30,11 +30,11 @@ pub fn hide(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn exe_dir() -> PathBuf {
+pub(crate) fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
 }
 
-fn which(name: &str) -> Option<PathBuf> {
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
@@ -45,7 +45,7 @@ pub fn ffmpeg() -> Option<PathBuf> {
     static F: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let mut g = F.lock().unwrap();
     if g.is_none() {
-        *g = [exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("ffmpeg.exe")]
+        *g = [exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("manual").join("ffmpeg.exe")]
             .into_iter()
             .find(|c| c.is_file())
             .or_else(|| which("ffmpeg.exe"));
@@ -53,73 +53,18 @@ pub fn ffmpeg() -> Option<PathBuf> {
     g.clone()
 }
 
-/// Если ffmpeg нет, скачивает сборку для Windows (около 100 МБ) в папку инструментов программы, один раз.
-pub fn ensure_ffmpeg(step: &dyn Fn(String)) -> Result<PathBuf, String> {
-    if let Some(f) = ffmpeg() {
-        return Ok(f);
-    }
-    // Несколько заданий могут одновременно запросить первую установку.
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = ffmpeg() {
-        return Ok(f);
-    }
-    let dir = crate::store::tools_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zip_path = dir.join(format!("ffmpeg_download_{}.zip", std::process::id()));
-    let urls = [
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-    ];
-    let mut last = String::new();
-    for url in urls {
-        step("Скачиваю ffmpeg для работы с видео, один раз, около 200 МБ…".into());
-        let r = crate::twitch::download(url, &zip_path, None, |f| step(format!("Скачиваю ffmpeg, один раз… {:.0}%", f * 100.0)));
-        if let Err(e) = r {
-            last = e;
-            continue;
-        }
-        step("Распаковываю ffmpeg…".into());
-        let got = (|| -> Result<(), String> {
-            let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-            let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-            let mut found = false;
-            for i in 0..z.len() {
-                let mut e = z.by_index(i).map_err(|e| e.to_string())?;
-                let name = e.name().map_err(|x| x.to_string())?.replace('\\', "/");
-                let base = name.rsplit('/').next().unwrap_or("").to_lowercase();
-                if matches!(base.as_str(), "ffmpeg.exe" | "ffplay.exe" | "ffprobe.exe") && name.contains("/bin/") {
-                    let out = dir.join(&base);
-                    // Не отдаём другим потокам незавершённый или повреждённый exe.
-                    let tmp = out.with_extension(format!("{}.part", std::process::id()));
-                    let result = (|| -> std::io::Result<()> {
-                        let mut w = std::fs::File::create(&tmp)?;
-                        std::io::copy(&mut e, &mut w)?;
-                        drop(w);
-                        std::fs::rename(&tmp, &out)
-                    })();
-                    if let Err(err) = result {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(err.to_string());
-                    }
-                    found |= base == "ffmpeg.exe";
-                }
-            }
-            if found { Ok(()) } else { Err("в архиве нет ffmpeg.exe".into()) }
-        })();
-        let _ = std::fs::remove_file(&zip_path);
-        match got {
-            Ok(()) => {
-                if let Some(f) = ffmpeg() {
-                    step("ffmpeg установлен".into());
-                    return Ok(f);
-                }
-                last = "ffmpeg не запустился после распаковки".into();
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(format!("ffmpeg не скачался ({last}). Проверь интернет и перезапусти программу."))
+/// Existing bundled or explicitly installed copies only. Never run a
+/// binary from the old mutable-release cache without a publisher pin.
+pub fn ensure_ffmpeg(_step: &dyn Fn(String)) -> Result<PathBuf, String> {
+    ffmpeg().ok_or_else(|| format!(
+        "FFmpeg не установлен: скачай проверенную сборку с официального сайта и положи ffmpeg.exe рядом с FastClipper, в PATH или в {}. Старые автоматически скачанные копии не запускаются.",
+        crate::store::tools_dir().join("manual").display()
+    ))
+}
+
+pub(crate) fn ffprobe() -> Option<PathBuf> {
+    ffmpeg().map(|p|p.with_file_name("ffprobe.exe")).filter(|p|p.is_file())
+        .or_else(||which("ffprobe.exe"))
 }
 
 pub fn ffplay() -> Option<PathBuf> {
@@ -128,8 +73,10 @@ pub fn ffplay() -> Option<PathBuf> {
     if p.is_file() { Some(p) } else { which("ffplay.exe") }
 }
 
-fn base_cmd() -> Command {
-    let mut c = Command::new(ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
+fn base_cmd() -> Command { base_cmd_with(None) }
+
+fn base_cmd_with(exe: Option<&Path>) -> Command {
+    let mut c = Command::new(exe.map(Path::to_path_buf).or_else(ffmpeg).unwrap_or_else(|| PathBuf::from("ffmpeg")));
     hide(&mut c);
     c.args(["-hide_banner", "-loglevel", "error", "-y"]);
     c
@@ -230,11 +177,49 @@ pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, m
 }
 
 pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
-    args: &[S], stop: &AtomicBool, max: Duration, mut progress: Option<(f64, &mut dyn FnMut(f64))>,
+    args: &[S], stop: &AtomicBool, max: Duration, progress: Option<(f64, &mut dyn FnMut(f64))>,
+) -> Output {
+    run_monitored_with(None, args, stop, max, progress)
+}
+
+/// Keep the entire bounded analysis log, not a diagnostic suffix.  If the
+/// event budget is exhausted the result is unusable, never a partial success.
+pub(crate) fn run_for_audio_analysis<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, max: Duration) -> Output {
+    run_with_log(None, args, stop, max, None, true)
+}
+
+fn analysis_log(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut buffer = [0; 8192];
+    let mut log = Vec::new();
+    let mut exceeded = false;
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) if !exceeded && log.len() + n <= LIMIT => log.extend_from_slice(&buffer[..n]),
+            Ok(_) => exceeded = true, // keep draining so FFmpeg is never blocked
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if exceeded { return Err(std::io::Error::other("Журнал анализа звука превысил лимит. Выбери меньший отрезок.")); }
+    Ok(log)
+}
+
+pub(crate) fn run_monitored_with<S: AsRef<std::ffi::OsStr>>(
+    exe: Option<&Path>, args: &[S], stop: &AtomicBool, max: Duration,
+    progress: Option<(f64, &mut dyn FnMut(f64))>,
+) -> Output {
+    run_with_log(exe, args, stop, max, progress, false)
+}
+
+fn run_with_log<S: AsRef<std::ffi::OsStr>>(
+    exe: Option<&Path>, args: &[S], stop: &AtomicBool, max: Duration,
+    mut progress: Option<(f64, &mut dyn FnMut(f64))>, whole_log: bool,
 ) -> Output {
     let export = args.iter().any(|a| a.as_ref() == "-filter_complex_threads")
         && args.iter().any(|a| a.as_ref() == "[v]") && progress.is_some();
-    let mut c = base_cmd();
+    let mut c = base_cmd_with(exe);
     if progress.is_some() {
         c.args(["-progress", "pipe:1", "-stats_period", "0.5", "-nostats"]);
     }
@@ -245,36 +230,36 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
         Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
     };
     // ошибки читаются в отдельном потоке: иначе при длинном выводе ffmpeg встанет, упёршись в полный канал
-    let reader = child.stderr.take().map(|s| std::thread::spawn(move || error_tail(s)));
+    let reader = child.stderr.take().map(|s| std::thread::spawn(move || {
+        if whole_log { analysis_log(s) } else { Ok(error_tail(s)) }
+    }));
     let (progress_tx, progress_rx) = std::sync::mpsc::channel();
     let progress_reader = child.stdout.take().map(|stdout| std::thread::spawn(move || {
-        let mut frame = 0u64;
+        let mut sample = (0., 0u64);
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(n) = line.strip_prefix("frame=").and_then(|v| v.trim().parse::<u64>().ok()) {
-                frame = n;
+                sample.1 = n;
             }
-            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|s| s.parse::<f64>().ok()) {
-                let _ = progress_tx.send((us / 1e6, frame));
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                sample.0 = us / 1e6;
+            }
+            if line.starts_with("progress=") {
+                let _ = progress_tx.send(sample);
+                sample = (0., 0);
             }
         }
+        // Preserve the last frame/time even if FFmpeg exits mid-report.
+        if sample != (0., 0) { let _ = progress_tx.send(sample); }
     }));
     let began = Instant::now();
     let mut note = "";
-    let mut latest = (0., 0u64);
     let mut next_log = began;
     let mut next_check = began;
     let mut advanced = began;
     let mut high_water = (0., 0u64);
     let status = loop {
-        if let Some((duration, callback)) = progress.as_mut() {
-            if let Some(sample) = progress_rx.try_iter().last() {
-                if sample.0 > high_water.0 || sample.1 > high_water.1 {
-                    high_water = (sample.0.max(high_water.0), sample.1.max(high_water.1));
-                    advanced = Instant::now();
-                }
-                latest = sample;
-                callback((sample.0 / *duration).clamp(0.0, 0.99));
-            }
+        if record_progress(&progress_rx, &mut high_water, &mut progress, export) {
+            advanced = Instant::now();
         }
 
         match child.try_wait() {
@@ -291,7 +276,7 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
             let (memory, critical) = export_memory(&child);
             if critical || (export && Instant::now() >= next_log) {
                 next_log = Instant::now() + Duration::from_secs(10);
-                crate::diagnostics::record(format_args!("FFmpeg | кадр={} время={:.2}с | {memory}", latest.1, latest.0));
+                crate::diagnostics::record(format_args!("FFmpeg | кадр={} время={:.2}с | {memory}", high_water.1, high_water.0));
             }
             if critical {
                 note = MEMORY_STOP;
@@ -307,15 +292,64 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
         }
         std::thread::sleep(Duration::from_millis(150));
     };
+    // Stop taking PID samples as soon as the process exits, before draining its pipes.
     if let Some(reader) = progress_reader {
         let _ = reader.join();
     }
-    let mut stderr = reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    // try_wait can see exit before the stdout reader delivers its final report.
+    // Finish counting it before the editor decides whether fallback is safe.
+    record_progress(&progress_rx, &mut high_water, &mut progress, export);
+    let mut stderr = match reader.and_then(|t| t.join().ok()) {
+        Some(Ok(log)) => log,
+        Some(Err(e)) => return Output{status:failed_status(),stdout:vec![],stderr:e.to_string().into_bytes()},
+        None if whole_log => return Output{status:failed_status(),stdout:vec![],stderr:"Не удалось прочитать анализ звука.".as_bytes().into()},
+        None => vec![],
+    };
     if !note.is_empty() {
         stderr.extend_from_slice(format!("
 {note}").as_bytes());
     }
     Output { status, stdout: vec![], stderr }
+}
+
+fn record_progress(
+    rx: &std::sync::mpsc::Receiver<(f64, u64)>,
+    high_water: &mut (f64, u64),
+    progress: &mut Option<(f64, &mut dyn FnMut(f64))>,
+    export: bool,
+) -> bool {
+    let Some((duration, callback)) = progress else { return false; };
+    let before = *high_water;
+    let mut latest = None;
+    for sample in rx.try_iter() {
+        high_water.0 = high_water.0.max(sample.0);
+        high_water.1 = high_water.1.max(sample.1);
+        latest = Some(sample.0);
+    }
+    let moved = *high_water != before;
+    if export {
+        if moved { callback((high_water.0 / *duration).clamp(0.0, 0.99)); }
+    } else if let Some(seconds) = latest {
+        callback((seconds / *duration).clamp(0.0, 0.99));
+    }
+    moved
+}
+
+#[test]
+fn export_progress_drains_all_reports_and_keeps_frame_only_activity() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut high_water = (0., 0);
+    let mut fractions = Vec::new();
+    let mut callback = |part| fractions.push(part);
+    let mut progress: Option<(f64, &mut dyn FnMut(f64))> = Some((120., &mut callback));
+    tx.send((0., 1)).unwrap(); // First frame can precede positive timestamps.
+    assert!(record_progress(&rx, &mut high_water, &mut progress, true));
+    tx.send((119., 3500)).unwrap();
+    tx.send((0., 0)).unwrap(); // Do not lose progress to a final empty report.
+    assert!(record_progress(&rx, &mut high_water, &mut progress, true));
+    assert!(!record_progress(&rx, &mut high_water, &mut progress, true));
+    assert_eq!(high_water, (119., 3500));
+    assert_eq!(fractions, [0., 0.99]);
 }
 
 pub fn ok(o: &Output) -> bool {
@@ -620,14 +654,17 @@ pub fn probe(path: &str) -> (f64, (u32, u32), bool) {
 }
 
 fn probe_log(path: &str) -> String {
-    let mut c = Command::new(ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
-    hide(&mut c);
-    let out = c.args(["-hide_banner", "-i", path]).stdin(Stdio::null()).output();
-    out.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default()
+    let out = run_stoppable(&["-loglevel", "info", "-i", path], &AtomicBool::new(false), Duration::from_secs(8));
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 pub fn editor_info(path: &str) -> (f64, (u32, u32), Vec<crate::cinema::Voice>) {
-    let log = probe_log(path);
+    editor_info_tracked(path, &AtomicBool::new(false))
+}
+
+pub(crate) fn editor_info_tracked(path: &str, stop: &AtomicBool) -> (f64, (u32, u32), Vec<crate::cinema::Voice>) {
+    let out = run_stoppable(&["-loglevel", "info", "-i", path], stop, Duration::from_secs(8));
+    let log = String::from_utf8_lossy(&out.stderr);
     let (len, size, _) = probe_info(&log, (1280, 720));
     (len, size, crate::cinema::voices(&log))
 }
@@ -690,10 +727,125 @@ pub fn export_duration(path:&str, stop:&AtomicBool) -> f64 {
     duration_hint(path,Some(stop)).unwrap_or_else(||export_probe(path,stop).0)
 }
 
+/// Check the declared bounds of our seekable, non-fragmented FFmpeg exports.
+fn bounded_mp4(mut reader: impl Read + std::io::Seek, bytes: u64, stop: &AtomicBool) -> bool {
+    let (mut offset, mut file_type, mut movie, mut media) = (0_u64, false, false, false);
+    for _ in 0..256 {
+        if stop.load(Ordering::Acquire) { return false; }
+        if offset == bytes { return file_type && movie && media; }
+        if bytes - offset < 8 || reader.seek(std::io::SeekFrom::Start(offset)).is_err() { return false; }
+        let mut header = [0; 8];
+        if reader.read_exact(&mut header).is_err() { return false; }
+        let (size, width) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+            0 => return false, // Size-to-EOF cannot establish completeness after truncation.
+            1 => {
+                let mut extended = [0; 8];
+                if bytes - offset < 16 || reader.read_exact(&mut extended).is_err() { return false; }
+                (u64::from_be_bytes(extended), 16)
+            }
+            n => (u64::from(n), 8),
+        };
+        if size < width || size > bytes - offset { return false; }
+        match &header[4..] {
+            b"ftyp" => file_type = size > width,
+            b"moov" => movie = size > width,
+            b"mdat" => media |= size > width,
+            _ => {}
+        }
+        offset += size;
+    }
+    false
+}
+
+/// Check the expected bounds and decode two samples. This is not a full scan.
+pub(crate) fn decodes_export_edges(path: &str, duration: f64, stop: &AtomicBool) -> bool {
+    if !duration.is_finite() || duration <= 0.0 || stop.load(Ordering::Acquire) { return false; }
+    let complete = std::fs::File::open(path).ok().and_then(|file| {
+        let bytes = file.metadata().ok()?.len();
+        Some(bounded_mp4(file, bytes, stop))
+    }).unwrap_or(false);
+    if !complete {
+        crate::diagnostics::record(format_args!("Проверка MP4 | неполный или нечитаемый контейнер"));
+        return false;
+    }
+    let tail = duration - 0.25_f64.min(duration * 0.5);
+    for position in [0.0, tail] {
+        if stop.load(Ordering::Acquire) { return false; }
+        let position = format!("{position:.6}");
+        let result=run_stoppable(&[
+            "-xerror", "-abort_on", "empty_output", "-threads", "2",
+            "-ss", &position, "-i", path, "-map", "0:v:0", "-frames:v", "1",
+            "-f", "null", "-",
+        ],stop,Duration::from_secs(12));
+        if !ok(&result) || stop.load(Ordering::Acquire) {
+            crate::diagnostics::record(format_args!("Проверка кадра | секунда={position} | код={:?}",result.status.code()));
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn export_edge_check_rejects_faststart_mp4_with_missing_payload() {
+    let Some(probe)=ffmpeg().map(|f| f.with_file_name("ffprobe.exe")).filter(|f| f.is_file())
+        .or_else(|| which("ffprobe.exe")) else { return; };
+    let dir = crate::live::SessionDir::new("mp4-integrity").unwrap();
+    let clean=dir.0.join("clean.mp4");
+    let torn=dir.0.join("torn.mp4");
+    let missing_tail=dir.0.join("missing-tail.mp4");
+    let r=run(&["-f","lavfi","-i","testsrc2=s=320x180:r=30:d=3",
+        "-c:v","libx264","-preset","ultrafast","-movflags","+faststart",&clean.to_string_lossy()]);
+    assert!(ok(&r),"{}",err_text(&r));
+    let bytes=std::fs::read(&clean).unwrap();
+    std::fs::write(&torn,&bytes[..bytes.len()*55/100]).unwrap();
+    // Cut cleanly at a packet boundary, leaving both old sample locations decodable.
+    let index=Command::new(probe).args(["-v","error","-select_streams","v:0","-show_packets",
+        "-show_entries","packet=pos,size","-of","json",&clean.to_string_lossy()]).output().unwrap();
+    assert!(ok(&index),"{}",err_text(&index));
+    let index:serde_json::Value=serde_json::from_slice(&index.stdout).unwrap();
+    let packets=index["packets"].as_array().unwrap();
+    let last=&packets[packets.len()-4];
+    let end=last["pos"].as_str().unwrap().parse::<usize>().unwrap()
+        + last["size"].as_str().unwrap().parse::<usize>().unwrap();
+    std::fs::write(&missing_tail,&bytes[..end]).unwrap();
+    let stop=AtomicBool::new(false);
+    let secs=export_duration(&clean.to_string_lossy(), &stop);
+    assert!((secs-3.0).abs()<0.01);
+    assert!((export_duration(&torn.to_string_lossy(), &stop)-secs).abs()<0.01);
+    assert!(decodes_export_edges(&clean.to_string_lossy(),secs,&stop));
+    assert!(!decodes_export_edges(&torn.to_string_lossy(),secs,&stop));
+    assert!((export_duration(&missing_tail.to_string_lossy(), &stop)-secs).abs()<0.01);
+    let sample=run(&["-xerror","-abort_on","empty_output","-threads","2","-ss","2.75","-i",&missing_tail.to_string_lossy(),
+        "-map","0:v:0","-frames:v","1","-f","null","-"]);
+    assert!(ok(&sample),"old video sample was meant to succeed: {}", err_text(&sample));
+    assert!(!decodes_export_edges(&missing_tail.to_string_lossy(),secs,&stop));
+    stop.store(true,Ordering::Release);
+    assert!(!decodes_export_edges(&clean.to_string_lossy(),secs,&stop));
+}
+
+#[test]
+fn export_mp4_bounds_support_extended_boxes_and_reject_open_ended_media() {
+    let stop=AtomicBool::new(false);
+    let mut boxes=Vec::new();
+    for tag in [b"ftyp", b"moov"] {
+        boxes.extend(9_u32.to_be_bytes());
+        boxes.extend(tag);
+        boxes.push(1);
+    }
+    let offset=boxes.len();
+    boxes.extend(1_u32.to_be_bytes());
+    boxes.extend(b"mdat");
+    boxes.extend(17_u64.to_be_bytes());
+    boxes.push(1);
+    let n=boxes.len() as u64;
+    assert!(bounded_mp4(std::io::Cursor::new(&boxes),n,&stop));
+    assert!(!bounded_mp4(std::io::Cursor::new(&boxes[..boxes.len()-1]),n-1,&stop));
+    boxes[offset..offset+4].copy_from_slice(&0_u32.to_be_bytes());
+    assert!(!bounded_mp4(std::io::Cursor::new(&boxes),n,&stop));
+}
+
 fn duration_hint(path:&str, stop:Option<&AtomicBool>) -> Option<f64> {
-    let exe = ffmpeg().map(|f| f.with_file_name("ffprobe.exe")).filter(|f| f.is_file())
-        .or_else(|| which("ffprobe.exe"));
-    if let Some(exe) = exe {
+    if let Some(exe) = ffprobe() {
         let mut cmd=Command::new(exe);
         hide(&mut cmd).args([
             "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:stream_tags=duration",
@@ -854,6 +1006,10 @@ fn silent_ffmpeg_can_be_stopped_before_first_metadata_line() {
 
 /// Громкость по секундам в дБ (0 — максимум, -90 — тишина).
 pub fn levels(src: &str, start: Option<f64>, duration: Option<f64>, stop: Option<&AtomicBool>, on_second: impl FnMut(usize)) -> Vec<f64> {
+    levels_on_track(src, start, duration, None, stop, on_second)
+}
+
+pub(crate) fn levels_on_track(src: &str, start: Option<f64>, duration: Option<f64>, track: Option<usize>, stop: Option<&AtomicBool>, on_second: impl FnMut(usize)) -> Vec<f64> {
     let mut a: Vec<String> = vec![];
     if let Some(s) = start.filter(|s| *s > 0.0) {
         a.extend(["-ss".into(), format!("{s}")]);
@@ -862,6 +1018,7 @@ pub fn levels(src: &str, start: Option<f64>, duration: Option<f64>, stop: Option
         a.extend(["-t".into(), format!("{d}")]);
     }
     a.extend(in_args(src));
+    if let Some(track) = track { a.extend(["-map".into(), format!("0:a:{track}")]); }
     a.extend(
         ["-vn", "-ac", "1", "-ar", "8000", "-af",
          "aresample=8000,asetnsamples=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
@@ -934,32 +1091,36 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
     if let Some(d) = duration {
         pre.extend(["-t".into(), format!("{d:.2}")]);
     }
-    let horiz = format!("{}.mp4", out_base.to_string_lossy());
-    let mut a = pre.clone();
+    let horiz = PathBuf::from(format!("{}.mp4", out_base.to_string_lossy()));
+    let vert = PathBuf::from(format!("{}_9x16.mp4", out_base.to_string_lossy()));
+    let (source, handle) = crate::store::PendingFile::create(&horiz, "mp4").map_err(|e| e.to_string())?;
+    drop(handle);
+    let source_path = source.path().to_string_lossy().into_owned();
+    let mut a = pre;
     a.extend(in_args(src));
     a.extend(["-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"].map(String::from));
-    a.push(horiz.clone());
+    a.push(source_path.clone());
     let r = encode(&a);
-    let size = std::fs::metadata(&horiz).map(|m| m.len()).unwrap_or(0);
-    if !ok(&r) || (size < 20_000 && video_duration(&horiz) <= 0.0) {
-        let _ = std::fs::remove_file(&horiz);
+    if !ok(&r) || video_duration(&source_path) <= 0.0 {
         return Err(format!("ffmpeg не смог вырезать клип: {}", err_text(&r)));
     }
+    let vertical = matches!(fmt, "vertical" | "both");
+    let target_exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if (fmt != "vertical" && target_exists(&horiz)) || (vertical && target_exists(&vert)) {
+        return Err("Имя клипа уже занято. Исходный файл не изменён.".into());
+    }
     let mut files = vec![];
-    if fmt == "vertical" || fmt == "both" {
-        let vert = format!("{}_9x16.mp4", out_base.to_string_lossy());
-        if let Err(err) = render_vertical(&horiz, &vert, mode, true, stop) {
-            let _ = std::fs::remove_file(&horiz);
-            return Err(err);
-        }
-        files.push(vert);
-        if fmt == "vertical" {
-            let _ = std::fs::remove_file(&horiz);
-        } else {
-            files.push(horiz);
-        }
-    } else {
-        files.push(horiz);
+    if vertical {
+        let (output, handle) = crate::store::PendingFile::create(&vert, "mp4").map_err(|e| e.to_string())?;
+        drop(handle);
+        render_vertical(&source_path, &output.path().to_string_lossy(), mode, true, stop)?;
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) { return Err("остановлено".into()); }
+        output.publish_new(&vert).map_err(|e| format!("Не удалось сохранить вертикальный клип: {e}"))?;
+        files.push(vert.to_string_lossy().into_owned());
+    }
+    if fmt != "vertical" {
+        source.publish_new(&horiz).map_err(|e| format!("Не удалось сохранить клип: {e}"))?;
+        files.push(horiz.to_string_lossy().into_owned());
     }
     Ok(files)
 }
@@ -1016,7 +1177,68 @@ pub fn gpu_why() -> String {
     GPU_WHY.lock().unwrap().clone()
 }
 
+fn nvenc_driver_reason(stderr: &str) -> Option<String> {
+    let numeric = |text: &str| text.trim_start().chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().trim_end_matches('.').to_owned();
+    for line in stderr.lines() {
+        if let Some((_, rest)) = line.split_once("Required:")
+            && let Some((required, found)) = rest.split_once("Found:")
+        {
+            let (required, found) = (numeric(required), numeric(found));
+            if !required.is_empty() && !found.is_empty() {
+                return Some(format!("Основному FFmpeg нужен NVENC {required}, а драйвер поддерживает {found}."));
+            }
+        }
+    }
+    let lower=stderr.to_ascii_lowercase();
+    let version = numeric(lower.split_once("minimum required nvidia driver for nvenc is ")?.1);
+    (!version.is_empty()).then(||format!("Для NVENC в основном FFmpeg нужен драйвер NVIDIA {version} или новее."))
+}
+
+pub(crate) fn known_hardware_init_failure(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        if line.contains("h264_nvenc") {
+            ["does not support the required nvenc api version", "minimum required nvidia driver",
+             "cannot load nvcuda.dll", "cannot load nvencodeapi", "no nvenc capable devices",
+             "openencodesessionex failed", "initializeencoder failed"].iter().any(|s|line.contains(s))
+        } else if line.contains("h264_qsv") {
+            ["error creating a mfx session", "error initializing an internal mfx session"].iter().any(|s|line.contains(s))
+        } else if line.contains("h264_amf") || line.contains("h264_mf") {
+            ["failed to initialise amf", "amf failed to initialise", "failed to initialize amf",
+             "amf failed to initialize", "could not find suitable mft"].iter().any(|s|line.contains(s))
+        } else { false }
+    })
+}
+
+#[test]
+fn hardware_startup_errors_do_not_match_general_pipeline_errors() {
+    assert!(known_hardware_init_failure(b"[h264_nvenc @ addr] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0"));
+    assert!(known_hardware_init_failure(b"[h264_qsv @ addr] Error creating a MFX session: -9."));
+    assert!(!known_hardware_init_failure(b"[libx264 @ addr] Error initializing output stream"));
+    assert!(!known_hardware_init_failure(b"[vost#0:0/h264_nvenc @ addr] Error submitting a packet to the muxer: No space left on device"));
+}
+
+pub(crate) fn editor_gpu_notice() -> Option<String> {
+    if !GPU_ON.load(Ordering::Relaxed) {
+        return Some("Ускорение выключено. Экспорт работает на процессоре.".into());
+    }
+    let has_alternate=EXPORT_FFMPEG.lock().unwrap_or_else(|e|e.into_inner()).is_some()
+        || std::env::var_os("FASTCLIPPER_EXPORT_FFMPEG").is_some();
+    match (gpu_known(),has_alternate) {
+        (Some(None),false) => {
+            let why=gpu_why();
+            Some(if why.is_empty() {"Аппаратный кодировщик не запустился. Экспорт работает на процессоре.".into()}
+                else {format!("{why} Экспорт работает на процессоре.")})
+        }
+        (_,true) => Some("Совместимый FFmpeg проверит NVENC перед экспортом. Если не подходит, останется обычный режим.".into()),
+        _ => None,
+    }
+}
+
 pub fn gpu_encoder() -> Option<&'static str> {
+    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _probe=PROBE.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(v) = *GPU_ENC.lock().unwrap() {
         return v;
     }
@@ -1032,17 +1254,15 @@ pub fn gpu_encoder() -> Option<&'static str> {
             args.extend(["-pix_fmt", "yuv420p"]);
         }
         args.extend(["-f", "null", "-"]);
-        let r = run(&args);
+        let r = run_stoppable(&args,&AtomicBool::new(false),Duration::from_secs(6));
         crate::diagnostics::record(format_args!("Тест {enc} | код={:?}",r.status.code()));
         if ok(&r) {
             found = Some(enc);
             break;
         }
         // карта есть, но драйвер старше, чем нужно этой сборке ffmpeg: это стоит сказать человеку
-        let e = String::from_utf8_lossy(&r.stderr);
-        if let Some((_, version)) = e.split_once("minimum required Nvidia driver for nvenc is ") {
-            let v: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            *GPU_WHY.lock().unwrap() = format!("NVIDIA: нужен драйвер {} или новее", v.trim_end_matches(".00").trim_end_matches('.'));
+        if enc == "h264_nvenc" && let Some(why)=nvenc_driver_reason(&String::from_utf8_lossy(&r.stderr)) {
+            *GPU_WHY.lock().unwrap() = why;
         }
     }
     *GPU_ENC.lock().unwrap() = Some(found);
@@ -1068,7 +1288,11 @@ pub fn gpu_name(enc: &str) -> &'static str {
 /// Ключи кодирования видео: видеокарта, если включено и она есть, иначе процессор. `crf` – качество как у x264,
 /// `fast` – быстрый пресет процессора. Второе значение – true, если это видеокарта (при сбое повторяем на процессоре).
 pub fn video_args(crf: u32, fast: bool, gpu: bool) -> (Vec<String>, bool) {
-    let enc = if gpu && GPU_ON.load(std::sync::atomic::Ordering::Relaxed) { gpu_encoder() } else { None };
+    let enc = if gpu && GPU_ON.load(Ordering::Relaxed) { gpu_encoder() } else { None };
+    codec_video_args(crf, fast, enc)
+}
+
+fn codec_video_args(crf: u32, fast: bool, enc: Option<&str>) -> (Vec<String>, bool) {
     let q = crf.to_string();
     // У Media Foundation своя шкала 0–100. 55 близко к x264 CRF 19 по SSIM на тесте 1080p60.
     let mf_quality = (112i64 - 3 * crf as i64).clamp(1, 100).to_string();
@@ -1080,4 +1304,84 @@ pub fn video_args(crf: u32, fast: bool, gpu: bool) -> (Vec<String>, bool) {
         _ => vec!["-c:v", "libx264", "-threads:v", "4", "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
     };
     (v.into_iter().map(String::from).collect(), enc.is_some())
+}
+
+fn local_compat_path(path: &Path) -> bool {
+    if !path.is_absolute() { return false; }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) { return false; }
+        if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) { return false; }
+    }
+    true
+}
+
+fn compat_probe_args(size: (u32, u32), codec: &[String]) -> Vec<String> {
+    let source = format!("color=black:s={}x{}:r=30:d=0.4", size.0, size.1);
+    let mut args = ["-f", "lavfi", "-i", &source, "-frames:v", "12", "-an"].map(str::to_owned).to_vec();
+    args.extend_from_slice(codec);
+    args.extend(["-f", "null", "-"].map(str::to_owned));
+    args
+}
+
+static EXPORT_FFMPEG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_export_ffmpeg_path(path: &str) {
+    *EXPORT_FFMPEG.lock().unwrap_or_else(|e|e.into_inner()) =
+        (!path.is_empty()).then(||PathBuf::from(path));
+}
+
+pub(crate) fn valid_export_ffmpeg_path(path: &Path) -> bool {
+    local_compat_path(path) && path.canonicalize().is_ok_and(|p| local_compat_path(&p) && p.is_file())
+}
+
+/// Opt-in for the editor's NVENC render only. Other tools never consult this setting.
+pub(crate) fn compat_export_encoder(size: (u32, u32), stop: &AtomicBool) -> Option<(PathBuf, Vec<String>)> {
+    if !GPU_ON.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) { return None; }
+    let configured = EXPORT_FFMPEG.lock().unwrap_or_else(|e|e.into_inner()).clone();
+    let requested = std::env::var_os("FASTCLIPPER_EXPORT_FFMPEG").map(PathBuf::from).or(configured)?;
+    let actual = local_compat_path(&requested).then(|| requested.canonicalize().ok()).flatten();
+    let Some(actual) = actual.filter(|p| local_compat_path(p) && p.is_file()) else {
+        crate::diagnostics::record(format_args!("Совместимый FFmpeg: нужен абсолютный путь к локальному файлу. Использую обычный FFmpeg."));
+        return None;
+    };
+    let codec=codec_video_args(18, false, Some("h264_nvenc")).0;
+    let args=compat_probe_args(size, &codec);
+    let mut advanced=false;
+    let result=run_monitored_with(Some(&actual), &args, stop, Duration::from_secs(6),
+        Some((0.4, &mut |part| advanced |= part > 0.)));
+    let success=ok(&result) && advanced && !stop.load(Ordering::Relaxed);
+    crate::diagnostics::record(format_args!("Совместимый FFmpeg: проба NVENC {}", if success {"прошла"} else {"не прошла; использую обычный FFmpeg"}));
+    success.then_some((actual,codec))
+}
+
+#[test]
+fn compat_probe_reuses_exact_hardware_options_without_user_media() {
+    assert!(!local_compat_path(Path::new("ffmpeg.exe")));
+    let (codec, hardware)=codec_video_args(18,false,Some("h264_nvenc"));
+    assert!(hardware);
+    let args=compat_probe_args((1080,1920),&codec);
+    assert_eq!(&args[..7], &["-f","lavfi","-i","color=black:s=1080x1920:r=30:d=0.4","-frames:v","12","-an"]);
+    assert_eq!(&args[7..7+codec.len()],&codec);
+    assert_eq!(&args[args.len()-3..], &["-f","null","-"]);
+}
+
+#[test]
+fn gpu_notice_distinguishes_api_mismatch_from_unknown_hardware() {
+    let reason=nvenc_driver_reason("[h264_nvenc] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0\n[h264_nvenc] The minimum required Nvidia driver for nvenc is 610.00 or newer").unwrap();
+    assert!(reason.contains("13.1") && reason.contains("13.0"));
+    assert!(nvenc_driver_reason("No NVENC capable devices found").is_none());
+    assert!(nvenc_driver_reason("The minimum required Nvidia driver for nvenc is 610.00 or newer!").unwrap().contains("610.00"));
+}
+
+
+#[test]
+fn sound_analysis_keeps_beginning_and_refuses_partial_results() {
+    let first = b"[silencedetect @ local] silence_start: 2\n";
+    let filler = vec![b'x'; 150_000];
+    let bytes = [first.as_slice(), &filler].concat();
+    assert!(analysis_log(bytes.as_slice()).unwrap().starts_with(first));
+    assert!(analysis_log(std::io::repeat(0).take(2_100_000)).is_err());
 }

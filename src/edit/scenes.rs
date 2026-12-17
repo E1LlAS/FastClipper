@@ -5,6 +5,37 @@ use super::*;
 pub struct FrameScene {
     pub at: f64,
     pub rects: Vec<FrameRect>,
+    /// None is a hard cut (including all existing drafts / manual scenes).
+    /// Only this camera's crop interpolates; game, shapes and weights stay put.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_tween: Option<CameraTween>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CameraTween {
+    pub frame: usize,
+    /// The first scene always starts at zero in the editor. Its motion can
+    /// start at a later selected source time without jumping on clip open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+}
+
+struct Tween {
+    frame: usize,
+    start: f64,
+    end: f64,
+    from: Rect4,
+    to: Rect4,
+}
+
+fn linear_crop(from: Rect4, to: Rect4, elapsed: f64) -> Rect4 {
+    let q = elapsed.clamp(0., 1.);
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * q)
+}
+
+fn crop_aspect(r: Rect4) -> Option<f64> {
+    let (w,h) = (r[2]-r[0],r[3]-r[1]);
+    (r.iter().all(|v| v.is_finite() && (0. ..=1.).contains(v)) && w > 0. && h > 0.).then(|| w/h)
 }
 
 impl Edit {
@@ -18,6 +49,64 @@ impl Edit {
             .partition_point(|s| s.at <= at + 1e-7)
             .saturating_sub(1)
     }
+    fn scene_rects(&self, index: usize) -> &[FrameRect] {
+        if index == self.scene { &self.rects } else { &self.scenes[index].rects }
+    }
+
+    fn tween_at(&self, index: usize) -> Option<Tween> {
+        let scene = self.scenes.get(index)?;
+        let marker = scene.camera_tween?;
+        let next = self.scenes.get(index + 1)?;
+        let before = self.scene_rects(index);
+        let after = self.scene_rects(index+1);
+        let from = before.get(marker.frame)?;
+        let to = after.get(marker.frame)?;
+        let start = marker.start.unwrap_or(scene.at).max(scene.at);
+        if !start.is_finite() || !next.at.is_finite() || next.at <= start
+            || before.len() != after.len() || from.name != to.name || !from.name.starts_with("Камера")
+            || from.shape != to.shape || from.free != to.free || from.rect == to.rect
+        {
+            return None;
+        }
+        // A free camera's UV aspect controls preview backdrop geometry; if the
+        // user manually changes aspect mid-ramp, preserve it as a hard cut
+        // rather than stretching an interpolated camera through that boundary.
+        let (ar, br) = (crop_aspect(from.rect)?, crop_aspect(to.rect)?);
+        if from.free && (ar/br - 1.).abs() > 0.01 { return None; }
+        Some(Tween { frame:marker.frame,start,end:next.at,from:from.rect,to:to.rect })
+    }
+
+    /// An automatic point isn't a new shot when other frames and layout
+    /// remain identical. Useful for the existing redaction tracker.
+    pub(crate) fn same_camera_shot(&self, before:usize, after:usize) -> bool {
+        if before==after { return true; }
+        before.checked_add(1)==Some(after) && self.scenes.get(before).and_then(|s|s.camera_tween).is_some_and(|marker| {
+            let from=self.scene_rects(before);
+            let to=self.scene_rects(after);
+            if from.len()!=to.len() { return false; }
+            let moved=self.tween_at(before).is_some();
+            from.iter().zip(to).enumerate().all(|(i,(a,b))| {
+                a.name==b.name && a.shape==b.shape && a.free==b.free && a.weight==b.weight
+                    && (a.rect==b.rect || i==marker.frame && moved)
+            })
+        })
+    }
+
+    pub(super) fn preview_scene(&self, source_at: f64) -> std::borrow::Cow<'_, [FrameRect]> {
+        use std::borrow::Cow;
+        if self.scenes.is_empty() || !source_at.is_finite() { return Cow::Borrowed(&self.rects); }
+        let index = self.scene_at(source_at);
+        let rects = self.scene_rects(index);
+        let Some(tween) = self.tween_at(index) else { return Cow::Borrowed(rects); };
+        let mut result = rects.to_vec();
+        result[tween.frame].rect = linear_crop(tween.from,tween.to,(source_at-tween.start)/(tween.end-tween.start));
+        Cow::Owned(result)
+    }
+
+    pub(crate) fn make_camera_transition_cut(&mut self) -> bool {
+        self.scenes.get_mut(self.scene).and_then(|s|s.camera_tween.take()).is_some()
+    }
+
     pub fn select_scene(&mut self, at: f64) -> bool {
         if self.mode != "split" || self.scenes.is_empty() {
             return false;
@@ -44,20 +133,25 @@ impl Edit {
         if !self.can_split_scene(at) {
             return false;
         }
+        let tween = self.tween_at(self.scene_at(at));
+        let rects = self.preview_scene(at).into_owned();
         if self.scenes.is_empty() {
             self.scenes.push(FrameScene {
                 at: 0.,
                 rects: self.rects.clone(),
+                camera_tween: None,
             });
         }
         self.select_scene(at);
         self.save_scene();
         self.scene += 1;
+        self.rects = rects.clone();
         self.scenes.insert(
             self.scene,
             FrameScene {
                 at,
-                rects: self.rects.clone(),
+                rects,
+                camera_tween: tween.map(|m| CameraTween { frame:m.frame, start:(m.start > at).then_some(m.start) }),
             },
         );
         true
@@ -78,21 +172,45 @@ impl Edit {
         if self.scenes.is_empty() {
             return vec![];
         }
-        self.scenes
+        let first = self.scene_at(self.a);
+        let mut result: Vec<_> = self.scenes
             .iter()
             .enumerate()
-            .skip(self.scene_at(self.a))
+            .skip(first)
             .take_while(|(_, s)| s.at < self.b)
             .map(|(i, s)| FrameScene {
                 at: (s.at - self.a).max(0.),
-                rects: if i == self.scene {
-                    self.rects.clone()
+                rects: if i == first && self.tween_at(i).is_some() {
+                    self.preview_scene(self.a).into_owned()
                 } else {
-                    s.rects.clone()
+                    self.scene_rects(i).to_vec()
                 },
+                camera_tween: s.camera_tween.map(|mut marker| {
+                    marker.start = if i==first {
+                        Some((marker.start.unwrap_or(s.at).max(s.at)-self.a).max(0.))
+                    } else {
+                        marker.start.map(|at| (at-self.a).max(0.))
+                    };
+                    marker
+                }),
             })
-            .collect()
+            .collect();
+        // Keep a trimmed tween's final visible crop in a preset without
+        // importing hidden hand-set scenes lying beyond the range.
+        if let Some(last) = result.last_mut()
+            && let Some(tween) = self.tween_at(self.scene_at((self.b-1e-6).max(self.a)))
+            && tween.start < self.b && tween.end >= self.b
+        {
+            let at = (self.b-self.a-1./30.).max(0.);
+            if at - last.at > 1./30. {
+                result.push(FrameScene { at,rects:self.preview_scene(self.a+at).into_owned(),camera_tween:None });
+            } else {
+                last.camera_tween = None;
+            }
+        }
+        result
     }
+
     pub(super) fn load_scenes(&mut self, saved: &[FrameScene]) {
         for sc in saved {
             if !(1..=4).contains(&sc.rects.len())
@@ -115,6 +233,10 @@ impl Edit {
             self.scenes.push(FrameScene {
                 at,
                 rects: self.rects.clone(),
+                camera_tween: sc.camera_tween.map(|mut marker| {
+                    marker.start = marker.start.map(|at| self.a + at);
+                    marker
+                }),
             });
         }
         if let Some(s) = self.scenes.first() {
@@ -128,37 +250,44 @@ impl Edit {
 
     pub(super) fn scene_graph(&self, mh: u32) -> String {
         // Границы считаем после вырезок в кадрах, чтобы стык не дублировал кадр.
-        let mut spans: Vec<(u64, &[FrameRect])> = Vec::new();
+        let cuts = self.cuts();
+        let cut_map = FrameCuts::new(&cuts);
+        let mut spans: Vec<(u64, usize)> = Vec::new();
         for (i, sc) in self.scenes.iter().enumerate().skip(self.scene_at(self.a)) {
-            if sc.at >= self.b {
-                break;
-            }
-            let frame = (self.cm((sc.at - self.a).max(0.)) * 30. - 0.00001).ceil() as u64;
-            if spans.last().is_some_and(|(at, _)| *at == frame) {
-                spans.pop();
-            }
-            spans.push((
-                frame,
-                if i == self.scene {
-                    &self.rects
-                } else {
-                    &sc.rects
-                },
-            ));
+            if sc.at >= self.b { break; }
+            let relative = (sc.at-self.a).max(0.);
+            let frame = if sc.camera_tween.is_some() || i.checked_sub(1).is_some_and(|j| self.tween_at(j).is_some()) {
+                let src_frame = (relative*30. - 1e-7).ceil() as u64;
+                cut_map.to_visible(src_frame)
+            } else {
+                (self.cm(relative)*30. - 1e-5).ceil() as u64
+            };
+            let frame=spans.last().map_or(frame,|(prev,_)| frame.max(*prev));
+            if spans.last().is_some_and(|(at,_)| *at == frame) { spans.pop(); }
+            spans.push((frame,i));
         }
-        if spans.len() < 2 {
-            return self.split_graph(mh, spans.first().map_or(&self.rects[..], |s| s.1));
+        if spans.is_empty() { return self.split_graph(mh, &self.rects, None); }
+        let n=spans.len();
+        if n == 1 {
+            let (start,index)=spans[0];
+            let frames=self.scene_rects(index);
+            if let Some(motion)=self.tween_at(index) {
+                // perspective's 'in' counter assumes one frame per 1/30 s.
+                let mapped=cut_map.source_expression(start,None);
+                let graph=self.split_graph(mh,frames,Some((&motion,&mapped)));
+                return format!("[0:v]fps=30[fpsscene];{}",graph.replace("[0:v]","[fpsscene]"));
+            }
+            return self.split_graph(mh,frames,None);
         }
-        let n = spans.len();
         let tags = |prefix: &str| (0..n).map(|i| format!("[{prefix}{i}]")).collect::<String>();
         let mut graph = format!("[0:v]fps=30,split={n}{}", tags("raw"));
-        for (i, (start, frames)) in spans.iter().enumerate() {
-            let end = spans
-                .get(i + 1)
-                .map(|s| format!(":end_frame={}", s.0))
-                .unwrap_or_default();
+        for (i, (start,index)) in spans.iter().copied().enumerate() {
+            let end_frame = spans.get(i+1).map(|(frame,_)| *frame);
+            let end = end_frame.map(|end| format!(":end_frame={end}")).unwrap_or_default();
+            let mapped=cut_map.source_expression(start,end_frame);
+            let motion=self.tween_at(index);
             let part = self
-                .split_graph(mh, frames)
+                .split_graph(mh, self.scene_rects(index), motion.as_ref().map(|m| (m,mapped.as_str())))
                 .replace("[", &format!("[s{i}_"));
             graph += &format!(
                 ";[raw{i}]trim=start_frame={start}{end},setpts=PTS-STARTPTS[s{i}_0:v];{part};[s{i}_m]setsar=1[done{i}]"
@@ -166,7 +295,8 @@ impl Edit {
         }
         graph + &format!(";{}concat=n={n}:v=1:a=0[m]", tags("done"))
     }
-    fn split_graph(&self, mh: u32, rects: &[FrameRect]) -> String {
+
+    fn split_graph(&self, mh: u32, rects: &[FrameRect], motion: Option<(&Tween,&str)>) -> String {
         let n = rects.len();
         let cam = rects
             .iter()
@@ -188,8 +318,11 @@ impl Edit {
         };
         let last = rects.len() - 1;
         for (k, (r, h)) in rects.iter().zip(Self::rect_heights(rects, mh)).enumerate() {
+            let crop = motion.filter(|(m,_)| m.frame==k)
+                .and_then(|(m,source)| self.motion_crop(m,source,r.free || r.shape!=FrameShape::Rect || !skin(k).is_empty()))
+                .unwrap_or_else(||self.px(r.rect));
             if r.shape != FrameShape::Rect {
-                let input = format!("[i{k}]{},{}", self.px(r.rect), skin(k));
+                let input = format!("[i{k}]{crop},{}", skin(k));
                 let fit = r.free.then(|| self.crop_size(r.rect));
                 parts.push(r.shape.shaped_graph(
                     &input,
@@ -219,13 +352,13 @@ impl Edit {
                 let q = even(h as f64 / 4.0).max(32);
                 parts.push(format!(
                             "[i{k}]{},{}split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale=1080:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:{oy},setsar=1[p{k}]",
-                            self.px(r.rect),
+                            crop,
                             skin(k)
                         ));
             } else {
                 parts.push(format!(
                     "[i{k}]{},{}scale=1080:{h}:flags=lanczos,setsar=1[p{k}]",
-                    self.px(r.rect),
+                    crop,
                     skin(k)
                 ));
             }
@@ -239,5 +372,61 @@ impl Edit {
             ));
         }
         parts.join(";")
+    }
+
+    /// Perspective reevaluates source corners every frame, so the webcam can
+    /// both pan and zoom. Warp only the union of the two camera crops, not
+    /// the game frame, and keep the original downstream mask/scale graph.
+    fn motion_crop(&self, m: &Tween, source: &str, restore_crop_size:bool) -> Option<String> {
+        let (w,h)=(self.size.0 as f64,self.size.1 as f64);
+        if w<4. || h<4. {return None;}
+        let x=(m.from[0].min(m.to[0])*w/2.).floor()*2.;
+        let y=(m.from[1].min(m.to[1])*h/2.).floor()*2.;
+        let right=((m.from[2].max(m.to[2])*w/2.).ceil()*2.).min((w/2.).floor()*2.);
+        let bottom=((m.from[3].max(m.to[3])*h/2.).ceil()*2.).min((h/2.).floor()*2.);
+        if right-x<4. || bottom-y<4. {return None;}
+        let phase=format!("clip((({source})/30+{:.9}-{:.9})/{:.9},0,1)",self.a,m.start,m.end-m.start);
+        let coord=|i:usize, dim:f64, off:f64| format!(
+            "({:.8}+({:.8})*{phase})", m.from[i]*dim-off, (m.to[i]-m.from[i])*dim
+        );
+        let (l,t,r,b)=(coord(0,w,x),coord(1,h,y),coord(2,w,x),coord(3,h,y));
+        let (cw,ch)=self.crop_size(m.from);
+        let (rw,rh)=(right-x,bottom-y);
+        let restore=if restore_crop_size { format!(",scale={cw}:{ch}") } else { String::new() };
+        Some(format!("crop={rw:.0}:{rh:.0}:{x:.0}:{y:.0},perspective=x0='{l}':y0='{t}':x1='{r}':y1='{t}':x2='{l}':y2='{b}':x3='{r}':y3='{b}':eval=frame{restore}"))
+    }
+
+}
+
+// The cut select graph operates on a 30 fps stream and treats cut bounds as
+// half-open with a 1 ms allowance. Reconstruct the original frame counter
+// after cuts so the animation matches source time used by preview.
+struct FrameCuts(Vec<(u64,u64,u64)>); // (source start, source end, visible start)
+impl FrameCuts {
+    fn new(cuts:&[(f64,f64)]) -> Self {
+        let mut items=Vec::new();
+        let mut removed=0_u64;
+        for &(a,b) in cuts {
+            let start=((a-0.001)*30.).ceil().max(0.) as u64;
+            let end=((b-0.001)*30.).ceil().max(0.) as u64;
+            if end<=start {continue;}
+            items.push((start,end,start.saturating_sub(removed)));
+            removed += end-start;
+        }
+        Self(items)
+    }
+    fn to_visible(&self, frame:u64) -> u64 {
+        frame - self.0.iter().map(|&(a,b,_)| frame.min(b).saturating_sub(a)).sum::<u64>()
+    }
+    fn source_expression(&self, start:u64, end:Option<u64>) -> String {
+        // FFmpeg perspective uses a 1-based input counter.
+        let removed=self.0.iter().filter(|x| x.2<=start).map(|x| x.1-x.0).sum::<u64>();
+        let mut expr=format!("in-1+{}",start+removed);
+        for &(a,b,visible) in &self.0 {
+            if visible>start && end.is_none_or(|end| visible<end) {
+                expr += &format!("+{}*gte(in-1,{})",b-a,visible-start);
+            }
+        }
+        expr
     }
 }
