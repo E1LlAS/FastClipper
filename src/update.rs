@@ -47,7 +47,7 @@ pub fn check() -> R<Option<Release>> {
     if tag.is_empty() || !newer(&tag, VERSION) {
         return Ok(None);
     }
-    let asset = d["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("FastClipper.exe"))).cloned()).unwrap_or_default();
+    let asset = d["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("FastClipper-update-v1.exe"))).cloned()).unwrap_or_default();
     let url = asset["browser_download_url"].as_str().unwrap_or_default().to_string();
     Ok(Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
@@ -58,50 +58,191 @@ pub fn check() -> R<Option<Release>> {
     }))
 }
 
-/// Обновление прямо из программы (включается в настройках): скачивает новую версию рядом и ставит её на место старой.
-/// Работающий exe в Windows нельзя перезаписать, но можно переименовать: старый становится .old, новый встаёт на его имя.
-/// Файл принимается, только если GitHub прислал его контрольную сумму и она совпала.
-pub fn install(rel: &Release, progress: impl FnMut(f64)) -> R<()> {
-    if rel.url.is_empty() || rel.sha256.len() != 64 {
-        return Err("в релизе нет файла программы или его контрольной суммы".into());
+/// Validate an exact-size, bounded binary or archive without reading it all in
+/// memory. Release assets without an authoritative digest are not installed.
+pub(crate) fn verify_asset(path: &std::path::Path, size: u64, sha: &str, magic: &[u8], max: u64) -> R<()> {
+    use sha2::Digest;
+    use std::io::Read;
+    if size == 0 || size > max || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("нет проверяемого размера или SHA-256".into());
     }
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (new, old) = (me.with_extension("new"), me.with_extension("old"));
-    let _ = std::fs::remove_file(&new);
-    twitch::download(&rel.url, &new, None, progress)?;
-    let bytes = std::fs::read(&new).unwrap_or_default();
-    let sum = {
-        use sha2::Digest;
-        sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
-    };
-    if bytes.len() < 1_000_000 || (rel.size > 0 && bytes.len() as u64 != rel.size) || !bytes.starts_with(b"MZ") || sum != rel.sha256 {
-        let _ = std::fs::remove_file(&new);
-        return Err("скачанный файл не совпал с выложенным, обновление отменено".into());
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != size {
+        return Err("размер файла не совпал с опубликованным".into());
     }
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(&me, &old).map_err(|e| format!("не получилось заменить программу ({e}). Возможно, она лежит в папке без права записи"))?;
-    if let Err(e) = std::fs::rename(&new, &me) {
-        // вернуть старую на место, чтобы программа не пропала
-        let _ = std::fs::rename(&old, &me);
-        return Err(format!("не получилось поставить новую версию ({e})"));
+    let mut input = file.take(size.saturating_add(1));
+    let mut header = vec![0; magic.len()];
+    input.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if header != magic { return Err("неожиданный формат файла".into()); }
+    let mut hash = sha2::Sha256::new();
+    hash.update(&header);
+    let count = std::io::copy(&mut input, &mut hash).map_err(|e| e.to_string())?;
+    let actual = format!("{:x}", hash.finalize());
+    if count + header.len() as u64 != size || !actual.eq_ignore_ascii_case(sha) {
+        return Err("контрольная сумма файла не совпала".into());
     }
     Ok(())
 }
 
-/// Запускает программу заново (уже новую) и закрывает эту.
-pub fn restart() -> ! {
-    if let Ok(me) = std::env::current_exe() {
-        let _ = std::process::Command::new(me).spawn();
+fn fetch_verified_url(
+    url: &str, sha: &str, size: u64, target: &std::path::Path, magic: &[u8], max: u64,
+    progress: impl FnMut(f64),
+) -> R<()> {
+    if size == 0 || size > max || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("нет проверяемого размера или SHA-256".into());
     }
-    std::process::exit(0)
+    let (pending, handle) = crate::store::PendingFile::create(target, "fc-download").map_err(|e| e.to_string())?;
+    drop(handle);
+    twitch::download_bounded(url, pending.path(), size, progress)?;
+    verify_asset(pending.path(), size, sha, magic, max)?;
+    pending.publish_new(target).map_err(|e| e.to_string())
 }
 
-/// Убирает файлы прошлого обновления. Вызывается при запуске.
-pub fn cleanup() {
-    if let Ok(me) = std::env::current_exe() {
-        let _ = std::fs::remove_file(me.with_extension("old"));
-        let _ = std::fs::remove_file(me.with_extension("new"));
+const UPDATE_PREFIX: &str = ".fastclipper-update-";
+const UPDATE_LIMIT: u64 = 256 * 1024 * 1024;
+const READY_ARG: &str = "--fc-update-ready-v1";
+
+struct Prepared {
+    _lock: std::fs::File,
+    target: std::path::PathBuf,
+    stage: std::path::PathBuf,
+    nonce: String,
+    size: u64,
+    sha: String,
+}
+static PREPARED: std::sync::Mutex<Option<Prepared>> = std::sync::Mutex::new(None);
+pub(crate) fn discard_prepared() {
+    if let Some(p) = PREPARED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let next=p.stage.join("FastClipper.next.exe");
+        if verify_asset(&next,p.size,&p.sha,b"MZ",UPDATE_LIMIT).is_ok() {
+            let _=std::fs::remove_file(next);
+        }
+        let _ = std::fs::remove_dir(p.stage);
     }
+}
+pub(crate) static RESTART_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A verified artifact is staged without replacing the running program.
+/// Only a release publishing the health-handshake asset name is eligible.
+pub fn install(rel: &Release, progress: impl FnMut(f64)) -> R<()> {
+    let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
+    if prepared.is_some() { return Err("обновление уже подготовлено".into()); }
+    let official = format!("https://github.com/{REPO}/releases/download/");
+    if !rel.url.starts_with(&official) || !rel.url.ends_with("/FastClipper-update-v1.exe") || rel.size < 1_000_000 {
+        return Err("Релиз не поддерживает безопасное обновление. Скачай его вручную с официальной страницы.".into());
+    }
+    let target = std::env::current_exe().map_err(|e| e.to_string())?;
+    // One writer to this executable even if the application has different
+    // portable profiles. Keep the lock inode stable across processes.
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(target.with_extension("fc-update-lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    let nonce = format!("{:016x}", rand::random::<u64>());
+    let stage = target.with_file_name(format!("{UPDATE_PREFIX}{nonce}"));
+    std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let new = stage.join("FastClipper.next.exe");
+    if let Err(e) = fetch_verified_url(&rel.url, &rel.sha256, rel.size, &new, b"MZ", UPDATE_LIMIT, progress) {
+        let _ = std::fs::remove_dir(&stage);
+        return Err(e);
+    }
+    // Informational only. Never read an executable path or an expected digest from the profile.
+    if let Err(e)=crate::store::write_json(&crate::store::app_dir().join("update-attempt.json"),&rel.version) {
+        crate::diagnostics::record(format_args!("Не удалось записать состояние обновления: {e}"));
+    }
+    *prepared = Some(Prepared {_lock:lock,target,stage,nonce,size:rel.size,sha:rel.sha256.clone()});
+    Ok(())
+}
+
+pub(crate) fn previous_attempt() -> Option<String> {
+    let path=crate::store::app_dir().join("update-attempt.json");
+    if path.metadata().ok()?.len()>128 {return None;}
+    let v=crate::store::read_json::<String>(&path)?;
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit() || b==b'.') {return None;}
+    let _=std::fs::remove_file(path);
+    Some(if newer(&v,VERSION) {
+        format!("Версия {v} не установлена. Запущена {VERSION}. Повтори обновление в настройках.")
+    } else {format!("Запущена версия {VERSION}.")})
+}
+
+pub(crate) fn ready_marker(args: &[String]) -> Option<std::path::PathBuf> {
+    let nonce = args.get(2).filter(|v| v.len() == 16 && v.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    if args.get(1).map(String::as_str) != Some(READY_ARG) { return None; }
+    let exe = std::env::current_exe().ok()?;
+    let stage = exe.with_file_name(format!("{UPDATE_PREFIX}{nonce}"));
+    if !stage.symlink_metadata().is_ok_and(|m| m.is_dir()) || !stage.join("FastClipper.previous.exe").is_file() {
+        return None;
+    }
+    Some(stage.join("ready"))
+}
+
+pub(crate) fn acknowledge_ready(marker: &std::path::Path) -> R<()> {
+    std::fs::File::create_new(marker).and_then(|f| f.sync_all()).map_err(|e| e.to_string())
+}
+
+fn replace_and_check(
+    target: &std::path::Path,
+    stage: &std::path::Path,
+    start_and_check: impl FnOnce() -> R<()>,
+) -> R<()> {
+    let backup = stage.join("FastClipper.previous.exe");
+    let next = stage.join("FastClipper.next.exe");
+    let rejected = stage.join("FastClipper.failed.exe");
+    if backup.exists() || rejected.exists() { return Err("Папка операции обновления уже использована.".into()); }
+    std::fs::rename(target, &backup).map_err(|e|format!("Не удалось сохранить рабочую версию: {e}"))?;
+    if let Err(e) = std::fs::rename(next, target) {
+        return match std::fs::rename(&backup,target) {
+            Ok(()) => Err(format!("Обновление не применено, рабочая версия возвращена: {e}")),
+            Err(rollback) => Err(format!("Сбой обновления: {e}; сбой отката: {rollback}. Резерв: {}", backup.display())),
+        };
+    }
+    if let Err(e) = start_and_check() {
+        return match std::fs::rename(target, rejected).and_then(|()|std::fs::rename(&backup,target)) {
+            Ok(()) => Err(format!("Новая версия не прошла проверку запуска. Рабочая версия возвращена: {e}")),
+            Err(rollback) => Err(format!("Сбой запуска: {e}; сбой отката: {rollback}. Резерв: {}", backup.display())),
+        };
+    }
+    // Keep an explicit recovery copy even after successful startup. Nothing
+    // ever cleans unknown sibling .old/.new files from an ordinary launch.
+    Ok(())
+}
+
+fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) -> R<()> {
+    use std::time::{Duration, Instant};
+    let mut child = std::process::Command::new(target).arg(READY_ARG).arg(nonce)
+        .spawn().map_err(|e| format!("Новая версия не запустилась: {e}"))?;
+    let started = Instant::now();
+    let mut ready_at = None::<Instant>;
+    let marker = stage.join("ready");
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Err(format!("процесс завершился ({status})")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("не удалось проверить процесс: {e}"));
+            }
+            Ok(None) => {}
+        }
+        if marker.is_file() {
+            let at = ready_at.get_or_insert_with(Instant::now);
+            if at.elapsed() >= Duration::from_secs(2) { return Ok(()); }
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("не получено подтверждение от окна программы".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Called after GUI shutdown has released the profile writer lock.
+pub fn restart() -> R<()> {
+    let prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner())
+        .take().ok_or("обновление не подготовлено")?;
+    let Prepared{target,stage,nonce,size,sha,..} = &prepared;
+    verify_asset(&stage.join("FastClipper.next.exe"), *size, sha, b"MZ", UPDATE_LIMIT)?;
+    replace_and_check(target,stage,||health_check(target,stage,nonce))
 }
 
 #[cfg(test)]
@@ -110,6 +251,8 @@ mod tests {
 
     #[test]
     fn version_order() {
+        assert!(newer("v1.0.0", "0.9.1.1"));
+        assert!(!newer("v0.9.1.1", "1.0.0"));
         assert!(newer("v0.4.0", "0.3.5"));
         assert!(newer("0.3.5.1", "0.3.5"));
         assert!(newer("0.3.10", "0.3.9"));
@@ -118,4 +261,38 @@ mod tests {
         assert!(!newer("", "0.3.5"));
         assert!(!newer("не версия", "0.3.5"));
     }
+}
+
+#[test]
+fn update_accepts_only_matching_local_bytes() {
+    use sha2::Digest;
+    let input = b"MZ valid synthetic data";
+    let p = std::env::temp_dir().join(format!("fc-verify-asset-{:016x}", rand::random::<u64>()));
+    let mut file = std::fs::File::create_new(&p).unwrap();
+    std::io::Write::write_all(&mut file, input).unwrap();
+    drop(file);
+    let digest = format!("{:x}", sha2::Sha256::digest(input));
+    let size = input.len() as u64;
+    assert!(verify_asset(&p,size,&digest,b"MZ",1000).is_ok());
+    assert!(verify_asset(&p,size,&digest,b"PK",1000).is_err());
+    assert!(verify_asset(&p,size + 1,&digest,b"MZ",1000).is_err());
+    assert!(verify_asset(&p,size,&"0".repeat(64),b"MZ",1000).is_err());
+    assert!(verify_asset(&p,size,&digest,b"MZ",10).is_err());
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn update_rolls_back_after_failed_start_without_touching_siblings() {
+    let path=std::env::temp_dir().join(format!("fc-update-check-{:016x}",rand::random::<u64>()));
+    let stage=path.join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let target=path.join("FastClipper.exe");
+    std::fs::write(&target,b"working").unwrap();
+    std::fs::write(target.with_extension("old"),b"unrelated").unwrap();
+    std::fs::write(stage.join("FastClipper.next.exe"), b"verified fixture").unwrap();
+    assert!(replace_and_check(&target,&stage,||Err("simulated launch failure".into())).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(),b"working");
+    assert_eq!(std::fs::read(target.with_extension("old")).unwrap(),b"unrelated");
+    assert_eq!(std::fs::read(stage.join("FastClipper.failed.exe")).unwrap(),b"verified fixture");
+    std::fs::remove_dir_all(path).unwrap();
 }

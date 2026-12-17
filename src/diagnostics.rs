@@ -47,12 +47,39 @@ pub fn start() {
     ));
 }
 
+/// Remove common URI credentials and query strings before detailed logs are
+/// shown, copied or written. Only redact recognized shapes; never add secrets.
+pub(crate) fn redact(text: &str) -> String {
+    static URI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?|socks5h?)://[^\s<>"']+"#).unwrap()
+    });
+    let text = URI.replace_all(text, |c: &regex::Captures| {
+        let original = &c[0];
+        let (scheme, tail) = original.split_once("://").unwrap();
+        let authority_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let (authority, path) = tail.split_at(authority_end);
+        let host = authority.rsplit('@').next().unwrap_or("");
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        format!("{scheme}://{host}{path}")
+    });
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(bearer\s+|oauth:|access_token[=:]\s*)[^\s,;&<>"']+"#).unwrap()
+    });
+    TOKEN.replace_all(&text, "${1}[скрыто]").into_owned()
+}
+
+#[test]
+fn technical_log_removes_synthetic_credentials() {
+    let clean = redact("https://name:secret@host.test/abc?k=secret Bearer token123");
+    assert_eq!(clean,"https://host.test/abc Bearer [скрыто]");
+}
+
 pub fn record(event: std::fmt::Arguments<'_>) {
     if !ACTIVE.load(Ordering::Acquire) || crate::store::NO_SAVE.load(Ordering::Relaxed) {
         return;
     }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if append(&crate::store::app_dir(), &event.to_string()).is_err() {
+    if append(&crate::store::app_dir(), &redact(&event.to_string())).is_err() {
         FAILED.store(true, Ordering::Relaxed);
     }
 }
@@ -96,6 +123,7 @@ mod tests {
             .args(["--exact", "diagnostics::tests::survives_kill"])
             .env(KEY, &dir)
             .env("APPDATA", &dir)
+            .env("FC_PROFILE_DIR", dir.join("FastClipper"))
             .spawn()
             .unwrap();
         for _ in 0..500 {

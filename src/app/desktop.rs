@@ -15,9 +15,57 @@ struct Folder {
     name: String,
     pins: Vec<Item>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Trash {
+    Pin { parent: u64, item: Item, slot: Option<usize> },
+    Tree { folders: Vec<Folder>, slots: Vec<(u64, Item, usize)> },
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Smart {
+    #[default]
+    Normal,
+    Favorite,
+    Streamer,
+    Score,
+    Date,
+}
+impl Smart {
+    fn label(self) -> &'static str { match self {
+        Self::Normal => "Папки", Self::Favorite => "Избранное", Self::Streamer => "По стримерам",
+        Self::Score => "По оценке", Self::Date => "По дате",
+    } }
+    fn group(self, c: &Clip) -> String { match self {
+        Self::Streamer => if c.login.is_empty() { "Без стримера".into() } else { crate::kick::slug(&c.login).into() },
+        Self::Score => format!("Оценка: {}", c.score),
+        Self::Date => {
+            let time = c.created.trim();
+            time.get(..10).filter(|day| day.as_bytes().iter().enumerate().all(|(i,b)|
+                if matches!(i,4|7) {*b==b'-'} else {b.is_ascii_digit()}))
+                .or_else(||time.split_whitespace().next()).unwrap_or("Без даты").into()
+        },
+        _ => String::new(),
+    } }
+}
+
+fn smart_clips<'a>(mode: Smart, clips: &'a [Clip], favorites: &HashSet<String>) -> Vec<&'a Clip> {
+    let mut rows: Vec<_> = clips.iter().filter(|c| mode != Smart::Favorite || favorites.contains(&c.id)).collect();
+    rows.sort_by(|a,b| {
+        let order = match mode {
+            Smart::Streamer => mode.group(a).to_lowercase().cmp(&mode.group(b).to_lowercase()),
+            Smart::Score => b.score.cmp(&a.score),
+            _ => b.created.cmp(&a.created),
+        };
+        order.then_with(|| b.created.cmp(&a.created)).then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct Desktop {
+    trash: Vec<Trash>,
+    favorite: HashSet<String>,
+    colors: std::collections::BTreeMap<String, u8>,
     slots: Vec<(u64, Item, usize)>,
     current: u64,
     root: Vec<Item>,
@@ -25,7 +73,7 @@ pub(crate) struct Desktop {
 }
 impl Desktop {
     pub fn empty(&self) -> bool {
-        self.folders.is_empty() && self.root.is_empty()
+        self.folders.is_empty() && self.root.is_empty() && self.trash.is_empty() && self.favorite.is_empty() && self.colors.is_empty() && self.slots.is_empty() && self.current == 0
     }
     fn folder(&self, id: u64) -> Option<&Folder> {
         self.folders.iter().find(|f| f.id == id && id != 0)
@@ -175,6 +223,62 @@ impl Desktop {
             .extend(result.iter().map(|(i, n)| (at, i.clone(), *n)));
         result
     }
+    fn discard(&mut self, item: &Item) {
+        let entry = if let Item::Folder(k) = item {
+            if self.folder(*k).is_none() { return; }
+            let folders: Vec<_> = self.folders.iter().filter(|f| self.path(f.id).contains(k)).cloned().collect();
+            let ids: HashSet<_> = folders.iter().map(|f| f.id).collect();
+            let slots = self.slots.iter().filter(|(at, item, _)| ids.contains(at)
+                || matches!(item, Item::Folder(id) if ids.contains(id))).cloned().collect();
+            Trash::Tree { folders, slots }
+        } else {
+            if !self.pins(self.current).contains(item) { return; }
+            let slot = self.slots.iter().find(|(parent, saved, _)| *parent == self.current && saved == item).map(|(_,_,slot)| *slot);
+            Trash::Pin { parent: self.current, item: item.clone(), slot }
+        };
+        self.remove(item);
+        self.trash.push(entry);
+    }
+
+    fn restore(&mut self, index: usize) -> Result<(), &'static str> {
+        match self.trash.get(index).cloned().ok_or("Элемент не найден")? {
+            Trash::Pin { parent, item, slot } => {
+                let parent = if self.folder(parent).is_some() { parent } else { 0 };
+                if !self.pins(parent).contains(&item) { self.pins_mut(parent).push(item.clone()); }
+                if let Some(slot) = slot && !self.slots.iter().any(|(id, i, n)| *id == parent && (i == &item || *n == slot)) {
+                    self.slots.push((parent, item, slot));
+                }
+            }
+            Trash::Tree { mut folders, slots } => {
+                let ids: HashSet<_> = folders.iter().map(|f| f.id).collect();
+                if self.folders.iter().any(|f| ids.contains(&f.id)) { return Err("Папка уже существует"); }
+                for f in &mut folders {
+                    if !ids.contains(&f.parent) {
+                        if self.folder(f.parent).is_none() { f.parent = 0; }
+                        if self.duplicate(f.parent, &f.name, f.id) {
+                            let name = f.name.clone();
+                            let mut n = 2;
+                            while self.duplicate(f.parent, &format!("{name} ({n})"), f.id) { n += 1; }
+                            f.name = format!("{name} ({n})");
+                        }
+                    }
+                }
+                self.folders.extend(folders);
+                for (id, item, slot) in slots {
+                    let id = match item {
+                        Item::Folder(k) => self.folder(k).map_or(id, |f| f.parent),
+                        _ => id,
+                    };
+                    if !self.slots.iter().any(|(f, i, n)| *f == id && (i == &item || *n == slot)) {
+                        self.slots.push((id, item, slot));
+                    }
+                }
+            }
+        }
+        self.trash.remove(index);
+        Ok(())
+    }
+
     fn remove(&mut self, item: &Item) {
         if let Item::Folder(k) = item {
             let Some(parent) = self.folder(*k).map(|f| f.parent) else {
@@ -211,31 +315,51 @@ impl Desktop {
             f.pins.retain(keep);
         }
         self.slots.retain(|(_, item, _)| keep(item));
+        self.favorite.retain(|id| !ids.contains(id));
+        self.colors.retain(|id, _| !ids.contains(id));
+        self.trash.retain_mut(|entry| match entry {
+            Trash::Pin { item, .. } => keep(item),
+            Trash::Tree { folders, slots } => {
+                for f in folders { f.pins.retain(keep); }
+                slots.retain(|(_, item, _)| keep(item));
+                true
+            }
+        });
     }
     pub(super) fn replace_channel(&mut self, old: &str, next: Option<&str>) {
-        for list in
-            std::iter::once(&mut self.root).chain(self.folders.iter_mut().map(|f| &mut f.pins))
-        {
-            let mut seen = HashSet::new();
-            list.retain_mut(|i| {
-                if let Item::Channel(k) = i {
-                    if k == old {
-                        if let Some(new) = next {
-                            *k = new.to_owned()
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                seen.insert(i.clone())
-            })
+        fn replace(item: &mut Item, old: &str, next: Option<&str>) -> bool {
+            if let Item::Channel(key) = item && key == old {
+                let Some(next) = next else { return false; };
+                *key = next.to_owned();
+            }
+            true
         }
+        let pins = |list: &mut Vec<Item>| {
+            let mut seen = HashSet::new();
+            list.retain_mut(|i| replace(i, old, next) && seen.insert(i.clone()));
+        };
+        let slots = |list: &mut Vec<(u64, Item, usize)>| {
+            let mut seen = HashSet::new();
+            list.retain_mut(|(parent, item, _)| replace(item, old, next) && seen.insert((*parent, item.clone())));
+        };
+        pins(&mut self.root);
+        for f in &mut self.folders { pins(&mut f.pins); }
+        slots(&mut self.slots);
+        self.trash.retain_mut(|entry| match entry {
+            Trash::Pin { item, .. } => replace(item, old, next),
+            Trash::Tree { folders, slots: tree_slots } => {
+                for f in folders { pins(&mut f.pins); }
+                slots(tree_slots);
+                true
+            }
+        });
     }
 }
 enum Dialog {
     Name(Option<u64>, String, bool),
     Add(usize, String, Vec<Item>),
     To(Vec<Item>, bool),
+    Trash,
     Delete(u64),
 }
 #[derive(Default, PartialEq, Eq)]
@@ -247,9 +371,14 @@ enum StartStep {
 }
 #[derive(Default)]
 pub(super) struct State {
+    smart: Smart,
+    smart_group: Option<String>,
+    preview: HoverVideo,
+    imports: Option<std::sync::mpsc::Receiver<(u64, std::io::Result<Vec<String>>)>>,
     step: StartStep,
     pub(super) tidy: bool,
     selection: Vec<String>,
+    focus_contents: bool,
     pub(super) start: bool,
     pub(super) advanced: bool,
     pub(super) focus: bool,
@@ -267,6 +396,244 @@ impl State {
         self.show(Dialog::To(items, false))
     }
 }
+const PREVIEW_SIZE: [usize; 2] = [160, 90];
+const PREVIEW_FPS: f64 = 12.;
+const PREVIEW_FRAMES: usize = 30;
+
+#[derive(Default)]
+struct HoverVideo {
+    key: String,
+    path: String,
+    pending: Option<HoverDecode>,
+    frames: Vec<egui::TextureHandle>,
+    started: f64,
+    touched: f64,
+}
+
+struct HoverDecode {
+    rx: std::sync::mpsc::Receiver<egui::ColorImage>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for HoverDecode {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn hover_offset(duration: f64) -> f64 {
+    if duration.is_finite() {
+        (duration * 0.1).clamp(0., (duration - 3.).clamp(0.,5.))
+    } else {0.}
+}
+
+fn hover_decode(path: &str, at: f64, job: &std::sync::atomic::AtomicBool,
+    on_frame: impl FnMut(egui::ColorImage) -> bool + Send,
+) -> bool {
+    use std::{io::Read, sync::atomic::Ordering, time::{Duration, Instant}};
+    if job.load(Ordering::Relaxed) { return false; }
+    let seek = format!("{at:.3}");
+    let count = PREVIEW_FRAMES.to_string();
+    let filter = format!("fps={PREVIEW_FPS},scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2");
+    let Ok(mut child) = crate::ff::spawn(&["-protocol_whitelist", "file", "-filter_threads", "2", "-threads", "2", "-ss", &seek, "-i", path,
+        "-map","0:v:0","-an","-sn","-dn","-frames:v",&count,"-vf",&filter,
+        "-f","rawvideo","-pix_fmt","rgb24","-"],true) else {return false;};
+    let Some(mut out) = child.stdout.take() else {
+        let _=child.kill();
+        let _=child.wait();
+        return false;
+    };
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut on_frame=on_frame;
+            let mut raw = vec![0u8; PREVIEW_SIZE[0]*PREVIEW_SIZE[1]*3];
+            for _ in 0..PREVIEW_FRAMES {
+                if out.read_exact(&mut raw).is_err() || !on_frame(egui::ColorImage::from_rgb(PREVIEW_SIZE,&raw)) {break}
+            }
+        });
+        let start=Instant::now();
+        let ok=loop {
+            if let Ok(Some(status))=child.try_wait() {break status.success()}
+            if job.load(Ordering::Relaxed) || start.elapsed() >= Duration::from_secs(8) {
+                let _=child.kill();
+                let _=child.wait();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _=reader.join();
+        ok
+    })
+}
+
+impl HoverVideo {
+    fn expire(&mut self, now: f64) {
+        if self.pending.is_some() && now-self.touched > 0.55 {
+            self.pending.take();
+            self.key.clear();
+            self.frames.clear();
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, clip: &Clip, now: f64) {
+        use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},sync::mpsc::TryRecvError,time::Duration};
+        let Some(file)=clip.file() else { return; };
+        let reentered = now-self.touched > 0.7;
+        self.touched = now;
+        if &self.key != &clip.id || &self.path != file
+            || (reentered && self.frames.is_empty() && self.pending.is_none())
+        {
+            // Dropping the previous handle cancels the obsolete decoder.
+            self.pending.take();
+            self.key.clone_from(&clip.id);
+            self.path.clone_from(file);
+            self.frames.clear();
+            let at = hover_offset(clip.duration);
+            let stop = Arc::new(AtomicBool::new(false));
+            let running = stop.clone();
+            let (tx,rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            let source = file.clone();
+            self.pending = Some(HoverDecode{rx,stop});
+            std::thread::spawn(move || {
+                hover_decode(&source,at,&running,|image| {
+                    let sent = !running.load(Ordering::Relaxed) && tx.send(image).is_ok();
+                    if sent {ctx.request_repaint();}
+                    sent
+                });
+                drop(tx);
+                ctx.request_repaint();
+            });
+        }
+        let mut finished = false;
+        if let Some(job) = &self.pending {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(image) => {
+                        if self.frames.is_empty() {self.started = now;}
+                        self.frames.push(ui.ctx().load_texture(
+                            format!("desktop-motion-{}-{}", self.key,self.frames.len()),
+                            image,egui::TextureOptions::LINEAR));
+                    }
+                    Err(TryRecvError::Disconnected) => {finished=true; break}
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if finished {self.pending.take();}
+        if !self.frames.is_empty() {
+            let tick=((now-self.started).max(0.)*PREVIEW_FPS) as usize;
+            let frame=if self.pending.is_some() {tick.min(self.frames.len()-1)} else {tick%self.frames.len()};
+            ui.image((self.frames[frame].id(),vec2(240.,135.)));
+            ui.ctx().request_repaint_after(Duration::from_millis(83));
+        } else if self.pending.is_some() {
+            ui.label("Загрузка превью…");
+        } else {
+            ui.label("Превью недоступно");
+        }
+    }
+}
+
+#[test]
+fn desktop_preview_offset_uses_available_headroom() {
+    assert_eq!(hover_offset(f64::NAN),0.);
+    assert_eq!(hover_offset(2.),0.);
+    assert_eq!(hover_offset(3.1),3.1-3.);
+    assert_eq!(hover_offset(100.),5.);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn desktop_hover_decodes_smooth_local_clip_and_respects_cancellation() {
+    use std::sync::atomic::{AtomicBool,Ordering};
+    let dir = std::env::temp_dir().join(format!("fc_hover_{:016x}",rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let path=dir.join("video.mp4");
+    let out=crate::ff::run(&["-f","lavfi","-i","testsrc2=s=160x90:r=30:d=3",
+        "-c:v","libx264","-preset","ultrafast",path.to_str().unwrap()]);
+    assert!(crate::ff::ok(&out));
+    let stop=AtomicBool::new(false);
+    let mut frames=vec![];
+    assert!(hover_decode(path.to_str().unwrap(),0.,&stop,|frame| {frames.push(frame);true}));
+    assert_eq!(frames.len(),PREVIEW_FRAMES);
+    assert_ne!(frames[0].pixels,frames[15].pixels);
+    stop.store(true,Ordering::Relaxed);
+    assert!(!hover_decode(path.to_str().unwrap(),0.,&stop,|_|panic!("cancelled")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn desktop_imports(paths: impl IntoIterator<Item=std::path::PathBuf>) -> Vec<Clip> {
+    paths.into_iter().filter_map(|path| {
+        if !path.is_file() || !crate::cinema::import::supported(&path) { return None; }
+        let title = path.file_stem()?.to_string_lossy().into_owned();
+        let file = path.to_str()?.to_owned();
+        let duration = crate::ff::import_video_duration(&file)?;
+        if !duration.is_finite() || duration <= 0. { return None; }
+        let mut clip = Clip { files: vec![file.clone()], src: file.clone(), title,
+            source: "Файл".into(), duration, ..Default::default() };
+        // An imported external file is never owned or deleted by FastClipper.
+        clip.rest.insert("source_path".into(), serde_json::Value::String(file));
+        Some(clip)
+    }).collect()
+}
+#[test]
+fn desktop_smart_folders_group_calendar_days_and_sort_scores() {
+    let dates=[
+        Clip{id:"yesterday".into(),created:"2026-12-15 22:00:00".into(),score:90,..Default::default()},
+        Clip{id:"morning".into(),created:"2026-12-16T08:30:00Z".into(),score:100,..Default::default()},
+        Clip{id:"night".into(),created:"2026-12-16T22:30:00Z".into(),score:10,..Default::default()},
+    ];
+    let favorites=HashSet::from(["morning".to_string()]);
+    assert_eq!(Smart::Date.group(&dates[1]),Smart::Date.group(&dates[2]));
+    assert_ne!(Smart::Date.group(&dates[0]),Smart::Date.group(&dates[1]));
+    assert_eq!(smart_clips(Smart::Date,&dates,&favorites).iter().map(|c|c.id.as_str()).collect::<Vec<_>>(),["night","morning","yesterday"]);
+    assert_eq!(smart_clips(Smart::Score,&dates,&favorites).iter().map(|c|c.id.as_str()).collect::<Vec<_>>(),["morning","yesterday","night"]);
+    assert_eq!(smart_clips(Smart::Favorite,&dates,&favorites).len(),1);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn desktop_import_of_a_real_local_video_is_non_owning() {
+    let dir=std::env::temp_dir().join(format!("fc_import_{:016x}",rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let video=dir.join("input.mp4");
+    let other=dir.join("ignore.txt");
+    std::fs::write(&other,"not a media file").unwrap();
+    let fixture=crate::ff::run(&["-f","lavfi","-i","testsrc2=s=160x90:r=25:d=1",
+        "-c:v","libx264","-preset","ultrafast",video.to_str().unwrap()]);
+    assert!(crate::ff::ok(&fixture));
+    let bytes=std::fs::read(&video).unwrap();
+    let audio=dir.join("audio.mp4");
+    assert!(crate::ff::ok(&crate::ff::run(&["-f","lavfi","-i","sine=duration=1","-c:a","aac",audio.to_str().unwrap()])));
+    let imported=desktop_imports(vec![other,audio,video.clone()]);
+    assert_eq!(imported.len(),1);
+    let clip=&imported[0];
+    assert_eq!(clip.title,"input");
+    assert_eq!(clip.rest["source_path"].as_str(),video.to_str());
+    crate::app::remove_clip_files(clip, |_| false);
+    assert_eq!(std::fs::read(&video).unwrap(),bytes);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn desktop_metadata_only_survives_preferences_roundtrip() {
+    let mut cfg = crate::store::Config::default();
+    cfg.desktop.favorite.insert("clip".into());
+    cfg.desktop.colors.insert("clip".into(), 2);
+    assert!(cfg.desktop.folders.is_empty() && cfg.desktop.root.is_empty() && cfg.desktop.trash.is_empty());
+    let saved = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(saved["desktop"]["favorite"][0], "clip");
+    let restored: crate::store::Config = serde_json::from_value(saved).unwrap();
+    assert!(restored.desktop.favorite.contains("clip"));
+    assert_eq!(restored.desktop.colors.get("clip"), Some(&2));
+}
+
+const DESKTOP_COLORS: [(&str, Color32); 4] = [
+    ("Красная", Color32::from_rgb(240,110,110)),
+    ("Зелёная", Color32::from_rgb(90,183,120)),
+    ("Синяя", Color32::from_rgb(104,158,240)),
+    ("Жёлтая", Color32::from_rgb(220,179,73)),
+];
 fn folder_icon(ui: &Ui, r: Rect, filled: bool) {
     let paint = ui.painter();
     let ink = Color32::from_rgb(112, 54, 213);
@@ -294,6 +661,18 @@ fn folder_icon(ui: &Ui, r: Rect, filled: bool) {
         Color32::from_rgb(143, 76, 250),
     );
 }
+/// A tile's resting and hovered folder use the same icon slot; the large illustration
+/// is reserved for the non-interactive empty state. The content mark is independent.
+fn folder_tile_icon(ui: &Ui, p: &Pal, area: Rect, filled: bool, id: Id, hovered: bool) {
+    let surface = if hovered { p.soft } else { p.bg };
+    let tint = w::accent_glyph_between(p, p.text, p.bg, p.soft, surface, false);
+    w::icon_hover_for(ui, area.center(), '\u{e24a}', 54., tint, id, hovered);
+    if filled {
+        let mark = area.center() + vec2(16., 11.);
+        ui.painter().circle_filled(mark, 3.5, p.text);
+        ui.painter().circle_stroke(mark, 3.5, Stroke::new(1.0, p.card));
+    }
+}
 fn clip_name(c: &Clip) -> String {
     if !c.title.trim().is_empty() {
         c.title.clone()
@@ -313,6 +692,26 @@ fn nick(s: &Streamer) -> &str {
 fn truncate(ui: &Ui, t: &str, width: f32) -> String {
     fit_text(ui.painter(), t, w::f(w::T_TEXT), width, false)
 }
+fn desktop_tile_access(ui: &Ui, p: &Pal, r: &egui::Response, label: &str) {
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), label));
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect.shrink(2.0), 12, Stroke::new(2.0, p.text), StrokeKind::Inside);
+    }
+}
+fn desktop_video_activate(ui: &Ui, p: &Pal, r: &egui::Response, title: &str) -> (bool, bool) {
+    desktop_tile_access(ui, p, r, &format!("Открыть клип: {title}"));
+    let pointer = r.clicked_by(egui::PointerButton::Primary);
+    // Keep multi-selection on pointer clicks. Enter, Space and accessibility
+    // activation must open the named clip even when other clips are selected.
+    (r.clicked() && !pointer, pointer)
+}
+fn desktop_folder_activate(ui: &Ui, p: &Pal, r: &egui::Response, title: &str) -> bool {
+    desktop_tile_access(ui, p, r, title);
+    // A pointer click keeps the conventional double-click behavior. A synthetic
+    // click from Enter, Space or accessibility has no primary pointer event.
+    r.double_clicked() || (r.clicked() && !r.clicked_by(egui::PointerButton::Primary))
+}
+
 impl App {
     pub(super) fn pin_videos(&mut self, clips: &[Clip]) {
         self.desk
@@ -347,12 +746,40 @@ impl App {
                         cancel|=w::button(ui,p,"Отмена",Kind::Soft).clicked();
                     });
                 }
+                Dialog::Trash=>{
+                    w::title(ui,p,"Корзина рабочего стола",w::T_TITLE);
+                    if d.trash.is_empty() { ui.label("Корзина пуста"); }
+                    let mut restore = None;
+                    let clips = self.store.lock().unwrap();
+                    egui::ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                        for (index, entry) in d.trash.iter().enumerate().rev() {
+                            let title = match entry {
+                                Trash::Tree{folders,..} => folders.iter().find(|f| !folders.iter().any(|p| p.id==f.parent))
+                                    .map(|f| f.name.clone()).unwrap_or_else(|| "Папка".into()),
+                                Trash::Pin{item:Item::Video(key),..} => clips.clips.iter().find(|c| &c.id==key)
+                                    .map(clip_name).unwrap_or_else(|| "Клип недоступен".into()),
+                                Trash::Pin{item:Item::Channel(key),..} => crate::kick::slug(key).to_owned(),
+                                _ => "Ярлык".into(),
+                            };
+                            ui.horizontal(|ui|{
+                                ui.label(title);
+                                if w::button(ui,p,"Восстановить",Kind::Soft).clicked() { restore=Some(index); }
+                            });
+                        }
+                    });
+                    drop(clips);
+                    if let Some(index)=restore { match d.restore(index) {
+                        Ok(()) => { self.save_desktop(d.clone()); self.desk.error.clear(); },
+                        Err(e) => self.desk.error=e.into(),
+                    }}
+                    cancel|=w::button(ui,p,"Закрыть",Kind::Soft).clicked();
+                }
                 Dialog::Delete(k)=>{
                     w::title(ui,p,"Удалить папку?",w::T_TITLE);
-                    w::wrap(ui,p,format!("«{}» и все вложенные папки вместе с ярлыками исчезнут с рабочего стола. Клипы останутся в библиотеке, слежение продолжится.",d.title(*k)),w::T_TEXT,false);
+                    w::wrap(ui,p,format!("«{}» и все вложенные папки вместе с ярлыками попадут в корзину. Клипы останутся в библиотеке, слежение продолжится.",d.title(*k)),w::T_TEXT,false);
                     ui.horizontal(|ui|{
                         cancel|=w::button(ui,p,"Отмена",Kind::Soft).clicked();
-                        if w::button(ui,p,"Удалить папку",Kind::Danger).clicked(){d.remove(&Item::Folder(*k));done=true;}
+                        if w::button(ui,p,"Удалить папку",Kind::Danger).clicked(){d.discard(&Item::Folder(*k));done=true;}
                     });
                 }
                 Dialog::To(items,moving)=>{
@@ -450,12 +877,88 @@ impl App {
     }
 
     pub(super) fn tab_desktop(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
+        self.desk.preview.expire(now);
         let (mut d, people) = self.cfg(|c| (c.desktop.clone(), c.streamers.clone()));
         if d.folder(d.current).is_none() {
             d.current = 0;
         }
+        let drops = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files).into_iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
+        if !drops.is_empty() {
+            if self.desk.smart != Smart::Normal || self.desk.imports.is_some() {
+                self.say_hint("Открой обычную папку и дождись текущего импорта");
+            } else {
+                let parent = d.current;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.desk.imports = Some(rx);
+                self.eng.start(move |engine| {
+                    let rows=desktop_imports(drops.into_iter().take_while(|_| !engine.stopped()));
+                    if engine.stopped(){
+                        let _=tx.send((parent,Err(std::io::ErrorKind::Interrupted.into())));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let result=engine.store.lock().unwrap().import_batch(rows);
+                    let _ = tx.send((parent, result));
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if let Some(rx) = &self.desk.imports {
+            match rx.try_recv() {
+                Ok((parent, result)) => {
+                    self.desk.imports = None;
+                    match result {
+                        Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>self.say_hint("Импорт остановлен"),
+                        Err(e)=>self.say_err(format!("Не удалось сохранить импорт. {}", store::disk_hint(&e))),
+                        Ok(ids) if ids.is_empty()=>self.say_err("Нет файлов с видеодорожкой"),
+                        Ok(ids)=>{
+                            let parent=if d.folder(parent).is_some(){parent}else{0};
+                            let mut count=0;
+                            let mut pinned=d.pins(parent).iter().cloned().collect::<HashSet<_>>();
+                            for id in ids {
+                                let item=Item::Video(id);
+                                if pinned.insert(item.clone()){d.pins_mut(parent).push(item);count+=1;}
+                            }
+                            let saved={
+                                let mut st=self.store.lock().unwrap();
+                                st.cfg.desktop=d.clone();
+                                st.save_preferences()
+                            };
+                            match saved {
+                                Ok(())=>self.say_ok(format!("Добавлено на рабочий стол: {count}")),
+                                Err(e)=>self.say_err(format!("Видео в библиотеке, но ярлыки не сохранены. {}",store::disk_hint(&e))),
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.desk.imports = None;
+                    self.say_err("Не удалось импортировать видео");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("smart_desktop").selected_text(self.desk.smart.label()).show_combo(ui, |ui| {
+                for mode in [Smart::Normal, Smart::Favorite, Smart::Streamer, Smart::Score, Smart::Date] {
+                    if ui.fc_value(&mut self.desk.smart, mode, mode.label()).changed() {
+                        self.desk.smart_group=None;
+                        self.desk.selection.clear();
+                    }
+                }
+            });
+            if w::button(ui,p,"Корзина",Kind::Soft).clicked() { self.desk.show(Dialog::Trash); }
+            if self.desk.imports.is_some() { ui.label("Импортирую видео…"); }
+            else if self.desk.smart == Smart::Normal { ui.label("Перетащи видео из проводника"); }
+            if self.desk.dialog.is_none() {
+                ui.label(egui::RichText::new("F6: к карточкам").color(p.muted));
+            }
+        });
+        let smart = self.desk.smart;
         let at = d.current;
         let mut enter = None;
+        let mut keyboard_enter = false;
         let mut drop_to = None;
         let mut reposition = None;
         let mut detach = None;
@@ -467,11 +970,71 @@ impl App {
             .map(|f| Item::Folder(f.id))
             .collect();
         items.extend_from_slice(d.pins(at));
-        let layout = d.arrange(&items, None);
+        if smart != Smart::Normal {
+            let groups = {
+                let store=self.store.lock().unwrap();
+                let rows=smart_clips(smart,&store.clips,&d.favorite);
+                let mut groups=Vec::<(String,Vec<String>)>::new();
+                let mut by_name=std::collections::HashMap::new();
+                for clip in rows {
+                    let group=smart.group(clip);
+                    let index=*by_name.entry(group.to_lowercase()).or_insert_with(||{
+                        groups.push((group,Vec::new()));
+                        groups.len()-1
+                    });
+                    groups[index].1.push(clip.id.clone());
+                }
+                groups
+            };
+            if matches!(smart,Smart::Streamer|Smart::Score|Smart::Date) {
+                if self.desk.smart_group.as_ref().is_some_and(|group|!groups.iter().any(|(name,_)|name==group)){
+                    self.desk.smart_group=None;
+                }
+                egui::ComboBox::from_id_salt(("smart_desktop_group",smart.label()))
+                    .selected_text(self.desk.smart_group.as_deref().unwrap_or("Все группы"))
+                    .show_combo(ui,|ui|{
+                        if ui.fc_value(&mut self.desk.smart_group,None,"Все группы").changed(){
+                            self.desk.selection.clear();
+                        }
+                        for (group,ids) in &groups {
+                            if ui.fc_value(&mut self.desk.smart_group,Some(group.clone()),format!("{group} · {}",ids.len())).changed(){
+                                self.desk.selection.clear();
+                            }
+                        }
+                    }).response.on_hover_text("Открыть умную папку. Состав меняется вместе с библиотекой.");
+            }
+            items=groups.into_iter().filter(|(group,_)|self.desk.smart_group.as_ref().is_none_or(|name|name==group))
+                .flat_map(|(_,ids)|ids.into_iter().map(Item::Video)).collect();
+        }
+        let layout = if smart == Smart::Normal { d.arrange(&items, None) }
+            else { items.iter().cloned().enumerate().map(|(n,i)|(i,n)).collect() };
+        let mut join = None;
+        let mut metadata_changed = false;
+        let compact_header = ui.available_width() < 670.;
+        let show_actions = at != 0 || !items.is_empty();
+        let toolbar = |this: &mut Self, ui: &mut Ui| {
+            if w::button(ui, p, "Действия", if this.desk.tidy { Kind::Accent } else { Kind::Soft })
+                .on_hover_text("Действия с текущей папкой")
+                .clicked() && show_actions
+            {
+                this.desk.tidy = !this.desk.tidy;
+            }
+        };
+        let buttons = |this: &mut Self, ui: &mut Ui| {
+            if w::button(ui, p, "Добавить", Kind::Accent).clicked() {
+                this.desk.show(Dialog::Add(0, String::new(), vec![]));
+            }
+            if w::button(ui, p, "Новая папка", Kind::Soft).clicked() {
+                this.desk.show(Dialog::Name(None, String::new(), true));
+            }
+            if show_actions { toolbar(this, ui); }
+        };
         ui.horizontal(|ui| {
+            if smart != Smart::Normal { ui.strong(smart.label()); return; }
             let path = d.path(at);
-            let budget = (ui.available_width() - 310.).max(200.);
-            if path.len() > 1 {
+            let reserved = if compact_header { 90. } else { 360. };
+            let budget = (ui.available_width() - reserved).max(125.);
+            if path.len() > 1 && smart == Smart::Normal {
                 if w::button_compact(ui, p, "Назад", Kind::Soft, true)
                     .clicked()
                 {
@@ -522,24 +1085,17 @@ impl App {
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, "Добавить", Kind::Accent).clicked() {
-                    self.desk.show(Dialog::Add(0, String::new(), vec![]));
-                }
-                if w::button(ui, p, "Новая папка", Kind::Soft).clicked() {
-                    self.desk.show(Dialog::Name(None, String::new(), true));
-                }
-                if (at != 0 || !items.is_empty())
-                    && w::button(ui, p, "⋯", Kind::Soft)
-                        .on_hover_text("Действия")
-                        .clicked()
-                {
-                    self.desk.tidy = !self.desk.tidy;
-                }
-            });
+            if !compact_header {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    buttons(self, ui);
+                });
+            }
         });
-        if self.desk.tidy {
-            ui.horizontal(|ui| {
+        if smart == Smart::Normal && compact_header {
+            ui.horizontal_wrapped(|ui| buttons(self, ui));
+        }
+        if smart == Smart::Normal && self.desk.tidy {
+            ui.horizontal_wrapped(|ui| {
                 if w::button(ui, p, "Выровнять по сетке", Kind::Soft).clicked() {
                     d.slots.retain(|(f, _, _)| *f != at);
                     self.save_desktop(d.clone());
@@ -610,7 +1166,7 @@ impl App {
                         Err(e) => self.say_err(e),
                     }
                 }
-                if !d.folders.is_empty() && w::button(ui, p, "Переместить…", Kind::Soft).clicked()
+                if smart == Smart::Normal && !d.folders.is_empty() && w::button(ui, p, "Переместить…", Kind::Soft).clicked()
                 {
                     self.desk.show(Dialog::To(
                         self.desk
@@ -628,6 +1184,9 @@ impl App {
             });
         }
         let height = ui.available_height();
+        let keyboard_jump = std::mem::take(&mut self.desk.focus_contents)
+            || (self.desk.dialog.is_none() && self.compilation_dlg.is_none() && ui.is_enabled()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F6)));
         egui::ScrollArea::vertical()
             .id_salt(("workspace", at))
             .auto_shrink([false, false])
@@ -656,7 +1215,9 @@ impl App {
                     ui.painter().text(
                         center,
                         Align2::CENTER_CENTER,
-                        if at == 0 {
+                        if smart == Smart::Favorite {
+                            "Нет избранных клипов"
+                        } else if at == 0 {
                             "Собери проект"
                         } else {
                             "Папка пуста"
@@ -667,12 +1228,21 @@ impl App {
                     ui.painter().text(
                         center + vec2(0., 28.),
                         Align2::CENTER_CENTER,
-                        "Добавь стримеров и клипы из библиотеки",
+                        if smart == Smart::Favorite { "Добавь клип в избранное через меню ⋯" }
+                        else if smart == Smart::Normal { "Добавь ярлыки или перетащи видео из проводника" }
+                        else { "В библиотеке пока нет клипов" },
                         w::f(w::T_TEXT),
                         p.muted,
                     );
                 }
                 let mut over_folder = false;
+                let focus_slot = keyboard_jump.then(|| layout.iter().filter(|(item, slot)| {
+                    ui.is_rect_visible(grid(*slot)) && match item {
+                        Item::Folder(_) => true,
+                        Item::Video(k) => videos.contains_key(k),
+                        Item::Channel(k) => people.iter().any(|s| s.login == *k),
+                    }
+                }).map(|(_, slot)| *slot).min()).flatten();
                 for (item, slot) in &layout {
                     let tile = grid(*slot);
                     if !ui.is_rect_visible(tile) {
@@ -680,6 +1250,7 @@ impl App {
                     }
                     let id = ui.make_persistent_id(("tile", at, item));
                     let r = ui.interact(tile, id, Sense::click_and_drag());
+                    if focus_slot == Some(*slot) && r.enabled() { r.request_focus(); }
                     r.dnd_set_drag_payload(item.clone());
                     let drop = r.dnd_hover_payload::<Item>().is_some_and(|v| *v != *item);
                     if r.hovered() || drop || r.dragged() {
@@ -710,10 +1281,13 @@ impl App {
                             title = d.title(*k).to_owned();
                             let count = d.pins(*k).len()
                                 + d.folders.iter().filter(|f| f.parent == *k).count();
-                            folder_icon(
+                            folder_tile_icon(
                                 ui,
+                                p,
                                 Rect::from_center_size(media.center(), vec2(89., 66.)),
                                 count > 0,
+                                r.id,
+                                r.enabled() && r.hovered() && !drop && !r.dragged(),
                             );
                             sub = if count == 0 {
                                 "Пусто".into()
@@ -728,13 +1302,47 @@ impl App {
                                     }
                                 )
                             };
-                            tip = Some("Открыть двойным щелчком".to_owned());
-                            if r.double_clicked() {
-                                enter = Some(*k)
+                            r.clone().on_hover_ui(|ui| {
+                                ui.strong(&title);
+                                let store = self.store.lock().unwrap();
+                                let mut shown = 0;
+                                for child in d.folders.iter().filter(|f| f.parent == *k).take(6) {
+                                    ui.label(format!("Папка: {}", child.name)); shown += 1;
+                                }
+                                for entry in d.pins(*k).iter().take(6usize.saturating_sub(shown)) {
+                                    ui.label(match entry {
+                                        Item::Video(key) => store.clips.iter().find(|c| &c.id == key).map(clip_name).unwrap_or_else(|| "Клип недоступен".into()),
+                                        Item::Channel(key) => crate::kick::slug(key).into(),
+                                        Item::Folder(key) => d.title(*key).into(),
+                                    });
+                                    shown += 1;
+                                }
+                                if count > shown { ui.label(format!("И ещё {}", count-shown)); }
+                                if count == 0 { ui.label("Пусто"); }
+                                ui.small("Открыть: двойной щелчок или Enter");
+                            });
+                            if desktop_folder_activate(ui, p, &r, &title) {
+                                keyboard_enter = !r.clicked_by(egui::PointerButton::Primary);
+                                enter = Some(*k);
                             }
                         }
                         Item::Video(key) => {
                             if let Some(c) = videos.get(key) {
+                                if drop && r.dnd_hover_payload::<Item>().is_some_and(|v| matches!(*v, Item::Video(_))) {
+                                    over_folder = true;
+                                    if let Some(origin) = r.dnd_release_payload::<Item>()
+                                        && let Item::Video(from) = origin.as_ref() && from != key
+                                        && let Some(first) = videos.get(from) {
+                                        join = Some(vec![first.clone(), c.clone()]);
+                                    }
+                                }
+                                if let Some(i) = d.colors.get(key).and_then(|i| DESKTOP_COLORS.get(*i as usize)) {
+                                    ui.painter().circle_filled(tile.left_top()+vec2(12.,12.), 4., i.1);
+                                }
+                                if d.favorite.contains(key) {
+                                    ui.painter().text(tile.left_top()+vec2(22.,9.), Align2::LEFT_TOP, "★", w::f(w::T_HINT), p.accent);
+                                }
+                                r.clone().on_hover_ui(|ui| { ui.label(clip_name(c)); self.desk.preview.show(ui,c,now); });
                                 if !self.thumbs.contains_key(key)
                                     && self
                                         .thumbs
@@ -747,6 +1355,8 @@ impl App {
                                 }
                                 title = clip_name(c);
                                 sub = fmt_len(c.duration.round());
+                                let group = smart.group(c);
+                                if !group.is_empty() { sub = format!("{group} · {sub}"); }
                                 ui.painter().rect_filled(media, 8, Color32::BLACK);
                                 if let Some(Thumb::Ready(t)) = self.thumbs.get(key) {
                                     let sz = t.size_vec2();
@@ -758,7 +1368,8 @@ impl App {
                                         .corner_radius(6)
                                         .paint_at(ui, target);
                                 } else {
-                                    w::icon(ui, media.center(), '\u{e3d0}', 24., p.muted);
+                                    w::icon_hover_for(ui, media.center(), '\u{e3d0}', 24., p.muted, r.id,
+                                        r.enabled() && r.hovered() && !r.dragged());
                                 }
                                 let selected = self.desk.selection.contains(key);
                                 if selected {
@@ -769,7 +1380,10 @@ impl App {
                                         StrokeKind::Inside,
                                     );
                                 }
-                                if r.clicked() {
+                                let (open, pointer) = desktop_video_activate(ui, p, &r, &title);
+                                if open {
+                                    self.open_editor(Some(c.clone()), now);
+                                } else if pointer {
                                     if ui.input(|i| i.modifiers.command || i.modifiers.shift)
                                         || !self.desk.selection.is_empty()
                                     {
@@ -784,12 +1398,13 @@ impl App {
                                 }
                             } else {
                                 title = "Клип недоступен".into();
-                                sub = "Убрать со стола".into();
+                                sub = "Ярлык в корзину".into();
                             }
                         }
                         Item::Channel(key) => {
                             if let Some(s) = people.iter().find(|s| &s.login == key) {
                                 title = nick(s).to_owned();
+                                desktop_tile_access(ui, p, &r, &format!("Настройки стримера: {title}"));
                                 let rows: Vec<_> = std::iter::once(s)
                                     .chain(
                                         people.iter().filter(|v| v.linked_to.as_ref() == Some(key)),
@@ -894,18 +1509,14 @@ impl App {
                     let more = ui
                         .interact(rect, id.with("more"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if r.hovered() || more.hovered() {
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            "•••",
-                            w::fb(12.),
-                            p.text,
-                        );
+                    more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, more.enabled(), "Ещё действия"));
+                    if r.hovered() || more.hovered() || more.has_focus() {
+                        let tint = w::accent_glyph_between(p, p.text, p.bg, p.soft, p.soft, false);
+                        w::icon_hover_for(ui, rect.center(), '\u{e1fe}', 15., tint, more.id, more.enabled() && more.hovered());
                     }
                     let mut actions = |ui: &mut Ui| {
                         if let Item::Folder(k) = item {
-                            if ui.button("Переименовать").clicked() {
+                            if ui.fc_button("Переименовать").clicked() {
                                 self.desk.show(Dialog::Name(Some(*k), title.clone(), true));
                                 ui.close();
                             }
@@ -924,13 +1535,29 @@ impl App {
                         }
                         if let Item::Video(k) = item {
                             if let Some(c) = videos.get(k) {
-                                if ui.button("Выделить").clicked() {
+                                let is_favorite = d.favorite.contains(k);
+                                if ui.fc_button(if is_favorite {"Убрать из избранного"} else {"В избранное"}).clicked() {
+                                    if is_favorite { d.favorite.remove(k); } else { d.favorite.insert(k.clone()); }
+                                    metadata_changed = true;
+                                    ui.close();
+                                }
+                                ui.fc_menu("Цветная метка", |ui| {
+                                    for (index, (name, color)) in DESKTOP_COLORS.iter().enumerate() {
+                                        if ui.fc_button(egui::RichText::new(*name).color(*color)).clicked() {
+                                            d.colors.insert(k.clone(),index as u8); metadata_changed=true; ui.close();
+                                        }
+                                    }
+                                    if ui.fc_button("Без метки").clicked() {
+                                        d.colors.remove(k); metadata_changed=true; ui.close();
+                                    }
+                                });
+                                if ui.fc_button("Выделить").clicked() {
                                     if !self.desk.selection.contains(k) {
                                         self.desk.selection.push(k.clone());
                                     }
                                     ui.close();
                                 }
-                                if ui.button("Смотреть").clicked() {
+                                if ui.fc_button("Смотреть").clicked() {
                                     if let Some(path) = c.file() {
                                         open_path(path)
                                     } else {
@@ -938,7 +1565,7 @@ impl App {
                                     }
                                     ui.close();
                                 }
-                                if ui.button("В проводнике").clicked() {
+                                if ui.fc_button("В проводнике").clicked() {
                                     if let Some(path) = c.file() {
                                         reveal(path)
                                     } else {
@@ -946,29 +1573,29 @@ impl App {
                                     }
                                     ui.close();
                                 }
-                                if ui.button("Добавить ещё в папку…").clicked() {
+                                if ui.fc_button("Добавить ещё в папку…").clicked() {
                                     self.desk.send(vec![item.clone()]);
                                     ui.close();
                                 }
                             }
                         }
-                        if d.folders
+                        if smart == Smart::Normal && (d.folders
                             .iter()
                             .any(|f| f.id != at && item != &Item::Folder(f.id))
-                            || at != 0
+                            || at != 0)
                         {
-                            if ui.button("Переместить…").clicked() {
+                            if ui.fc_button("Переместить…").clicked() {
                                 self.desk.show(Dialog::To(vec![item.clone()], true));
                                 ui.close();
                             }
                         }
-                        if ui
-                            .button(if matches!(item, Item::Folder(_)) {
+                        if smart == Smart::Normal && ui
+                            .fc_button(if matches!(item, Item::Folder(_)) {
                                 "Удалить папку…"
                             } else if at == 0 {
                                 "Убрать со стола"
                             } else {
-                                "Убрать из папки"
+                                "Ярлык в корзину"
                             })
                             .clicked()
                         {
@@ -983,7 +1610,7 @@ impl App {
                     r.context_menu(&mut actions);
                     egui::Popup::menu(&more).show(actions);
                 }
-                if !over_folder
+                if smart == Smart::Normal && !over_folder
                     && let Some(item) = egui::DragAndDrop::payload::<Item>(ui.ctx())
                     && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
                     && area.contains(pos)
@@ -1010,6 +1637,12 @@ impl App {
             });
             self.eng.sync_watchers();
         }
+        if let Some(clips) = join {
+            match crate::compilation::Dialog::new(clips, &self.eng.cfg()) {
+                Ok(dialog) => self.compilation_dlg = Some(dialog),
+                Err(e) => self.say_err(e),
+            }
+        }
         if let Some((item, target)) = drop_to {
             let moving = if matches!(&item,Item::Video(k) if self.desk.selection.contains(k)) {
                 self.desk
@@ -1028,12 +1661,13 @@ impl App {
         } else if let Some((item, slot)) = reposition {
             d.arrange(&items, Some((&item, slot)));
         } else if let Some(i) = detach {
-            d.remove(&i);
+            d.discard(&i);
         } else if let Some(k) = enter {
             d.current = k;
+            self.desk.focus_contents = keyboard_enter;
             self.desk.selection.clear();
             self.desk.tidy = false;
-        } else {
+        } else if !metadata_changed {
             return;
         }
         self.save_desktop(d);
@@ -1119,18 +1753,22 @@ impl App {
                 .interact(tile, ui.make_persistent_id(("begin", i)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let paint = ui.painter();
-            paint.rect_filled(tile, 16, if hit.hovered() { p.soft_hover } else { p.soft });
-            if hit.hovered() {
-                paint.rect_stroke(tile, 16, Stroke::new(1.5, p.accent), StrokeKind::Inside);
-            }
+            let clear = w::light_action(ui, p, &hit, 16.);
             let point = tile.center_top() + vec2(0., 38.);
-            paint.circle_filled(point, 21., p.accent);
+            if !clear {
+                paint.rect_filled(tile, 16, if hit.hovered() { p.soft_hover } else { p.soft });
+                if hit.hovered() {
+                    paint.rect_stroke(tile, 16, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                }
+                paint.circle_filled(point, 21., p.accent);
+            }
             if let Some(ch) = w::icon_for(if i == 0 {
                 "Добавить тех, кто в эфире"
             } else {
                 icon
             }) {
-                w::icon(ui, point, ch, 22., p.on_accent)
+                let tint = if clear { p.text } else { w::accent_glyph_ink(p, p.on_accent, p.accent, true) };
+                w::icon_hover_for(ui, point, ch, if clear { 28. } else { 22. }, tint, hit.id, hit.enabled() && hit.hovered())
             }
             paint.text(
                 tile.center_top() + vec2(0., 84.),
@@ -1164,8 +1802,9 @@ impl App {
         let resp = ui
             .interact(link, ui.make_persistent_id("first_link"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(link, 8, if resp.hovered() { p.soft_hover } else { p.soft });
+        if !w::light_action(ui, p, &resp, 16.) {
+            ui.painter().rect_filled(link, 8, if resp.hovered() { p.soft_hover } else { p.soft });
+        }
         ui.painter().text(
             link.center(),
             Align2::CENTER_CENTER,
@@ -1218,6 +1857,35 @@ mod tests {
         assert_eq!(d.path(other), vec![0, other]);
     }
     #[test]
+    fn desktop_trash_recovers_nested_pins_and_preserves_metadata() {
+        let mut d=Desktop::default();
+        d.name(None,"Проект").unwrap();
+        let top=d.folders[0].id;
+        d.current=top;
+        d.name(None,"Черновики").unwrap();
+        let child=d.folders[1].id;
+        let clip=Item::Video("clip".into());
+        d.place(&[clip.clone()],child,false).unwrap();
+        d.favorite.insert("clip".into());
+        d.colors.insert("clip".into(),2);
+        d.discard(&Item::Folder(top));
+        assert_eq!(d.current,0);
+        let mut d:Desktop=serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        d.name(None,"Проект").unwrap();
+        d.restore(0).unwrap();
+        assert_eq!(d.title(top),"Проект (2)");
+        assert_eq!(d.path(child),vec![0,top,child]);
+        assert_eq!(d.pins(child),&[clip.clone()]);
+        assert!(d.favorite.contains("clip"));
+        assert_eq!(d.colors.get("clip"),Some(&2));
+        d.current=child;
+        d.discard(&clip);
+        assert!(d.pins(child).is_empty());
+        d.restore(0).unwrap();
+        assert_eq!(d.pins(child),&[clip]);
+    }
+
+    #[test]
     fn movement_survives_reload() {
         let mut d = Desktop::default();
         let a = Item::Video("a".into());
@@ -1239,4 +1907,62 @@ mod tests {
         d.replace_channel("new@kick", None);
         assert!(d.pins(k).is_empty());
     }
+    #[test]
+    fn desktop_video_has_focus_ring_and_separates_keyboard_open_from_mouse_selection() {
+        let ctx = egui::Context::default();
+        let p = w::palette("dark");
+        let rect = Rect::from_min_size(egui::pos2(32., 48.), vec2(126., 96.));
+        let id = egui::Id::unique("video_fixture");
+        let draw = |time, events| {
+            let mut action = (false, false);
+            let mut output = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let tile = ui.interact(rect, id, Sense::click_and_drag());
+                action = desktop_video_activate(ui, &p, &tile, "Второй клип");
+            });
+            let ring = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect == rect.shrink(2.0) && r.stroke.width == 2.0 && r.stroke.color == p.text));
+            output.textures_delta.clear();
+            (action, ring)
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let button = |pressed| egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert_eq!(draw(0.0, vec![]), ((false, false), false));
+        assert_eq!(draw(0.1, vec![key(Key::Enter)]), ((false, false), false));
+        assert_eq!(draw(0.2, vec![key(Key::Tab)]), ((false, false), true));
+        assert_eq!(draw(0.3, vec![key(Key::Enter)]), ((true, false), true));
+        assert_eq!(draw(0.4, vec![key(Key::Space)]), ((true, false), true));
+        assert!(!draw(1.0, vec![egui::Event::PointerMoved(rect.center()), button(true)]).0.1);
+        assert_eq!(draw(1.05, vec![button(false)]).0, (false, true));
+    }
+
+    #[test]
+    fn desktop_folder_opens_with_keyboard_or_double_click_not_single_click() {
+        let ctx = egui::Context::default();
+        let p = w::palette("dark");
+        let id = egui::Id::unique("folder_fixture");
+        let rect = Rect::from_min_size(egui::pos2(32., 48.), vec2(126., 96.));
+        let draw = |time, events| {
+            let mut active = false;
+            let mut focused = false;
+            let mut output = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let tile = ui.interact(rect, id, Sense::click_and_drag());
+                active = desktop_folder_activate(ui, &p, &tile, "Тестовая папка с клипом");
+                focused = tile.has_focus();
+            });
+            let ring = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect == rect.shrink(2.0) && r.stroke.width == 2.0 && r.stroke.color == p.text));
+            output.textures_delta.clear();
+            (active, focused, ring)
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let button = |pressed| egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert_eq!(draw(0.0, vec![]), (false, false, false));
+        assert_eq!(draw(0.1, vec![key(Key::Tab)]), (false, true, true));
+        assert_eq!(draw(0.2, vec![key(Key::Enter)]), (true, true, true));
+        assert!(!draw(1.0, vec![egui::Event::PointerMoved(rect.center()), button(true)]).0);
+        assert!(!draw(1.05, vec![button(false)]).0, "first physical click must not open");
+        assert!(!draw(1.15, vec![button(true)]).0);
+        assert!(draw(1.20, vec![button(false)]).0, "second physical click must open");
+    }
+
 }

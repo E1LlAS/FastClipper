@@ -105,27 +105,18 @@ mod description_tests {
 // ---------- скачиваемые инструменты ----------
 
 pub fn ytdlp_path() -> PathBuf {
-    tools_dir().join("yt-dlp.exe")
+    let path = tools_dir().join("manual").join("yt-dlp.exe");
+    [ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
+        .or_else(||ff::which("yt-dlp.exe")).unwrap_or(path)
 }
 
-static TOOL_LOCK: Mutex<()> = Mutex::new(());
-
-/// yt-dlp.exe скачивается при первом обращении к YouTube.
-pub fn ensure_ytdlp(say: &dyn Fn(String)) -> R<PathBuf> {
-    let _g = TOOL_LOCK.lock().unwrap();
+/// Explicitly installed or bundled tools; no automatic execution from an
+/// unpinned feed and no fallback to previous unverified downloads.
+pub fn ensure_ytdlp(_say: &dyn Fn(String)) -> R<PathBuf> {
     let p = ytdlp_path();
-    if p.is_file() {
-        return Ok(p);
+    if p.is_file() { Ok(p) } else {
+        Err(format!("Для YouTube установи официальный yt-dlp.exe рядом с FastClipper, в PATH или в {}.", tools_dir().join("manual").display()))
     }
-    std::fs::create_dir_all(tools_dir()).map_err(|e| e.to_string())?;
-    say("Скачиваю yt-dlp для работы с YouTube, один раз…".into());
-    twitch::download("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", &p, None, |f| {
-        say(format!("Скачиваю yt-dlp для работы с YouTube, один раз… {:.0}%", f * 100.0))
-    })
-    .map_err(|e| format!("yt-dlp не скачался: {e}"))?;
-    // без этого в строке состояния навсегда оставалось «…100%», будто скачивание ещё идёт
-    say("yt-dlp скачан, YouTube готов к работе".into());
-    Ok(p)
 }
 
 /// Останавливает процесс вместе с его потомками: yt-dlp.exe сам запускает настоящий процесс и ffmpeg,
@@ -432,24 +423,24 @@ pub fn yt_frame(url: &str, at: u64, out: &Path) -> R<(PathBuf, u64)> {
 
 // ---------- база стримеров ----------
 
-fn one(login: &str) -> Option<BaseRow> {
+fn one(login: &str, old: Option<&BaseRow>) -> Option<BaseRow> {
     let q = "query($l:String!){user(login:$l){login displayName followers{totalCount} stream{viewersCount}}}";
     let d = twitch::gql(q, json!({"l": login})).ok()?;
     let u = &d["user"];
     if u.is_null() {
         return None;
     }
-    let clips = twitch::top_clips(login, "LAST_WEEK", 10).unwrap_or_default();
+    let clips = twitch::top_clips(login, "LAST_WEEK", 10).ok();
     let name = u["displayName"].as_str().unwrap_or(login).to_string();
-    let yt = yt_search(&format!("{name} нарезка"), 8).unwrap_or_default();
+    let yt = yt_search(&format!("{name} нарезка"), 8).ok();
     Some(BaseRow {
         login: u["login"].as_str().unwrap_or(login).into(),
         name,
         followers: u["followers"]["totalCount"].as_u64().unwrap_or(0),
         live: !u["stream"].is_null(),
-        clip_views: clips.iter().map(|c| c.views).sum(),
-        clips: clips.len() as u32,
-        yt_views: yt.iter().map(|v| v.views).sum(),
+        clip_views: clips.as_ref().map_or_else(|| old.map_or(0, |r|r.clip_views), |v| v.iter().map(|c|c.views).sum()),
+        clips: clips.as_ref().map_or_else(|| old.map_or(0, |r|r.clips), |v|v.len() as u32),
+        yt_views: yt.map_or_else(|| old.map_or(0, |r|r.yt_views), |v|v.iter().map(|e|e.views).sum()),
         score: 0,
     })
 }
@@ -476,10 +467,10 @@ pub fn par_map<T: Send + Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(
 }
 
 /// Собирает рейтинг: насколько стримера клипают на Twitch и ищут его нарезки на YouTube.
-pub fn build_base(logins: &[String], progress: impl Fn(f64) + Sync) -> Vec<BaseRow> {
+pub fn build_base(logins: &[String], previous: &[BaseRow], progress: impl Fn(f64) + Sync) -> Vec<BaseRow> {
     let done = AtomicUsize::new(0);
-    let mut rows: Vec<BaseRow> = par_map(logins, 6, |l| {
-        let r = one(l);
+    let mut rows: Vec<BaseRow> = par_map(logins, 3, |l| {
+        let r = one(l, previous.iter().find(|r|r.login.eq_ignore_ascii_case(l)));
         progress((done.fetch_add(1, Ordering::SeqCst) + 1) as f64 / logins.len() as f64);
         r
     })
@@ -488,6 +479,12 @@ pub fn build_base(logins: &[String], progress: impl Fn(f64) + Sync) -> Vec<BaseR
     .collect();
     if rows.is_empty() {
         return rows;
+    }
+    for old in previous {
+        if logins.iter().any(|l|l.eq_ignore_ascii_case(&old.login)) &&
+           !rows.iter().any(|r|r.login.eq_ignore_ascii_case(&old.login)) {
+            rows.push(old.clone());
+        }
     }
     let lg = |x: u64| ((x + 1) as f64).log10();
     let mc = rows.iter().map(|r| lg(r.clip_views)).fold(0.0, f64::max).max(1e-9);
@@ -568,7 +565,7 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let Some((url, out)) = urls.iter().enumerate().find_map(|(i, url)| {
         let path = folder.join(format!("{name} {:02}.mp4", i + 1));
-        (!path.exists()).then_some((url, path))
+        (!path.exists() && !path.with_extension("credits.txt").exists()).then_some((url,path))
     }) else {
         return Err("Все видео этой темы уже скачаны.".into());
     };
@@ -596,8 +593,15 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
         if stop.load(Ordering::Relaxed) {
             return Err("остановлено".into());
         }
-        std::fs::rename(&converted, &out).map_err(|e| e.to_string())?;
-        let _ = std::fs::write(out.with_extension("credits.txt"), attribution.replace(" | ", "\n"));
+        use std::io::Write;
+        let credits=out.with_extension("credits.txt");
+        let mut f=std::fs::File::create_new(&credits).map_err(|e|format!("Не удалось сохранить сведения об авторе: {e}"))?;
+        let written=f.write_all(attribution.replace(" | ","\n").as_bytes()).and_then(|_|f.sync_all());
+        drop(f);
+        if let Err(err)=written.and_then(|_|crate::store::publish_created(&converted,&out)){
+            let _=std::fs::remove_file(&credits);
+            return Err(format!("Не удалось сохранить фон и сведения об авторе: {err}"));
+        }
         progress(1.0);
         Ok(out)
     })();

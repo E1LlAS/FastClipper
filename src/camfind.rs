@@ -2,6 +2,46 @@
 //! всё меняется), и внутри которого есть лицо. Лицо ищет SeetaFace (rustface, модель BSD, лежит в программе).
 //! Крупное лицо без такой рамки – вебка на весь экран.
 use crate::edit::Rect4;
+mod scan;
+#[cfg(windows)]
+mod gpu;
+
+struct Finder {
+    #[cfg(windows)]
+    gpu: Option<gpu::Engine>,
+    cpu: Option<Box<dyn rustface::Detector>>,
+}
+impl Finder {
+    fn new()->Self {
+        Self {
+            #[cfg(windows)]
+            gpu:gpu::Engine::open(),
+            cpu:None,
+        }
+    }
+    fn find(&mut self, gray:&[u8],w:usize,h:usize)->Vec<Face>{
+        #[cfg(windows)]
+        if let Some(engine)=&self.gpu {
+            match engine.faces(gray,w,h) {
+                Ok(faces)=>return faces,
+                Err(err)=>{
+                    self.gpu=None;
+                    crate::diagnostics::record(format_args!("Вебка | сбой DirectX {:?}, дальше CPU",err.code()));
+                }
+            }
+        }
+        if self.cpu.is_none(){self.cpu=detector();}
+        let Some(cpu)=self.cpu.as_mut() else {return Vec::new()};
+        cpu.detect(&rustface::ImageData::new(gray,w as u32,h as u32)).iter().map(|f|{
+            let b=f.bbox();
+            let sx=W as f32/w as f32;
+            let sy=H as f32/h as f32;
+            Face{frame:0,x:b.x() as f32*sx,y:b.y() as f32*sy,w:b.width() as f32*sx,h:b.height() as f32*sy}
+        }).collect()
+    }
+}
+
+pub(crate) use scan::scan_frames;
 
 /// Выбираем самое большое окно нужной пропорции без пересечения с
 /// исходной вебкой. Даже если для вывода вебку подрезали, в исходнике
@@ -43,7 +83,7 @@ const N: usize = 10;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layout {
     /// вебка поверх игры или рядом с экраном: доли кадра
-    Split { cam: Rect4, face: Rect4 },
+    Split { cam: Rect4, face: Rect4, player: Option<Rect4> },
     /// вебка на весь кадр
     Full,
     /// лиц нет вовсе: игра или экран на весь кадр без вебки
@@ -164,7 +204,7 @@ fn unframed(tracks: &[Track], n: usize) -> Option<Layout> {
             let ct = (cy-f.h).max(0.);
             let width = (H as f32-ct)*1.25;
             let cl = (cx-width*if cx > W as f32*0.5 {0.4} else {0.6}).clamp(0.,W as f32-width);
-            return Some(Layout::Split {cam:[cl as f64/W as f64,ct as f64/H as f64,(cl+width) as f64/W as f64,1.],face:f.rect()});
+            return Some(Layout::Split {player:None,cam:[cl as f64/W as f64,ct as f64/H as f64,(cl+width) as f64/W as f64,1.],face:f.rect()});
         }
         let portrait = low && t.count * 5 < n*3;
         let h = (f.h * if portrait {3.4} else {2.7}).clamp(64.,155.);
@@ -172,6 +212,7 @@ fn unframed(tracks: &[Track], n: usize) -> Option<Layout> {
         let x0 = (cx-w*0.5).clamp(0.,W as f32-w);
         let y0 = (cy - h * if portrait {0.26} else {0.39}).clamp(0., H as f32-h);
         return Some(Layout::Split {
+            player: None,
             cam: [x0 as f64/W as f64, y0 as f64/H as f64, (x0+w) as f64/W as f64, (y0+h) as f64/H as f64],
             face: f.rect(),
         });
@@ -200,6 +241,55 @@ fn grab(path: &str, t: f64, w: usize, h: usize) -> Option<Vec<u8>> {
         "-frames:v", "1", "-vf", &size, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]);
     (r.stdout.len() == w * h * 3).then_some(r.stdout)
+}
+
+/// Reuses the same face model but searches only the webcam chosen by the user
+/// or the existing layout detector. A missing or ambiguous face is not a cut.
+pub(crate) fn track_window(path: &str, times: &[f64], bounds: Rect4, stop: &std::sync::atomic::AtomicBool) -> Vec<(f64, Option<Rect4>)> {
+    use std::sync::atomic::Ordering;
+    let mut model=Finder::new();
+    let [x0,y0,x1,y1] = bounds;
+    let (left,top,right,bottom) = ((x0*FW as f64) as usize,(y0*FH as f64) as usize,
+        ((x1*FW as f64).ceil() as usize).min(FW), ((y1*FH as f64).ceil() as usize).min(FH));
+    let (width,height) = (right.saturating_sub(left),bottom.saturating_sub(top));
+    if width < 40 || height < 40 { return vec![]; }
+    let mut previous: Option<(f64, f64, f64)> = None;
+    let mut records = Vec::with_capacity(times.len());
+    let mut pixels = Vec::with_capacity(width*height);
+    for &at in times {
+        if stop.load(Ordering::Relaxed) { return vec![]; }
+        let Some(rgb) = grab(path, at, FW, FH) else {
+            records.push((at,None));
+            continue;
+        };
+        pixels.clear();
+        for row in top..bottom {
+            let from = (row*FW + left)*3;
+            pixels.extend(rgb[from..from+width*3].chunks_exact(3)
+                .map(|p| ((299*p[0] as u32 + 587*p[1] as u32 + 114*p[2] as u32) / 1000) as u8));
+        }
+        let mut candidates = Vec::new();
+        for f in model.find(&pixels,width,height) {
+            let [l,t,r,b]=f.rect();
+            let r=[(left as f64+l*width as f64)/FW as f64,(top as f64+t*height as f64)/FH as f64,
+                (left as f64+r*width as f64)/FW as f64,(top as f64+b*height as f64)/FH as f64];
+            if r[0] < x0 || r[1] < y0 || r[2] > x1 || r[3] > y1 { continue; }
+            let (x,y,h) = ((r[0]+r[2])*0.5,(r[1]+r[3])*0.5,r[3]-r[1]);
+            if previous.is_some_and(|(px,py,ph)| !(0.5..=2.0).contains(&(h/ph))
+                || (px-x).hypot(py-y) > 0.6*(x1-x0).max(y1-y0)) {
+                continue;
+            }
+            candidates.push(((x,y,h),r));
+        }
+        // Never jump between two plausible people sharing one webcam frame.
+        let found = if candidates.len() == 1 {
+            let (identity, rect) = candidates[0];
+            previous=Some(identity);
+            Some(rect)
+        } else { None };
+        records.push((at,found));
+    }
+    records
 }
 
 /// Длинные отрезки маски с допуском двух пропущенных точек подряд.
@@ -250,7 +340,7 @@ pub fn analyze(path: &str, dur: f64) -> Layout {
 
 pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout {
     if !current() || !dur.is_finite() || dur <= 0. { return Layout::Unknown; }
-    let Some(mut det) = detector() else { return Layout::Unknown };
+    let mut det=Finder::new();
     let mut gray: Vec<Vec<f32>> = vec![];
     let mut faces: Vec<Face> = vec![];
     for k in 0..N {
@@ -261,11 +351,7 @@ pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout
         let fi = gray.len();
         // лица на крупном кадре
         let g8: Vec<u8> = big.chunks_exact(3).map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8).collect();
-        for f in det.detect(&rustface::ImageData::new(&g8, FW as u32, FH as u32)) {
-            let b = f.bbox();
-            let s = W as f32 / FW as f32;
-            faces.push(Face { frame: fi, x: b.x() as f32 * s, y: b.y() as f32 * s, w: b.width() as f32 * s, h: b.height() as f32 * s });
-        }
+        faces.extend(det.find(&g8,FW,FH).into_iter().map(|f| Face{frame:fi,..f}));
         // яркость для краёв: уменьшаем до 640x360 усреднением
         let mut g = vec![0f32; W * H];
         for y in 0..H {
@@ -283,7 +369,39 @@ pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout
         gray.push(g);
     }
     if !current() { return Layout::Unknown; }
-    detect(&gray, &faces)
+    with_player(detect(&gray, &faces), &gray)
+}
+
+// Detect a centered video inside a dark browser. Require matching gutters,
+// visible transitions on all four sides and agreement across multiple frames.
+fn player_bounds(g: &[f32]) -> Option<Rect4> {
+    let at = |x: usize,y: usize| g[y*W+x];
+    let bg = at(12,H/2);
+    if bg>45. || (bg-at(W-13,H/2)).abs()>5. {return None;}
+    let changed = |x,y| (at(x,y)-bg).abs()>9.;
+    let col = |x| (H/3..H*3/4).step_by(3).filter(|&y|changed(x,y)).count();
+    let edge = |right: bool| (0..W/3).find(|&dx|col(if right {W-1-dx} else {dx})>=12);
+    let l=edge(false)?;
+    let pad=edge(true)?;
+    if l<16 || l.abs_diff(pad)>6 {return None;}
+    let r=W-pad;
+    let row=|y| (W/3..2*W/3).step_by(2).filter(|&x|changed(x,y)).count();
+    let t=(6..H/3).rev().find(|&y| row(y)>=22 && (y-5..y).all(|j|row(j)<12))?;
+    let b=(H*2/3..H-6).find(|&y| row(y-1)>=22 && (y..y+5).all(|j|row(j)<12))?;
+    if (t+b).abs_diff(H)>H/6 || !(1.1..=2.6).contains(&((r-l) as f64/(b-t) as f64)) {return None;}
+    Some([l as f64/W as f64,t as f64/H as f64,r as f64/W as f64,b as f64/H as f64])
+}
+
+fn with_player(mut layout: Layout, gray: &[Vec<f32>]) -> Layout {
+    if let Layout::Split {player, ..} = &mut layout
+        && player.is_none() && gray.len()>=4 {
+        let bounds:Vec<_>=gray.iter().filter_map(|g|player_bounds(g)).collect();
+        if let Some(&v)=bounds.iter().find(|v|bounds.iter().filter(|w|
+            v.iter().zip(w.iter()).all(|(a,b)|(a-b).abs()<0.012)).count()*2>gray.len()){
+            *player=Some(v);
+        }
+    }
+    layout
 }
 
 fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
@@ -408,7 +526,7 @@ fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
                         best = (r-l)*(b-t);
                         let cam = [(l+2) as f64/W as f64, (t+2) as f64/H as f64,
                                    r as f64/W as f64, b as f64/H as f64];
-                        candidate = Some(Layout::Split { cam, face: cam });
+                        candidate = Some(Layout::Split { cam, face: cam, player: None });
                     }
                 }
             }
@@ -654,6 +772,7 @@ fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
         let (x0, y0) = (if x0 == 0 { 0 } else { x0 + 1 }, if y0 == 0 { 0 } else { y0 + 1 });
         let (x1, y1) = (if x1 == W - 1 { W } else { x1.saturating_sub(1) }, if y1 == H - 1 { H } else { y1.saturating_sub(1) });
         return Layout::Split {
+            player: None,
             cam: [x0 as f64 / W as f64, y0 as f64 / H as f64, x1 as f64 / W as f64, y1 as f64 / H as f64],
             face: f.rect(),
         };
@@ -726,7 +845,7 @@ mod tests {
         let mut edit = Edit::default();
         edit.mode = "split".into();
         edit.rects[0].shape = FrameShape::Circle;
-        edit.apply_layout(&Layout::Split { cam, face });
+        edit.apply_layout(&Layout::Split { cam, face, player: None });
         assert_eq!(edit.frame_shape(0), FrameShape::Circle);
         assert!(edit.rects[0].free);
         assert_eq!(edit.rects[0].rect, cam);
@@ -750,7 +869,7 @@ mod tests {
                 faces.push(Face { frame, x: x + (frame%4) as f32, y: 35., w: 32., h: 32. });
             }
         }
-        let Layout::Split { cam, face } = detect(&gray, &faces) else { panic!("Ожидалась общая камера") };
+        let Layout::Split { cam, face, .. } = detect(&gray, &faces) else { panic!("Ожидалась общая камера") };
         assert!(cam[0] < 0.73 && cam[2] > 0.99);
         assert!(face[0] < 0.78 && face[2] > 0.93);
         faces.clear();
@@ -791,4 +910,15 @@ mod tests {
         let faces: Vec<_> = (0..N).map(|frame| Face { frame, ..face }).collect();
         assert_eq!(detect(&gray, &faces), Layout::Full);
     }
+}
+
+#[test]
+fn webcam_player_ignores_browser_and_small_badge() {
+    let mut g=vec![14.;W*H];
+    for y in 0..28 {g[y*W..y*W+W].fill(60.);}
+    for y in 38..70 {g[y*W+410..y*W+464].fill(170.);}
+    for y in 61..318 {g[y*W+110..y*W+530].fill(95.);}
+    assert_eq!(player_bounds(&g), Some([110./640.,61./360.,530./640.,318./360.]));
+    assert_eq!(player_bounds(&vec![14.;W*H]),None);
+    assert_eq!(player_bounds(&vec![95.;W*H]),None);
 }

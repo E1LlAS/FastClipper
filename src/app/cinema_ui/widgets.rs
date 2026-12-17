@@ -178,10 +178,10 @@ pub(super) fn episode_picker(
     egui::ComboBox::from_id_salt(("season", &t.id))
         .width(106.)
         .selected_text(season_label(n.season))
-        .show_ui(ui, |ui| {
+        .show_combo(ui, |ui| {
             for s in t.seasons() {
                 if ui
-                    .selectable_label(s == n.season, season_label(s))
+                    .fc_choice(s == n.season, season_label(s))
                     .clicked()
                     && s != n.season
                     && let Some(ep) = t.episodes.iter().find(|e| e.number.season == s)
@@ -216,7 +216,7 @@ pub(super) fn episode_picker(
                 .map(label)
                 .unwrap_or_else(|| format!("Серия {}", n.episode))
         })
-        .show_ui(ui, |ui| {
+        .show_combo(ui, |ui| {
             let season = n.season;
             for ep in t.episodes.iter().filter(|e| e.number.season == season) {
                 let mut text = label(ep);
@@ -230,7 +230,7 @@ pub(super) fn episode_picker(
                 }
                 let text = fit_text(ui.painter(), &text, w::f(w::T_TEXT), 320., false);
                 let row = ui
-                    .selectable_label(ep.number == n, text)
+                    .fc_choice(ep.number == n, text)
                     .on_hover_text(label(ep));
                 if row.clicked() {
                     n = ep.number;
@@ -258,10 +258,10 @@ pub(super) fn voice_picker(ui: &mut Ui, ed: &mut EditorUi) {
         .width(ui.available_width().clamp(116., 210.))
         .truncate()
         .selected_text(&caption)
-        .show_ui(ui, |ui| {
+        .show_combo(ui, |ui| {
             for (i, v) in ed.voices.iter().enumerate() {
                 let name = format!("{} · {}", i + 1, v.label(i));
-                ui.selectable_value(
+                ui.fc_value(
                     &mut idx,
                     i,
                     fit_text(ui.painter(), &name, w::f(w::T_TEXT), 300., false),

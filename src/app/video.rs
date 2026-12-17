@@ -45,9 +45,9 @@ impl Filter {
         egui::ComboBox::from_id_salt("video_source")
             .selected_text(self.label())
             .width(148.)
-            .show_ui(ui, |ui| {
+            .show_combo(ui, |ui| {
                 for f in [Self::All, Self::YouTube, Self::File, Self::Web] {
-                    ui.selectable_value(self, f, f.label());
+                    ui.fc_value(self, f, f.label());
                 }
             });
     }
@@ -382,7 +382,8 @@ impl App {
             input.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(44., 44.), Sense::hover());
                 ui.painter().circle_filled(r.center(), 22., p.accent);
-                w::icon(ui, r.center(), '\u{e8c2}', 24., p.on_accent);
+                let tint = w::accent_glyph_ink(p, p.on_accent, p.accent, true);
+                w::icon(ui, r.center(), '\u{e8c2}', 24., tint);
                 w::title(ui, p, "Из какого видео сделать клип?", w::T_TITLE);
             });
             input.add_space(w::GAP_S);

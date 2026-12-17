@@ -114,13 +114,24 @@ impl EditorUi {
                     w::T_HINT,
                     true,
                 );
-                if self.e.scene > 0
-                    && w::button(ui, p, "Объединить", Kind::Soft)
-                        .on_hover_text(
-                            "Убрать границу и продолжить предыдущую раскладку до следующей сцены",
-                        )
-                        .clicked()
-                {
+                let selected:Vec<_>=(0..self.e.scenes.len()).filter(|&i|
+                    self.track_selection.highlight(track_selection::Object::Scene(i))).collect();
+                if let Some(&first)=selected.first() {
+                    let last=*selected.last().unwrap();
+                    let valid=first<last && last-first+1==selected.len();
+                    let keep=if selected.contains(&self.e.scene) {self.e.scene} else {first};
+                    let tip=if valid {format!("Сцены {}–{}. Оставить рамки сцены {}",first+1,last+1,keep+1)}
+                        else {"Выдели две или больше соседних сцен".into()};
+                    if btn_if(ui,p,"Объединить",Kind::Soft,valid).on_hover_text(tip).clicked() && valid {
+                        self.commit_step();
+                        self.e.merge_selected(first,last,keep);
+                        self.sync_scene(at);
+                        self.track_selection.clear();
+                        self.clear_frame_drag();
+                        self.commit_step();
+                    }
+                } else if self.e.scene>0 && w::button(ui,p,"С предыдущей",Kind::Soft)
+                    .on_hover_text("Объединить с предыдущей сценой и оставить её рамки").clicked() {
                     self.e.merge_scene();
                     self.clear_frame_drag();
                 }
@@ -186,9 +197,11 @@ impl EditorUi {
             } else {
                 egui::CursorIcon::PointingHand
             });
-            resp.clone().on_hover_text(
-                "Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок.",
-            );
+            {
+                resp.clone().on_hover_text(
+                    "Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок.",
+                );
+            }
         }
         if begin && self.line_drag.is_none() && self.scene_drag.is_none() {
             if let Some(pos) = origin.or(pointer) {

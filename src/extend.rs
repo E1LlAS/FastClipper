@@ -131,7 +131,8 @@ fn recut(
         true,
         &|stage, p| e.progress(stage, p),
     )?;
-    let mut clip = old.clone();
+    let mut clip=old.clone();
+    clip.clear_ownership();
     clip.id = format!("{:016x}", rand::random::<u64>());
     clip.created.clear();
     clip.files = files;
@@ -157,7 +158,19 @@ fn recut(
     if let Some(total) = total {
         clip.rest.insert("recording_duration".into(), total.into());
     }
-    Engine::write_desc(&clip.files, &clip.desc);
+    for path in clip.files.clone().into_iter().chain(std::iter::once(clip.src.clone())) {
+        if !path.is_empty(){clip.claim_created_file(std::path::Path::new(&path)).map_err(|e|e.to_string())?;}
+    }
+    for path in clip.files.clone(){
+        use std::io::Write;
+        let txt=std::path::Path::new(&path).with_extension("txt");
+        if let Ok(mut f)=std::fs::File::create_new(&txt) {
+            if f.write_all(clip.desc.as_bytes()).and_then(|_|f.sync_all()).is_ok(){
+                drop(f);
+                let _=clip.claim_created_file(&txt);
+            }
+        }
+    }
     Ok(clip)
 }
 
@@ -593,6 +606,8 @@ mod tests {
         .unwrap();
         assert!((longer.duration - 8.0).abs() < 0.08);
         assert_ne!(first.src, longer.src);
+        assert!(longer.owned_media().iter().all(|asset|!first.owned_media().iter().any(|old|old.path==asset.path)));
+        assert!(longer.owned_media().iter().any(|asset|Path::new(&asset.path)==Path::new(&longer.src).canonicalize().unwrap() && asset.still_owned().unwrap()));
         assert!(Path::new(&first.src).is_file() && ff::probe(&longer.src).2);
         assert_eq!(std::fs::read(&old).unwrap(), snapshot);
         println!(

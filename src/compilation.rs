@@ -131,8 +131,18 @@ impl Dialog {
                                 let row = egui::Frame::new().fill(p.field).corner_radius(8).inner_margin(6).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let handle = ui.add(egui::Label::new(RichText::new(format!("☰  {}", i + 1)).color(p.muted))
-                                            .sense(egui::Sense::drag())).on_hover_text("Потяни, чтобы переставить клип");
+                                        // Keep the original drag label metrics and number; only the
+                                        // grip's drawing comes from the shared app icon family.
+                                        let font = egui::TextStyle::Body.resolve(ui.style());
+                                        let mark = ui.painter().layout_no_wrap("☰".into(), font.clone(), p.muted).size().x;
+                                        let format = egui::TextFormat { font_id: font, color: p.muted, ..Default::default() };
+                                        let mut label = egui::text::LayoutJob::default();
+                                        label.append("☰", 0., egui::TextFormat { color: egui::Color32::TRANSPARENT, ..format.clone() });
+                                        label.append(&format!("  {}", i + 1), 0., format);
+                                        let handle = ui.add(egui::Label::new(label).sense(egui::Sense::drag()))
+                                            .on_hover_text("Потяни, чтобы переставить клип");
+                                        w::icon_hover_for(ui, handle.rect.left_center() + egui::vec2(mark * 0.5, 0.), '\u{eae2}',
+                                            (mark + 2.).clamp(9., 16.), p.muted, handle.id, handle.enabled() && handle.hovered() && !handle.dragged());
                                         if handle.hovered() {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                                         }
@@ -225,11 +235,15 @@ impl Dialog {
                     *progress.lock().unwrap() = (label.clone(), fraction as f32);
                     e.progress(label, fraction);
                 };
-                let result = compile(&e, &clips, &title, format, &cfg, &report);
-                if let Ok(clip) = &result {
-                    e.add_clip(clip.clone());
-                } else if let Err(err) = &result {
-                    e.log(format!("Сборка подборки: {err}"));
+                let result = compile(&e, &clips, &title, format, &cfg, &report).and_then(|clip| {
+                    let saved = e.store.lock().unwrap().add_clip_checked(clip)
+                        .map_err(|err| format!("Файлы остались в папке «Подборки», но запись не добавилась в список. {}", store::disk_hint(&err)))?;
+                    e.emit(Event::ClipAdded);
+                    Ok(saved)
+                });
+                match &result {
+                    Ok(_) => report("Подборка готова".into(), 1.0),
+                    Err(err) => e.log(format!("Сборка подборки: {err}")),
                 }
                 let _ = tx.send(result);
             });
@@ -253,7 +267,8 @@ struct Input {
     path: String,
     dimensions: (u32, u32),
     frames: u64,
-    audio: bool,
+    // Ordinal among audio streams, matching ffmpeg's 0:a:N.
+    audio_track: Option<usize>,
 }
 
 struct Workspace(PathBuf);
@@ -281,15 +296,19 @@ fn seconds(frames: u64) -> f64 {
     frames as f64 / f64::from(FPS)
 }
 
+fn default_audio(voices: &[crate::cinema::Voice]) -> Option<usize> {
+    (!voices.is_empty()).then(|| voices.iter().position(|v| v.default).unwrap_or(0))
+}
+
 fn clip_inputs(clip: &Clip) -> Vec<Input> {
     clip.files.iter().filter(|file| Path::new(file).is_file()).filter_map(|path| {
-        let (container_duration, dimensions, audio) = crate::ff::probe(path);
+        let (container_duration, dimensions, voices) = crate::ff::editor_info(path);
         let duration = crate::ff::video_duration_hint(path).unwrap_or(container_duration);
         (duration.is_finite() && duration > 0.0 && dimensions.0 > 0 && dimensions.1 > 0).then(|| Input {
             path: path.clone(),
             dimensions,
             frames: frames(duration),
-            audio,
+            audio_track: default_audio(&voices),
         })
     }).collect()
 }
@@ -313,11 +332,11 @@ fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool
     let audio = format!("aformat=channel_layouts=stereo,aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB");
 
     let mut args = vec!["-i".into(), input.path.clone()];
-    if !input.audio {
+    if input.audio_track.is_none() {
         args.extend(["-f", "lavfi", "-i", &format!("anullsrc=r=48000:cl=stereo:d={:.6}", seconds(frames) + 0.1)].map(String::from));
     }
     args.extend(["-map".into(), "0:v:0".into(), "-map".into(),
-        if input.audio { "0:a:0" } else { "1:a:0" }.into(),
+        input.audio_track.map_or_else(|| "1:a:0".into(), |i| format!("0:a:{i}")),
         "-vf".into(), video, "-af".into(), audio]);
     // Все части кодируются одинаково, чтобы их видеопотоки можно было соединить без ещё одного сжатия.
     args.extend(crate::ff::video_args(19, true, false).0);
@@ -349,6 +368,25 @@ fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, 
     } else {
         Err(crate::ff::err_text(&res))
     }
+}
+
+fn publish_outputs(clip: &mut Clip, complete: &[(PathBuf, PathBuf, f64)]) -> Result<(), String> {
+    for (stage, target, _) in complete {
+        if let Err(err) = store::publish_created(stage, target) {
+            // Roll back only a file this transaction still owns. Never infer
+            // ownership from the path or remove a colliding existing file.
+            for owned in clip.owned_media() {
+                if owned.still_owned().unwrap_or(false) {
+                    let _ = std::fs::remove_file(&owned.path);
+                }
+            }
+            return Err(format!("Не удалось сохранить подборку. {}", store::disk_hint(&err)));
+        }
+        clip.files.push(target.to_string_lossy().into_owned());
+        let _ = clip.claim_created_file(target);
+    }
+    clip.src = clip.files.last().cloned().unwrap_or_default();
+    Ok(())
 }
 
 fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Config, report: &dyn Fn(String, f64)) -> Result<Clip, String> {
@@ -410,30 +448,24 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
     if eng.stopped() {
         return Err("Сборка остановлена.".into());
     }
-    let mut files: Vec<String> = Vec::new();
-    for (stage, final_path, _) in &completed {
-        if let Err(e) = std::fs::rename(stage, final_path) {
-            for path in &files {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(format!("Не удалось сохранить подборку: {e}"));
-        }
-        files.push(final_path.to_string_lossy().into_owned());
-    }
     let id = format!("{:016x}", rand::random::<u64>());
     let mut clip = Clip {
         id,
-        src: files.last().cloned().unwrap_or_default(),
         duration: completed[0].2,
-        files,
         source: "Подборка".into(),
         title: title.into(),
         desc: title.into(),
         ..Default::default()
     };
     clip.rest.insert("compilation".into(), true.into());
-    Engine::write_desc(&clip.files, &clip.desc);
-    report("Подборка готова".into(), 1.0);
+    publish_outputs(&mut clip, &completed)?;
+    for file in clip.files.clone() {
+        let description = Path::new(&file).with_extension("txt");
+        match store::write_description(&description, &clip.desc) {
+            Ok(()) => { let _ = clip.claim_created_file(&description); }
+            Err(err) => eng.log(format!("Подборка без файла описания. {}", store::disk_hint(&err))),
+        }
+    }
     Ok(clip)
 }
 
@@ -443,7 +475,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires installed FFmpeg and ffprobe"]
-    fn ffmpeg_compilation_preserves_order_duration_and_audio() {
+    fn ffmpeg_compilation_preserves_order_duration_and_default_audio() {
         assert!(crate::ff::ffmpeg().is_some(), "FFmpeg must be installed before the test");
         let work = Workspace::new(&std::env::temp_dir()).unwrap();
         let red = work.0.join("red.mp4");
@@ -454,7 +486,10 @@ mod tests {
             output.stdout
         };
         run(&["-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=0.7",
-            "-f", "lavfi", "-i", "sine=frequency=720:sample_rate=48000:duration=0.7",
+            "-f", "lavfi", "-i", "sine=frequency=432:sample_rate=48000:duration=0.7",
+            "-f", "lavfi", "-i", "sine=frequency=864:sample_rate=48000:duration=0.7",
+            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+            "-disposition:a:0", "0", "-disposition:a:1", "default",
             "-c:v", "libx264", "-c:a", "aac", &red.to_string_lossy()]);
         run(&["-f", "lavfi", "-i", "color=c=blue:s=180x320:r=30:d=0.5",
             "-c:v", "libx264", "-an", &blue.to_string_lossy()]);
@@ -473,6 +508,8 @@ mod tests {
         let eng = Engine::new(store, crossbeam_channel::unbounded().0);
         let clip = compile(&eng, &clips, "Два клипа", Format::Both, &cfg, &|_, _| {}).unwrap();
         assert_eq!(clip.files.len(), 2);
+        assert_eq!(clip.owned_media().len(), 4);
+        assert!(clip.owned_media().iter().all(|m| m.still_owned().unwrap()));
         assert!((clip.duration - 1.2).abs() < 0.015, "{}", clip.duration);
 
         for (file, dimensions) in clip.files.iter().zip(Format::Both.dimensions(480)) {
@@ -487,18 +524,46 @@ mod tests {
             assert!(red[0] > 170 && red[2] < 50, "{red:?}");
             assert!(blue[2] > 170 && blue[0] < 50, "{blue:?}");
 
-            let peak_at = |time| {
+            let pcm_at = |time| {
                 let samples = run(&["-ss", time, "-i", file, "-vn", "-t", "0.12",
                     "-ac", "1", "-f", "s16le", "pipe:1"]);
                 assert!(samples.len() >= 10_000);
                 samples.chunks_exact(2)
-                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs())
-                    .max().unwrap()
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>()
             };
-            assert!(peak_at("0.30") > 1_000);
-            assert!(peak_at("0.92") < 20);
+            let audio = pcm_at("0.30");
+            assert!(audio.iter().map(|p| p.unsigned_abs()).max().unwrap() > 1000);
+            let crossings = audio.windows(2).filter(|p| p[0] <= 0 && p[1] > 0).count();
+            let frequency = crossings as f64 * 48_000. / audio.len() as f64;
+            assert!((845. ..=885.).contains(&frequency), "joined {frequency:.1} Hz instead of default 864 Hz");
+            assert!(pcm_at("0.92").iter().all(|p| p.unsigned_abs() < 20));
         }
     }
+    #[test]
+    fn compilation_publication_does_not_overwrite_a_collision_and_rolls_back_owned_first_file() {
+        let work = Workspace::new(&std::env::temp_dir()).unwrap();
+        let one = work.0.join("first.staged");
+        let two = work.0.join("second.staged");
+        let created = work.0.join("new.mp4");
+        let occupied = work.0.join("occupied.mp4");
+        std::fs::write(&one, "new first").unwrap();
+        std::fs::write(&two, "new second").unwrap();
+        std::fs::write(&occupied, "pre-existing").unwrap();
+        let mut clip = Clip::default();
+        assert!(publish_outputs(&mut clip, &[(one, created.clone(), 1.), (two, occupied.clone(), 1.)]).is_err());
+        assert_eq!(std::fs::read_to_string(occupied).unwrap(), "pre-existing");
+        assert!(!created.exists());
+    }
+
+    #[test]
+    fn compilation_audio_falls_back_to_first_only_if_no_stream_is_default() {
+        use crate::cinema::Voice;
+        assert_eq!(default_audio(&[]), None);
+        assert_eq!(default_audio(&[Voice::default()]), Some(0));
+        assert_eq!(default_audio(&[Voice::default(), Voice { default: true, ..Voice::default() }]), Some(1));
+    }
+
     #[test]
     fn reordering_uses_the_visible_destination() {
         let mut clips = vec!["a", "b", "c"];

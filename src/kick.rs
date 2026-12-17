@@ -270,8 +270,10 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err("остановлено".into());
     }
-    let tmp = path.with_extension("part.mp4");
-    let out = crate::ff::run(&[
+    let tmp=path.with_extension(format!("{:032x}.part.mp4",rand::random::<u128>()));
+    let fallback=AtomicBool::new(false);
+    let stop=stop.unwrap_or(&fallback);
+    let out=crate::ff::run_stoppable(&[
         // сеть замерла на 20 с – ffmpeg сам прекращает, задача не висит вечно
         "-rw_timeout".as_ref(),
         "20000000".as_ref(),
@@ -286,7 +288,8 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
         "-movflags".as_ref(),
         "+faststart".as_ref(),
         tmp.as_os_str(),
-    ]);
+    ],stop,std::time::Duration::from_secs(600));
+    if stop.load(Ordering::Acquire){let _=std::fs::remove_file(&tmp);return Err("остановлено".into());}
     let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if !out.status.success() || size < 10_000 {
         let _ = std::fs::remove_file(&tmp);
@@ -301,18 +304,20 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
 // ---------- живой чат ----------
 
 /// Чтение чата эфира в отдельном потоке. on_message вызывается на каждое сообщение.
-pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, on_message: impl Fn(&str, &str) + Send + 'static) {
+pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, online:std::sync::Arc<AtomicBool>, on_message: impl Fn(&str, &str) + Send + 'static) {
     std::thread::spawn(move || {
         // (номер канала, номер комнаты чата)
         let mut ids = (0u64, 0u64);
         // пауза между попытками растёт от 5 с до минуты: при неполадках у Kick не стучимся к нему без конца
         let mut wait = 50u32;
         while !stop.load(Ordering::Relaxed) {
+            if crate::proxy::configured(){std::thread::sleep(Duration::from_millis(450)); continue;}
             if ids.1 == 0 {
                 ids = channel(&login).ok().flatten().map(|c| (n(&c, "id"), n(&c["chatroom"], "id"))).unwrap_or((0, 0));
             }
             let t0 = Instant::now();
-            let ok = ids.1 != 0 && chat_loop(ids.0, ids.1, &stop, &on_message).is_ok();
+            let ok = ids.1 != 0 && chat_loop(ids.0, ids.1, &stop, &online, &on_message).is_ok();
+            online.store(false,Ordering::Release);
             // соединение прожило дольше минуты – значит работало, начинаем отсчёт паузы заново
             wait = if ok && t0.elapsed() > Duration::from_secs(60) { 50 } else { (wait * 2).min(600) };
             for _ in 0..wait {
@@ -429,8 +434,11 @@ fn chat_message(line: &str) -> Option<(String, String)> {
     (!text.is_empty()).then_some((author, text))
 }
 
-fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn(&str, &str)) -> std::io::Result<()> {
+fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str, &str)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
+    if crate::proxy::configured() {
+        return Err(bad("чат Kick не поддерживает прокси; прямое соединение отключено"));
+    }
     let (host, path, token) = chat_access(channel_id).map_err(|e| bad(&e))?;
     let tcp = TcpStream::connect((host.as_str(), 443))?;
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -474,15 +482,23 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn
             last_in = Instant::now();
             match op {
                 0 | 1 => {
+                    if part.len().saturating_add(data.len()) > (1 << 20) {
+                        return Err(bad("сообщение чата Kick больше поддерживаемого размера"));
+                    }
                     part.extend_from_slice(&data);
                     if fin {
                         let text = String::from_utf8_lossy(&part).to_string();
                         part.clear();
                         // в одном кадре бывает несколько строк; пустой объект – проверка связи, на неё отвечаем тем же
                         for line in text.lines() {
+                            if line.contains("subscribe") && let Ok(msg)=serde_json::from_str::<serde_json::Value>(line)
+                                && msg["id"]==2 && msg["subscribe"].is_object() {
+                                online.store(true,Ordering::Release);
+                            }
                             if line.trim() == "{}" {
                                 ws_send(&mut tls, 1, b"{}")?;
                             } else if let Some((author, m)) = chat_message(line) {
+                                online.store(true,Ordering::Release);
                                 on_message(&author, &m);
                             }
                         }
