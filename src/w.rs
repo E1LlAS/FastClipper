@@ -2561,7 +2561,7 @@ mod feature_controls_tests {
                     let r = help(ui, &p, "Чувствительность");
                     center = r.rect.center();
                     visible = r.is_tooltip_open();
-                });
+                }).textures_delta.clear();
                 (center, visible)
             };
             let (at, _) = draw(1., vec![]);
