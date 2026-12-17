@@ -457,7 +457,7 @@ impl SemanticAvailability {
 #[derive(Default)]
 pub(crate) struct SemanticProbe {
     available: Option<(std::time::Instant, SemanticAvailability)>,
-    pending: Option<std::sync::mpsc::Receiver<SemanticAvailability>>,
+    pending:Option<std::sync::mpsc::Receiver<(std::time::Instant,SemanticAvailability)>>,
 }
 impl SemanticProbe {
     pub(crate) fn poll(&mut self, ctx: &egui::Context, enabled: bool) -> Option<SemanticAvailability> {
@@ -465,12 +465,12 @@ impl SemanticProbe {
             use std::sync::mpsc::TryRecvError;
             let done = match rx.try_recv() {
                 Ok(status) => Some(status),
-                Err(TryRecvError::Disconnected) => Some(SemanticAvailability::Offline),
+                Err(TryRecvError::Disconnected)=>Some((std::time::Instant::now(),SemanticAvailability::Offline)),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(status) = done {
                 self.pending = None;
-                self.available = Some((std::time::Instant::now(), status));
+                self.available=Some(status);
             }
         }
         let status = self.available.filter(|(at,_)| at.elapsed().as_secs()<20).map(|(_,status)|status);
@@ -479,7 +479,8 @@ impl SemanticProbe {
             let ctx=ctx.clone();
             self.pending=Some(rx);
             if std::thread::Builder::new().name("fc-check-ollama".into()).spawn(move || {
-                let _ = tx.send(semantic_availability());
+                let status=semantic_availability();
+                let _=tx.send((std::time::Instant::now(),status));
                 ctx.request_repaint();
             }).is_err() {
                 self.pending=None;

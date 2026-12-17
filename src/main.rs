@@ -80,7 +80,7 @@ impl eframe::App for Root {
             if self.0.editor.is_exporting() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.0.notice_export_before_exit();
-            } else if self.0.update_blocks_shutdown() {
+            } else if self.0.update_blocks_shutdown() || !self.0.editor.prepare_close() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
@@ -92,6 +92,7 @@ impl eframe::App for Root {
         }
         if let Some(scroll) = &self.2 { scroll.apply(ui.ctx()); }
         self.0.frame(ui);
+        self.0.editor.close_dialog(ui.ctx());
         if let Some(marker) = self.3.take() {
             if let Err(message) = update::acknowledge_ready(&marker) {
                 diagnostics::record(format_args!("Не удалось подтвердить запуск после обновления: {message}"));

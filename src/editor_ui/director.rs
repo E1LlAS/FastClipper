@@ -134,9 +134,7 @@ impl EditorUi {
                 self.start_director(id);
             }
         }
-        if !timeline_header && !self.director.note.is_empty() {
-            w::label(ui,p,&self.director.note,w::T_HINT,true);
-        }
+
     }
 
     pub(super) fn director_status(&self,ui:&mut Ui,p:&Pal) {
@@ -471,12 +469,11 @@ mod tests {
     }
 
     #[test]
-    fn timeline_header_can_stop_synthetic_director_job_without_opening_inspector() {
+    fn compact_header_can_stop_synthetic_director_job() {
         let ctx=egui::Context::default();
         w::setup_fonts(&ctx);
         let shared=Arc::new(std::sync::Mutex::new(store::Store {cfg:Default::default(),clips:vec![]}));
         let mut ed=EditorUi::new(shared.clone(),Engine::new(shared,crossbeam_channel::unbounded().0),ctx.clone());
-        ed.set_timeline_layout(true);
         ed.e.path="test-director-synthetic.mp4".into();
         let id="test-director-synthetic";
         ed.clip=Some(Clip{id:id.into(),..Default::default()});
@@ -503,7 +500,6 @@ mod tests {
             _=>None,
         });
         let first=frame(&mut ed,vec![]);
-        assert!(!ed.timeline_first.inspector);
         let at=locate(&first,"Остановить анализ").expect("visible stop action");
         assert!(locate(&first,"Проверяю дорожки").is_some());
         for pressed in [true,false] { frame(&mut ed,vec![egui::Event::PointerMoved(at),

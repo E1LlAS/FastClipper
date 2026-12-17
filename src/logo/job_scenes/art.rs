@@ -13,7 +13,6 @@ pub(super) fn draw_scene(painter:&Painter,r:Rect,body:Silhouette,p:&Pal,scene:Sc
     let arrive = smooth(elapsed / 0.38);
     let pulse = (elapsed * 5.2).sin();
     match scene {
-        Scene::Headphones => motion::headphones(painter, r, body, p, elapsed),
         Scene::Shield => {
             let c = x(0.775,0.27);
             let rise = smooth(elapsed / 0.26);
@@ -24,7 +23,6 @@ pub(super) fn draw_scene(painter:&Painter,r:Rect,body:Silhouette,p:&Pal,scene:Sc
             let palm = x(0.48+0.295*cover,0.50-0.23*cover);
             motion::palm(painter, body, p, palm, size * 0.30);
         }
-        Scene::Fan => motion::fan(painter, r, body, p, elapsed),
         Scene::Screening => {
             let bob = pulse*0.021;
             activities::helper(painter,x(0.80,0.22+bob),size*0.425,-0.75,0.,p.helper);

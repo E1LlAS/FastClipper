@@ -186,7 +186,7 @@ impl EditorUi {
             } else {
                 egui::CursorIcon::PointingHand
             });
-            if !self.timeline_first.enabled {
+            {
                 resp.clone().on_hover_text(
                     "Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок.",
                 );

@@ -66,6 +66,19 @@ struct Proof {
     id:SourceId,
     state:FileState,
 }
+pub(super) fn lock_source(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool)->Result<File,String>{
+    let message="Исходник изменился или недоступен. Черновик сохранён. Открой проект заново.".to_owned();
+    let mut options=std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let file=options.open(path).map_err(|_|message.clone())?;
+    let proof=Proof::read(path,stop).map_err(|_|message.clone())?;
+    if Some(&proof.id)!=expected || FileState::of(&file).ok()!=Some(proof.state) {return Err(message);}
+    Ok(file)
+}
 impl Proof {
     fn read(path:&Path,stop:&AtomicBool)->io::Result<Self> {
         let cancelled=||io::Error::new(io::ErrorKind::Interrupted,"проверка отменена");
@@ -140,7 +153,7 @@ impl PreparedMedia {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DraftGate { Ready, Legacy, Different, Geometry }
+pub(crate) enum DraftGate { Ready, Legacy, Different, Geometry, Unread }
 
 #[cfg(test)]
 mod tests {
@@ -164,6 +177,10 @@ mod tests {
         let shared=std::sync::Arc::new(std::sync::Mutex::new(store::Store {cfg:Default::default(),clips:vec![]}));
         let mut ed=EditorUi::new(shared.clone(), Engine::new(shared,crossbeam_channel::unbounded().0),egui::Context::default());
         let ok=prepare(&original,false);
+        ed.e.stock=Some("chosen.mp4".into());
+        ed.stock_revision=12;
+        ed.event(crate::engine::Event::Stock(Ok(folder.join("stale.mp4")),11,ed.e.stock.clone()));
+        assert_eq!(ed.e.stock.as_deref(),Some("chosen.mp4"));
         let mut draft=Draft {recording:None,source:Some(ok.source().clone()),edit:ok.opened.clone(),desc:"Авторский текст".into(),
             baseline:String::new(),position:1.,sub_per:2};
         let c=Clip {id:format!("fixture-{:016x}",rand::random::<u64>()),src:wrong.to_string_lossy().into_owned(),..Default::default()};
@@ -203,6 +220,12 @@ mod tests {
         let stop=AtomicBool::new(false);
         let proof=Proof::read(&a,&stop).unwrap();
         assert_eq!(proof.id,Proof::read(&b,&stop).unwrap().id);
+        let lock=lock_source(&a,Some(&proof.id),&stop).unwrap();
+        #[cfg(windows)]
+        assert!(std::fs::OpenOptions::new().write(true).open(&a).is_err());
+        drop(lock);
+        assert!(lock_source(&c,Some(&proof.id),&stop).is_err());
+        assert!(lock_source(&b,Some(&proof.id),&stop).is_ok());
         assert_ne!(proof.id,Proof::read(&c,&stop).unwrap().id);
         std::fs::remove_file(&a).unwrap();
         std::fs::rename(&c,&a).unwrap();

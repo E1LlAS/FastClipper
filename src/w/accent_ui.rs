@@ -402,7 +402,7 @@ mod tests {
     fn old_hex_and_native_default_are_untouched() {
         let old: crate::store::Config = serde_json::from_str(r#"{"accent":"20577c","logo_color":"33ab77","ui_layout":"timeline"}"#).unwrap();
         assert_eq!(effective_hex("dark",&old),"20577c");
-        assert_eq!(old.ui_layout,"timeline");
+        assert_eq!(old.ui_layout,"classic");
         assert_eq!(configured("dark",&old).logo,hex(0x33ab77));
         let native=crate::store::Config::default();
         for theme in ["dark","light","oled","glass_dark","glass_light"] {
@@ -458,7 +458,7 @@ mod tests {
             save_preset(&mut cfg,Some(preset));
             let clone: crate::store::Config=serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
             assert_eq!(selected(&clone).unwrap().id,preset.id);
-            assert_eq!(clone.ui_layout,"timeline");
+            assert_eq!(clone.ui_layout,"classic");
             assert_eq!(clone.theme,"glass_dark");
             assert_eq!(clone.logo_color,"33ab77");
             for theme in ["dark","light","oled","glass_dark","glass_light"] {

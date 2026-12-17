@@ -83,7 +83,7 @@ impl Capability {
 
     fn begin(&mut self, now: Instant) -> Option<u64> {
         self.expire(now);
-        let missing_recheck = self.state == Availability::Missing
+        let missing_recheck=matches!(self.state, Availability::Missing|Availability::Ready)
             && self.at.is_some_and(|at| now.saturating_duration_since(at) >= MISSING_RECHECK);
         if self.at.is_some() && !missing_recheck { return None; }
         self.generation = self.generation.wrapping_add(1);
@@ -223,7 +223,10 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         }
         capability.generation
     };
-    let exe = exe().ok_or("Установи Real-ESRGAN и модели вручную или отключи чёткость перед экспортом.")?;
+    let Some(exe)=exe() else {
+            refresh_capability();
+            return Err("Установи Real-ESRGAN и модели вручную или отключи чёткость перед экспортом.".into());
+        };
     progress.check()?;
     let (fin, fout) = (work.join("up_in"), work.join("up_out"));
     let _ = std::fs::remove_dir_all(&fin);
@@ -299,11 +302,17 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
     step("Чёткость: собираю клип обратно…".into());
     let up = work.join("up.mp4");
     let pat_out = fout.join("%06d.jpg").to_string_lossy().to_string();
-    let (v, _) = crate::ff::video_args(14, true, true);
+        let (v,hardware)=crate::ff::video_args(14,true,true);
     let mut a: Vec<String> = ["-framerate", "30", "-i", pat_out.as_str(), "-ss", sss.as_str(), "-t", ts.as_str(), "-i", src, "-map", "0:v", "-map", "1:a?"].map(String::from).to_vec();
-    a.extend(v);
+        let start=a.len();a.extend(v);let end=a.len();
     a.extend(["-c:a", "aac", "-b:a", "192k", "-shortest", &up.to_string_lossy()].map(String::from));
-    let r = progress.ffmpeg(Stage::Assemble,t,&a);
+        let mut r=progress.ffmpeg(Stage::Assemble,t,&a);
+        progress.check()?;
+        if hardware && (!crate::ff::ok(&r) || !up.is_file()) && !crate::ff::memory_error(r.status.code(),&r.stderr){
+            step("Чёткость: повторяю сборку кадров на процессоре…".into());
+            a.splice(start..end,crate::ff::video_args(14,true,false).0);
+            r=progress.ffmpeg(Stage::Assemble,t,&a);
+        }
     progress.check()?;
     let _ = std::fs::remove_dir_all(&fin);
     let _ = std::fs::remove_dir_all(&fout);

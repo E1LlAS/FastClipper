@@ -128,7 +128,7 @@ impl EditorUi {
                     };
                     let label = Rect::from_min_max(pos2(origin.x+24.,row.rect.top()),pos2(origin.x+gutter-3.,row.rect.bottom()));
                     ui.painter_at(label).text(label.left_center(),Align2::LEFT_CENTER,&name,w::f(11.),p.text);
-                    if ui.rect_contains_pointer(label) { self.timeline_first.lane_hint=Some(name); }
+                    if ui.rect_contains_pointer(label) { self.lane_hint=Some(name); }
                 }
             }
             let Some(t) = row.track.filter(|_|movable) else {continue};
@@ -154,7 +154,7 @@ impl EditorUi {
             }
             let response=response.on_hover_cursor(egui::CursorIcon::Grab);
             if sticky {
-                if hot { self.timeline_first.lane_hint=Some("Перетащи дорожку · верхние дорожки рисуются поверх нижних".into()); }
+                if hot { self.lane_hint=Some("Перетащи дорожку · верхние дорожки рисуются поверх нижних".into()); }
             } else {
                 response.on_hover_text("Тяни вверх или вниз. Верхние дорожки видны поверх нижних.");
             }

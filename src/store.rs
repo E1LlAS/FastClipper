@@ -73,8 +73,8 @@ fn yes() -> bool {
 
 /// Only the Timeline layout remains opt-in. The retired `workspace` key used
 /// the classic editor and falls back to Classic, like unrecognized layout IDs.
-pub(crate) fn normalize_ui_layout(key: &str) -> &'static str {
-    if key == "timeline" { "timeline" } else { "classic" }
+pub(crate) fn normalize_ui_layout(_: &str) -> &'static str {
+    "classic"
 }
 
 fn deserialize_ui_layout<'de, D>(de: D) -> Result<String, D::Error>
@@ -239,7 +239,7 @@ impl Default for Config {
 
 #[test]
 fn layout_config_migrates_workspace_and_unknown_to_classic_without_touching_other_values() {
-    for (saved, wanted) in [("workspace", "classic"), ("typo", "classic"), ("classic", "classic"), ("timeline", "timeline")] {
+    for (saved, wanted) in [("workspace", "classic"), ("typo", "classic"), ("classic", "classic"), ("timeline", "classic")] {
         let raw = serde_json::json!({"ui_layout": saved, "theme": "glass_light", "accent": "123456", "custom_key": "keep"});
         let cfg = Config::decode(raw, Path::new("layout-test.json"));
         assert_eq!(cfg.ui_layout, wanted);
@@ -473,6 +473,7 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
 
 impl Clip {
     /// Call only after a producer has successfully published a new file.
+    pub(crate) fn clear_ownership(&mut self){self.rest.remove(OWNED_MEDIA_KEY);}
     pub(crate) fn claim_created_file(&mut self, path: &Path) -> io::Result<()> {
         let media = OwnedMedia::inspect(path)?;
         let mut list = self.owned_media();
@@ -1345,8 +1346,6 @@ pub struct ScenePrefs {
     pub ball: bool,
     pub code: bool,
     pub clap: bool,
-    pub headphones: bool,
-    pub fan: bool,
     pub shield: bool,
     pub screening: bool,
     pub helper: bool,
@@ -1361,7 +1360,7 @@ impl Default for ScenePrefs {
     fn default() -> Self {
         Self {
             phone: true, movie: true, book: true, tea: true, ball: true,
-            code: true, clap: true, headphones: true, fan: false,
+            code: true, clap: true,
             shield: true, screening: true, helper: true, share: true, tuck: true,
             peek: true, sweep: true, short: false,
         }

@@ -229,9 +229,6 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
         Ok(c) => c,
         Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
     };
-    let fastik_gpu = (export && args.iter().any(|a|
-        ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"].iter().any(|codec| a.as_ref() == *codec)))
-        .then(|| crate::logo::job_scenes::watch_gpu(child.id()));
     // ошибки читаются в отдельном потоке: иначе при длинном выводе ffmpeg встанет, упёршись в полный канал
     let reader = child.stderr.take().map(|s| std::thread::spawn(move || {
         if whole_log { analysis_log(s) } else { Ok(error_tail(s)) }
@@ -296,7 +293,6 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
         std::thread::sleep(Duration::from_millis(150));
     };
     // Stop taking PID samples as soon as the process exits, before draining its pipes.
-    drop(fastik_gpu);
     if let Some(reader) = progress_reader {
         let _ = reader.join();
     }

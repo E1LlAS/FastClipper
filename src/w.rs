@@ -950,7 +950,8 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Рамки" => '\u{e626}',
         "Надписи" => '\u{e48a}',
         "Субтитры" => '\u{e1a8}',
-        "Вырезать кусок" | "Вернуть кусок" => '\u{eae0}',
+        "Вырезать кусок" => '\u{eae0}',
+        "Вернуть кусок" => '\u{e08a}',
         "Баннер" | "Медиа" => '\u{e622}',
         "СДВГ-видео" | "Фоновое видео" | "Фон" => '\u{e5a2}',
         "Картинка" => '\u{e472}',
@@ -2219,7 +2220,7 @@ pub fn outline(ui: &Ui, r: Rect, col: Color32, w: f32, rad: u8) {
 /// Кнопка, которая может быть выключенной на вид: тусклая и без подсветки. Нажатие всё равно приходит,
 /// чтобы показать подсказку, чего не хватает. compact — сжать до иконки, как в `button_compact`.
 pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, compact: bool) -> Response {
-    match icon_parts(text).0 {
+    ui.add_enabled_ui(enabled,|ui|match icon_parts(text).0 {
         Some(c) if compact => {
             let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
             paint_button(ui, p, rect, &resp, &c.to_string(), kind, enabled);
@@ -2231,7 +2232,7 @@ pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, c
             paint_button(ui, p, rect, &resp, text, kind, enabled);
             resp
         }
-    }
+    }).inner
 }
 
 /// Кнопка заданной ширины: для рядов, где две кнопки делят место по длине своих подписей.
@@ -2261,10 +2262,16 @@ pub(crate) fn clipboard_button(
         let (rect, response) = ui.allocate_exact_size(vec2(if compact {CTL_H+4.} else {button_width(ui,label)}, CTL_H), Sense::click());
         let key = response.id.with("clipboard_queued");
         let now = ui.input(|i| i.time);
-        let queued = enabled && response.clicked() && payload().filter(|x| !x.trim().is_empty())
+        let previous=ui.ctx().data(|d| d.get_temp::<f64>(key)).is_some_and(|t|(0.0..1.15).contains(&(now-t)));
+        let text=if enabled && (response.clicked() || previous){payload().filter(|s|!s.trim().is_empty())}else{None};
+        let stamp=text.as_ref().map(egui::Id::unique);
+        if response.clicked() || stamp.is_none() || stamp!=ui.ctx().data(|d|d.get_temp::<egui::Id>(key.with("text"))){
+            ui.ctx().data_mut(|d|d.remove::<f64>(key));
+        }
+        let queued=enabled && response.clicked() && text
             .is_some_and(|text| {
                 ui.ctx().copy_text(text);
-                ui.ctx().data_mut(|d| d.insert_temp(key, now));
+                ui.ctx().data_mut(|d|{d.insert_temp(key,now);d.insert_temp(key.with("text"),stamp.unwrap());});
                 true
             });
         let marked = enabled && ui.ctx().data(|d| d.get_temp::<f64>(key))
@@ -2318,6 +2325,8 @@ fn editor_copy_only_acknowledges_a_nonempty_native_clipboard_command() {
         assert!(queued);
         assert!(actual.platform_output.commands.iter().any(|cmd|matches!(cmd,OutputCommand::CopyText(text) if text=="Отрывок нового клипа")));
         assert_eq!(ctx.data(|d|d.get_temp::<f64>(id.with("clipboard_queued"))),Some(0.5));
+        run(0.6,vec![],true,"Другой текст");
+        assert!(ctx.data(|d|d.get_temp::<f64>(id.with("clipboard_queued"))).is_none());
     }
 }
 

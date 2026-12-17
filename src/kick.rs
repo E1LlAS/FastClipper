@@ -270,8 +270,10 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err("остановлено".into());
     }
-    let tmp = path.with_extension("part.mp4");
-    let out = crate::ff::run(&[
+    let tmp=path.with_extension(format!("{:032x}.part.mp4",rand::random::<u128>()));
+    let fallback=AtomicBool::new(false);
+    let stop=stop.unwrap_or(&fallback);
+    let out=crate::ff::run_stoppable(&[
         // сеть замерла на 20 с – ffmpeg сам прекращает, задача не висит вечно
         "-rw_timeout".as_ref(),
         "20000000".as_ref(),
@@ -286,7 +288,8 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
         "-movflags".as_ref(),
         "+faststart".as_ref(),
         tmp.as_os_str(),
-    ]);
+    ],stop,std::time::Duration::from_secs(600));
+    if stop.load(Ordering::Acquire){let _=std::fs::remove_file(&tmp);return Err("остановлено".into());}
     let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if !out.status.success() || size < 10_000 {
         let _ = std::fs::remove_file(&tmp);

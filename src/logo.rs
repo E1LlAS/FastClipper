@@ -806,6 +806,10 @@ impl State {
                 self.anchor = pp;
             }
         }
+        if !i.down && !i.clicked && ((self.activity.playing() && !self.activity.sleeping()) || self.dn || self.ht || self.pl || self.wk || self.job_active || self.emo != Emo::None || (self.mode == Mode::Asleep && (i.hovered || self.was_hov))) {
+            moved = false;
+            speed = 0.0;
+        }
         let left = self.prev_ptr.is_some() && i.ptr.is_none();
         self.prev_ptr = i.ptr;
         self.quiet_t = if speed < 40.0 { self.quiet_t + el } else { 0.0 };
@@ -1040,8 +1044,8 @@ impl State {
             return;
         }
         let active = moved || left || i.clicked || i.down;
-        let touch = i.hovered || i.clicked || i.down;
-        let scripted = self.job_active || self.activity.playing();
+        let touch = i.clicked || i.down;
+        let scripted = self.job_active || self.activity.playing() || (self.mode == Mode::Asleep && i.hovered && !touch);
         let blanket_motion = self.activity.sleeping() && self.activity.playing() && !i.clicked && !i.down;
 
         // --- что-то произошло: «поймали» на том, что отвернулся, или разбудили ---
@@ -3681,6 +3685,23 @@ mod continuity_tests {
         heart.think(&touch, 14, false);
         plane.think(&touch, 14, false);
         assert!(!dance.dn && heart.ht_caught && !plane.pl);
+    }
+
+    #[test]
+    fn approaching_pointer_does_not_cancel_plane_or_restart_sleep() {
+        let mut plane=initial();
+        plane.plane_start(&input(1.,38.),false);
+        let mut sleeping=initial();
+        sleeping.mode=Mode::Asleep;
+        sleeping.still_t=ASLEEP_AT+10.;
+        for n in 2..12 {
+            let mut i=input(1.+n as f64/60.,38.);
+            i.hovered=n>8;
+            i.ptr=Some(i.c+vec2((11-n) as f32*8.,0.));
+            plane.think(&i,n,false);
+            assert!(plane.pl);
+            if i.hovered {sleeping.think(&i, n-7,false);assert!(sleeping.mode==Mode::Asleep);}
+        }
     }
 
     #[test]

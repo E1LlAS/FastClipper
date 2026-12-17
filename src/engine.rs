@@ -50,7 +50,7 @@ pub enum Event {
     Added(Result<UserInfo, String>, bool),
     YtFrame(Result<(PathBuf, u64), String>),
     Token(Result<Option<twitch::TokenInfo>, String>),
-    Stock(Result<PathBuf, String>),
+    Stock(Result<PathBuf, String>,u64,Option<String>),
     Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
     SubsStep(String, Arc<AtomicBool>),
     Edited(Result<RenderedClip, String>),
@@ -84,6 +84,8 @@ pub struct Engine {
     pub tx: Sender<Event>,
     pub stop: Arc<AtomicBool>,
     pub busy: Arc<AtomicUsize>,
+    shutdown:Arc<AtomicBool>,
+    finishing:Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub watchers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub status: Arc<Mutex<HashMap<String, LiveStatus>>>,
     /// разбудить опрос статусов раньше минуты (добавили стримера или выключили слежение)
@@ -182,7 +184,7 @@ impl Engine {
             store,
             tx,
             stop: Arc::new(AtomicBool::new(false)),
-            busy: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),
             watchers: Default::default(),
             status: Default::default(),
             poke: Arc::new(AtomicBool::new(false)),
@@ -372,7 +374,7 @@ impl Engine {
 
     /// Сохраняет клип в выбранном формате и исходник для редактора. Возвращает (файлы, исходник).
     pub fn save_clip(&self, src: &str, base: &Path, start: Option<f64>, dur: Option<f64>) -> Result<(Vec<String>, String), String> {
-        Self::save_clip_with_config(&self.cfg(), src, base, (start, dur), None)
+        Self::save_clip_with_config(&self.cfg(), src, base, (start, dur), Some(&self.stop))
     }
 
     pub(crate) fn save_clip_with_config(cfg: &store::Config, src: &str, base: &Path, trim: (Option<f64>, Option<f64>), stop: Option<&AtomicBool>) -> Result<(Vec<String>, String), String> {
@@ -451,6 +453,7 @@ impl Engine {
     }
 
     pub fn stop_all(&self) {
+        self.shutdown.store(true,Ordering::Release);
         self.stop.store(true, Ordering::SeqCst);
         for f in self.watchers.lock().unwrap().values() {
             f.store(true, Ordering::SeqCst);
@@ -462,6 +465,8 @@ impl Engine {
             ff::hide(&mut c);
             let _ = c.args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
+        let jobs=std::mem::take(&mut *self.finishing.lock().unwrap());
+        for job in jobs {let _=job.join();}
     }
 
     pub fn set_status(&self, login: &str, f: impl FnOnce(&mut LiveStatus)) {
@@ -659,17 +664,20 @@ impl Engine {
         let (c, login) = info;
         let work = store::tmp_dir().join("cliplink");
         let _ = std::fs::create_dir_all(&work);
-        let path = work.join(format!("{}.mp4", store::safe_name(&c.slug.chars().take(40).collect::<String>())));
+        if self.stopped(){return;}
+        let path=work.join(format!("{:032x}.mp4",rand::random::<u128>()));
         self.progress(format!("Клип {site}: скачиваю"), 0.1);
         let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |p| self.progress(format!("Клип {site}: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)));
         if let Err(err) = dl {
+            let _=std::fs::remove_file(&path);
             self.log(format!("Клип {site}: не скачался ({err})"));
             self.progress(format!("Не скачался: {err}"), 0.0);
             return;
         }
+        if self.stopped(){let _=std::fs::remove_file(&path);return;}
         self.progress(format!("Клип {site}: сохраняю"), 0.85);
         let tag = crate::kick::file_tag(&c.created, &c.slug);
-        match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
+        match Self::save_clip_with_config(&self.cfg(),&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)),(None,None),Some(&self.stop)) {
             Ok((files, src)) => {
                 let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
                 // клип по ссылке оценивается так же, как собранные клипы зрителей: раньше у него стоял ноль
@@ -695,6 +703,11 @@ impl Engine {
                 add_viewer_time(&mut clip,&c);
                 clip.rest.insert("views".into(), c.views.into());
                 if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
+                if self.stopped(){
+                    for f in clip.files.iter().chain(std::iter::once(&clip.src)){let _=std::fs::remove_file(f);}
+                    let _=std::fs::remove_file(&path);
+                    return;
+                }
                 self.add_owned_clip(clip);
                 self.log(format!("{login}: клип «{}» добавлен по ссылке", c.title.chars().take(40).collect::<String>()));
                 self.progress("Клип добавлен, он в списке «Клипы»", 1.0);
@@ -1695,13 +1708,16 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
             let (e2,info2,snap2,audio2,keep)=(e.clone(),info.clone(),snap.clone(),audio.iter().copied().collect::<Vec<_>>(),dir.clone());
             let ended=end.is_some();
             let stop_session = Arc::clone(flag);
-            std::thread::spawn(move||{
+            let mut jobs=e.finishing.lock().unwrap();
+            if e.shutdown.load(Ordering::Acquire){break;}
+            jobs.retain(|job|!job.is_finished());
+            jobs.push(std::thread::spawn(move||{
                 let _session=keep;
                 if let Err(why)=finish(&e2,m,&snap2,&audio2,&info2,&work,window,broadcast_start,ended,&stop_session) {
                     e2.log(format!("{}: не удалось сохранить момент ({why})",info2.login));
                 }
                 drop(work);
-            });
+            }));
         }
         segs.trim(buf,KEEP);
         if end.is_some(){break;}
@@ -1846,15 +1862,14 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     let want_tw=!ended && (m.word.is_none() || now()-m.event<57.0) && !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login) && !yt;
     let t_speech=Instant::now();
     let speech=if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
-        static NEVER:AtomicBool=AtomicBool::new(false);
         let at=(m.event-window.start-12.0).clamp(0.0,window.len);
-        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&NEVER).ok().and_then(|w|crate::subs::title_from(&w))
+        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&e.shutdown).ok().and_then(|w|crate::subs::title_from(&w))
     } else {None};
     let mut tw=None;
     // Speech recognition may take a long time. Check current consent just
     // before contacting Twitch; the local clip does not depend on consent.
     let current = e.cfg();
-    if want_tw && !stop_session.load(Ordering::Acquire) && !e.stopped()
+    if want_tw && !stop_session.load(Ordering::Acquire) && !e.shutdown.load(Ordering::Acquire)
         && permits_live_clip(&cfg, &current, login) {
         let duration=(m.pre+m.post).min(60);
         match twitch::create_clip(&current.token,&current.token_client,&info.id,Some(duration),speech.as_deref(),voice_delay+t_speech.elapsed().as_secs_f64()) {
@@ -1875,7 +1890,7 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     let vertical=matches!(cfg.format.as_str(),"vertical"|"both");
     let mut gpu=cfg.gpu_encode;
     ff::slice_exact(&tmp.to_string_lossy(),(window.seek,window.len),&horiz,
-        vertical.then_some((&vert,cfg.vertical_mode.as_str())),&mut gpu,&AtomicBool::new(false),|_|{})?;
+        vertical.then_some((&vert,cfg.vertical_mode.as_str())),&mut gpu,&e.shutdown,|_|{})?;
     let src=horiz.to_string_lossy().into_owned();
     let dur=ff::video_duration(&src);
     if dur<=0.0 || (vertical && ff::video_duration(&vert.to_string_lossy())<=0.0) {

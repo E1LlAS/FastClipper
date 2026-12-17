@@ -381,7 +381,6 @@ mod update_ui;
 use update_ui::UpdateState;
 mod video;
 mod cinema_ui;
-mod workspace_shell;
 
 struct DraftOpenChoice {
     clip:Clip,
@@ -481,7 +480,7 @@ pub struct App {
     /// Для самопроверки: прокрутить настройки на столько точек.
     test_scroll: Option<f32>,
     settings_anchor: Option<SettingsAnchor>,
-    settings_semantic: crate::edit::clip_review::SemanticProbe,
+
     /// Для самопроверки: нажать «Начать» в приветственном окне.
     test_setup_go: bool,
 }
@@ -626,7 +625,7 @@ impl App {
             yt_more: false,
             test_scroll: None,
             settings_anchor: None,
-            settings_semantic: Default::default(),
+
             test_setup_go: false,
         };
         app.token_state.0 = app.token_text();
@@ -1100,7 +1099,7 @@ impl App {
                 self.cinema.leaving_editor(&self.editor);
                 if self.editor.is_layout_status(&self.status) { self.status.clear(); }
             }
-            if i==1 {self.editor.from_desktop=self.tab==DESKTOP_TAB;}
+
             self.tab = i;
             self.tab_t0 = now;
         }
@@ -1351,7 +1350,7 @@ impl App {
                         }
                     }
                 }
-                ev @ (Event::Stock(_) | Event::Subs(..) | Event::SubsStep(..)) => {
+                ev @ (Event::Stock(..) | Event::Subs(..) | Event::SubsStep(..)) => {
                     if let Some(msg) = self.editor.event(ev) {
                         self.say(msg);
                     }
@@ -1410,23 +1409,17 @@ impl App {
         if let Some(error) = store::take_save_error() { self.say_err(error); }
         let p = self.pal;
         let minimal=self.first_home()||matches!(self.tab,DESKTOP_TAB|VIDEO_TAB|SETTINGS_TAB|HISTORY_TAB);
-        let layout=self.cfg(|c|workspace_shell::normalize(&c.ui_layout));
-        let workspace=layout!="classic";
-        let timeline_layout=layout=="timeline";
         let viewport=ui.available_size();
-        let wide_workspace=workspace_shell::show_rail(layout,viewport);
-        let streamer_overlay=!minimal && matches!(self.tab,0|2) && (workspace || streamers_use_overlay(viewport.x));
+        let streamer_overlay=!minimal && matches!(self.tab,0|2) && streamers_use_overlay(viewport.x);
         if !streamer_overlay {
             self.compact_streamers_open=false;
             self.compact_streamers_refocus=false;
         }
         let hide = minimal || streamer_overlay || TABS[self.tab] == "Редактор";
-        let compactness = if workspace {1.0} else {w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), hide, 0.3))};
-        // The global bar takes the full viewport first. Optional route rails
-        // and the animated streamer drawer only claim the body below it.
-        self.main_navigation(ui,&p,now,wide_workspace,streamer_overlay);
-        if wide_workspace { self.workspace_rail(ui,&p,now); }
-        if !workspace { self.sidebar(ui,&p,now,compactness); }
+        let compactness = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), hide, 0.3));
+        // Reserve the header before laying out the streamer drawer.
+        self.main_navigation(ui,&p,now,streamer_overlay);
+        self.sidebar(ui,&p,now,compactness);
         self.statusbar(ui, &p, minimal || self.tab==1);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 6 })).show(ui, |ui| {
             if p.glass {
@@ -1448,7 +1441,6 @@ impl App {
                 "Рабочий стол" => self.tab_desktop(child,&p,now),
                 "Клипы" => self.tab_clips(child, &p, now, 0),
                 "Редактор" => {
-                    self.editor.set_timeline_layout(timeline_layout);
                     self.cinema.toolbar(child, &p, &mut self.editor, &self.eng);
                     if self.editor.queue.len() > 1 && !self.editor.e.path.is_empty() {
                         self.queue_strip(child, &p);
@@ -1536,7 +1528,7 @@ impl App {
 
     /// One global navigation row; its rectangle, slot order and presentation
     /// are functions of viewport and font only, never of the chosen route.
-    fn main_navigation(&mut self, root:&mut Ui,p:&Pal,now:f64,rail:bool,streams:bool) {
+    fn main_navigation(&mut self, root:&mut Ui,p:&Pal,now:f64,streams:bool) {
         egui::Panel::top("global_main_navigation").exact_size(54.).show_separator_line(false)
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {left:16,right:16,top:11,bottom:9}))
             .show(root,|ui|{
@@ -1571,7 +1563,6 @@ impl App {
                         if std::mem::take(&mut self.compact_streamers_refocus) {r.request_focus();}
                         if r.clicked(){self.compact_streamers_open=true;}
                     }
-                    if rail {return;}
                     let row:Vec<&str>=TAB_ORDER.iter().map(|&i|TABS[i]).collect();
                     let native=w::seg_width(ui,&row);
                     let begin=ui.next_widget_position().x;
@@ -2924,6 +2915,7 @@ impl App {
         }
         match self.editor.load_prepared(&c,media,confirm_legacy) {
             Ok(msg)=>{
+                self.editor.from_desktop=self.tab==DESKTOP_TAB;
                 self.cinema.editor_opened(&self.editor);
                 if let Some(msg)=msg {self.say(msg);}
                 else if self.status=="Проверяю исходник…" {self.status.clear();}
@@ -2941,6 +2933,8 @@ impl App {
             .frame(w::card(p).inner_margin(22)).show(ui.ctx(),|ui| {
                 ui.set_width(444.);
                 let (title,body)=match choice.gate {
+                    Some(DraftGate::Unread)=>("Не удалось прочитать черновик",
+                        "Старый файл останется на диске. Можно закрыть это окно и повторить попытку или начать отдельный проект."),
                     Some(DraftGate::Legacy)=>("Подтвердить исходник старого черновика?",
                         "Этот черновик создан до проверки исходников. Длина и пропорции совпадают, но этого недостаточно. Если это точно тот же ролик, можно продолжить. Субтитры и области останутся; автоматические проверки нужно выполнить заново."),
                     Some(DraftGate::Geometry)=>("Этот файл не подходит черновику",
@@ -3889,7 +3883,6 @@ impl App {
                         w::apply_style(ui.ctx(),&self.pal);
                     }
                 }
-                workspace_shell::settings(ui,p,&mut cfg.ui_layout);
                 if w::accent_ui::settings(ui, p, &self.theme, &mut cfg) {
                     self.pal = w::configured(&self.theme, &cfg);
                     w::apply_style(ui.ctx(), &self.pal);
@@ -3931,8 +3924,6 @@ impl App {
                     w::check(ui,p,&mut cfg.scenes.code,"Кодить при обработке");
                     w::check(ui,p,&mut cfg.scenes.clap,"Хлопушка при новом клипе");
                 });
-                w::label(ui,p,"Фастик при обработке",w::T_HEAD,false);
-                crate::logo::job_scenes::settings(ui,p,&mut cfg.scenes,&crate::logo::job_scenes::FASTIK);
                 if cfg.scenes.phone || cfg.scenes.movie {
                     ui.horizontal_wrapped(|ui| {
                         row(ui, "Телефон и кино");
@@ -3980,7 +3971,10 @@ impl App {
                     ui.scroll_to_cursor(Some(egui::Align::Center));
                 }
                 w::title(ui,p,"Поиск по смыслу",w::T_TEXT);
-                let semantic=self.settings_semantic.poll(ui.ctx(),true);
+                let semantic=self.editor.semantic_probe.poll(ui.ctx(),true);
+                if matches!(semantic,Some(crate::edit::clip_review::SemanticAvailability::Offline)) {
+                    w::setup_hyperlink(ui,p,"Установить Ollama","https://ollama.com/download/windows");
+                }
                 let message=match semantic {
                     Some(crate::edit::clip_review::SemanticAvailability::Ready) => "Ollama и модель bge-m3 готовы. Поиск работает на этом компьютере.",
                     Some(status) => status.reason().unwrap_or("Проверяю Ollama и модель bge-m3."),
@@ -3997,7 +3991,7 @@ impl App {
                     }
                     if semantic.is_some_and(|s|s.reason().is_some())
                         && w::setup_link(ui,p,"Проверить снова").clicked() {
-                        self.settings_semantic.retry();
+                        self.editor.semantic_probe.retry();
                         ui.ctx().request_repaint();
                     }
                 });
@@ -4024,7 +4018,7 @@ impl App {
                     } else if upscale.state==Availability::NoDevice {
                         w::setup_hyperlink(ui,p,"О Vulkan",crate::upscale::DRIVER_URL);
                     }
-                    if matches!(upscale.state, Availability::Missing | Availability::NoDevice | Availability::Unknown)
+                    if matches!(upscale.state, Availability::Missing | Availability::NoDevice | Availability::Unknown | Availability::Ready)
                         && w::setup_link(ui,p,"Проверить снова").clicked() {
                         crate::upscale::refresh_capability();
                         ui.ctx().request_repaint();

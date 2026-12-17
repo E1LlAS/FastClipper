@@ -559,7 +559,7 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let Some((url, out)) = urls.iter().enumerate().find_map(|(i, url)| {
         let path = folder.join(format!("{name} {:02}.mp4", i + 1));
-        (!path.exists()).then_some((url, path))
+        (!path.exists() && !path.with_extension("credits.txt").exists()).then_some((url,path))
     }) else {
         return Err("Все видео этой темы уже скачаны.".into());
     };
@@ -587,8 +587,15 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
         if stop.load(Ordering::Relaxed) {
             return Err("остановлено".into());
         }
-        std::fs::rename(&converted, &out).map_err(|e| e.to_string())?;
-        let _ = std::fs::write(out.with_extension("credits.txt"), attribution.replace(" | ", "\n"));
+        use std::io::Write;
+        let credits=out.with_extension("credits.txt");
+        let mut f=std::fs::File::create_new(&credits).map_err(|e|format!("Не удалось сохранить сведения об авторе: {e}"))?;
+        let written=f.write_all(attribution.replace(" | ","\n").as_bytes()).and_then(|_|f.sync_all());
+        drop(f);
+        if let Err(err)=written.and_then(|_|crate::store::publish_created(&converted,&out)){
+            let _=std::fs::remove_file(&credits);
+            return Err(format!("Не удалось сохранить фон и сведения об авторе: {err}"));
+        }
         progress(1.0);
         Ok(out)
     })();

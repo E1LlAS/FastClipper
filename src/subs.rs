@@ -12,8 +12,6 @@ use std::sync::Mutex;
 
 /// Качество: название, файл модели, примерный размер в МБ, имя набора для точной привязки слов ко времени.
 pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-parakeet-tdt-0.6b-v3-q8_0.bin", 670, "parakeet"), ("Точнее", "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo")];
-/// Модели прошлых версий программы: слышали хуже, после скачивания новой убираются с диска.
-const OLD_MODELS: &[&str] = &["ggml-base.bin", "ggml-small.bin", "ggml-small-q5_1.bin"];
 pub const LANGS: &[(&str, &str)] = &[("Русский", "ru"), ("English", "en"), ("Сам определи", "auto")];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -89,6 +87,7 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
     if p.is_file() {
         return Ok(p);
     }
+    std::fs::create_dir_all(whisper_dir()).map_err(|e|e.to_string())?;
     let (_, file, mb, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
     let repo = if file.contains("parakeet") { "ggml-org/parakeet-GGUF" } else { "ggerganov/whisper.cpp" };
     // Hugging Face у части провайдеров закрыт: тогда берём копию из релизов этого репозитория.
@@ -100,7 +99,7 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
         ("GitHub", format!("https://github.com/{}/releases/download/models/{pack}", crate::update::REPO)),
     ];
     let want = MODEL_SHA.iter().find(|m| m.0 == file).map(|m| m.1);
-    let tmp = p.with_extension("download");
+    let tmp=p.with_extension(format!("{:032x}.download",rand::random::<u128>()));
     let mut errs: Vec<String> = vec![];
     for (i, (name, url)) in sources.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
@@ -108,7 +107,7 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
         }
         let via = if i == 0 { String::new() } else { format!(" ({name})") };
         let zipped = url.ends_with(".zip");
-        let got = if zipped { p.with_extension("zip") } else { tmp.clone() };
+        let got = if zipped { tmp.with_extension("zip") } else { tmp.clone() };
         let mut r = twitch::download(url, &got, Some(stop), |f| step(format!("Скачиваю модель распознавания{via}, один раз, примерно {mb} МБ… {:.0}%", f * 100.0)));
         if zipped && r.is_ok() {
             // из архива нужен один файл модели
@@ -134,9 +133,10 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
                     None => i == 0,
                 };
                 if ok {
-                    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
-                    for old in OLD_MODELS {
-                        let _ = std::fs::remove_file(whisper_dir().join(old));
+                    let published=crate::store::publish_created(&tmp,&p);
+                    let _=std::fs::remove_file(&tmp);
+                    if let Err(e)=published {
+                        if !verified_cached_model(&p){return Err(e.to_string());}
                     }
                     return Ok(p);
                 }
@@ -295,7 +295,6 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
     let stderr = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
     let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
-    let _fastik = crate::logo::job_scenes::speech();
     let (t0, mut shown) = (std::time::Instant::now(), 0u64);
     let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт дольше самого отрезка." } else { "" };
     loop {
@@ -410,7 +409,6 @@ fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: 
     c.args(["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-t", &threads.to_string(), "-np", "-ps"]);
     c.stdin(Stdio::null()).stdout(f).stderr(f2);
     let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
-    let _fastik = crate::logo::job_scenes::speech();
     let (t0, mut shown) = (std::time::Instant::now(), 0u64);
     let st = loop {
         let sec = t0.elapsed().as_secs();

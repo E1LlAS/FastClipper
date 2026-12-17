@@ -236,11 +236,10 @@ impl EditorUi {
         });
         w::wrap(ui,p,"Обведи участок на превью результата. Тяни за середину, чтобы переместить, за края — чтобы изменить размер.", w::T_HINT,true);
         w::wrap(ui,p,"Размываются видео и дорожки ниже этой области. Перетащи надпись выше, чтобы она осталась чёткой.",w::T_HINT,true);
-        if (self.timeline_first.enabled && self.timeline_first.preview == 0) || self.large_preview == Some(0)
+        if self.large_preview == Some(0)
             || (self.large_preview.is_none() && self.tracks_expanded && self.tracks_preview == 0) {
             if w::button(ui,p,"Показать результат",Kind::Soft).clicked() {
-                if self.timeline_first.enabled { self.timeline_first.show_result(); }
-                else if self.large_preview.is_some() { self.preview_mode(Some(1)); }
+                if self.large_preview.is_some() { self.preview_mode(Some(1)); }
                 else { self.tracks_preview = 1; }
             }
         }
