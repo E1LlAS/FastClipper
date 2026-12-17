@@ -155,7 +155,7 @@ mod tests {
     fn settings_offer_install_after_check_and_restart_after_install() {
         let mut rel = update::Release {
             version: "0.9.0.2".into(),
-            url: "https://github.com/E1LlAS/FastClipper/releases/download/v0.9.0.2/FastClipper-update-v1.exe"
+            url: "https://github.com/E1LlAS/FastClipper/releases/download/v0.9.0.2/FastClipper.exe"
                 .into(),
             size: 100,
             sha256: "a".repeat(64),
