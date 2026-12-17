@@ -11,6 +11,13 @@ pub(super) struct Row {
     track: Option<V>,
 }
 
+pub(super) const RULER_HEIGHT: f32 = 46.0;
+
+pub(super) struct PinnedRuler<'a> {
+    pub ui: &'a mut Ui,
+    pub response: egui::Response,
+}
+
 impl EditorUi {
     pub(super) fn remove_track(&mut self, which:V) {
         self.track_drag = None;
@@ -27,7 +34,7 @@ impl EditorUi {
     pub(super) fn video_rows(&self,r:Rect) -> Vec<Row> {
         let stack = self.e.video_tracks();
         let mut rows = vec![];
-        let mut y=r.top()+46.;
+        let mut y=r.top()+RULER_HEIGHT;
         let mut auto_lane=None;
         let mut add = |kind,index:Option<usize>,track| {
             let auto=kind==Lane::Blur && index.is_some_and(|i|self.e.blurs[i].auto);
@@ -70,26 +77,69 @@ impl EditorUi {
             +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize) as f32
     }
 
+    pub(super) fn timeline_gutter(&self) -> f32 {
+        if self.e.texts.is_empty() && self.e.banners.is_empty() && self.e.blurs.is_empty() { 0. } else { 23. }
+    }
+
+    pub(super) fn timeline_layout_gutter(&self) -> f32 { 98. }
+
     pub(super) fn timeline_panel(&mut self,ui:&mut Ui,p:&Pal,width:f32) {
-        let movable = !self.e.texts.is_empty() || !self.e.banners.is_empty() || !self.e.blurs.is_empty();
-        if !movable {
+        self.timeline_panel_with_ruler(ui,p,width,None);
+    }
+
+    pub(super) fn timeline_panel_with_ruler(&mut self,ui:&mut Ui,p:&Pal,width:f32,pinned:Option<PinnedRuler<'_>>) {
+        let sticky=pinned.is_some();
+        let movable=self.timeline_gutter()>0.;
+        let gutter=if sticky { self.timeline_layout_gutter() } else { self.timeline_gutter() };
+        if gutter == 0. {
             self.track_drag = None;
-            self.timeline(ui,p,width);
+            self.timeline_with_ruler(ui,p,width,pinned);
             return;
         }
-        let gutter = 23.;
         let origin = ui.cursor().min;
-        let area = Rect::from_min_size(origin,vec2(width,self.line_h()));
-        let rows = self.video_rows(area);
+        let skipped = if pinned.is_some() { RULER_HEIGHT } else { 0.0 };
+        let area = Rect::from_min_size(origin,vec2(width,self.line_h()-skipped));
+        let logical_rows = Rect::from_min_max(area.min-vec2(0.,skipped),area.max);
+        let rows = self.video_rows(logical_rows);
         ui.scope_builder(egui::UiBuilder::new().id_salt("timeline_body")
             .max_rect(Rect::from_min_max(area.min+vec2(gutter,0.),area.max)), |ui| {
-                self.timeline(ui,p,(width-gutter).max(40.));
+                self.timeline_with_ruler(ui,p,(width-gutter).max(40.),pinned);
             });
         let mut insert = None;
+        let mut auto_label_drawn=false;
         for row in &rows {
-            let Some(t) = row.track else {continue};
+            if sticky && row.rect.intersects(ui.clip_rect()) {
+                // In a horizontally zoomed/panned clip these names remain in the gutter.
+                // Auto-censorship has several objects but occupies one physical lane.
+                let auto=row.kind==Lane::Blur && row.index.is_some_and(|i|self.e.blurs[i].auto);
+                let repeated=auto && auto_label_drawn;
+                auto_label_drawn |= auto;
+                if !repeated {
+                    let n=row.index.map_or(0,|i|i+1);
+                    let name = match row.kind {
+                        Lane::Text if n>0=>format!("Текст {n}"),
+                        Lane::Text=>"Текст".into(),
+                        Lane::Banner if n>0=>format!("Медиа {n}"),
+                        Lane::Banner=>"Медиа".into(),
+                        Lane::Blur if row.index.is_some_and(|i|self.e.blurs[i].auto)=>"18+ авто".into(),
+                        Lane::Blur=>format!("Размытие {n}"),
+                        Lane::Sub=>"Субтитры".into(),
+                        Lane::Music=>"Музыка".into(),
+                    };
+                    let label = Rect::from_min_max(pos2(origin.x+24.,row.rect.top()),pos2(origin.x+gutter-3.,row.rect.bottom()));
+                    ui.painter_at(label).text(label.left_center(),Align2::LEFT_CENTER,&name,w::f(11.),p.text);
+                    if ui.rect_contains_pointer(label) { self.timeline_first.lane_hint=Some(name); }
+                }
+            }
+            let Some(t) = row.track.filter(|_|movable) else {continue};
             let rect = Rect::from_center_size(pos2(origin.x+11.,row.rect.center().y),vec2(22.,row.rect.height()));
             let response = ui.interact(rect,ui.scope_id().with(("track_grip",t)),Sense::click_and_drag());
+            if response.clicked_by(egui::PointerButton::Primary)
+                && !self.track_selection.suspended && !ui.ctx().text_edit_focused()
+                && let Some(body)=self.track_selection.body {
+                let key=super::track_selection::Track::row(row,&self.e);
+                ui.memory_mut(|m|m.request_focus(key.id(body)));
+            }
             if response.drag_started_by(egui::PointerButton::Primary) { self.track_drag=Some(t); }
             let on = self.track_drag == Some(t);
             let hot = response.hovered();
@@ -102,8 +152,12 @@ impl EditorUi {
                 for y in [-5.,0.,5.] { ui.painter().circle_filled(rect.center()+vec2(x,y),1.35,color); }
             }
             }
-            response.on_hover_cursor(egui::CursorIcon::Grab)
-                .on_hover_text("Тяни вверх или вниз. Верхние дорожки видны поверх нижних.");
+            let response=response.on_hover_cursor(egui::CursorIcon::Grab);
+            if sticky {
+                if hot { self.timeline_first.lane_hint=Some("Перетащи дорожку · верхние дорожки рисуются поверх нижних".into()); }
+            } else {
+                response.on_hover_text("Тяни вверх или вниз. Верхние дорожки видны поверх нижних.");
+            }
         }
         if let Some(t) = self.track_drag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);

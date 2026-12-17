@@ -12,7 +12,11 @@ use unicode_segmentation::UnicodeSegmentation;
 mod text_layout;
 mod blur_sequence;
 mod acceleration;
+pub(crate) mod audio_tools;
+pub(crate) mod clip_review;
 mod scenes;
+pub(crate) mod speech_trim;
+pub(crate) mod camera_motion;
 use scenes::FrameScene;
 
 pub const SDVG_H: u32 = 640;
@@ -698,39 +702,62 @@ impl Presets {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        crate::store::read_user_json(&Self::path()).unwrap_or_default()
     }
 
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(crate::store::app_dir());
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let tmp = Self::path().with_extension("tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, Self::path());
-            }
-        }
+    fn commit_at(&mut self, next: Self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        crate::store::write_json(path, &next)?;
+        *self = next;
+        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&Preset> {
         self.list.iter().find(|p| p.name == name)
     }
 
-    /// Сохраняет пресет; пресет с тем же названием заменяется.
-    pub fn put(&mut self, p: Preset) {
-        match self.list.iter_mut().find(|x| x.name == p.name) {
+    /// The published state, not the attempted modification, drives the UI.
+    pub fn put(&mut self, p: Preset) -> std::io::Result<()> {
+        let mut next = self.clone();
+        match next.list.iter_mut().find(|x| x.name == p.name) {
             Some(x) => *x = p,
-            None => self.list.push(p),
+            None => next.list.push(p),
         }
-        self.save();
+        self.commit_at(next, &Self::path())
     }
 
-    pub fn remove(&mut self, name: &str) {
-        self.list.retain(|p| p.name != name);
-        if self.auto.as_deref() == Some(name) {
-            self.auto = None;
-        }
-        self.save();
+    pub fn set_auto(&mut self, name: Option<String>) -> std::io::Result<()> {
+        let next = Self { auto: name, ..self.clone() };
+        self.commit_at(next, &Self::path())
     }
+
+    pub fn remove(&mut self, name: &str) -> std::io::Result<()> {
+        let mut next = self.clone();
+        next.list.retain(|p| p.name != name);
+        if next.auto.as_deref() == Some(name) {
+            next.auto = None;
+        }
+        self.commit_at(next, &Self::path())
+    }
+}
+
+#[test]
+fn corrupted_presets_stay_unchanged_and_usable_presets_advance_only_on_success() {
+    use std::io::Write;
+    let (tmp, mut file) = crate::store::PendingFile::create(&std::env::temp_dir().join("presets.json"),"json").unwrap();
+    file.write_all(b"old broken bytes").unwrap();
+    drop(file);
+    let path = tmp.path();
+    assert!(crate::store::read_user_json::<Presets>(path).is_none());
+    let mut before = Presets { auto: Some("old".into()), ..Default::default() };
+    let next = Presets { auto: Some("new".into()), ..Default::default() };
+    assert!(before.commit_at(next.clone(), path).is_err());
+    assert_eq!(before.auto.as_deref(), Some("old"));
+    assert_eq!(std::fs::read(path).unwrap(), b"old broken bytes");
+    let (fresh, file) = crate::store::PendingFile::create(&std::env::temp_dir().join("presets.json"),"json").unwrap();
+    drop(file);
+    before.commit_at(next, fresh.path()).unwrap();
+    assert_eq!(before.auto.as_deref(), Some("new"));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -798,9 +825,16 @@ pub struct Edit {
     pub stock_size: (u32, u32),
     pub subs: Vec<Phrase>,
     pub words: Vec<Word>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) speech_origin: Option<crate::editor_ui::SpeechOrigin>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) speech_signals: Vec<crate::editor_ui::SpeechSignal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) visual_coverage: Option<crate::editor_ui::VisualCoverage>,
     pub sub: SubStyle,
     /// Громкость клипа: 1.0 — как в исходнике.
     pub volume: f32,
+    pub improve_audio: bool,
     pub speed: f64,
     /// Вырезанные и заглушённые участки.
     pub ranges: Vec<Range>,
@@ -840,8 +874,12 @@ impl Default for Edit {
             stock_size: (16, 9),
             subs: vec![],
             words: vec![],
+            speech_origin: None,
+            speech_signals: vec![],
+            visual_coverage: None,
             sub: SubStyle::default(),
             volume: 1.0,
+            improve_audio: false,
             speed: 1.0,
             ranges: vec![],
             music: None,
@@ -880,7 +918,10 @@ impl Edit {
     }
 
     pub fn open_with_voices(path: &str) -> (Self, Vec<crate::cinema::Voice>) {
-        let (dur, size, voices) = ff::editor_info(path);
+        Self::from_probe(path, ff::editor_info(path))
+    }
+
+    pub(crate) fn from_probe(path:&str, (dur, size, voices): (f64, (u32, u32), Vec<crate::cinema::Voice>)) -> (Self, Vec<crate::cinema::Voice>) {
         let audio_track = (voices.len()>1).then(||voices.iter().position(|v|v.default).unwrap_or(0));
         let mut e = Self { path: path.into(), dur, size, has_audio: !voices.is_empty(), audio_track, a: 0.0, b: dur, ..Default::default() };
         e.mode = if size.1 > size.0 { "frame".into() } else { "fill".into() };
@@ -1296,6 +1337,21 @@ impl Edit {
 
     /// Участки результата шириной w и высотой h: (прямоугольник, откуда картинка).
     pub fn regions(&self, w: f32, h: f32) -> Vec<([f32; 4], Src)> {
+        self.regions_for(w,h,&self.rects)
+    }
+
+    /// The rendered preview follows source time without writing back into
+    /// the selectable, editable camera keyframes.
+    pub fn regions_at(&self, w:f32, h:f32, source_at:f64) -> Vec<([f32;4], Src)> {
+        if self.mode == "split" {
+            let rects=self.preview_scene(source_at);
+            self.regions_for(w,h,&rects)
+        } else {
+            self.regions(w,h)
+        }
+    }
+
+    fn regions_for(&self, w:f32, h:f32, rects:&[FrameRect]) -> Vec<([f32;4], Src)> {
         let mut out = vec![];
         let (mut top, mut mh) = (0.0, h);
         if self.has_sdvg() {
@@ -1314,11 +1370,12 @@ impl Edit {
                 out.push(([0.0, top, w, top + mh], Src::Frame(f(self.fill_rect()))));
             }
             "split" => {
-                let hs = self.heights(self.main_h());
+                if rects.is_empty() { return out; }
+                let hs = Self::rect_heights(rects,self.main_h());
                 let total: u32 = hs.iter().sum();
                 let mut y = top;
-                let last = self.rects.len() - 1;
-                for (idx, (r, hh)) in self.rects.iter().zip(hs).enumerate() {
+                let last = rects.len() - 1;
+                for (idx, (r, hh)) in rects.iter().zip(hs).enumerate() {
                     let part = mh * hh as f32 / total as f32;
                     if r.free {
                         // область целиком, по краям её же размытое зеркало
@@ -1380,8 +1437,8 @@ impl Edit {
     }
 
     /// Надписи для ffmpeg: кадры состояний и список «какой кадр сколько идёт». late переводит секунду отрезка во время клипа с остановками.
-    fn text_frames(&self, work: &Path, ow: u32, oh: u32, total: f64, late: &dyn Fn(f64) -> f64, tracks: &[usize]) -> Option<PathBuf> {
-        let group = *tracks.first()?;
+    fn text_frames(&self, work: &Path, ow: u32, oh: u32, total: f64, late: &dyn Fn(f64) -> f64, tracks: &[usize]) -> Result<Option<PathBuf>, String> {
+        let Some(&group) = tracks.first() else { return Ok(None); };
         let texts: Vec<_> = tracks.iter().map(|&i| &self.texts[i]).collect();
         let frames = (total * 30.0).round().max(1.0) as i64;
         let windows: Vec<_> = texts.iter().map(|t| {
@@ -1389,7 +1446,7 @@ impl Edit {
             let (start,end) = (late(start),late(end).min(total));
             (start < end).then_some((start,end))
         }).collect();
-        if windows.iter().all(Option::is_none) { return None; }
+        if windows.iter().all(Option::is_none) { return Ok(None); }
         let mut files: HashMap<Vec<Option<(i32, i32, i32, i32, i32)>>, String> = HashMap::new();
         let mut seq: Vec<(String, i64)> = vec![];
         for f in 0..frames {
@@ -1404,8 +1461,8 @@ impl Edit {
                 Some(p) => p.clone(),
                 None => {
                     let path = work.join(format!("txt{group}_{}.png", files.len()));
-                    self.text_layer(ow, oh, &texts, &states).save(&path).ok()?;
-                    let p = path.file_name()?.to_string_lossy().to_string();
+                    self.text_layer(ow, oh, &texts, &states).save(&path).map_err(|e| format!("Не удалось сохранить слой надписей: {e}"))?;
+                    let p = format!("txt{group}_{}.png", files.len());
                     files.insert(key, p.clone());
                     p
                 }
@@ -1427,9 +1484,9 @@ impl Edit {
             text += &format!("file '{p}'\noption framerate 30\nduration {:.6}\n", (us-prev_us) as f64 / 1e6);
             prev_us = us;
         }
-        text += &format!("file '{}'\noption framerate 30\n", seq.last()?.0);
-        std::fs::write(&list, text).ok()?;
-        Some(list)
+        text += &format!("file '{}'\noption framerate 30\n", seq.last().ok_or("Не удалось собрать кадры надписей")?.0);
+        std::fs::write(&list, text).map_err(|e| format!("Не удалось записать список кадров надписей. {}", crate::store::disk_hint(&e)))?;
+        Ok(Some(list))
     }
 
     // ---------- субтитры ----------
@@ -1962,7 +2019,7 @@ impl Edit {
                         group.push(j);
                         tracks.next();
                     }
-                    if let Some(list) = self.text_frames(work, ow, oh, total, &late_all, &group) {
+                    if let Some(list) = self.text_frames(work, ow, oh, total, &late_all, &group)? {
                         let idx = 1 + count_inputs(&inputs);
                         inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.to_string_lossy().into()]);
                         chain += &format!(";[{idx}:v]fps=30,format=rgba[tx{i}];[{cur}][tx{i}]overlay=0:0:eof_action=pass:format=auto[tv{i}]");
@@ -1971,8 +2028,8 @@ impl Edit {
                 }
                 VideoTrack::Subs => {
                     // субтитры: готовые картинки одной дорожкой
-                    if !self.subs.is_empty() && !paint::available().is_empty() {
-                        if let Some(list) = self.sub_frames(work, ow, total, &late_all) {
+                    if !self.subs.is_empty() {
+                        if let Some(list) = self.sub_frames(work, ow, total, &late_all)? {
                             let sh = self.sub_strip_h(ow) as i64;
                             let sy = ((self.sub.y * oh as f64) as i64 - sh / 2).clamp(0, (oh as i64 - sh).max(0));
                             let idx = 1 + count_inputs(&inputs);
@@ -2046,11 +2103,20 @@ impl Edit {
             chain = chain.replace("[0:a]", &format!("[0:a:{track}]"));
             if amap == "0:a?" { amap = format!("0:a:{track}"); }
         }
+        if self.has_audio && self.improve_audio {
+            let input = self.audio_track.map_or_else(|| "[0:a]".to_string(), |t| format!("[0:a:{t}]"));
+            if chain.contains(&input) {
+                chain = format!("{input}{}[cleanvoice];{}", audio_tools::ENHANCE, chain.replace(&input, "[cleanvoice]"));
+            } else {
+                chain += &format!(";{input}{}[cleanvoice]", audio_tools::ENHANCE);
+                amap = "[cleanvoice]".into();
+            }
+        }
         Ok((chain, inputs, amap))
     }
 
     /// Субтитры для ffmpeg: картинки состояний и список «какая картинка сколько кадров идёт».
-    fn sub_frames(&self, work: &Path, ow: u32, total: f64, late: &dyn Fn(f64) -> f64) -> Option<PathBuf> {
+    fn sub_frames(&self, work: &Path, ow: u32, total: f64, late: &dyn Fn(f64) -> f64) -> Result<Option<PathBuf>, String> {
         let span = self.span();
         let mut items: Vec<(i64, i64, &Phrase)> = self
             .subs
@@ -2061,14 +2127,15 @@ impl Edit {
             })
             .collect();
         if items.is_empty() {
-            return None;
+            return Ok(None);
         }
+        if paint::available().is_empty() { return Err("Не найден шрифт для субтитров.".into()); }
         items.sort_by_key(|x| x.0);
         let frames = (total * 30.0).round().max(1.0) as i64;
         let mut seq: Vec<(String, i64)> = vec![];
         let mut files: Vec<((usize, (i32, i32, i32, i32, i32, i32)), String)> = vec![];
         let empty = work.join("sub_empty.png");
-        RgbaImage::new(ow, self.sub_strip_h(ow)).save(&empty).ok()?;
+        RgbaImage::new(ow, self.sub_strip_h(ow)).save(&empty).map_err(|e| format!("Не удалось подготовить слой субтитров: {e}"))?;
         let put = |seq: &mut Vec<(String, i64)>, p: &str, n: i64| {
             if n > 0 {
                 match seq.last_mut() {
@@ -2095,7 +2162,7 @@ impl Edit {
                     Some(x) => x.1.clone(),
                     None => {
                         let path = work.join(format!("sub{}.png", files.len()));
-                        self.sub_image(p, ow, st).save(&path).ok()?;
+                        self.sub_image(p, ow, st).save(&path).map_err(|e| format!("Не удалось сохранить кадр субтитров: {e}"))?;
                         let s = path.to_string_lossy().to_string();
                         files.push((key, s.clone()));
                         s
@@ -2109,12 +2176,12 @@ impl Edit {
         let list = work.join("subs.txt");
         let mut text = String::from("ffconcat version 1.0\n");
         for (p, n) in &seq {
-            let name = Path::new(p).file_name()?.to_string_lossy().to_string();
+            let name = Path::new(p).file_name().ok_or("Нет имени кадра субтитров")?.to_string_lossy().to_string();
             text += &format!("file '{name}'\nduration {:.5}\n", *n as f64 / 30.0);
         }
-        text += &format!("file '{}'\n", Path::new(&seq.last()?.0).file_name()?.to_string_lossy());
-        std::fs::write(&list, text).ok()?;
-        Some(list)
+        text += &format!("file '{}'\n", Path::new(&seq.last().ok_or("Не удалось собрать кадры субтитров")?.0).file_name().ok_or("Нет имени последнего кадра субтитров")?.to_string_lossy());
+        std::fs::write(&list, text).map_err(|e| format!("Не удалось записать список кадров субтитров. {}", crate::store::disk_hint(&e)))?;
+        Ok(Some(list))
     }
 
     /// Кадры «Выскакивает» для картинки-баннера: первые SLIDE секунд картинка растёт с отскоком и проявляется,
@@ -2215,6 +2282,11 @@ impl Edit {
         if !actual.is_finite() || actual <= 0.0 || actual + 0.5_f64.max(duration * 0.005) < duration {
             return Err("экспорт оборвался до конца ролика. Проверь свободное место и повтори.".into());
         }
+        let readable=ff::decodes_export_edges(&tmp,actual,&progress.stop);
+        progress.check()?;
+        if !readable {
+            return Err("Не удалось прочитать начало или конец сохранённого видео. Неполный файл не опубликован.".into());
+        }
         progress.begin(Stage::Publish);
         progress.check()?;
         if replace {
@@ -2222,6 +2294,7 @@ impl Edit {
         } else {
             pending.publish_new(out)
         }.map_err(|e|format!("не удалось записать готовое видео. {}", disk_hint(&e)))?;
+        crate::logo::job_scenes::screening(out);
         Ok(duration)
     }
 
@@ -2269,15 +2342,24 @@ impl Edit {
         let mut head: Vec<String> = vec!["-filter_complex_threads".into(), "2".into(), "-threads:v".into(), "2".into(),
             "-ss".into(), format!("{:.6}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.6}", self.span()), "-i".into(), self.path.clone()];
         head.extend(inputs);
+        let selected = ff::compat_export_encoder(self.out_size(), &progress.stop);
+        let (mut alternate, compatibility_args) = match selected {
+            Some((exe, args)) => (Some(exe), Some(args)),
+            None => (None, None),
+        };
         let tail_for = |gpu: bool| -> (Vec<String>, bool) {
-            let (v, used) = ff::video_args(18, false, gpu);
+            let (v, used) = if let Some(args) = compatibility_args.as_ref().filter(|_| gpu) {
+                (args.clone(), true)
+            } else { ff::video_args(18, false, gpu) };
             let mut t: Vec<String> = ["-map", "[v]", "-map", &amap, "-t", &format!("{dur:.6}")].iter().map(|s| s.to_string()).collect();
             t.extend(v);
             t.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", &out.to_string_lossy()].iter().map(|s| s.to_string()));
             (t, used)
         };
         crate::diagnostics::record(format_args!("Выбор ускорения и кодировщика"));
-        let plan=acceleration::plan(self.out_size(),dur,&graph,progress);
+        // The compatibility binary's OpenCL filters are not assumed to be available.
+        let plan = if alternate.is_some() { acceleration::Plan { opencl: false, encoder: true } }
+            else { acceleration::plan(self.out_size(),dur,&graph,progress) };
         let (mut tail, mut on_gpu) = tail_for(plan.encoder);
         let mut opencl=plan.opencl;
         let accelerated=work.join("graph-opencl.txt");
@@ -2291,10 +2373,11 @@ impl Edit {
         crate::diagnostics::record(format_args!("Монтаж | фон={} баннеров={} сцен={} субтитров={} размытий={} музыка={} скорость={:.2}",
             self.has_sdvg(), self.banners.len(), self.scenes.len(), self.subs.len(), self.blurs.len(), self.music.is_some(), self.speed));
         let stop_retry = |r: &std::process::Output| {
-            ff::stalled(r) || ff::memory_error(r.status.code(), &r.stderr) && (progress.snapshot().fraction >= 0.95 || r.stderr.ends_with("мало доступной памяти".as_bytes()))
+            !progress.can_retry_startup() || ff::stalled(r) || ff::memory_error(r.status.code(), &r.stderr)
         };
         // цепочку отдаём файлом: в командной строке Windows длинная не помещается; старый ffmpeg знает другой ключ
         for way in [vec!["-/filter_complex".to_string(), gf.to_string_lossy().into()], vec!["-filter_complex_script".into(), gf.to_string_lossy().into()], vec!["-filter_complex".into(), graph.clone()]] {
+            let option_error = |r: &std::process::Output| graph_option_unsupported(&way[0], &r.stderr);
             let mut args = head.clone();
             args.extend(way.clone());
             args.extend(tail.clone());
@@ -2305,16 +2388,21 @@ impl Edit {
                 hw.extend([way[0].clone(),accelerated.to_string_lossy().into_owned()]);
                 hw.extend(tail.clone());
                 let result=progress.ffmpeg(Stage::Encode,dur,&hw);
-                if ready(&result) || progress.cancelled() || stop_retry(&result) {result}else{
+                if ready(&result) || stop_retry(&result) || option_error(&result) {result}else{
                     opencl=false;
                     progress.ffmpeg(Stage::Encode,dur,&args)
                 }
-            }else{progress.ffmpeg(Stage::Encode,dur,&args)};
+            }else{progress.ffmpeg_with(alternate.as_deref(),Stage::Encode,dur,&args)};
             if progress.cancelled() { break; }
             // видеокарта не справилась: тот же клип на процессоре
-            if on_gpu && !ready(&r) && !stop_retry(&r) {
+            let retry_hardware = !ff::stalled(&r) && !ff::memory_error(r.status.code(), &r.stderr)
+                && (progress.can_retry_startup()
+                    || (progress.can_retry_hardware_init() && ff::known_hardware_init_failure(&r.stderr)));
+            if on_gpu && !ready(&r) && retry_hardware && !option_error(&r) {
                 crate::diagnostics::record(format_args!("Ошибка аппаратного экспорта, повтор на CPU"));
+                step("Аппаратный кодировщик не запустился. Сохраняю на процессоре…".into());
                 on_gpu = false;
+                alternate = None;
                 tail = tail_for(false).0;
                 let mut args = head.clone();
                 args.extend(way.clone());
@@ -2336,8 +2424,7 @@ impl Edit {
             }
             last = export_error(&r.stderr);
             // другой ключ пробуем, только если ffmpeg не узнал этот; настоящая ошибка повторится и с другим ключом
-            let all = String::from_utf8_lossy(&r.stderr);
-            if !(all.contains("Unrecognized option") || all.contains("Option not found")) {
+            if stop_retry(&r) || !option_error(&r) {
                 break;
             }
         }
@@ -2358,6 +2445,22 @@ fn detect_export_allocation_failure() {
     assert!(ff::memory_error(Some(1), b"Cannot allocate memory"));
     assert!(!ff::memory_error(Some(1), b"encoder not found"));
     assert!(!ff::memory_error(Some(1), b"No space left on device"));
+}
+
+fn graph_option_unsupported(option: &str, stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    let name = option.trim_start_matches('-');
+    text.lines().any(|line| {
+        (line.contains("Unrecognized option") || line.contains("Option not found"))
+            && (line.contains(&format!("'{name}'")) || line.contains(&format!("'{option}'")))
+    })
+}
+
+#[test]
+fn graph_option_retry_does_not_demote_hardware_for_unrelated_errors() {
+    assert!(graph_option_unsupported("-/filter_complex", b"Unrecognized option '/filter_complex'.\nError splitting the argument list: Option not found"));
+    assert!(!graph_option_unsupported("-/filter_complex", b"Unrecognized option 'preset'.\nError splitting the argument list: Option not found"));
+    assert!(!graph_option_unsupported("-filter_complex_script", b"Cannot open filter_complex_script: Permission denied"));
 }
 
 fn export_error(stderr: &[u8]) -> String {
@@ -2384,6 +2487,34 @@ fn export_error(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod range_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "тест выбора аудиодорожки в реальном FFmpeg"]
+    fn export_uses_selected_audio_track_not_first_track() {
+        let dir = std::env::temp_dir().join(format!("fc_voices_{:016x}",rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let input=dir.join("two-voices.mp4");
+        let done=ff::run(&["-f","lavfi","-i","testsrc2=s=320x180:r=30:d=2",
+            "-f","lavfi","-i","sine=frequency=440:duration=2",
+            "-f","lavfi","-i","sine=frequency=880:duration=2","-map","0:v:0","-map","1:a:0","-map","2:a:0",
+            "-metadata:s:a:0","language=rus","-metadata:s:a:1","language=eng","-disposition:a:0","default",
+            "-c:v","libx264","-preset","ultrafast","-c:a","aac",&input.to_string_lossy()]);
+        assert!(ff::ok(&done),"{}",ff::err_text(&done));
+        let (mut ed, voices)=Edit::open_with_voices(&input.to_string_lossy());
+        assert_eq!(voices.len(),2);
+        assert!(voices[0].default);
+        ed.audio_track=Some(1);
+        let output=dir.join("chosen-voice.mp4");
+        ed.export(&output).unwrap();
+        let decoded=ff::run(&["-ss","0.20","-i",&output.to_string_lossy(),"-map","0:a:0","-t","0.50",
+            "-ar","8000","-ac","1","-c:a","pcm_s16le","-f","s16le","-"]);
+        assert!(ff::ok(&decoded),"{}",ff::err_text(&decoded));
+        let samples: Vec<_>=decoded.stdout.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+        let rising=samples.windows(2).filter(|w|w[0]<=0 && w[1]>0).count();
+        let hz=8000.*rising as f64/samples.len() as f64;
+        assert!((hz-880.).abs()<5., "дорожка: {hz:.2} Гц");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     #[ignore = "Двухминутный экспорт с FFmpeg и ffprobe"]
@@ -2459,11 +2590,12 @@ mod range_tests {
             video: false, pause: true, aspect: 1., anim: "Без анимации".into(),
             out: "Без анимации".into(), vol: 0., sound: false, blur: false, chroma: None,
         });
-        let (mut graph, _, audio) = e.graph(&std::env::temp_dir(), &[None]);
-        graph.push_str(";[v]nullsink");
+        let (graph, _, audio) = e.graph(&std::env::temp_dir(), &[None]);
         let source = "color=s=160x90:r=30:d=1[out0];aevalsrc=0.25:s=48000:d=1[out1]";
+        // Keep both graph outputs scheduled. FFmpeg 7.1 can assert with
+        // a nullsink in this fixture when just its PCM output is mapped.
         let result = ff::run(&["-filter_complex_threads","1","-f","lavfi","-i",source,
-            "-filter_complex",&graph,"-map",&audio,"-f","f32le","-"]);
+            "-filter_complex",&graph,"-map",&audio,"-f","f32le","-","-map","[v]","-f","null","-"]);
         assert!(ff::ok(&result), "{}", ff::err_text(&result));
         let pcm: Vec<_> = result.stdout.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
         assert_eq!(pcm.len(), 72_000);
@@ -3017,4 +3149,15 @@ mod range_tests {
         assert!(e.muted_at(12.5) && !e.muted_at(13.5));
         assert!((e.out_dur() - 14.0).abs() < 1e-9);
     }
+}
+
+#[test]
+fn text_overlay_distinguishes_hidden_from_failed_preparation() {
+    let mut edit = Edit { b: 2., ..Default::default() };
+    let hidden = std::env::temp_dir().join(format!("fc-overlay-no-parent-{:016x}", rand::random::<u64>()));
+    edit.texts.push(Text { text: "Test".into(), font: String::new(), size: 14., color: "#ffffff".into(), x:0.5,y:0.5,
+        anim:no_anim(), out:no_anim(), at:4.0, length:None });
+    assert!(matches!(edit.text_frames(&hidden,32,32,2.,&|a|a,&[0]),Ok(None)));
+    edit.texts[0].at = 0.0;
+    assert!(edit.text_frames(&hidden,32,32,2.,&|a|a,&[0]).is_err());
 }

@@ -36,49 +36,16 @@ fn whisper_dir() -> PathBuf {
     tools_dir().join("whisper")
 }
 
-fn find_cli(dir: &Path, name: &str) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    for e in rd.filter_map(|e| e.ok()) {
-        let p = e.path();
-        if p.is_dir() {
-            if let Some(x) = find_cli(&p, name) {
-                return Some(x);
-            }
-        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
-            return Some(p);
-        }
-    }
-    None
+fn trusted_cli(name: &str) -> Option<PathBuf> {
+    [ff::exe_dir().join("speech-tools").join(name), tools_dir().join("manual").join("speech-tools").join(name)]
+        .into_iter().find(|p| p.is_file()).or_else(|| ff::which(name))
 }
 
-/// whisper-cli.exe: при первом запуске скачивается последняя сборка whisper.cpp для Windows.
-/// name — какая из программ набора нужна. Если набор старый и нужной в нём нет, он скачивается заново.
-fn ensure_cli(name: &str, step: &dyn Fn(String)) -> R<PathBuf> {
-    if let Some(p) = find_cli(&whisper_dir(), name) {
-        return Ok(p);
-    }
-    step("Скачиваю программу распознавания речи, один раз, около 5 МБ…".into());
-    // у whisper.cpp сборки лежат не в каждом релизе: берём самый свежий, где есть версия для Windows x64
-    let rels = twitch::get_json("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20")?;
-    let asset = rels
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["assets"].as_array())
-        .flatten()
-        .find(|x| x["name"].as_str() == Some("whisper-bin-x64.zip"))
-        .and_then(|x| x["browser_download_url"].as_str())
-        .ok_or("на GitHub не нашлась сборка whisper.cpp для Windows")?
-        .to_string();
-    std::fs::create_dir_all(whisper_dir()).map_err(|e| e.to_string())?;
-    let zip_path = whisper_dir().join("whisper.zip");
-    twitch::download(&asset, &zip_path, None, |_| {})?;
-    let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-    let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-    z.extract(whisper_dir()).map_err(|e| e.to_string())?;
-    drop(z);
-    let _ = std::fs::remove_file(&zip_path);
-    find_cli(&whisper_dir(), name).ok_or(format!("в архиве whisper.cpp нет {name}"))
+fn ensure_cli(name: &str, _step: &dyn Fn(String)) -> R<PathBuf> {
+    trusted_cli(name).ok_or_else(|| format!(
+        "Для распознавания положи проверенный {name} вместе с его DLL в папку speech-tools рядом с программой или в {}.",
+        tools_dir().join("manual").join("speech-tools").display()
+    ))
 }
 
 pub fn model_path(quality: &str) -> PathBuf {
@@ -107,6 +74,14 @@ fn file_sha256(p: &Path) -> Option<String> {
     let mut h = sha2::Sha256::new();
     std::io::copy(&mut f, &mut h).ok()?;
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Only pinned cached models are eligible for optional uninstall cleanup.
+/// Manual executables, other files and unknown model revisions are retained.
+pub(crate) fn verified_cached_model(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name|name.to_str()) else { return false; };
+    let Some((_, digest)) = MODEL_SHA.iter().find(|(file,_)| *file == name) else { return false; };
+    file_sha256(path).as_deref() == Some(*digest)
 }
 
 fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
@@ -187,7 +162,7 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
 /// Готовы ли программа распознавания и модель (без докачки).
 pub fn ready(quality: &str) -> bool {
     let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
-    have_model(quality) && find_cli(&whisper_dir(), if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }).is_some()
+    have_model(quality) && trusted_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }).is_some()
 }
 
 /// То же, что `transcribe`, но если модель сейчас занята другим клипом – сразу ошибка, без ожидания.
@@ -320,6 +295,7 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
     let stderr = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
     let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
+    let _fastik = crate::logo::job_scenes::speech();
     let (t0, mut shown) = (std::time::Instant::now(), 0u64);
     let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт дольше самого отрезка." } else { "" };
     loop {
@@ -402,7 +378,7 @@ pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurat
     let (quality,_,mb,preset)=MODELS[accurate as usize];
     let binary=if accurate {"whisper-cli.exe"} else {"parakeet-cli.exe"};
     let (cli,model)=if ready(quality) {
-        (find_cli(&whisper_dir(),binary).ok_or("не найден модуль распознавания")?,model_path(quality))
+        (trusted_cli(binary).ok_or("не найден модуль распознавания")?,model_path(quality))
     }else{
         let _setup=LOCK.lock().unwrap_or_else(|e|e.into_inner());
         if stop.load(Ordering::Acquire){return Err("остановлено".into())}
@@ -434,6 +410,7 @@ fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: 
     c.args(["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-t", &threads.to_string(), "-np", "-ps"]);
     c.stdin(Stdio::null()).stdout(f).stderr(f2);
     let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
+    let _fastik = crate::logo::job_scenes::speech();
     let (t0, mut shown) = (std::time::Instant::now(), 0u64);
     let st = loop {
         let sec = t0.elapsed().as_secs();

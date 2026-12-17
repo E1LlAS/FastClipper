@@ -90,7 +90,12 @@ impl Plan {
         Self::ordered(edit,frame,rect([0.,0.,1.,1.]),&ops,density)
     }
 
+    #[cfg(test)]
     fn ordered(edit: &Edit, frame: &Frame, screen: Rect, ops: &[Op], density: f32) -> Self {
+        Self::ordered_at(edit,frame,screen,ops,density,None)
+    }
+
+    fn ordered_at(edit: &Edit, frame: &Frame, screen: Rect, ops: &[Op], density: f32, source_at:Option<f64>) -> Self {
         let (w,h) = edit.out_size();
         let canvas = rect([0.,0.,w as f32,h as f32]);
         let factor = canvas.size()/screen.size();
@@ -138,7 +143,11 @@ impl Plan {
 
         let mut layers = vec![];
         let mut index = 0;
-        for (box_,src) in edit.regions(w as f32,h as f32) {
+        let regions = match source_at {
+            Some(at) => edit.regions_at(w as f32,h as f32,at),
+            None => edit.regions(w as f32,h as f32),
+        };
+        for (box_,src) in regions {
             let mut dst = rect(box_);
             let shape = edit.frame_shape(index);
             let (src,uv,shape) = match src {
@@ -345,6 +354,14 @@ impl BlurPreview {
     /// между резкими слоями в указанных позициях.
     pub fn paint_ordered(&mut self, pnt: &Painter, r: Rect, edit: &Edit, frame: &Frame,
                          stock: Option<&Frame>, ops: &[Op]) -> Vec<(usize,egui::TextureId,Rect)> {
+        self.paint_ordered_at(pnt,r,edit,frame,stock,ops,None)
+    }
+
+    /// Keep CPU-composited blur registered to the same animated camera crop
+    /// that the result painter uses, including a paused playhead.
+    pub fn paint_ordered_at(&mut self, pnt:&Painter, r:Rect, edit:&Edit, frame:&Frame,
+                            stock:Option<&Frame>, ops:&[Op], source_at:Option<f64>)
+        -> Vec<(usize,egui::TextureId,Rect)> {
         if ops.is_empty() || !r.is_positive() || !r.is_finite() || !valid(frame) {
             self.invalidate();
             return vec![];
@@ -352,7 +369,7 @@ impl BlurPreview {
         let (ow,oh) = edit.out_size();
         if ow==0 || oh==0 {return vec![];}
         let scale = r.size()/vec2(ow as f32,oh as f32);
-        let plan = Plan::ordered(edit,frame,r,ops,scale.x.min(scale.y)*pnt.ctx().pixels_per_point());
+        let plan = Plan::ordered_at(edit,frame,r,ops,scale.x.min(scale.y)*pnt.ctx().pixels_per_point(),source_at);
         if self.key.as_ref()!=Some(&plan) {
             let images = composite(&plan,frame,stock.filter(|s|valid(s)));
             self.textures.truncate(plan.patches.len());
@@ -378,6 +395,30 @@ impl BlurPreview {
 mod tests {
     use super::*;
     use crate::edit::BlurRegion;
+
+    #[test]
+    fn timed_blur_composite_uses_animated_camera_and_static_game() {
+        let mut edit=Edit::default();
+        edit.mode="split".into();
+        edit.size=(320,180);
+        edit.a=0.;edit.b=3.;edit.dur=3.;
+        edit.default_rects();
+        let a=[0.05,0.10,0.37,0.62];
+        let b=[0.59,0.20,0.81,0.5575];
+        assert!(edit.install_camera_motion(0,vec![(0.,a),(2.,b)]));
+        let frame=(320,180,vec![120;320*180*3]);
+        let screen=rect([0.,0.,320.,560.]);
+        let ops=[Op::Full];
+        let begin=Plan::ordered_at(&edit,&frame,screen,&ops,1.,Some(0.));
+        let middle=Plan::ordered_at(&edit,&frame,screen,&ops,1.,Some(1.));
+        assert_eq!(begin.layers.len(),2);
+        assert_eq!(middle.layers.len(),2);
+        assert!((middle.layers[0].uv.left() - 0.32).abs()<1e-6);
+        assert_eq!(begin.layers[1].uv,middle.layers[1].uv);
+        assert_eq!(begin.layers[1].dst,middle.layers[1].dst);
+        assert_eq!(edit.rects[0].rect,a);
+    }
+
 
     fn blur(rect:[f64;4]) -> BlurRegion {
         BlurRegion{auto:false,review:false,feather:false,rect,strength:1.,at:0.,length:None}

@@ -105,27 +105,18 @@ mod description_tests {
 // ---------- скачиваемые инструменты ----------
 
 pub fn ytdlp_path() -> PathBuf {
-    tools_dir().join("yt-dlp.exe")
+    let path = tools_dir().join("manual").join("yt-dlp.exe");
+    [ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
+        .or_else(||ff::which("yt-dlp.exe")).unwrap_or(path)
 }
 
-static TOOL_LOCK: Mutex<()> = Mutex::new(());
-
-/// yt-dlp.exe скачивается при первом обращении к YouTube.
-pub fn ensure_ytdlp(say: &dyn Fn(String)) -> R<PathBuf> {
-    let _g = TOOL_LOCK.lock().unwrap();
+/// Explicitly installed or bundled tools; no automatic execution from an
+/// unpinned feed and no fallback to previous unverified downloads.
+pub fn ensure_ytdlp(_say: &dyn Fn(String)) -> R<PathBuf> {
     let p = ytdlp_path();
-    if p.is_file() {
-        return Ok(p);
+    if p.is_file() { Ok(p) } else {
+        Err(format!("Для YouTube установи официальный yt-dlp.exe рядом с FastClipper, в PATH или в {}.", tools_dir().join("manual").display()))
     }
-    std::fs::create_dir_all(tools_dir()).map_err(|e| e.to_string())?;
-    say("Скачиваю yt-dlp для работы с YouTube, один раз…".into());
-    twitch::download("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", &p, None, |f| {
-        say(format!("Скачиваю yt-dlp для работы с YouTube, один раз… {:.0}%", f * 100.0))
-    })
-    .map_err(|e| format!("yt-dlp не скачался: {e}"))?;
-    // без этого в строке состояния навсегда оставалось «…100%», будто скачивание ещё идёт
-    say("yt-dlp скачан, YouTube готов к работе".into());
-    Ok(p)
 }
 
 /// Останавливает процесс вместе с его потомками: yt-dlp.exe сам запускает настоящий процесс и ffmpeg,

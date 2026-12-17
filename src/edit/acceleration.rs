@@ -78,7 +78,7 @@ pub(super) fn plan(size: (u32, u32), duration: f64, graph: &str, progress: &Prog
         let cpu = test(blur, false);
         #[cfg(test)]
         eprintln!("export blur={blur} gpu={gpu:?} cpu={cpu:?}");
-        cpu.is_some_and(|t| gpu.as_secs_f64() < t.as_secs_f64() * 0.95)
+        cpu.is_none_or(|t| gpu.as_secs_f64() < t.as_secs_f64() * 0.95)
     };
     let plan = Plan {
         opencl: faster(true),

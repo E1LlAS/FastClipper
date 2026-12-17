@@ -431,6 +431,9 @@ fn chat_message(line: &str) -> Option<(String, String)> {
 
 fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn(&str, &str)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
+    if crate::proxy::configured() {
+        return Err(bad("чат Kick не поддерживает прокси; прямое соединение отключено"));
+    }
     let (host, path, token) = chat_access(channel_id).map_err(|e| bad(&e))?;
     let tcp = TcpStream::connect((host.as_str(), 443))?;
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -474,6 +477,9 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, on_message: &impl Fn
             last_in = Instant::now();
             match op {
                 0 | 1 => {
+                    if part.len().saturating_add(data.len()) > (1 << 20) {
+                        return Err(bad("сообщение чата Kick больше поддерживаемого размера"));
+                    }
                     part.extend_from_slice(&data);
                     if fin {
                         let text = String::from_utf8_lossy(&part).to_string();

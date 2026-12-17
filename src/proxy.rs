@@ -38,6 +38,10 @@ fn system() -> Option<String> {
 
 const NAMES: &[&str] = &["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"];
 
+pub(crate) fn configured() -> bool {
+    NAMES.iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+}
+
 /// Номер текущей настройки прокси: растёт при каждой смене. По нему twitch::agent пересобирает соединения.
 pub static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Адрес, который программа сама взяла из настроек Windows и держит в переменных среды.

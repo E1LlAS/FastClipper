@@ -368,7 +368,7 @@ mod tests {
         editor.export_test();
         let rendered=loop {
             if let Event::Edited(result)=rx.recv_timeout(Duration::from_secs(60)).unwrap(){
-                break result.unwrap();
+                break result.unwrap().clip;
             }
         };
         assert_eq!(rendered.src,rendered.files[0]);

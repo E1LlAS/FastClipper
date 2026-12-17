@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+mod chapters;
 mod preview;
 mod qa;
 mod widgets;
@@ -129,6 +130,7 @@ pub(super) struct State {
     source_error: String,
     offer: Option<Offer>,
     offer_job: Option<Job<Offer>>,
+    switching_provider: bool,
     selection: Selection,
     parts: usize,
     minutes: u32,
@@ -142,12 +144,20 @@ pub(super) struct State {
     scan: Option<Job<Batch>>,
     confirm_remove: bool,
     new_number: Option<Number>,
+    chapter_source: String,
+    chapter_job: Option<Job<Vec<chapters::Cue>>>,
+    chapter_cues: Vec<chapters::Cue>,
+    skip_chapters: bool,
+    repeat_job: Option<Job<Vec<chapters::Cue>>>,
+    repeat_cues: Vec<chapters::Cue>,
+    repeat_note: String,
 }
 impl State {
     fn reset_source(&mut self) {
         self.offer = None;
         self.preview = Default::default();
         self.offer_job = None;
+        self.switching_provider = false;
         self.selection = Selection::default();
         self.source_error.clear();
         self.link.clear();
@@ -214,6 +224,7 @@ impl State {
         self.preview = Default::default();
         self.source_error.clear();
         self.offer_job = None;
+        self.switching_provider = false;
         self.selection = Selection::default();
         if t.id.starts_with("local-") {
             self.source_mode = 1;
@@ -254,6 +265,7 @@ impl State {
             }
         }
         if let Some(r) = Job::take(&mut self.offer_job) {
+            let switched = std::mem::take(&mut self.switching_provider);
             match r {
                 Ok(offer) => {
                     if let Some(t) = self.selected.as_mut() {
@@ -261,7 +273,9 @@ impl State {
                             t.ensure(n);
                         }
                         self.selection.voice = offer.voice(&t.voice);
-                        if let Some(remote) = t.get(self.number).and_then(|e| e.online.as_ref()) {
+                        if !switched
+                            && let Some(remote) = t.get(self.number).and_then(|e| e.online.as_ref())
+                        {
                             self.selection.voice = offer.voice(&remote.voice);
                             self.selection.range = remote
                                 .range
@@ -786,16 +800,38 @@ impl State {
                 );
             });
         } else if let Some(offer) = &self.offer {
-            if online_controls(
-                ui,
-                p,
-                t,
-                offer,
-                &mut self.selection,
-                &mut self.preview,
-                seconds,
-                busy,
-            ) {
+            let mut switch = false;
+            if let Some(other) = offer.other_provider() {
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt(("cinema_provider", &t.id, self.number))
+                        .selected_text(format!("Источник: {}", offer.provider.label()))
+                        .show_combo(ui, |ui| {
+                            ui.fc_choice(true, offer.provider.label()).on_hover_text("Текущий источник");
+                            switch = ui.fc_choice(false, other.label()).clicked();
+                        });
+                });
+            }
+            let (go, alternative_help) = if switch {
+                (false, false)
+            } else {
+                online_controls(ui, p, t, offer, &mut self.selection, &mut self.preview, seconds, busy)
+            };
+            if switch || (alternative_help && offer.other_provider().is_some()) {
+                let (from, number, quality) = (offer.clone(), self.number, self.quality);
+                self.switching_provider = true;
+                self.preview = Default::default();
+                self.selection = Selection::default();
+                self.source_error.clear();
+                self.offer_job = Some(Job::run(ui.ctx(), move |stop| from.switch(number, quality, stop)));
+            } else if alternative_help {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title(t.label(self.number))
+                    .add_filter("Видео", import::EXTENSIONS)
+                    .pick_file()
+                {
+                    open_source(eng, t, self.number, file.to_string_lossy().into_owned(), seconds);
+                }
+            } else if go {
                 open_online(eng, t, self.number, offer.clone(), self.selection, seconds);
             }
         } else if self.source_error.is_empty() {
@@ -900,6 +936,29 @@ impl State {
             return;
         }
         let can_change = !eng.is_busy() && !ed.is_exporting() && !self.modal;
+        if current.is_some() {
+            if self.chapter_source != ed.e.path {
+                self.chapter_source.clone_from(&ed.e.path);
+                self.chapter_cues.clear();
+                self.repeat_job = None;
+                self.repeat_cues.clear();
+                self.repeat_note.clear();
+                let source = PathBuf::from(&self.chapter_source);
+                self.chapter_job = Some(Job::run(ui.ctx(), move |stop| Ok(chapters::detect(&source, stop))));
+            }
+            if let Some(Ok(cues)) = Job::take(&mut self.chapter_job) {
+                self.chapter_cues = cues;
+            }
+            if let Some(result) = Job::take(&mut self.repeat_job) {
+                match result {
+                    Ok(cues) => self.repeat_cues = cues,
+                    Err(msg) => self.repeat_note = msg,
+                }
+            }
+            if self.skip_chapters && can_change {
+                ed.cinema_skip_preview(|pos, start, end| chapters::jump(&self.chapter_cues, pos, start, end));
+            }
+        }
         let mut requested = None;
         let mut sheet = false;
         ui.horizontal_wrapped(|ui| {
@@ -928,6 +987,80 @@ impl State {
             if multi {
                 w::label(ui, p, "Озвучка", w::T_TEXT, true);
                 voice_picker(ui, ed);
+            } else if current.is_some() {
+                let reason = if ed.voices.is_empty() {
+                    "В открытом файле не найдено звуковых дорожек."
+                } else {
+                    "В открытом файле только одна дорожка. Онлайн-загрузка сохраняет выбранную озвучку."
+                };
+                sheet |= w::feature_button_help(ui, p, "Озвучка", Kind::Soft,
+                    Some((reason, "Открыть выбор источника"))).1;
+            }
+            if current.is_some() {
+                let missing = if !self.chapter_cues.is_empty() {
+                    None
+                } else if self.chapter_job.is_some() {
+                    Some(("Проверяю главы в открытом видео.", "Открыть выбор источника"))
+                } else if self.repeat_job.is_some() {
+                    Some(("Сравниваю локальные серии. Пропуск пока недоступен.", "Открыть выбор источника"))
+                } else if !self.repeat_cues.is_empty() {
+                    Some(("Сначала проверь предложенные повторы и подтверди пропуск.", "Открыть выбор источника"))
+                } else {
+                    Some(("Нет подписанных глав заставки или титров в открытом видео.", "Открыть выбор источника"))
+                };
+                if missing.is_none() {
+                    ui.checkbox(&mut self.skip_chapters, "Пропуск заставок и титров")
+                        .on_hover_text("Только при просмотре. Границы отрывка и экспорт не меняются.");
+                } else {
+                    sheet |= w::feature_button_help(ui, p, "Пропуск заставок и титров", Kind::Soft, missing).1;
+                }
+                if self.chapter_cues.is_empty() && self.chapter_job.is_none()
+                    && let Some(key) = current.as_ref()
+                    && let Some(title) = ed.shelf.get(&key.id).filter(|title| title.series)
+                {
+                    if self.repeat_job.is_some() {
+                        ui.spinner();
+                        sheet |= w::feature_button_help(ui, p, "Поиск повторов в сериях", Kind::Soft,
+                            Some(("Сравнение локальных серий уже запущено.", "Открыть выбор источника"))).1;
+                    } else if !self.repeat_cues.is_empty() {
+                        for i in 0..self.repeat_cues.len() {
+                            let cue = self.repeat_cues[i];
+                            ui.label(format!("Повтор: {}–{}", fmt_offset(cue.start), fmt_offset(cue.end)));
+                            if w::button(ui, p, "Проверить", Kind::Soft).clicked() {
+                                ed.preview_cinema_cue(cue.start);
+                            }
+                        }
+                        if w::button(ui, p, "Пропускать эти повторы", Kind::Soft).clicked() {
+                            self.chapter_cues = std::mem::take(&mut self.repeat_cues);
+                            self.skip_chapters = true;
+                        }
+                        if w::button(ui, p, "Оставить как есть", Kind::Soft).clicked() {
+                            self.repeat_cues.clear();
+                        }
+                    } else {
+                        if !self.repeat_note.is_empty() { ui.label(&self.repeat_note); }
+                        let mut peers: Vec<_> = title.episodes.iter()
+                            .filter(|e| e.number != key.number && e.number.season == key.number.season
+                                && !e.source.is_empty() && !e.source.contains("://") && e.source != self.chapter_source)
+                            .map(|e| (e.number.episode.abs_diff(key.number.episode), PathBuf::from(&e.source)))
+                            .collect();
+                        peers.sort_by_key(|(distance, _)| *distance);
+                        let mut seen = std::collections::HashSet::new();
+                        let peers: Vec<_> = peers.into_iter().map(|(_, p)| p)
+                            .filter(|p| seen.insert(p.clone())).take(16).collect();
+                        let missing = (peers.len() < 2).then_some((
+                            "Подключи ещё две разные серии этого сезона как локальные файлы.",
+                            "Открыть выбор источника",
+                        ));
+                        let (search, help) = w::feature_button_help(ui, p, "Поиск повторов в сериях", Kind::Soft, missing);
+                        sheet |= help;
+                        if missing.is_none() && search.clicked() {
+                            let source = PathBuf::from(&self.chapter_source);
+                            self.repeat_note.clear();
+                            self.repeat_job = Some(Job::run(ui.ctx(), move |stop| chapters::find_repeats(&source, &peers, stop)));
+                        }
+                    }
+                }
             }
         });
         if (sheet || requested.is_some())
@@ -1031,8 +1164,9 @@ fn online_controls(
     preview: &mut preview::Preview,
     parts: Option<u32>,
     busy: bool,
-) -> bool {
+) -> (bool, bool) {
     let mut go = false;
+    let mut help = false;
     w::panel(p).show(ui, |ui| {
         if busy {
             ui.disable();
@@ -1065,7 +1199,7 @@ fn online_controls(
                         w::T_TEXT,
                         true,
                     );
-                    if !offer.voices.is_empty() {
+                    if offer.voices.len() > 1 {
                         ui.add_space(w::GAP_S);
                         w::label(ui, p, "Озвучка", w::T_TEXT, true);
                         egui::ComboBox::from_id_salt(("remote_voice", &t.id))
@@ -1077,9 +1211,9 @@ fn online_controls(
                                     .get(selection.voice)
                                     .map_or("Выбрать", String::as_str),
                             )
-                            .show_ui(ui, |ui| {
+                            .show_combo(ui, |ui| {
                                 for (i, v) in offer.voices.iter().enumerate() {
-                                    ui.selectable_value(
+                                    ui.fc_value(
                                         &mut selection.voice,
                                         i,
                                         fit_text(ui.painter(), v, w::f(w::T_TEXT), 300., false),
@@ -1087,6 +1221,14 @@ fn online_controls(
                                     .on_hover_text(v);
                                 }
                             });
+                    } else {
+                        let reason = offer.voices.first().map_or_else(
+                            || "Поставщик не указал отдельных озвучек для этой серии или фильма.".into(),
+                            |voice| format!("Поставщик вернул только одну озвучку: {voice}."),
+                        );
+                        let action = if offer.other_provider().is_some() { "Проверить другой источник" }
+                            else { "Выбрать локальный файл" };
+                        help |= w::feature_button_help(ui, p, "Озвучка", Kind::Soft, Some((&reason, action))).1;
                     }
                 });
                 ui.add_space(w::GAP_S);
@@ -1190,7 +1332,7 @@ fn online_controls(
             *preview = Default::default();
         }
     });
-    go
+    (go, help && !busy)
 }
 
 fn open_online(

@@ -351,12 +351,12 @@ impl App {
         ui.horizontal(|ui|{
             w::label(ui,p,"Стримеры",w::T_TEXT,true);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                egui::ComboBox::from_id_salt("sort_streamers").width(166.).height(480.).selected_text(names[mode as usize]).show_ui(ui,|ui|{
+                egui::ComboBox::from_id_salt("sort_streamers").width(166.).height(480.).selected_text(names[mode as usize]).show_combo(ui,|ui|{
                     ui.spacing_mut().interact_size.y = 27.;
                     ui.spacing_mut().item_spacing.y = 3.;
                     for i in [0,1,2,3,4,6,5,7,8,9] {
                         if i==4 || i==7 {ui.separator();}
-                        ui.selectable_value(&mut mode,i as u8,names[i]);
+                        ui.fc_value(&mut mode,i as u8,names[i]);
                     }
                     ui.separator();
                     w::check(ui,p,&mut live,"В эфире первыми");

@@ -202,6 +202,56 @@ fn grab(path: &str, t: f64, w: usize, h: usize) -> Option<Vec<u8>> {
     (r.stdout.len() == w * h * 3).then_some(r.stdout)
 }
 
+/// Reuses the same face model but searches only the webcam chosen by the user
+/// or the existing layout detector. A missing or ambiguous face is not a cut.
+pub(crate) fn track_window(path: &str, times: &[f64], bounds: Rect4, stop: &std::sync::atomic::AtomicBool) -> Vec<(f64, Option<Rect4>)> {
+    use std::sync::atomic::Ordering;
+    let Some(mut model) = detector() else { return vec![]; };
+    let [x0,y0,x1,y1] = bounds;
+    let (left,top,right,bottom) = ((x0*FW as f64) as usize,(y0*FH as f64) as usize,
+        ((x1*FW as f64).ceil() as usize).min(FW), ((y1*FH as f64).ceil() as usize).min(FH));
+    let (width,height) = (right.saturating_sub(left),bottom.saturating_sub(top));
+    if width < 40 || height < 40 { return vec![]; }
+    let mut previous: Option<(f64, f64, f64)> = None;
+    let mut records = Vec::with_capacity(times.len());
+    let mut pixels = Vec::with_capacity(width*height);
+    for &at in times {
+        if stop.load(Ordering::Relaxed) { return vec![]; }
+        let Some(rgb) = grab(path, at, FW, FH) else {
+            records.push((at,None));
+            continue;
+        };
+        pixels.clear();
+        for row in top..bottom {
+            let from = (row*FW + left)*3;
+            pixels.extend(rgb[from..from+width*3].chunks_exact(3)
+                .map(|p| ((299*p[0] as u32 + 587*p[1] as u32 + 114*p[2] as u32) / 1000) as u8));
+        }
+        let mut candidates = Vec::new();
+        for f in model.detect(&rustface::ImageData::new(&pixels, width as u32, height as u32)) {
+            let b=f.bbox();
+            let r = [(left as f64+b.x() as f64)/FW as f64,(top as f64+b.y() as f64)/FH as f64,
+                (left as f64 + b.x() as f64 + b.width() as f64)/FW as f64,
+                (top as f64 + b.y() as f64 + b.height() as f64)/FH as f64];
+            if r[0] < x0 || r[1] < y0 || r[2] > x1 || r[3] > y1 { continue; }
+            let (x,y,h) = ((r[0]+r[2])*0.5,(r[1]+r[3])*0.5,r[3]-r[1]);
+            if previous.is_some_and(|(px,py,ph)| !(0.5..=2.0).contains(&(h/ph))
+                || (px-x).hypot(py-y) > 0.6*(x1-x0).max(y1-y0)) {
+                continue;
+            }
+            candidates.push(((x,y,h),r));
+        }
+        // Never jump between two plausible people sharing one webcam frame.
+        let found = if candidates.len() == 1 {
+            let (identity, rect) = candidates[0];
+            previous=Some(identity);
+            Some(rect)
+        } else { None };
+        records.push((at,found));
+    }
+    records
+}
+
 /// Длинные отрезки маски с допуском двух пропущенных точек подряд.
 /// Из соседних линий оставляем сильнейшую.
 fn lines(rows: usize, cols: usize, at: impl Fn(usize, usize) -> bool, min_len: usize, keep: usize) -> Vec<usize> {

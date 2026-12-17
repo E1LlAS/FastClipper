@@ -413,7 +413,7 @@ fn export_button_stops_the_job_and_keeps_edits() {
     let p=w::palette("dark");
     let draw=|ed:&mut EditorUi,ui:&mut Ui| {
         ui.set_width(330.);
-        ed.output_controls(ui,&p);
+        ed.editor_header(ui,&p,true);
     };
     let input=RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(516.,600.))),..Default::default()};
     let mut out=ed.ctx.clone().run_ui(input,|ui|draw(&mut ed,ui));
