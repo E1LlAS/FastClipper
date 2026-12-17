@@ -305,7 +305,7 @@ fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection) -> R<
             .audio
             .get(selection.voice)
             .ok_or("Выбери другую озвучку.")?;
-        Some(hls::media(&offer.frame, url, stop)?)
+        url.as_ref().map(|url| hls::media(&offer.frame, url, stop)).transpose()?
     };
     let (begin, end) = selection.range.unwrap_or((0., offer.duration));
     if !begin.is_finite()
@@ -544,7 +544,15 @@ pub fn retrieve(
     let name = offer.voices.get(selection.voice).cloned();
     // Временные ссылки не восстанавливаем из файлов проекта.
     if offer.fetched.elapsed() > Duration::from_secs(300) {
-        offer = find(&title.id, &title.kp, n, cfg.quality, stop)?;
+        offer = if offer.manual_provider {
+            let previous = offer;
+            let mut refreshed = resolve(&previous.frame, n, cfg.quality, stop)?;
+            refreshed.manual_provider = true;
+            refreshed.alternative = previous.alternative;
+            refreshed
+        } else {
+            find(&title.id, &title.kp, n, cfg.quality, stop)?
+        };
         if let Some(name) = &name {
             selection.voice = offer
                 .voices
@@ -558,6 +566,9 @@ pub fn retrieve(
         Err(e) => e,
     };
     check(stop)?;
+    if offer.manual_provider {
+        return Err(problem);
+    }
     let Some(alt) = offer.alternative else {
         return Err(problem);
     };

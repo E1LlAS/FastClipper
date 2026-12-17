@@ -1,4 +1,5 @@
 //! Индекс речи записи и точная вырезка выбранного результата.
+use crate::w::{GlassCombo as _, GlassUi as _};
 use crate::audio::{Audio, Pos};
 use crate::engine::{Engine, Event};
 use crate::store::{self, Clip, Config};
@@ -361,9 +362,9 @@ impl Dialog {
                             w::seg(ui, p, "index_model", &model_names, &mut self.model);
                             if self.model != 0 {
                                 egui::ComboBox::from_id_salt("index_language").selected_text(LANGS[self.lang].0)
-                                    .width(112.0).show_ui(ui, |ui| {
+                                    .width(112.0).show_combo(ui, |ui| {
                                         for (i, (name, _)) in LANGS.iter().enumerate() {
-                                            ui.selectable_value(&mut self.lang, i, *name);
+                                            ui.fc_value(&mut self.lang, i, *name);
                                         }
                                     });
                             }
@@ -656,7 +657,7 @@ fn save_search_clip(
     let (start, length) = window;
     let (files, src, duration) = render_section(eng, source, cfg, window, "Поиск по тексту", false, report)?;
     let title = title.trim().to_owned();
-    let clip = Clip {
+    let mut clip = Clip {
         id: format!("{:016x}", rand::random::<u64>()),
         files,
         src,
@@ -677,9 +678,39 @@ fn save_search_clip(
         ]),
         ..Default::default()
     };
-    Engine::write_desc(&clip.files, &clip.desc);
+    claim_search_outputs(&mut clip)?;
+
     report("Клип сохранён".into(), 1.0);
     Ok(clip)
+}
+
+fn claim_search_outputs(clip:&mut Clip)->Result<(),String> {
+    let files=clip.files.clone();
+    let src=clip.src.clone();
+    for file in files.iter().chain(std::iter::once(&src)) {
+        clip.claim_created_file(Path::new(file)).map_err(|e|e.to_string())?;
+    }
+    for file in files {
+        let path=Path::new(&file).with_extension("txt");
+        if crate::store::write_description(&path,&clip.desc).is_ok() {
+            clip.claim_created_file(&path).map_err(|e|e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_transcript_files_preserves_input_and_existing_notes() {
+    let dir=crate::live::SessionDir::new("search-owned").unwrap();
+    let path=|name:&str|dir.0.join(name);
+    for name in ["input.mp4","v.mp4","h.mp4","v.txt"] { std::fs::write(path(name),b"test").unwrap(); }
+    let mut c=Clip{files:vec![path("v.mp4").display().to_string(),path("h.mp4").display().to_string()],
+        src:path("h.mp4").display().to_string(),desc:"notes".into(),..Default::default()};
+    c.rest.insert("source_path".into(),path("input.mp4").display().to_string().into());
+    claim_search_outputs(&mut c).unwrap();
+    crate::app::remove_clip_files(&c, |_|false);
+    assert!(path("input.mp4").exists() && path("v.txt").exists());
+    for name in ["v.mp4","h.mp4","h.txt"] { assert!(!path(name).exists()); }
 }
 
 /// Экспорт из исходной записи. Горизонтальный исходник остаётся доступен редактору.

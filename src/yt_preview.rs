@@ -302,7 +302,9 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
     if !ui.is_rect_visible(r) { return false; }
     let painter = ui.painter();
-    painter.rect_filled(r, CornerRadius::same(7), if resp.hovered() { p.soft_hover } else if idx % 2 == 0 { p.stripe } else { p.field });
+    let base_fill = if idx % 2 == 0 { p.stripe } else { p.field };
+    let row_fill = if resp.hovered() { p.soft_hover } else { base_fill };
+    painter.rect_filled(r, CornerRadius::same(7), row_fill);
     let time = offset(clip).map(crate::app::fmt_offset).unwrap_or_else(|| "—".into());
     let y = r.center().y;
     painter.text(pos2(r.left()+12.0, y), Align2::LEFT_CENTER, format!("Начало {time}"), w::fb(w::T_TEXT), p.text);
@@ -311,7 +313,10 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
     let shown = fit_text(painter, &name, w::f(w::T_TEXT), r.width()-300.0, false);
     painter.text(pos2(r.left()+144.0, y), Align2::LEFT_CENTER, shown, w::f(w::T_TEXT), p.text);
     painter.text(pos2(r.right()-51.0, y), Align2::RIGHT_CENTER, format!("Длина {}", fmt_len(clip.duration.round())), w::f(w::T_TEXT), p.muted);
-    w::icon(ui, pos2(r.right()-20.0, y), '\u{e3b4}', 16.0, p.muted);
+    let tint = if resp.enabled() {
+        w::accent_glyph_between(p, p.muted, base_fill, p.soft_hover, row_fill, false)
+    } else { p.muted };
+    w::icon(ui, pos2(r.right()-20.0, y), '\u{e3b4}', 16.0, tint);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("{}\nНачало {}  ·  Длина {}", clip.title, time, fmt_len(clip.duration.round()))).clicked()
 }

@@ -11,6 +11,9 @@ Model metadata: AGPL-3.0 https://www.gnu.org/licenses/agpl-3.0.html
 Local adaptation for Windows ML: ONNX IR header changed from 10 to 9.
 
 - Phosphor Icons (assets/Phosphor.ttf): MIT, see assets/Phosphor-LICENSE.txt
+- VKUI gear_outline_24 (assets/VKUI-gear-outline-24.svg and derived .png): MIT, (c) VK LLC.
+  https://github.com/VKCOM/icons/blob/0ce6ef6ecf5e5333fd7e4d8e8fa714c9651cfa08/packages/icons/src/svg/24/gear_outline_24.svg
+  Licence: assets/VKUI-gear-LICENSE.txt; reproduced below for binary distributions.
 - SeetaFace face detection model (assets/seeta_fd_frontal_v1.0.bin, used through the rustface crate):
   BSD-2-Clause, (c) 2016 VIPL group, ICT, Chinese Academy of Sciences; see assets/SeetaFace-LICENSE.txt
 - Default interface fonts shipped with the egui library (crate epaint_default_fonts):
@@ -11670,3 +11673,50 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+VKUI gear_outline_24 — MIT licence
+
+MIT License
+
+Copyright (c) 2017-present, VK LLC.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+UltraFace version-RFB-640.onnx (ultraface-rfb640.onnx)
+https://github.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB
+MIT License
+
+Copyright (c) 2019 linzai
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

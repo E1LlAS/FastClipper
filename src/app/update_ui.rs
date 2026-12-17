@@ -7,7 +7,7 @@ pub(super) enum UpdateState {
     StartupCheck,
     ManualCheck,
     Installing,
-    Installed,
+    Prepared,
     Failed,
 }
 
@@ -26,7 +26,7 @@ impl UpdateState {
         match self {
             Self::StartupCheck | Self::ManualCheck => Action::Checking,
             Self::Installing => Action::Downloading,
-            Self::Installed => Action::Restart,
+            Self::Prepared => Action::Restart,
             Self::Idle | Self::Failed => match release {
                 None => Action::Check,
                 Some(rel)
@@ -44,6 +44,16 @@ impl UpdateState {
 }
 
 impl App {
+    pub(crate) fn update_blocks_shutdown(&mut self) -> bool {
+        if self.update_state != UpdateState::Installing { return false; }
+        self.say("Дождись завершения подготовки обновления.");
+        true
+    }
+
+    pub(crate) fn notice_export_before_exit(&mut self) {
+        self.say("Дождись завершения экспорта или останови его в редакторе.");
+    }
+
     pub(super) fn check_for_update(&mut self, manual: bool) {
         self.update_state = if manual {
             UpdateState::ManualCheck
@@ -78,7 +88,7 @@ impl App {
                     Kind::Accent,
                     width,
                 )
-                .on_hover_text("Скачать и установить обновление. Настройки и клипы сохранятся.")
+                .on_hover_text("Проверить и подготовить обновление. Для установки потребуется нажать «Перезапустить».")
                 .clicked()
                 {
                     let Some(rel) = release.cloned() else { return };
@@ -94,21 +104,22 @@ impl App {
                 w::label(
                     ui,
                     p,
-                    &format!("Скачиваю версию {version}…"),
+                    &format!("Скачиваю и проверяю версию {version}…"),
                     w::T_HINT,
                     true,
                 );
             }
             Action::Restart => {
                 if w::button_sized(ui, p, "Перезапустить", Kind::Accent, width)
-                    .on_hover_text("Остановить запись и открыть новую версию")
+                    .on_hover_text("Установить обновление и перезапустить программу. Закрытие окна отменит установку.")
                     .clicked()
                 {
-                    self.eng.stop_all();
-                    self.editor.leave();
-                    self.store.lock().unwrap().save();
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    update::restart();
+                    if self.editor.is_exporting() {
+                        self.notice_export_before_exit();
+                    } else {
+                        update::RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
             Action::Browser => {
@@ -144,7 +155,7 @@ mod tests {
     fn settings_offer_install_after_check_and_restart_after_install() {
         let mut rel = update::Release {
             version: "0.9.0.2".into(),
-            url: "https://github.com/E1LlAS/FastClipper/releases/download/v0.9.0.2/FastClipper.exe"
+            url: "https://github.com/E1LlAS/FastClipper/releases/download/v0.9.0.2/FastClipper-update-v1.exe"
                 .into(),
             size: 100,
             sha256: "a".repeat(64),
@@ -160,7 +171,7 @@ mod tests {
         assert_eq!(Failed.action(found, true), Action::Browser);
         for direct in [true, false] {
             assert_eq!(Installing.action(found, direct), Action::Downloading);
-            assert_eq!(Installed.action(found, direct), Action::Restart);
+            assert_eq!(Prepared.action(found, direct), Action::Restart);
         }
         rel.sha256.clear();
         assert_eq!(Idle.action(Some(&rel), true), Action::Browser);

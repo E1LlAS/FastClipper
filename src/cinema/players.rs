@@ -333,11 +333,25 @@ pub struct Offer {
     pub bandwidth: u64,
     frame: Embed,
     video: hls::Media,
-    audio: Vec<Url>,
+    audio: Vec<Option<Url>>,
     fetched: Instant,
     alternative: Option<Embed>,
+    manual_provider: bool,
 }
 impl Offer {
+    pub fn other_provider(&self) -> Option<Provider> {
+        self.alternative.as_ref().map(|frame| frame.provider)
+    }
+
+    pub fn switch(&self, n: Number, quality: u32, stop: &AtomicBool) -> R<Self> {
+        let next = self.alternative.as_ref().ok_or("Другой источник недоступен.")?;
+        let mut offer = resolve(next, n, quality, stop)
+            .map_err(|error| format!("{} — {error}", next.provider.label()))?;
+        offer.alternative = Some(self.frame.clone());
+        offer.manual_provider = true;
+        Ok(offer)
+    }
+
     pub fn voice(&self, label: &str) -> usize {
         self.voices.iter().position(|v| v == label).unwrap_or(0)
     }

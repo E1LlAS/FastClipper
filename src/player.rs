@@ -37,6 +37,7 @@ pub struct Player {
     pub path: String,
     pub size: (u32, u32),
     pub playing: bool,
+    pub play_error: Option<String>,
     pub pos: f64,
     speed: f64,
     pub audio_track: Option<usize>,
@@ -141,7 +142,7 @@ impl Default for Player {
         Self {
             path: String::new(),
             size: (1280, 720),
-            playing: false,
+            playing: false, play_error:None,
             pos: 0.0,
             speed: 1.0,
             audio_track: None,
@@ -206,7 +207,7 @@ impl Player {
         }
     }
 
-    fn spawn(&mut self, start: f64, end: f64) {
+    fn spawn(&mut self, start:f64,end:f64)->std::io::Result<()> {
         self.kill();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (fw, fh) = self.dec_size();
@@ -217,7 +218,7 @@ impl Player {
         let fps = FPS / self.speed.max(1.0);
         args.push(format!("fps={fps}:round=up,scale={fw}:{fh}"));
         args.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"].map(String::from));
-        let Ok(mut child) = ff::spawn(&args, true) else { return };
+        let mut child=ff::spawn(&args,true)?;
         let so = child.stdout.take();
         *self.proc.lock().unwrap() = Some(child);
         let (tx, rx) = bounded::<Option<Frame>>(8);
@@ -242,6 +243,7 @@ impl Player {
                 let _ = tx.send(None);
             }
         });
+        Ok(())
     }
 
     pub fn open(&mut self, path: &str, size: (u32, u32)) {
@@ -280,9 +282,15 @@ impl Player {
             return;
         }
         self.pos = from;
-        self.playing = true;
+        self.stop();
         self.ended = false;
-        self.spawn(from, to);
+        if let Err(e)=self.spawn(from,to) {
+            self.ended=true;
+            self.play_error=Some(format!("Не удалось запустить FFmpeg: {e}"));
+            return;
+        }
+        self.play_error=None;
+        self.playing=true;
         self.start = from;
         self.end = to;
         // звук готовится сразу, но пойдёт только вместе с первым кадром картинки

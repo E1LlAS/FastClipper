@@ -1,9 +1,7 @@
 //! Тема, шрифты и свои виджеты с плавной анимацией: кнопки, переключатели, сегменты, поля.
 use egui::{
-    epaint::text::{FontTweak, VariationCoords},
-    pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use std::sync::Arc;
 
 // ---------- дизайн-система: один набор отступов, высот и кеглей на всю программу ----------
 
@@ -28,8 +26,17 @@ const PAD_X: f32 = 13.0;
 /// Ширина колонки подписей в формах настроек.
 pub const FORM_LABEL: f32 = 280.0;
 
+pub(crate) mod accent_ui;
+mod glass;
+mod ui_icons;
+mod icon_transition;
+mod icon_ink;
+pub(crate) use glass::{light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
+
 #[derive(Clone, Copy)]
 pub struct Pal {
+    pub glass: bool,
+    pub glass_opaque: bool,
     pub dark: bool,
     pub bg: Color32,
     pub side: Color32,
@@ -52,6 +59,7 @@ pub struct Pal {
     pub stripe: Color32,
     /// Цвет квадрата лого: свой или тот же, что акцент.
     pub logo: Color32,
+    pub logo_eyes: Color32,
     pub helper: crate::logo::HelperStyle,
     pub scenes: crate::store::ScenePrefs,
     /// Новогодняя тема: колпак на лого, гирлянда и снег.
@@ -63,8 +71,12 @@ const fn hex(v: u32) -> Color32 {
 }
 
 pub fn palette(theme: &str) -> Pal {
-    match theme {
+    let mut p = match theme {
+        "glass_light" => glass::palette(false),
+        "glass_dark" => glass::palette(true),
         "light" => Pal {
+            glass: false,
+            glass_opaque: false,
             dark: false,
             bg: hex(0xf3f3f6),
             side: hex(0xffffff),
@@ -74,7 +86,7 @@ pub fn palette(theme: &str) -> Pal {
             soft_hover: hex(0xdcdce4),
             border: hex(0xe1e1e8),
             text: hex(0x18181b),
-            muted: hex(0x6c6c78),
+            muted: hex(0x60606f),
             accent: hex(0x9146ff),
             accent_hover: hex(0x7a2fe6),
             on_accent: hex(0xffffff),
@@ -86,12 +98,15 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0xb5b5c0),
             stripe: hex(0xf6f6f9),
             logo: hex(0x9146ff),
+            logo_eyes: Color32::WHITE,
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
             festive: false,
         },
         // временная: видна в списке тем только с 1 декабря по 14 января
         "ny" => Pal {
+            glass: false,
+            glass_opaque: false,
             // светлая морозная тема: льдисто-голубой фон, почти белые карточки, тёмно-синий текст и праздничный красный акцент
             dark: false,
             bg: hex(0xbfe0ff),
@@ -116,11 +131,14 @@ pub fn palette(theme: &str) -> Pal {
             stripe: hex(0xd6ebff),
             // лого и в новогодней теме остаётся родным фиолетовым
             logo: hex(0x9146ff),
+            logo_eyes: Color32::WHITE,
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
             festive: true,
         },
         "ny_dark" => Pal {
+            glass: false,
+            glass_opaque: false,
             // зимняя ночь: тёмно-синий, тот же праздничный красный
             dark: true,
             bg: hex(0x0b1626),
@@ -143,11 +161,14 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x3b5373),
             stripe: hex(0x10203a),
             logo: hex(0x9146ff),
+            logo_eyes: Color32::WHITE,
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
             festive: true,
         },
         "oled" => Pal {
+            glass: false,
+            glass_opaque: false,
             dark: true,
             bg: hex(0x000000),
             side: hex(0x000000),
@@ -169,11 +190,14 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x44444c),
             stripe: hex(0x0d0d10),
             logo: hex(0x9146ff),
+            logo_eyes: Color32::WHITE,
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
             festive: false,
         },
         _ => Pal {
+            glass: false,
+            glass_opaque: false,
             dark: true,
             bg: hex(0x18181b),
             side: hex(0x1f1f23),
@@ -195,11 +219,14 @@ pub fn palette(theme: &str) -> Pal {
             idle: hex(0x5c5c66),
             stripe: hex(0x27272e),
             logo: hex(0x9146ff),
+            logo_eyes: Color32::WHITE,
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
             festive: false,
         },
-    }
+    };
+    tune_button_contrast(&mut p);
+    p
 }
 
 /// Идёт ли новогодний сезон: с 1 декабря по 14 января. Вне сезона новогодней темы в списке нет.
@@ -211,12 +238,36 @@ pub fn ny_season() -> bool {
 
 /// Темы, доступные сейчас: (ключ, название).
 pub fn themes() -> Vec<(&'static str, &'static str)> {
-    let mut v = vec![("light", "Светлая"), ("dark", "Тёмная"), ("oled", "OLED")];
+    let mut v = vec![
+        ("light", "Светлая"), ("dark", "Тёмная"), ("oled", "OLED"),
+        ("glass_dark", "Liquid Glass"),
+    ];
     if ny_season() {
         v.push(("ny", "New Year"));
         v.push(("ny_dark", "New Year Dark"));
     }
     v
+}
+
+pub(crate) fn theme_picker_key(theme: &str) -> &str {
+    if theme == "glass_light" { "glass_dark" } else { theme }
+}
+
+pub(crate) fn pick_theme<'a>(key:&'a str, previous:&str) -> &'a str {
+    if key=="glass_dark" && !palette(previous).dark { "glass_light" } else { key }
+}
+
+/// Keeps theme choices readable at small window widths and with long theme names.
+pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str], selected: &mut usize) -> bool {
+    if seg_width(ui,names) <= ui.available_width() {
+        return seg(ui,p,id,names,selected);
+    }
+    let old = *selected;
+    egui::ComboBox::from_id_salt(id).selected_text(names.get(old).copied().unwrap_or_default())
+        .width(ui.available_width().clamp(90.,260.)).show_combo(ui, |ui| {
+            for (i,&name) in names.iter().enumerate() { ui.fc_value(selected,i,name); }
+        });
+    *selected != old
 }
 
 /// Новогоднее поверх окна: красно-белая гирлянда вдоль верха и снег. Нажатиям не мешает. У лого своя гирлянда и колпак.
@@ -591,23 +642,84 @@ fn luma(c: Color32) -> f32 {
     (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0
 }
 
+fn relative_luminance(c: Color32) -> f32 {
+    fn linear(channel: u8) -> f32 {
+        let c = channel as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub(crate) fn audio_slider_rail(p: &Pal) -> Color32 {
+    // Slider affordance needs non-text contrast against the sheet itself.
+    // Keep using the theme's neutral ink and stop as soon as the target is met.
+    (0..=20).find_map(|step| {
+        let c=lerp(p.card,p.muted,step as f32/20.);
+        (contrast_ratio(c,p.card)>=3.2).then_some(c)
+    }).unwrap_or_else(||legible_ink(p.muted,p.card))
+}
+
+#[test]
+fn editor_audio_slider_rail_is_legible_in_shipped_themes() {
+    for (theme,_) in themes() {
+        let p=palette(theme);
+        assert!(contrast_ratio(audio_slider_rail(&p),p.card)>=3.0,"{theme}");
+    }
+}
+
+fn legible_ink(preferred: Color32, fill: Color32) -> Color32 {
+    if contrast_ratio(preferred, fill) >= 4.5 { return preferred; }
+    if contrast_ratio(Color32::WHITE, fill) > contrast_ratio(Color32::BLACK, fill) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+fn tune_button_contrast(p: &mut Pal) {
+    p.on_accent = legible_ink(p.on_accent, p.accent);
+    // Keep a single ink color throughout the hover animation; avoid a white-to-black flash.
+    if contrast_ratio(p.on_accent, p.accent_hover) < 4.5 {
+        let shade = if p.on_accent == Color32::WHITE { Color32::BLACK } else { Color32::WHITE };
+        p.accent_hover = lerp(p.accent, shade, 0.16);
+    }
+}
+
 /// Тема со своим цветом акцента и лого. Пустая строка — родной цвет; пустой цвет лого — как акцент.
 pub fn configured(theme: &str, cfg: &crate::store::Config) -> Pal {
-    let mut p = palette_with(theme, &cfg.accent, &cfg.logo_color);
+    let named = !accent_ui::locked(theme) && accent_ui::has_named_preset(cfg);
+    let mut p = palette_with_source(theme, &accent_ui::effective_hex(theme, cfg), &cfg.logo_color, named);
+    // The mascot inherits accessible contrast ink, unless its colour is explicit.
+    if cfg.logo_color.is_empty() && !p.festive && (named || p.glass) {
+        p.logo_eyes = p.on_accent;
+    }
+    p.glass_opaque = cfg.glass_opaque;
     p.scenes = cfg.scenes;
     p.helper = crate::logo::HelperStyle::new(&cfg.helper_color, cfg.helper_eyes);
     p
 }
 
 pub fn palette_with(theme: &str, accent: &str, logo: &str) -> Pal {
+    palette_with_source(theme,accent,logo,false)
+}
+
+fn palette_with_source(theme: &str, accent: &str, logo: &str, exact: bool) -> Pal {
     let mut p = palette(theme);
-    if let Some(a) = parse_hex(accent) {
+    if !p.glass && let Some(a) = parse_hex(accent) {
         p.accent = a;
         p.accent_hover = if p.dark { lerp(a, Color32::WHITE, 0.18) } else { lerp(a, Color32::BLACK, 0.16) };
+        if exact && p.accent_hover == a {
+            p.accent_hover = lerp(a, if p.dark { Color32::BLACK } else { Color32::WHITE }, 0.14);
+        }
         p.on_accent = if luma(a) > 0.68 { hex(0x18181b) } else { Color32::WHITE };
         p.sel = lerp(p.card, a, if p.dark { 0.38 } else { 0.24 });
         // акцент почти сливается с фоном (белый в светлой теме, чёрный в тёмной): заливки делаем заметнее
-        if (luma(a) - luma(p.card)).abs() < 0.12 {
+        if !exact && (luma(a) - luma(p.card)).abs() < 0.12 {
             let vis = lerp(a, p.text, 0.35);
             p.accent = vis;
             p.accent_hover = lerp(vis, p.text, 0.15);
@@ -615,6 +727,7 @@ pub fn palette_with(theme: &str, accent: &str, logo: &str) -> Pal {
             p.sel = lerp(p.card, vis, 0.3);
         }
     }
+    tune_button_contrast(&mut p);
     // без своего цвета лого повторяет акцент; в новогодней теме остаётся родным фиолетовым
     p.logo = parse_hex(logo).unwrap_or(if p.festive { p.logo } else { p.accent });
     p
@@ -625,6 +738,8 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     let (r, _) = ui.allocate_exact_size(vec2(340.0, 200.0), Sense::hover());
     let pnt = ui.painter();
     pnt.rect_filled(r, CornerRadius::same(12), p.bg);
+    // Keep the sample's rounded silhouette and reserve the gradient for the interior.
+    if p.glass { paint_glass_backdrop(pnt, r.shrink(8.0), p); }
     pnt.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, p.border), StrokeKind::Inside);
     // левая панель с лого и кнопкой
     let side = Rect::from_min_max(r.min, pos2(r.left() + 96.0, r.bottom()));
@@ -632,7 +747,7 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     let lg = Rect::from_min_size(side.min + vec2(12.0, 12.0), vec2(26.0, 26.0));
     pnt.rect_filled(lg, CornerRadius::same(7), p.logo);
     for cx in [0.38, 0.64] {
-        pnt.rect_filled(Rect::from_center_size(pos2(lg.left() + 26.0 * cx, lg.center().y), vec2(3.4, 9.4)), CornerRadius::same(2), Color32::WHITE);
+        pnt.rect_filled(Rect::from_center_size(pos2(lg.left() + 26.0 * cx, lg.center().y), vec2(3.4, 9.4)), CornerRadius::same(2), p.logo_eyes);
     }
     pnt.text(pos2(lg.right() + 6.0, lg.center().y), Align2::LEFT_CENTER, "Fast", fb(11.0), p.text);
     for (i, on) in [true, false, false].iter().enumerate() {
@@ -646,7 +761,7 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     pnt.text(add.center(), Align2::CENTER_CENTER, "Добавить", fb(10.5), p.on_accent);
     // вкладки
     let seg = Rect::from_min_size(pos2(side.right() + 34.0, r.top() + 12.0), vec2(170.0, 24.0));
-    pnt.rect_filled(seg, CornerRadius::same(8), p.soft);
+    if p.glass { paint_control_surface(pnt,seg,p,8); } else { pnt.rect_filled(seg, CornerRadius::same(8), p.soft); }
     let pill = Rect::from_min_size(seg.min + vec2(3.0, 3.0), vec2(58.0, 18.0));
     pnt.rect_filled(pill, CornerRadius::same(6), p.accent);
     pnt.text(pill.center(), Align2::CENTER_CENTER, "Клипы", fb(10.5), p.on_accent);
@@ -654,8 +769,7 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     pnt.text(pos2(pill.right() + 84.0, pill.center().y), Align2::CENTER_CENTER, "Записи", fb(10.5), p.text);
     // карточка со списком
     let card = Rect::from_min_max(pos2(side.right() + 10.0, seg.bottom() + 10.0), r.max - vec2(10.0, 10.0));
-    pnt.rect_filled(card, CornerRadius::same(10), p.card);
-    pnt.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0, p.border), StrokeKind::Inside);
+    paint_main_surface(pnt, card, p, 10);
     for i in 0..3 {
         let row = Rect::from_min_size(card.min + vec2(8.0, 8.0 + 26.0 * i as f32), vec2(card.width() - 16.0, 22.0));
         pnt.rect_filled(row, CornerRadius::same(6), if i == 1 { p.sel } else if i == 2 { p.stripe } else { p.card });
@@ -663,10 +777,14 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
         pnt.rect_filled(Rect::from_min_size(row.left_center() + vec2(70.0, -2.0), vec2(90.0 - 14.0 * i as f32, 4.0)), CornerRadius::same(2), p.muted.gamma_multiply(0.6));
     }
     let b1 = Rect::from_min_size(pos2(card.left() + 8.0, card.bottom() - 32.0), vec2(74.0, 22.0));
-    pnt.rect_filled(b1, CornerRadius::same(7), p.accent);
+    if !glass::paint(ui, p, glass::Lens { rect: b1, fill: p.accent, ink: p.on_accent, radius: 8., tint: 0.88 }, None) {
+        pnt.rect_filled(b1, CornerRadius::same(7), p.accent);
+    }
     pnt.text(b1.center(), Align2::CENTER_CENTER, "Редактор", fb(10.5), p.on_accent);
     let b2 = Rect::from_min_size(pos2(b1.right() + 6.0, b1.top()), vec2(66.0, 22.0));
-    pnt.rect_filled(b2, CornerRadius::same(7), p.soft);
+    if !glass::paint(ui, p, glass::Lens::soft(b2, p, 8.), None) {
+        pnt.rect_filled(b2, CornerRadius::same(7), p.soft);
+    }
     pnt.text(b2.center(), Align2::CENTER_CENTER, "Открыть", fb(10.5), p.text);
 }
 
@@ -678,12 +796,17 @@ pub fn backdrop(p: &Pal) -> Color32 {
 /// Кружок цвета: выбранный обведён кольцом.
 pub fn swatch(ui: &mut Ui, p: &Pal, col: Color32, on: bool, hint: &str) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),on,hint));
     let k = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.15);
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     ui.painter().circle_filled(r.center(), 9.0 + h, col);
     ui.painter().circle_stroke(r.center(), 9.0 + h, Stroke::new(1.0, p.muted.gamma_multiply(0.45)));
     if k > 0.0 {
         ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, p.text.gamma_multiply(k)));
+    }
+    if resp.has_focus() {
+        // Shape differs from the round selected marker and remains visible on any swatch.
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.5,p.text), StrokeKind::Inside);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -818,14 +941,19 @@ pub fn icon_for(text: &str) -> Option<char> {
         "YouTube" => '\u{e4fc}',
         "Видео" | "Фильмы" => '\u{e8c2}',
         "Настройки" => '\u{e270}',
-        "База стримеров" => '\u{e1de}',
+        "Сохранение" => '\u{e248}', // FloppyDisk
+        "Эфир" => '\u{e0f2}',       // Broadcast
+        "Внешний вид" => '\u{e6c8}', // Palette
+        "База стримеров" => '\u{e1de}', // Database
+        "Программа" => '\u{e5da}',  // AppWindow
         "Журнал" => '\u{e34e}',
         "Рамки" => '\u{e626}',
         "Надписи" => '\u{e48a}',
         "Субтитры" => '\u{e1a8}',
-        "Вырезать кусок" | "Вернуть кусок" => '\u{eae0}',
+        "Вырезать кусок" => '\u{eae0}',
+        "Вернуть кусок" => '\u{e08a}',
         "Баннер" | "Медиа" => '\u{e622}',
-        "СДВГ-видео" | "Фоновое видео" => '\u{e5a2}',
+        "СДВГ-видео" | "Фоновое видео" | "Фон" => '\u{e5a2}',
         "Картинка" => '\u{e472}',
         "Размытие" => '\u{e210}',
         "Новая" | "Добавить область" => '\u{e3d4}',
@@ -890,7 +1018,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Здесь" | "Там, где сейчас кадр" => '\u{e1d6}',
         "Показать" => '\u{e220}',
         "Склеить со следующей" => '\u{e2e6}',
-        "Скопировать" => '\u{e1ca}',
+        "Скопировать" | "Скопировать диагностику" => '\u{e1ca}',
         "Добавить шрифт" => '\u{e6ee}',
         "Добавить картинку" => '\u{e2ca}',
         "Telegram-канал" => '\u{e398}',
@@ -907,6 +1035,8 @@ pub fn icon_parts(text: &str) -> (Option<char>, &str) {
         "▸" => (Some('\u{e13a}'), ""),
         "−" => (Some('\u{e32a}'), ""),
         "+" => (Some('\u{e3d4}'), ""),
+        "↑" => (Some('\u{e08e}'), ""),
+        "↓" => (Some('\u{e03e}'), ""),
         _ => (icon_for(text), text),
     }
 }
@@ -915,19 +1045,45 @@ pub fn icon_parts(text: &str) -> (Option<char>, &str) {
 fn content_width(ui: &Ui, text: &str, font: FontId) -> f32 {
     let (ic, label) = icon_parts(text);
     let tw = if label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE).size().x };
-    match (ic.is_some(), label.is_empty()) {
+    match (ic.is_some() || text == "Ещё", label.is_empty()) {
         (true, true) => ICON,
         (true, false) => ICON + ICON_GAP + tw,
         _ => tw,
     }
 }
 
-/// Рисует иконку и подпись по центру: иконка всегда одного размера и стоит на середине строки.
-fn paint_content(ui: &Ui, center: egui::Pos2, text: &str, font: FontId, col: Color32) {
+/// Рисует иконку и подпись по центру, сохраняя один и тот же слот значка.
+fn paint_content_with_icon(
+    ui: &Ui, center: egui::Pos2, text: &str, font: FontId, col: Color32, icon_col: Color32,
+    state: Option<(Id, bool)>,
+) {
+    paint_content_with_glyph(ui, center, text, font, col, icon_col, state, None);
+}
+
+fn paint_content_with_glyph(
+    ui: &Ui, center: egui::Pos2, text: &str, font: FontId, col: Color32, icon_col: Color32,
+    state: Option<(Id, bool)>, glyph: Option<char>,
+) {
     let (ic, label) = icon_parts(text);
     let mut x = (center.x - content_width(ui, text, font.clone()) / 2.0).round();
-    if let Some(c) = ic {
-        ui.painter().text(pos2(x + ICON / 2.0, center.y), Align2::CENTER_CENTER, c, f(ICON + 1.0), col);
+    if text == "Ещё" {
+        let at = pos2(x + ICON / 2.0, center.y);
+        let skin = ui_icons::Skin::load(ui.ctx());
+        blend_icon(ui, skin, '\u{e1fe}', state, false, |glyph, opacity| {
+            let ink = icon_col.gamma_multiply(opacity);
+            if glyph == '\u{e1fe}' {
+                // Keep the original three dots independent of the UI font.
+                for offset in [-4.5, 0.0, 4.5] {
+                    ui.painter().circle_filled(at + vec2(offset, 0.), 1.35, ink);
+                }
+            } else {
+                paint_centered_glyph(ui, at, glyph, ICON + 1.0, ink);
+            }
+        });
+        x += ICON + ICON_GAP;
+    } else if let Some(base) = glyph.or(ic) {
+        let ink = if icon_ink::protected(base) { col } else { icon_col };
+        paint_ui_icon(ui, pos2(x + ICON / 2.0, center.y), base, ICON + 1.0, ink, state, text == "Клипы");
         x += ICON + ICON_GAP;
     }
     if !label.is_empty() {
@@ -935,79 +1091,218 @@ fn paint_content(ui: &Ui, center: egui::Pos2, text: &str, font: FontId, col: Col
     }
 }
 
-/// Одна иконка заданного размера по центру точки.
+#[test]
+fn desktop_folder_keeps_one_center_while_the_shape_and_active_pack_change() {
+    let ctx=egui::Context::default();
+    let ink=Color32::WHITE;
+    let anchor=pos2(90.0,40.0);
+    let mut bounds=vec![];
+    let mut rendered=vec![];
+    for glyph in ['\u{e24a}', '\u{e25a}', '\u{e256}', '\u{e260}'] {
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui| ui_icons::Skin::folder(ui,anchor,17.0,ink,glyph));
+        out.textures_delta.clear();
+        let p=out.shapes.iter().find_map(|x| match &x.shape {
+            egui::Shape::Path(p) if p.closed => Some(&p.points),
+            _=>None,
+        }).unwrap();
+        bounds.push(egui::Rect::from_points(p));
+        rendered.push(p.clone());
+    }
+    assert!(bounds.iter().all(|r| r.center()==anchor && *r==bounds[0]));
+    for (i,p) in rendered.iter().enumerate() {
+        assert!(!rendered[..i].contains(p));
+    }
+    assert_eq!(icon_for("Рабочий стол"),Some('\u{e24a}'));
+    assert!(!ui_icons::subtle_fallback('\u{e24a}'));
+    assert!(ui_icons::subtle_fallback('\u{e19a}'));
+}
+
+#[test]
+fn vkui_cog_uses_one_texture_and_fixed_center_at_rest_and_after_half_turn() {
+    let ctx = egui::Context::default();
+    let ink = Color32::from_rgb(0x52,0x9e,0xf4);
+    let anchor = pos2(90.0,40.0);
+    let mut meshes = vec![];
+    for progress in [0.0, 0.17, 1.0] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(ui_icons::Skin::gear(ui,anchor,17.0,ink,progress));
+        });
+        out.textures_delta.clear();
+        let mesh = out.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh),
+            _ => None,
+        }).unwrap();
+        assert!(mesh.calc_bounds().center().distance(anchor) < 0.001);
+        assert!(mesh.vertices.iter().all(|v| v.color == ink));
+        meshes.push(mesh.clone());
+    }
+    assert!(meshes.windows(2).all(|p| p[0].texture_id == p[1].texture_id));
+    for (v0,v1) in meshes[0].vertices.iter().zip(&meshes[2].vertices) {
+        assert!(v1.pos.distance(anchor - (v0.pos-anchor)) < 0.001);
+        assert_eq!(v0.uv,v1.uv);
+    }
+    assert_ne!(meshes[0].vertices, meshes[1].vertices);
+}
+
+#[test]
+fn more_control_draws_exactly_three_dots_instead_of_a_font_glyph() {
+    let ctx=egui::Context::default();
+    let ink=Color32::from_rgb(12,65,123);
+    let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+        paint_content_with_icon(ui,pos2(90.0,40.0),"Ещё",fb(T_TEXT),ink,ink,None)
+    });
+    let count=out.shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::Circle(c)
+        if c.radius==1.35 && c.center.y==40.0 && c.fill==ink)).count();
+    out.textures_delta.clear();
+    assert_eq!(count,3);
+}
+
+pub(crate) fn sync_icon_skin(ctx: &egui::Context, cfg: &crate::store::Config) {
+    ui_icons::Skin::from_cfg(cfg).store(ctx);
+}
+
+pub(crate) fn resolve_icon(ui: &Ui, base: char, hovered: bool) -> char {
+    let skin = ui_icons::Skin::load(ui.ctx());
+    skin.glyph(base, skin.hover(ui, hovered), false)
+}
+
+fn local_icon_phase(
+    ui: &Ui, skin: ui_icons::Skin, state: Option<(Id, bool)>, key: &'static str, seconds: f64,
+) -> f32 {
+    state.map_or(0.0, |(id, hovered)| {
+        icon_transition::phase(ui, id.with(key), skin.hover(ui, true), hovered, seconds)
+    })
+}
+
+fn blend_icon(
+    ui: &Ui, skin: ui_icons::Skin, base: char, state: Option<(Id, bool)>,
+    clips: bool, mut paint: impl FnMut(char, f32),
+) {
+    let old = skin.glyph(base, false, clips);
+    let new = skin.glyph(base, true, clips);
+    if old == new {
+        paint(old, 1.0);
+        return;
+    }
+    let phase = local_icon_phase(ui, skin, state, "icon_shape", icon_transition::SWAP_SECONDS);
+    let (a, b) = icon_transition::weights(phase);
+    if a > 0.0 { paint(old, a); }
+    if b > 0.0 { paint(new, b); }
+}
+
+fn paint_centered_glyph(ui: &Ui, at: egui::Pos2, glyph: char, size: f32, ink: Color32) {
+    let g = ui.painter().layout_no_wrap(glyph.to_string(), f(size), ink);
+    ui.painter().galley(at - g.mesh_bounds.center().to_vec2(), g, ink);
+}
+
+fn paint_ui_icon(
+    ui: &Ui, at: egui::Pos2, base: char, size: f32, ink: Color32,
+    state: Option<(Id, bool)>, clips: bool,
+) {
+    let skin = ui_icons::Skin::load(ui.ctx());
+    // Rotate the SVG dial only, around its original (12,12) centre.
+    if base == '\u{e270}' {
+        let progress = state.map_or(0.0, |(id, hovered)| {
+            icon_transition::gear_turn(ui, id.with("cog_rotation"), skin.hover(ui, true), hovered)
+        });
+        if !ui_icons::Skin::gear(ui, at, size, ink, progress) {
+            paint_centered_glyph(ui, at, base, size, ink);
+        }
+        return;
+    }
+    if base == '\u{e210}' {
+        // The editor tool's outline becomes a filled droplet. Reusing the
+        // actual slot keeps pointer motion separate from accent or selection.
+        let phase=local_icon_phase(ui,skin,state,"blur_tool_shape",icon_transition::SWAP_SECONDS);
+        let (old,new)=icon_transition::weights(phase);
+        if old>0. {paint_centered_glyph(ui,at,base,size,ink.gamma_multiply(old));}
+        if new>0. {
+            let at_xy=|x,y|at+vec2(x,y)*size;
+            // Flat, convex lower arc and pointed convex top at one fixed center.
+            let points=[at_xy(0.,-0.45),at_xy(0.30,-0.10),at_xy(0.37,0.07),
+                at_xy(0.35,0.26),at_xy(0.23,0.40),at_xy(0.,0.46),
+                at_xy(-0.23,0.40),at_xy(-0.35,0.26),at_xy(-0.37,0.07),at_xy(-0.30,-0.10)];
+            ui.painter().add(egui::Shape::convex_polygon(points.to_vec(),ink.gamma_multiply(new),Stroke::NONE));
+        }
+        return;
+    }
+    let has_swap = skin.glyph(base, false, clips) != skin.glyph(base, true, clips);
+    let emphasis = if !skin.route && !has_swap && ui_icons::subtle_fallback(base) {
+        let phase = local_icon_phase(ui, skin, state, "icon_emphasis", icon_transition::EMPHASIS_SECONDS);
+        icon_transition::ease(phase)
+    } else {
+        0.0
+    };
+    let actual_center = at - vec2(0., emphasis * 0.85);
+    let glyph_size = size;
+    blend_icon(ui, skin, base, state, clips, |glyph, opacity| {
+        let ink = ink.gamma_multiply(opacity);
+        if base == '\u{e24a}' {
+            ui_icons::Skin::folder(ui, actual_center, glyph_size, ink, glyph);
+        } else {
+            paint_centered_glyph(ui, actual_center, glyph, glyph_size, ink);
+        }
+    });
+}
+
+/// On an explicitly known surface, choose accent ink without tinting the label.
+pub(crate) fn accent_glyph_ink(p: &Pal, neutral: Color32, surface: Color32, primary: bool) -> Color32 {
+    icon_ink::resolve(p.accent, neutral, &[surface], surface, primary)
+}
+
+/// Keep one tint throughout a control's idle/hover surfaces when possible.
+pub(crate) fn accent_glyph_between(p: &Pal, neutral: Color32, idle: Color32, hover: Color32,
+    surface: Color32, primary: bool) -> Color32
+{
+    icon_ink::resolve(p.accent, neutral, &[idle, hover], surface, primary)
+}
+
+/// Non-interactive decorative icons take the active set without assuming hover.
 pub fn icon(ui: &Ui, center: egui::Pos2, c: char, size: f32, col: Color32) {
-    ui.painter().text(center, Align2::CENTER_CENTER, c, f(size), col);
+    paint_ui_icon(ui, center, c, size, col, None, false);
 }
 
-/// Подпись с иконкой одной строкой (для мест, где текст рисует сам egui).
-pub fn with_icon(text: &str) -> String {
-    match text {
-        "✕" => "\u{e4f6}".into(),
-        "▸" => "\u{e13a}".into(),
-        "−" => "\u{e32a}".into(),
-        "+" => "\u{e3d4}".into(),
-        _ => match icon_for(text) {
-            Some(c) => format!("{c}  {text}"),
-            None => text.to_string(),
-        },
-    }
+/// Directly painted controls share the existing response's stable ID and hit box.
+pub(crate) fn icon_hover_for(
+    ui: &Ui, center: egui::Pos2, base: char, size: f32, col: Color32, id: Id, hovered: bool,
+) {
+    paint_ui_icon(ui, center, base, size, col, Some((id.with(base), hovered)), false);
 }
 
-/// Bahnschrift: полужирный для текста, жирный для заголовков и кнопок. Эмодзи — из Segoe UI Emoji.
-pub fn setup_fonts(ctx: &egui::Context) {
-    let mut defs = FontDefinitions::default();
-    let dir = crate::paint::fonts_dir();
-    let mut prop = vec![];
-    let mut bold = vec![];
-    if let Ok(b) = std::fs::read(dir.join("SegUIVar.ttf")) {
-        // Segoe UI Variable: обычный текст — 400, кнопки, вкладки и заголовки — 600
-        let b: egui::epaint::text::Blob = Arc::new(b);
-        for (name, wght) in [("ui", 400.0), ("ui_bold", 600.0)] {
-            let fd = FontData::from_blob(b.clone(), 0).tweak(FontTweak { coords: VariationCoords::new([(b"wght", wght), (b"opsz", 10.5)]), ..Default::default() });
-            defs.font_data.insert(name.into(), Arc::new(fd));
-        }
-        prop.push("ui".to_string());
-        bold.push("ui_bold".to_string());
-    } else if let Ok(b) = std::fs::read(dir.join("bahnschrift.ttf")) {
-        let b: egui::epaint::text::Blob = Arc::new(b);
-        for (name, wght) in [("bahn", 600.0), ("bahn_bold", 700.0)] {
-            let fd = FontData::from_blob(b.clone(), 0).tweak(FontTweak { coords: VariationCoords::new([(b"wght", wght)]), ..Default::default() });
-            defs.font_data.insert(name.into(), Arc::new(fd));
-        }
-        prop.push("bahn".to_string());
-        bold.push("bahn_bold".to_string());
-    } else if let Ok(b) = std::fs::read(dir.join("segoeuib.ttf")) {
-        defs.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(b)));
-        prop.push("segoe".into());
-        bold.push("segoe".into());
-    }
-    if let Ok(b) = std::fs::read(dir.join("seguiemj.ttf")) {
-        defs.font_data.insert("emoji".into(), Arc::new(FontData::from_owned(b)));
-        prop.push("emoji".into());
-        bold.push("emoji".into());
-    }
-    if let Ok(b) = std::fs::read(dir.join("seguisym.ttf")) {
-        defs.font_data.insert("sym".into(), Arc::new(FontData::from_owned(b)));
-        prop.push("sym".into());
-        bold.push("sym".into());
-    }
-    // иконки Phosphor лежат в личной зоне Юникода. Ставим их первыми: в Segoe UI Symbol и Emoji
-    // в той же зоне свои значки, и они перебивали бы иконки. Буквы в Phosphor нет, текст идёт дальше.
-    let icons = FontData::from_static(include_bytes!("../assets/Phosphor.ttf")).tweak(FontTweak { y_offset_factor: 0.06, ..Default::default() });
-    defs.font_data.insert("icons".into(), Arc::new(icons));
-    prop.insert(0, "icons".into());
-    bold.insert(0, "icons".into());
-    let base = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let f = defs.families.entry(FontFamily::Proportional).or_default();
-    *f = prop.iter().cloned().chain(base.iter().cloned()).collect();
-    defs.families.insert(FontFamily::Name("bold".into()), bold.into_iter().chain(base).collect());
-    if let Ok(b) = std::fs::read(dir.join("consola.ttf")) {
-        defs.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
-        defs.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
-    }
-    ctx.set_fonts(defs);
+// Compatibility for the folder-tile follow-up while it is applied independently.
+pub(crate) fn icon_hover(ui: &Ui, center: egui::Pos2, base: char, size: f32, col: Color32, hovered: bool) {
+    let id = ui.next_auto_id().with("folder_tile_icon");
+    icon_hover_for(ui, center, base, size, col, id, hovered);
 }
+
+/// Compact route pickers preserve the native selectable row and reserve a fixed
+/// icon slot. Drawing after the response makes the whole row a hover target.
+pub(crate) fn menu_icon_label(ui: &mut Ui, p: &Pal, current: bool, text: &str) -> Response {
+    let Some(base) = icon_for(text) else { return ui.fc_choice(current, text) };
+    let at = std::cell::Cell::new(None);
+    let atom = egui::Atom::paint(vec2(ICON, 17.), |_, args| at.set(Some(args.rect.center())));
+    let resp = ui.fc_add(true, egui::Button::selectable(current, (atom, text)), current);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), current, text));
+    if let Some(center) = at.get() {
+        let visuals = ui.style().interact_selectable(&resp, current);
+        let neutral = visuals.fg_stroke.color;
+        let window = ui.visuals().window_fill;
+        let selected = lerp(window, p.accent, f32::from(ui.visuals().selection.bg_fill.a()) / 255.0);
+        let active = resp.has_focus() || resp.is_pointer_button_down_on() || resp.clicked();
+        let fill = if current { selected } else if active || resp.hovered() {
+            visuals.weak_bg_fill
+        } else { window };
+        let ink = if !resp.enabled() || icon_ink::protected(base) { neutral }
+            else if current || active { accent_glyph_ink(p, neutral, fill, true) }
+            else { accent_glyph_between(p, neutral, window, p.soft_hover, fill, false) };
+        paint_ui_icon(ui, center, base, ICON + 1.0, ink, Some((resp.id, resp.hovered())), text == "Клипы");
+    }
+    resp
+}
+
+pub mod ui_fonts;
+
+pub fn setup_fonts(ctx: &egui::Context) { ui_fonts::setup(ctx,"auto"); }
 
 pub fn f(size: f32) -> FontId {
     FontId::proportional(size)
@@ -1018,7 +1313,9 @@ pub fn fb(size: f32) -> FontId {
 }
 
 pub fn apply_style(ctx: &egui::Context, p: &Pal) {
+    glass::configure(ctx, p);
     ctx.all_styles_mut(|s| {
+        s.interaction.tooltip_delay = 0.12;
         s.visuals = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         let v = &mut s.visuals;
         v.panel_fill = p.bg;
@@ -1028,11 +1325,11 @@ pub fn apply_style(ctx: &egui::Context, p: &Pal) {
         v.override_text_color = Some(p.text);
         v.selection.bg_fill = p.accent.gamma_multiply(0.55);
         v.selection.stroke = Stroke::new(1.0, p.on_accent);
-        v.hyperlink_color = p.accent;
-        v.window_corner_radius = CornerRadius::same(14);
+        v.hyperlink_color = link_ink(p);
+        v.window_corner_radius = CornerRadius::same(if p.glass {20} else {14});
         v.window_stroke = Stroke::new(1.0, p.border);
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-            w.corner_radius = CornerRadius::same(8);
+            w.corner_radius = CornerRadius::same(if p.glass {14} else {8});
             w.fg_stroke = Stroke::new(1.0, p.text);
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
@@ -1088,6 +1385,90 @@ pub fn button_sized(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, min_w: f32) ->
     resp
 }
 
+/// Для временно недоступной функции, а не для кнопки-подсказки.
+/// Some(reason) отключает само действие для мыши и клавиатуры.
+pub fn feature_control(
+    ui: &mut Ui,
+    unavailable: Option<&str>,
+    widget: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
+    let resp = ui.add_enabled_ui(unavailable.is_none(), widget).inner;
+    if let Some(reason) = unavailable {
+        resp.on_disabled_hover_text(reason)
+    } else {
+        resp
+    }
+}
+
+pub fn feature_button(
+    ui: &mut Ui, p: &Pal, text: &str, kind: Kind, unavailable: Option<&str>,
+) -> Response {
+    feature_control(ui, unavailable, |ui| button(ui, p, text, kind))
+}
+
+fn link_ink(p: &Pal) -> Color32 {
+    // Links may sit on the panel, card, text field, or tinted hover surface.
+    // Keep the theme's hue and change only as much as the contrast requires.
+    let room = if glass::active(p) { glass::room_bounds(p.dark) } else { [p.bg, p.card] };
+    let surfaces = [p.bg, p.side, p.card, p.field, p.soft, p.soft_hover, room[0], room[1]].map(relative_luminance);
+    let worst = |ink| {
+        let l = relative_luminance(ink);
+        surfaces.iter().map(|&bg| (l.max(bg) + 0.05) / (l.min(bg) + 0.05)).fold(f32::INFINITY, f32::min)
+    };
+    if worst(p.accent) >= 4.5 { return p.accent; }
+    let endpoint = if worst(Color32::WHITE) >= worst(Color32::BLACK) { Color32::WHITE } else { Color32::BLACK };
+    // Small steps with actual 8-bit colors avoid rounding below the threshold.
+    (1..=64).map(|i| lerp(p.accent, endpoint, i as f32 / 64.))
+        .find(|&ink| worst(ink) >= 4.5).unwrap_or(endpoint)
+}
+
+pub fn setup_link(ui: &mut Ui, p: &Pal, label: &str) -> Response {
+    let ink=link_ink(p);
+    ui.scope(|ui| {
+        ui.visuals_mut().hyperlink_color=ink;
+        ui.add(egui::Link::new(egui::RichText::new(label).font(f(T_HINT)).color(ink)))
+    }).inner
+}
+
+pub fn setup_hyperlink(ui: &mut Ui, p: &Pal, label: &str, url: &str) -> Response {
+    let ink=link_ink(p);
+    ui.scope(|ui| {
+        ui.visuals_mut().hyperlink_color=ink;
+        ui.add(egui::Hyperlink::from_label_and_url(
+            egui::RichText::new(label).font(f(T_HINT)).color(ink), url))
+    }).inner
+}
+
+/// Some((reason, remedy_label)) disables the action and draws an independent link
+/// inside the tooltip. The same link is in the normal focus order for keyboard users.
+/// The bool reports help activation, never activation of the unavailable control.
+pub fn feature_control_help(
+    ui: &mut Ui,
+    p: &Pal,
+    unavailable: Option<(&str, &str)>,
+    widget: impl FnOnce(&mut Ui) -> Response,
+) -> (Response, bool) {
+    let resp = ui.add_enabled_ui(unavailable.is_none(), widget).inner;
+    let Some((reason, link_label)) = unavailable else { return (resp, false) };
+
+    let mut popup_clicked = false;
+    let resp = resp.on_disabled_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width.min(300.0));
+        ui.label(reason);
+        popup_clicked = setup_link(ui, p, link_label).clicked();
+    });
+    let inline_clicked = setup_link(ui, p, link_label)
+        .on_hover_text(reason)
+        .clicked();
+    (resp, popup_clicked || inline_clicked)
+}
+
+pub fn feature_button_help(
+    ui: &mut Ui, p: &Pal, text: &str, kind: Kind, unavailable: Option<(&str, &str)>,
+) -> (Response, bool) {
+    feature_control_help(ui, p, unavailable, |ui| button(ui, p, text, kind))
+}
+
 /// Ширина кнопки с такой подписью: по ней считают место для поля рядом.
 pub fn button_width(ui: &Ui, text: &str) -> f32 {
     if matches!(text, "‹" | "›") {
@@ -1106,6 +1487,7 @@ pub fn button_compact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, compact: boo
         Some(c) if compact => {
             let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
             paint_button(ui, p, rect, &resp, &c.to_string(), kind, true);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), text));
             resp.on_hover_text(text)
         }
         _ => button(ui, p, text, kind),
@@ -1113,6 +1495,22 @@ pub fn button_compact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, compact: boo
 }
 
 pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, kind: Kind, enabled: bool) {
+    paint_button_glyph(ui, p, rect, resp, (text, text), kind, enabled, None);
+}
+
+/// Standard button frame and one accessible name for caller-painted vector content.
+pub(crate) fn paint_named_button_frame(ui: &Ui, p: &Pal, rect: Rect, resp: &Response,
+    label: &str, kind: Kind, enabled: bool,
+) {
+    paint_button_glyph(ui, p, rect, resp, ("", label), kind, enabled, None);
+}
+
+fn paint_button_glyph(
+    ui: &Ui, p: &Pal, rect: Rect, resp: &Response, (text, label): (&str, &str), kind: Kind,
+    enabled: bool, glyph_override: Option<char>,
+) {
+    let enabled = enabled && ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -1124,36 +1522,47 @@ pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, k
         Kind::Danger => (p.danger_soft, lerp(p.danger_soft, p.danger, 0.25), p.danger),
         Kind::Ghost => (Color32::TRANSPARENT, p.danger_soft, p.danger),
     };
-    let r = rect.shrink(down * 1.2);
+    let r = if p.glass || ui_icons::Skin::load(ui.ctx()).route { rect } else { rect.shrink(down * 1.2) };
     let fill = lerp(bg, bg_h, h);
-    ui.painter().rect_filled(r, CornerRadius::same(9), if enabled { fill } else { fill.gamma_multiply(0.5) });
+    let backdrop = if bg == Color32::TRANSPARENT { lerp(p.card, bg_h, h) } else { fill };
+    let fg = if enabled { legible_ink(fg, backdrop) } else { fg };
+    let lens = glass::Lens {
+        rect: r, fill: backdrop, ink: fg, radius: r.height()*0.5,
+        tint: match kind { Kind::Accent => 0.94 + h * 0.05, Kind::Soft => 0.47 + h * 0.15, _ => 0.76 },
+    };
+    if !enabled || !glass::paint(ui, p, lens, Some(resp)) {
+        ui.painter().rect_filled(r, CornerRadius::same(if p.glass {16} else {9}), if enabled { fill } else { fill.gamma_multiply(0.5) });
+    }
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(r.shrink(2.0), CornerRadius::same(if p.glass {14} else {7}), Stroke::new(1.5, fg), egui::StrokeKind::Inside);
+    }
     let fg = if enabled { fg } else { fg.gamma_multiply(0.5) };
     let glyph = if text == "✕" {
         icon_parts(text).0
     } else {
         text.chars().next().filter(|c| text.len() == c.len_utf8() && ('\u{e000}'..='\u{f8ff}').contains(c))
     };
+    let state = if enabled {
+        Some((resp.id, resp.hovered()))
+    } else {
+        icon_transition::clear_gear(ui, resp.id.with("cog_rotation"));
+        for key in ["icon_shape", "icon_emphasis"] {
+            icon_transition::phase(ui, resp.id.with(key), false, false, 1.0);
+        }
+        None
+    };
+    let has_icon = glyph.is_some() || icon_parts(text).0.is_some() || matches!(text, "‹" | "›" | "Ещё");
+    let icon_col = if enabled && has_icon && matches!(kind, Kind::Accent | Kind::Soft) {
+        accent_glyph_between(p, fg, bg, bg_h, backdrop, kind == Kind::Accent)
+    } else { fg };
     match glyph {
-        // Центрируем рисунок шестерёнки и крестика по видимым границам глифа.
-        Some(c) if Some(c) == icon_for("Настройки") || Some(c) == icon_parts("✕").0 => {
-            let g = ui.painter().layout_no_wrap(c.to_string(), f(ICON + 1.0), fg);
-            ui.painter().galley(r.center() - g.mesh_bounds.center().to_vec2(), g, fg);
-        }
-        Some(c) => icon(ui, r.center(), c, ICON + 1.0, fg),
+        Some(c) => paint_ui_icon(ui, r.center(), c, ICON + 1.0,
+            if icon_ink::protected(c) { fg } else { icon_col }, state, false),
         None if matches!(text, "‹" | "›") => {
-            // Геометрия стрелки не зависит от высоты кавычек в шрифте.
-            let center = r.center();
-            let dx = if text == "‹" { -3.5 } else { 3.5 };
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    center + vec2(-dx, -7.0),
-                    center + vec2(dx, 0.0),
-                    center + vec2(-dx, 7.0),
-                ],
-                Stroke::new(2.0, fg),
-            ));
+            let arrow = if text == "‹" { '\u{e138}' } else { '\u{e13a}' };
+            paint_ui_icon(ui, r.center(), arrow, ICON + 1.0, icon_col, state, false);
         }
-        None => paint_content(ui, r.center(), text, fb(T_TEXT), fg),
+        None => paint_content_with_glyph(ui, r.center(), text, fb(T_TEXT), fg, icon_col, state, glyph_override),
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1170,7 +1579,12 @@ const TG_TRI: [[u16; 3]; 163] = [[164, 0, 1], [164, 1, 2], [164, 2, 3], [164, 3,
 pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
-    ui.painter().rect_filled(r, CornerRadius::same((size * 0.28) as u8), lerp(p.soft, p.soft_hover, h));
+    let lens = glass::Lens { fill: lerp(p.soft, p.soft_hover, h), ..glass::Lens::soft(r, p, size * 0.38) };
+    if !glass::paint(ui, p, lens, Some(&resp)) {
+        ui.painter().rect_filled(r, CornerRadius::same((size * 0.28) as u8), lens.fill);
+    } else if resp.has_focus() {
+        ui.painter().rect_stroke(r.shrink(2.), 9, Stroke::new(1.5, p.text), StrokeKind::Inside);
+    }
     // самолётик из значка Telegram: тот же контур со складкой, залит одним цветом.
     // Контур вогнутый, поэтому рисуется заранее разбитым на треугольники, а тонкая линия по краю сглаживает его.
     let s = size * 0.56 / 13.03;
@@ -1198,20 +1612,68 @@ pub fn seg(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, ite
 }
 
 pub fn seg_padded(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, items: &[&str], cur: &mut usize, padding: f32) -> bool {
+    let widths = segment_widths(ui, items, padding);
+    seg_row(ui, p, Id::unique(("seg", id)), items, cur, &widths, false, false)
+}
+
+/// Не обрезает подписи, если крупный системный масштаб или импортированный шрифт
+/// не позволяют уместить ряд. ID сегментов не меняются при смене ширины.
+pub fn seg_fit(
+    ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Debug, items: &[&str],
+    cur: &mut usize,
+) -> bool {
+    let widths = segment_widths(ui, items, 12.0);
+    let id = Id::unique(("seg", id));
+    if widths.iter().sum::<f32>() + 6.0 <= ui.available_width() {
+        seg_row(ui, p, id, items, cur, &widths, false, false)
+    } else {
+        egui::ScrollArea::horizontal()
+            .id_salt(id.with("fit"))
+            .show(ui, |ui| seg_row(ui, p, id, items, cur, &widths, true, false))
+            .inner
+    }
+}
+
+/// Keep each segment's background and icon in its own exact slot. Separate
+/// active tint from hover shape, with no travelling/stretching selection pill.
+pub(crate) fn seg_stationary(
+    ui:&mut Ui,p:&Pal,id:impl std::hash::Hash + std::fmt::Debug,items:&[&str],cur:&mut usize,
+    padding:f32,
+)->bool {
+    let widths=segment_widths(ui,items,padding);
+    let id=Id::unique(("seg",id));
+    if widths.iter().sum::<f32>()+6. <= ui.available_width()+0.5 {
+        seg_row(ui,p,id,items,cur,&widths,false,true)
+    } else {
+        egui::ScrollArea::horizontal().id_salt(id.with("fit"))
+            .show(ui,|ui|seg_row(ui,p,id,items,cur,&widths,true,true)).inner
+    }
+}
+
+fn segment_widths(ui: &Ui, items: &[&str], padding: f32) -> Vec<f32> {
+    let font = fb(T_TEXT);
+    items.iter().map(|t| (content_width(ui, t, font.clone()) + 2.0 * padding).ceil()).collect()
+}
+
+fn seg_row(
+    ui: &mut Ui, p: &Pal, id: Id, items: &[&str], cur: &mut usize,
+    widths: &[f32], scroll_focused: bool, stationary: bool,
+) -> bool {
     if items.is_empty() {
         return false;
     }
     let font = fb(T_TEXT);
-    let widths: Vec<f32> = items.iter().map(|t| (content_width(ui, t, font.clone()) + 2.0 * padding).ceil()).collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, CTL_H), Sense::hover());
-    let id = Id::unique(("seg", id));
     let mut changed = false;
     let mut x = rect.left() + 3.0;
     let mut boxes = vec![];
     for (i, w) in widths.iter().enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(*w, rect.height() - 6.0));
         let resp = ui.interact(r, id.with(i), Sense::click());
+        if scroll_focused && resp.gained_focus() {
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
         if resp.clicked() && *cur != i {
             *cur = i;
             changed = true;
@@ -1221,6 +1683,56 @@ pub fn seg_padded(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Deb
         }
         boxes.push((r, resp));
         x += w;
+    }
+    if p.glass {
+        // One optical rail and a single travelling selection. Each item
+        // retains its own keyboard, hover and accessibility response.
+        let painter=ui.painter();
+        let hover=boxes.iter().find(|(_,r)|r.hovered()).map_or(&boxes[0].1,|(_,r)|r);
+        let rail=glass::Lens {rect,fill:p.soft,ink:p.text,radius:rect.height()*0.5,tint:0.39};
+        glass::rail(ui,p,rail,id,hover);
+        let selected_ink=p.text;
+        if let Some((hit,resp))=boxes.get(*cur) {
+            let duration=if !p.glass_opaque && ui_icons::Skin::load(ui.ctx()).hover(ui,true) {0.19} else {0.};
+            let anim=id.with(("glass_choice",items.len(),rect.width().to_bits()));
+            let target=hit.center().x-rect.left();
+            let offset=if duration>0. {ui.ctx().animate_value_with_time(anim.with("center"),target,duration)} else {target};
+            let width=if duration>0. {ui.ctx().animate_value_with_time(anim.with("width"),hit.width(),duration)} else {hit.width()};
+            let pill=Rect::from_center_size(pos2(rect.left()+offset,hit.center().y),vec2(width,hit.height()));
+            let lens=glass::Lens{rect:pill,fill:p.sel,ink:selected_ink,radius:pill.height()*0.5,tint:0.87};
+            if !glass::paint(ui,p,lens,Some(resp)){
+                painter.rect_filled(pill,13,p.sel);
+            }
+        }
+        for (i,(hit,resp)) in boxes.iter().enumerate() {
+            let selected=i==*cur;
+            let ink=if !resp.enabled(){p.muted} else if selected {selected_ink} else if !p.dark && !resp.hovered() {p.muted} else {p.text};
+            resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),selected,items[i]));
+            paint_content_with_icon(ui,hit.center(),items[i],font.clone(),ink,ink,Some((resp.id,resp.hovered())));
+            if resp.has_focus() {
+                painter.rect_stroke(hit.shrink(1.),12,Stroke::new(1.5,ink),StrokeKind::Inside);
+            }
+        }
+        return changed;
+    }
+    if stationary {
+        let pnt=ui.painter();
+        pnt.rect_filled(rect,CornerRadius::same(10),p.soft);
+        for (i,(hit,response)) in boxes.iter().enumerate() {
+            let on=i==*cur;
+            let attention=ui.ctx().animate_bool_with_time(response.id.with("fixed_h"),response.hovered(),0.12);
+            let fill=if on {p.accent} else {lerp(p.soft,p.soft_hover,attention)};
+            let col=legible_ink(if on {p.on_accent} else {p.text},fill);
+            pnt.rect_filled(*hit,CornerRadius::same(7),fill);
+            let icon_ink=if on {accent_glyph_ink(p,col,fill,false)}
+                else {accent_glyph_between(p,col,p.soft,p.soft_hover,fill,false)};
+            paint_content_with_icon(ui,hit.center(),items[i],font.clone(),col,icon_ink,Some((response.id,response.hovered())));
+            response.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,response.enabled(),on,items[i]));
+            if response.has_focus() {
+                pnt.rect_stroke(hit.shrink(1.),5.,Stroke::new(1.5,col),egui::StrokeKind::Inside);
+            }
+        }
+        return changed;
     }
     // выбранного может не быть (открыты настройки, они вынесены из ряда): тогда плашки нет
     let none = *cur >= items.len();
@@ -1248,15 +1760,36 @@ pub fn seg_padded(ui: &mut Ui, p: &Pal, id: impl std::hash::Hash + std::fmt::Deb
     let pill = Rect::from_min_max(pos2(l.min(r_ - 8.0), rect.top() + 3.0), pos2(r_.max(l + 8.0), rect.bottom() - 3.0));
     let show = ctx.animate_bool_with_time(id.with("show"), !none, 0.15);
     pnt.rect_filled(pill, CornerRadius::same(7), p.accent.gamma_multiply(show));
+    let idle_icon = accent_glyph_between(p, p.text, p.soft, p.soft_hover, p.soft, false);
+    // A selected navigation tab still has its unchanged high-contrast label.
+    // Its accompanying icon can retain more color than an icon-only action.
+    let selected_icon = accent_glyph_ink(p, p.on_accent, p.accent, false);
     for (i, (r, resp)) in boxes.iter().enumerate() {
         let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() && (i != c || none), 0.12);
         if hv > 0.0 {
             pnt.rect_filled(*r, CornerRadius::same(7), p.soft_hover.gamma_multiply(hv * 0.7));
         }
-        // цвет текста меняется только у выбранной вкладки, проезжающая плашка соседей не перекрашивает
+        resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),i==c&&!none,items[i]));
         let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), i == c && !none, 0.2);
         let col = lerp(p.text, p.on_accent, on);
-        paint_content(ui, r.center(), items[i], font.clone(), col);
+        // The travelling selection pill is not always under its target label.
+        // Contrast follows the painted surface at the icon, not the selection index.
+        let icon_col = if !resp.enabled() { col }
+            else if icon_parts(items[i]).0.is_some() || items[i] == "Ещё" {
+                let x = (r.center().x - content_width(ui, items[i], font.clone()) / 2.0).round() + ICON / 2.0;
+                let on_pill = pill.contains(pos2(x, r.center().y)) && show > 0.0;
+                if on_pill && show > 0.995 && hv < 0.005 {
+                    selected_icon
+                } else if on_pill {
+                    let actual = lerp(lerp(p.soft, p.accent, show), p.soft_hover, hv * 0.7);
+                    accent_glyph_ink(p, col, actual, false)
+                } else { idle_icon }
+            } else { col };
+        paint_content_with_icon(ui, r.center(), items[i], font.clone(), col, icon_col, Some((resp.id, resp.hovered())));
+        if resp.has_focus(){
+            ui.painter().rect_stroke(r.shrink(1.0),CornerRadius::same(5),
+                Stroke::new(1.5,if i==c&&!none {p.on_accent}else{p.text}),StrokeKind::Inside);
+        }
     }
     changed
 }
@@ -1275,9 +1808,16 @@ pub fn toggle(ui: &mut Ui, p: &Pal, on: &mut bool) -> Response {
     }
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.18);
     let pnt = ui.painter();
-    pnt.rect_filled(rect, CornerRadius::same(11), lerp(if p.dark { p.soft_hover } else { p.idle }, p.accent, t));
+    let fill = lerp(if p.dark { p.soft_hover } else { p.idle }, p.accent, t);
+    let lens = glass::Lens { rect, fill, ink: p.on_accent, radius: 11., tint: 0.88 };
+    if !glass::paint(ui, p, lens, Some(&resp)) {
+        pnt.rect_filled(rect, CornerRadius::same(11), fill);
+    }
     let cx = rect.left() + 11.0 + t * (rect.width() - 22.0);
     pnt.circle_filled(pos2(cx, rect.center().y), 8.0, Color32::WHITE);
+    if ui.memory(|m| m.has_focus(resp.id)) {
+        pnt.rect_stroke(rect.expand(2.0),CornerRadius::same(13),egui::Stroke::new(1.5,p.text),egui::StrokeKind::Outside);
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1295,7 +1835,10 @@ pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
     let b = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(18.0));
     let pnt = ui.painter();
-    pnt.rect_filled(b, CornerRadius::same(5), lerp(p.soft_hover, p.accent, t));
+    let lens = glass::Lens { rect: b, fill: lerp(p.soft_hover, p.accent, t), ink: p.on_accent, radius: 5., tint: 0.88 };
+    if !glass::paint(ui, p, lens, Some(&resp)) {
+        pnt.rect_filled(b, CornerRadius::same(5), lens.fill);
+    }
     // пустая галочка обведена: на чёрном фоне OLED и в светлой теме заливки одной мало
     if t < 0.95 {
         pnt.rect_stroke(b, CornerRadius::same(5), Stroke::new(1.0, p.muted.gamma_multiply(0.6 * (1.0 - t))), StrokeKind::Inside);
@@ -1305,6 +1848,10 @@ pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
         let (a, m, z) = (pos2(b.left() + 4.5, b.center().y), pos2(b.left() + 7.8, b.bottom() - 5.0), pos2(b.right() - 4.0, b.top() + 5.0));
         pnt.line_segment([a, m], s);
         pnt.line_segment([m, z], s);
+    }
+    resp.widget_info(||egui::WidgetInfo::selected(egui::Role::CheckBox,resp.enabled(),*on,text));
+    if p.glass && resp.has_focus() {
+        pnt.rect_stroke(b.expand(2.), 7, Stroke::new(1.5, p.text), StrokeKind::Outside);
     }
     pnt.galley(pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
     if resp.hovered() {
@@ -1552,7 +2099,8 @@ pub fn card(p: &Pal) -> egui::Frame {
 }
 
 pub fn panel(p: &Pal) -> egui::Frame {
-    egui::Frame::new().fill(p.field).corner_radius(CornerRadius::same(12)).inner_margin(GAP_M as i8)
+    let fill = if glass::active(p) { p.field.gamma_multiply(0.59) } else { p.field };
+    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(GAP_M as i8)
 }
 
 pub fn slider_u32(ui: &mut Ui, v: &mut u32, lo: u32, hi: u32, suffix: &str) -> bool {
@@ -1672,10 +2220,11 @@ pub fn outline(ui: &Ui, r: Rect, col: Color32, w: f32, rad: u8) {
 /// Кнопка, которая может быть выключенной на вид: тусклая и без подсветки. Нажатие всё равно приходит,
 /// чтобы показать подсказку, чего не хватает. compact — сжать до иконки, как в `button_compact`.
 pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, compact: bool) -> Response {
-    match icon_parts(text).0 {
+    ui.add_enabled_ui(enabled,|ui|match icon_parts(text).0 {
         Some(c) if compact => {
             let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
             paint_button(ui, p, rect, &resp, &c.to_string(), kind, enabled);
+            resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,resp.enabled(),text));
             resp.on_hover_text(text)
         }
         _ => {
@@ -1683,7 +2232,7 @@ pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, c
             paint_button(ui, p, rect, &resp, text, kind, enabled);
             resp
         }
-    }
+    }).inner
 }
 
 /// Кнопка заданной ширины: для рядов, где две кнопки делят место по длине своих подписей.
@@ -1693,17 +2242,138 @@ pub fn button_exact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, width: f32) ->
     resp
 }
 
-/// Маленький кружок со знаком вопроса: длинное пояснение живёт в его подсказке.
+pub(crate) fn static_editor_icons<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    ui_icons::Skin::with_hover_policy(ui, true, draw)
+}
+
+pub(crate) fn fixed_route_icons<R>(ui:&mut Ui,draw:impl FnOnce(&mut Ui)->R)->R {
+    ui_icons::Skin::fixed_route_region(ui,draw)
+}
+
+pub(crate) fn editor_tools_hover<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    ui_icons::Skin::with_hover_policy(ui, false, draw)
+}
+
+/// Give feedback only for a nonempty payload actually queued to the native clipboard.
+pub(crate) fn clipboard_button(
+    ui: &mut Ui, p: &Pal, label: &str, enabled: bool, compact: bool, payload: impl FnOnce() -> Option<String>,
+) -> (Response, bool) {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(vec2(if compact {CTL_H+4.} else {button_width(ui,label)}, CTL_H), Sense::click());
+        let key = response.id.with("clipboard_queued");
+        let now = ui.input(|i| i.time);
+        let previous=ui.ctx().data(|d| d.get_temp::<f64>(key)).is_some_and(|t|(0.0..1.15).contains(&(now-t)));
+        let text=if enabled && (response.clicked() || previous){payload().filter(|s|!s.trim().is_empty())}else{None};
+        let stamp=text.as_ref().map(egui::Id::unique);
+        if response.clicked() || stamp.is_none() || stamp!=ui.ctx().data(|d|d.get_temp::<egui::Id>(key.with("text"))){
+            ui.ctx().data_mut(|d|d.remove::<f64>(key));
+        }
+        let queued=enabled && response.clicked() && text
+            .is_some_and(|text| {
+                ui.ctx().copy_text(text);
+                ui.ctx().data_mut(|d|{d.insert_temp(key,now);d.insert_temp(key.with("text"),stamp.unwrap());});
+                true
+            });
+        let marked = enabled && ui.ctx().data(|d| d.get_temp::<f64>(key))
+            .is_some_and(|t| (0.0..1.15).contains(&(now-t)));
+        if marked { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.15)); }
+        let mark=marked.then_some('\u{e182}');
+        if compact {
+            let icon=mark.unwrap_or('\u{e1ca}').to_string();
+            paint_button(ui,p,rect,&response,&icon,Kind::Soft,enabled);
+        } else {
+            paint_button_glyph(ui,p,rect,&response,(label,label),Kind::Soft,enabled,mark);
+        }
+        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(),
+            if marked {format!("{label} · скопировано")} else {label.to_owned()}));
+        (response, queued)
+    }).inner
+}
+
+#[test]
+fn editor_copy_only_acknowledges_a_nonempty_native_clipboard_command() {
+    use egui::{Event, OutputCommand, PointerButton, RawInput};
+    for compact in [false,true] {
+        let ctx=egui::Context::default();
+        setup_fonts(&ctx);
+        let p=palette("dark");
+        apply_style(&ctx,&p);
+        let mut at=pos2(14.,14.);
+        let mut id=Id::unique("clipboard_fixture");
+        let mut queued=false;
+        let mut run=|t,events,enabled,payload:&str|{
+            let mut out=ctx.run_ui(RawInput{events,time:Some(t),..Default::default()},|ui|{
+                let (response,ok)=static_editor_icons(ui,|ui|
+                    clipboard_button(ui,&p,"Скопировать",enabled,compact,||Some(payload.into())));
+                at=response.rect.center();
+                id=response.id;
+                queued=ok;
+            });
+            out.textures_delta.clear();
+            (out,at,id,queued)
+        };
+        let (_,at,id,_)=run(0.,vec![],true,"Отрывок нового клипа");
+        let down=|pressed|Event::PointerButton{pos:at,button:PointerButton::Primary,pressed,modifiers:Default::default()};
+        let (hover,_,_,queued)=run(0.1,vec![Event::PointerMoved(at)],true,"Отрывок нового клипа");
+        assert!(!queued && hover.platform_output.commands.is_empty());
+        assert!(ctx.data(|d| d.get_temp::<f64>(id.with("clipboard_queued"))).is_none());
+        run(0.2,vec![down(true)],true,"   ");
+        let (empty,_,_,queued)=run(0.3,vec![down(false)],true,"   ");
+        assert!(!queued && empty.platform_output.commands.is_empty());
+        run(0.4,vec![down(true)],true,"Отрывок нового клипа");
+        let (actual,_,_,queued)=run(0.5,vec![down(false)],true,"Отрывок нового клипа");
+        assert!(queued);
+        assert!(actual.platform_output.commands.iter().any(|cmd|matches!(cmd,OutputCommand::CopyText(text) if text=="Отрывок нового клипа")));
+        assert_eq!(ctx.data(|d|d.get_temp::<f64>(id.with("clipboard_queued"))),Some(0.5));
+        run(0.6,vec![],true,"Другой текст");
+        assert!(ctx.data(|d|d.get_temp::<f64>(id.with("clipboard_queued"))).is_none());
+    }
+}
+
+#[test]
+fn only_scoped_active_editor_tools_and_global_routes_have_semantic_hover() {
+    let ctx=egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(),|ui|{
+        let ordinary=resolve_icon(ui,'\u{e3d0}',true);
+        assert_ne!(ordinary,'\u{e3d0}');
+        static_editor_icons(ui,|ui|{
+            for c in ['\u{e3d0}','\u{e39e}','\u{e1ca}','\u{e1fe}','\u{e210}','\u{e3d4}','\u{e32a}'] {
+                assert_eq!(resolve_icon(ui,c,true),c);
+            }
+            editor_tools_hover(ui,|ui|{
+                for label in ["Рамки","Надписи","Субтитры","Медиа","Фоновое видео","Фон","Картинка"] {
+                    let base=icon_for(label).unwrap();
+                    assert_ne!(resolve_icon(ui,base,true),base,"{label}");
+                }
+            });
+            assert_eq!(resolve_icon(ui,'\u{e3d0}',true),'\u{e3d0}');
+        });
+        fixed_route_icons(ui, |ui|{
+            assert_ne!(resolve_icon(ui,'\u{e19a}',true),'\u{e19a}');
+            assert_eq!(resolve_icon(ui,'\u{e19a}',false),'\u{e19a}');
+        });
+        assert_eq!(resolve_icon(ui,'\u{e19a}',true),'\u{e19a}');
+    }).textures_delta.clear();
+}
+
+/// Маленький значок подсказки: длинное пояснение живёт в его тултипе.
 pub fn help(ui: &mut Ui, p: &Pal, text: &str) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-    help_at(ui, p, r.center(), resp.hovered());
+    help_at(ui, p, r.center(), resp.id, resp.hovered());
     resp.on_hover_text(text)
 }
 
-pub fn help_at(ui: &Ui, p: &Pal, c: egui::Pos2, hovered: bool) {
-    let col = if hovered { p.text } else { p.muted };
-    ui.painter().circle_stroke(c, 7.5, Stroke::new(1.2, col));
-    ui.painter().text(c + vec2(0.0, -0.5), Align2::CENTER_CENTER, "?", fb(11.0), col);
+pub fn help_at(ui: &Ui, p: &Pal, c: egui::Pos2, id: Id, hovered: bool) {
+    let skin = ui_icons::Skin::load(ui.ctx());
+    let phase = local_icon_phase(ui, skin, Some((id, hovered)), "help_mark", icon_transition::SWAP_SECONDS);
+    let neutral = lerp(p.muted, p.text, icon_transition::ease(phase));
+    let col = if ui.is_enabled() {
+        accent_glyph_between(p, neutral, p.card, p.soft_hover, p.card, false)
+    } else { neutral };
+    skin.help_outline(ui, c, 17.0, col);
+    let (question, check) = icon_transition::weights(phase);
+    if question > 0.0 { skin.help_mark(ui, c, 17.0, col.gamma_multiply(question), false); }
+    if check > 0.0 { skin.help_mark(ui, c, 17.0, col.gamma_multiply(check), true); }
 }
 
 /// Всплывающая плашка с итогом действия: стоит над нижним краем карточки, поверх всего.
@@ -1777,11 +2447,239 @@ fn streamer_controls_center_visible_icons() {
         out.textures_delta.clear();
         let icons: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
             egui::Shape::Text(t) => Some(t.visual_bounding_rect().center()),
+            egui::Shape::Mesh(gear) if gear.texture_id != egui::TextureId::default() =>
+                Some(gear.calc_bounds().center()),
             _ => None,
         }).collect();
         assert_eq!(icons.len(), 2);
         for (center, icon) in centers.iter().zip(icons) {
             assert!(center.distance(icon) <= 0.75, "{center:?} {icon:?}");
         }
+    }
+}
+
+#[test]
+fn action_contrast_survives_builtin_themes_and_custom_colors() {
+    for theme in ["", "light", "ny", "ny_dark", "oled"] {
+        for accent in ["", "777777", "00aa00", "ff8800", "9146ff", "ffffff", "000000"] {
+            let p = palette_with(theme, accent, "");
+            for i in 0..=20 {
+                let fill = lerp(p.accent, p.accent_hover, i as f32 / 20.);
+                assert!(contrast_ratio(p.on_accent, fill) >= 4.5, "{theme}, {accent}, {i}");
+            }
+            assert!(contrast_ratio(p.muted, p.card) >= 4.5);
+            assert!(contrast_ratio(p.muted, p.soft) >= 4.5);
+        }
+    }
+}
+
+#[cfg(test)]
+mod feature_controls_tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput, Shape};
+
+    fn frame(ctx: &egui::Context, events: Vec<Event>, draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut out = ctx.run_ui(RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 320.))),
+            events,
+            ..Default::default()
+        }, draw);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    fn labels(out: &egui::FullOutput, candidate: &str) -> Vec<egui::Pos2> {
+        fn find(shape: &Shape, candidate: &str, results: &mut Vec<egui::Pos2>) {
+            match shape {
+                Shape::Text(t) if t.galley.job.text == candidate => results.push(t.visual_bounding_rect().center()),
+                Shape::Vec(group) => group.iter().for_each(|s| find(s, candidate, results)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        out.shapes.iter().for_each(|s| find(&s.shape, candidate, &mut found));
+        found
+    }
+
+    #[test]
+    fn disabled_action_does_not_activate_with_pointer_or_keyboard() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let p = palette("dark");
+        let reason = "Модели нет. Скачай её в настройках.";
+        let mut pos = egui::Pos2::ZERO;
+        let mut id = egui::Id::NULL;
+        let mut clicks = 0;
+        let mut draw = |events, unavailable, clicks: &mut i32| {
+            frame(&ctx, events, |ui| {
+                let r = feature_button(ui, &p, "Анализ", Kind::Accent, unavailable);
+                assert_eq!(r.enabled(), unavailable.is_none());
+                pos = r.rect.center();
+                id = r.id;
+                *clicks += i32::from(r.clicked());
+            });
+            (pos, id)
+        };
+        let (pos, id) = draw(vec![], None, &mut clicks);
+        // Losing availability while a user already had a button focused must be safe too.
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (_, disabled_id) = draw(vec![key(Key::Enter)], Some(reason), &mut clicks);
+        assert_eq!(disabled_id, id);
+        draw(vec![Event::PointerMoved(pos), pointer(pos,true)], Some(reason), &mut clicks);
+        draw(vec![Event::PointerMoved(pos), pointer(pos,false)], Some(reason), &mut clicks);
+        draw(vec![key(Key::Tab),key(Key::Enter)], Some(reason), &mut clicks);
+        assert_eq!(clicks, 0);
+        draw(vec![], None, &mut clicks);
+        draw(vec![Event::PointerMoved(pos), pointer(pos,true)], None, &mut clicks);
+        draw(vec![Event::PointerMoved(pos), pointer(pos,false)], None, &mut clicks);
+        assert_eq!(clicks, 1);
+        ctx.memory_mut(|m| m.request_focus(id));
+        draw(vec![key(Key::Enter)], None, &mut clicks);
+        assert_eq!(clicks, 2);
+    }
+
+    #[test]
+    fn help_opens_after_a_short_hover() {
+        for theme in ["oled","glass_light","glass_dark"] {
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx);
+            let p = palette(theme);
+            apply_style(&ctx, &p);
+            let draw = |time, events| {
+                let mut center = egui::Pos2::ZERO;
+                let mut visible = false;
+                let input = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let r = help(ui, &p, "Чувствительность");
+                    center = r.rect.center();
+                    visible = r.is_tooltip_open();
+                });
+                (center, visible)
+            };
+            let (at, _) = draw(1., vec![]);
+            draw(1.1, vec![Event::PointerMoved(at)]);
+            assert!(!draw(1.15, vec![]).1);
+            draw(1.24, vec![]);
+            assert!(draw(1.26, vec![]).1, "{theme}");
+        }
+    }
+
+    #[test]
+    fn disabled_tooltip_link_is_hoverable_clickable_and_not_the_action() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        ctx.global_style_mut(|s| {
+            s.interaction.tooltip_delay = 0.;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let p = palette("dark");
+        let reason = "Сначала скачай модель.";
+        let link = "Открыть настройки";
+        let mut pos = egui::Pos2::ZERO;
+        let mut links = 0;
+        let mut draw = |events, links: &mut i32| {
+            let frame = frame(&ctx, events, |ui| {
+                ui.horizontal(|ui|{
+                    let (r, help) = feature_button_help(ui, &p, "Анализ", Kind::Accent, Some((reason,link)));
+                    assert!(!r.enabled());
+                    assert!(!r.clicked());
+                    pos = r.rect.center();
+                    *links += i32::from(help);
+                });
+            });
+            (frame, pos)
+        };
+        let (_, pos) = draw(vec![], &mut links);
+        draw(vec![Event::PointerMoved(pos)], &mut links);
+        draw(vec![], &mut links);
+        let (hovered, _) = draw(vec![], &mut links);
+        assert_eq!(labels(&hovered, reason).len(), 1);
+        let destinations = labels(&hovered, link);
+        assert_eq!(destinations.len(), 2, "inline link and link inside tooltip");
+        let at = destinations.into_iter().max_by(|a,b| a.y.total_cmp(&b.y)).unwrap();
+        assert!(at.y > pos.y + 15.);
+        draw(vec![Event::PointerMoved(at)], &mut links);
+        draw(vec![pointer(at,true)], &mut links);
+        draw(vec![pointer(at,false)], &mut links);
+        assert_eq!(links, 1);
+        // Without any mouse hovering, Tab+Enter still reaches the inline remedy.
+        ctx.memory_mut(|m| {
+            if let Some(focused)=m.focused() { m.surrender_focus(focused); }
+        });
+        draw(vec![Event::PointerGone], &mut links);
+        draw(vec![key(Key::Tab)], &mut links);
+        draw(vec![key(Key::Enter)], &mut links);
+        assert_eq!(links, 2);
+    }
+}
+
+#[test]
+fn link_ink_preserves_accent_and_stays_legible_on_theme_surfaces() {
+    for theme in ["", "light", "ny", "ny_dark", "oled"] {
+        for accent in ["", "777777", "00aa00", "ff8800", "9146ff", "ffffff", "000000"] {
+            let p = palette_with(theme, accent, "");
+            let ink = link_ink(&p);
+            for surface in [p.bg, p.side, p.card, p.field, p.soft, p.soft_hover] {
+                assert!(contrast_ratio(ink, surface) >= 4.5, "{theme}, {accent}");
+            }
+        }
+        let p = palette(theme);
+        assert!(link_ink(&p) != Color32::BLACK && link_ink(&p) != Color32::WHITE, "{theme}");
+    }
+}
+
+#[test]
+fn icon_sets_fallback_emphasizes_history_and_find_without_reflow_or_bounce() {
+    fn draw(ctx: &egui::Context, p: &Pal, text: &str, time: f64, cursor: Option<egui::Pos2>)
+        -> (Rect, egui::Pos2, egui::Pos2)
+    {
+        let glyph = icon_for(text).unwrap().to_string();
+        let mut rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput {
+            time: Some(time),
+            events: cursor.into_iter().map(egui::Event::PointerMoved).collect(),
+            ..Default::default()
+        }, |ui| { rect = button(ui, p, text, Kind::Soft).rect; });
+        let center = |s: &str| out.shapes.iter().find_map(|part| match &part.shape {
+            egui::Shape::Text(t) if t.galley.job.text == s => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        let result = (rect, center(text), center(&glyph));
+        out.textures_delta.clear();
+        result
+    }
+
+    let p = palette("dark");
+    for text in ["История","Найти моменты"] {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let idle = draw(&ctx, &p, text, 0.0, None);
+        draw(&ctx, &p, text, 0.1, Some(idle.0.center()));
+        let mut hovered = idle;
+        for i in 1..16 {
+            hovered = draw(&ctx, &p, text, 0.1 + f64::from(i) / 30.0, None);
+        }
+        assert_eq!(hovered.0, idle.0, "hitbox {text}");
+        assert_eq!(hovered.1, idle.1, "label {text}");
+        assert!(hovered.2.y < idle.2.y && idle.2.y - hovered.2.y < 1.5, "emphasis {text}");
+        let held = draw(&ctx, &p, text, 1.0, None);
+        assert!(held.2.distance(hovered.2) < 0.2, "stays still {text}");
+        let mut cfg = crate::store::Config::default();
+        cfg.logo_calm = true;
+        sync_icon_skin(&ctx, &cfg);
+        let calm = draw(&ctx, &p, text, 1.1, None);
+        assert_eq!(calm.2, idle.2, "calm {text}");
+    }
+
+    for base in ["Стоп", "Удалить", "Сбросить", "YouTube"] {
+        assert!(!ui_icons::subtle_fallback(icon_for(base).unwrap()), "protected {base}");
     }
 }

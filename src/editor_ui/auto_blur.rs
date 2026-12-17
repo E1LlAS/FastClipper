@@ -310,12 +310,17 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Mode {
-    Quick,
-    #[default]
-    Accurate,
-    Strict,
+use super::analysis_scope::{VisualCoverage, VisualMode as Mode, sample_count};
+
+impl Mode {
+    fn cache_family(self) -> String {
+        if self == Self::Strict {
+            // Chunk sample indexes are positional; never read earlier 6 Hz Strict data as 15 Hz.
+            format!("blur-cache-v3/{self:?}-{}hz-{LARGE_HASH}", self.sample_hz())
+        } else {
+            format!("blur-cache-v3/{self:?}-{LARGE_HASH}")
+        }
+    }
 }
 
 const LARGE_HASH: &str = "5fd488c39acfb268efb4a92bce4fbc95967c059bd7ee1c01026fcaf81aec5c9e";
@@ -511,11 +516,23 @@ struct Progress {
     decode_failed: AtomicBool,
     mode: Mode,
     device: AtomicUsize,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     frames: AtomicUsize,
     reused: AtomicUsize,
 }
-type ScanResult = Result<Vec<BlurRegion>, String>;
+pub(super) struct ScanOutput {
+    pub(super) coverage: VisualCoverage,
+    pub(super) zones: Vec<BlurRegion>,
+}
+type ScanResult = Result<ScanOutput, String>;
+
+/// Use the depth selected in the editor, including Strict, with no quiet
+/// downgrade. Keeping previous authored masks is handled by the caller.
+pub(super) fn analyze_for_director(e: Edit, mode: Mode, stop: Arc<AtomicBool>) -> ScanResult {
+    let progress = Arc::new(Progress { stop, mode, ..Default::default() });
+    scan(e, &progress, crate::store::tools_dir())
+}
+
 struct Request {
     large: Option<PathBuf>,
     edit: Edit,
@@ -529,7 +546,10 @@ struct Request {
 // Reinitializing WinML between clips can crash inside the native runtime.
 fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
     static WORKER: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
-    let cache = dir.join(format!("blur-cache-v2/{:?}-{LARGE_HASH}", progress.mode));
+    if progress.stop.load(Relaxed) || VisualCoverage::capture(&e,progress.mode).is_none() {
+        return Err("Исходник недоступен или границы отрезка некорректны.".into());
+    }
+    let cache = dir.join(progress.mode.cache_family());
     let large = if progress.mode != Mode::Quick {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Some(large_model(&dir, &progress.stop)?)
@@ -600,8 +620,10 @@ fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
 
 const BASE_OUTPUT: usize = 22 * 2100;
 const FRAME_BYTES: usize = 320 * 320 * 3;
+// Preserve the final fractional sample instead of rounding it away. The
+// filter still consumes real decoded frames; no tail padding is allowed.
 const FULL: &str =
-    "fps=6:round=up,scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:0:0:black";
+    "fps=6:round=up:start_time=0:eof_action=pass,scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:0:0:black";
 fn views(size: (u32, u32)) -> (String, Vec<Rect4>) {
     let (w, h) = (size.0 as f64, size.1 as f64);
     let ratio = w.min(h) / w.max(h);
@@ -622,10 +644,19 @@ fn views(size: (u32, u32)) -> (String, Vec<Rect4>) {
         )
     };
     let filter = format!(
-        "fps=6:round=up,split[f][s];[f]scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:0:0:black,format=rgb24,setsar=1[base];[s]{scale},format=rgb24,setsar=1,split[a][b];[a]crop=320:320:0:0[left];[b]crop=320:320:{far}[right];[base][left][right]vstack=inputs=3"
+        "fps=6:round=up:start_time=0:eof_action=pass,split[f][s];[f]scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:0:0:black,format=rgb24,setsar=1[base];[s]{scale},format=rgb24,setsar=1,split[a][b];[a]crop=320:320:0:0[left];[b]crop=320:320:{far}[right];[base][left][right]vstack=inputs=3"
     );
     (filter, windows)
 }
+fn scan_view(size: (u32, u32), mode: Mode) -> (String, Vec<Rect4>) {
+    if mode == Mode::Quick {
+        return views(size);
+    }
+    let full = FULL.replace("320", "640");
+    let filter = full.replacen("fps=6:", &format!("fps={}:", mode.sample_hz()), 1);
+    (filter, vec![])
+}
+
 fn restore_tile(r: Rect4, window: Rect4) -> Rect4 {
     std::array::from_fn(|i| {
         let a = i % 2;
@@ -682,26 +713,19 @@ fn bridge(last: &[(Rect4, f64)], r: Rect4, t: f64) -> Option<(Rect4, f64)> {
         .max_by(|a, b| overlap(a.0, r).total_cmp(&overlap(b.0, r)))
 }
 
-fn cache_key(e: &Edit) -> Result<String, String> {
+fn cache_key(e: &Edit, mode: Mode) -> Result<String, String> {
     let meta = fs::metadata(&e.path).map_err(|err| err.to_string())?;
     let time = meta.modified().map_err(|err| err.to_string())?;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(format!(
-            "{}|{}|{:?}|{:?}|{}|{}",
-            e.path,
-            meta.len(),
-            time,
-            e.size,
-            e.a.to_bits(),
-            HASH
-        ))
-    ))
+    let mut key = format!("{}|{}|{:?}|{:?}|{}|{}",e.path,meta.len(),time,e.size,e.a.to_bits(),HASH);
+    if mode == Mode::Strict {
+        key.push_str("|focused-v1:");
+        key.push_str(&super::analysis_scope::visual_layout_key(e));
+    }
+    Ok(format!("{:x}", Sha256::digest(key)))
 }
-fn valid_chunk(samples: &Samples, duration: f64) -> bool {
+fn valid_chunk(samples: &Samples, duration: f64, hz: u32) -> bool {
     !samples.is_empty()
-        && samples.len() <= (duration * 6.).ceil() as usize
-        && samples.len() as f64 / 6. + 0.25 >= duration
+        && samples.len() == sample_count(duration,hz)
         && samples.iter().all(|s| {
             s.signature.len() == 256
                 && s.hits
@@ -720,10 +744,15 @@ fn scan_video(
     if !span.is_finite() || span <= 0. {
         return Err("Проверь границы видео.".into());
     }
-    let root = cache.join(cache_key(&e)?);
+    let rate=progress.mode.sample_hz();
+    let hz = f64::from(rate);
+    let coverage=VisualCoverage::capture(&e,progress.mode)
+        .ok_or("Не удалось подтвердить версию исходного файла.")?;
+    let root = cache.join(cache_key(&e, progress.mode)?);
     fs::create_dir_all(&root).map_err(|err| format!("Не удалось сохранить анализ: {err}"))?;
     let mut out = vec![];
     let mut offset = 0.;
+    let mut checked=0usize;
     let size = e.out_size();
     let mut pending: Vec<BlurRegion> = Vec::new();
     let mut scene = None;
@@ -735,17 +764,17 @@ fn scan_video(
             return Err("Проверка отменена.".into());
         }
         let remaining = span - offset;
-        let duration = if remaining < CHUNK + 1. / 6. {
+        let duration = if remaining < CHUNK + 1. / hz {
             remaining
         } else {
             CHUNK
         };
-        let base = (offset * 6.) as usize;
+        let base = (offset * hz) as usize;
         let file = root.join(format!("{base}-{}.json", duration.to_bits()));
-        let cached = fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Samples>(&b).ok())
-            .filter(|v| valid_chunk(v, duration));
+        let cached = fs::File::open(&file).ok()
+            .filter(|f|f.metadata().is_ok_and(|m|m.len()<=8*1024*1024))
+            .and_then(|f| serde_json::from_reader::<_,Samples>(std::io::BufReader::new(f)).ok())
+            .filter(|v| valid_chunk(v, duration, rate));
         let samples = if let Some(v) = cached {
             progress.reused.fetch_add(v.len(), Relaxed);
             v
@@ -758,23 +787,30 @@ fn scan_video(
                 offset,
                 duration,
             )?;
-            crate::store::write_json(&file, &v)
-                .map_err(|err| format!("Не удалось сохранить анализ: {err}"))?;
+            if !valid_chunk(&v,duration,rate) || !coverage.matches_input(&e,progress.mode) {
+                return Err("Не подтверждено покрытие отрезка или изменился исходник.".into());
+            }
+            // A disk error prevents reuse next time, not applying a finished
+            // scan. Nothing trusts the uncommitted or partial entry.
+            let _=crate::store::write_json(&file, &v);
             v
         };
+        checked=checked.checked_add(samples.len()).ok_or("Слишком длинная проверка.")?;
         for (i, sample) in samples.into_iter().enumerate() {
-            let t = offset + i as f64 / 6.;
-            e.select_scene(t);
+            let t = offset + i as f64 / hz;
+            let source_at=e.a+t;
+            e.select_scene(source_at);
             let cut = hard_cut(&previous, &sample.signature);
             previous = sample.signature;
-            if scene != Some(e.scene) || cut {
+            let changed_shot=scene.is_none_or(|old| !e.same_camera_shot(old,e.scene));
+            scene=Some(e.scene);
+            if changed_shot || cut {
                 shot = t;
                 history.clear();
                 for b in &mut pending {
                     b.length = Some(b.length.unwrap().min(t - b.at));
                 }
                 out.append(&mut pending);
-                scene = Some(e.scene);
             }
             let mut j = 0;
             while j < pending.len() {
@@ -784,7 +820,7 @@ fn scan_video(
                     j += 1;
                 }
             }
-            let regions = e.regions(size.0 as f32, size.1 as f32);
+            let regions = e.regions_at(size.0 as f32,size.1 as f32,source_at);
             history.retain(|(_, time)| t - *time <= 0.68);
             let mut current = vec![];
             for (r, review) in sample.hits {
@@ -826,7 +862,11 @@ fn scan_video(
         out.retain(|b| !b.review || b.length.unwrap_or_default() > 0.56001 || span <= 0.56);
     }
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
-    Ok(out)
+    if progress.stop.load(Relaxed) || !coverage.matches_input(&e,progress.mode) {
+        return Err("Проверка отменена или исходник изменился.".into());
+    }
+    let coverage=coverage.confirm(checked).ok_or("Отрезок проверен не полностью.")?;
+    Ok(ScanOutput {coverage,zones:out})
 }
 
 fn downsample(buf: &[u8]) -> Vec<u8> {
@@ -894,7 +934,7 @@ impl Decode {
             Self::QsvScale => vec!["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"],
         }
     }
-    fn filter(self, normal: &str, size: (u32, u32)) -> String {
+    fn filter(self, normal: &str, size: (u32, u32), hz: u32) -> String {
         let scale = match self {
             Self::CudaScale => "scale_cuda",
             Self::QsvScale => "scale_qsv",
@@ -902,7 +942,7 @@ impl Decode {
         };
         let h = 640u64 * size.1 as u64 / size.0.max(1) as u64;
         format!(
-            "fps=6:round=up,{scale}=w=640:h={h}:format=nv12,hwdownload,format=nv12,pad=640:640:0:0:black"
+            "fps={hz}:round=up:start_time=0:eof_action=pass,{scale}=w=640:h={h}:format=nv12,hwdownload,format=nv12,pad=640:640:0:0:black"
         )
     }
 }
@@ -924,9 +964,11 @@ fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> De
         return Cpu;
     }
     let start = (e.a + offset).to_string();
+    let hz = progress.mode.sample_hz();
+    let probe_frames = (2 * hz).to_string();
     let probe = |mode: Decode| {
         let mut args = mode.args();
-        let vf = mode.filter(normal, e.size);
+        let vf = mode.filter(normal, e.size, hz);
         args.extend([
             "-ss",
             &start,
@@ -938,7 +980,7 @@ fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> De
             "-vf",
             &vf,
             "-frames:v",
-            "12",
+            &probe_frames,
             "-pix_fmt",
             "rgb24",
             "-f",
@@ -1018,11 +1060,7 @@ fn scan_chunk(
     offset: f64,
     span: f64,
 ) -> Result<Samples, String> {
-    let normal = if progress.mode == Mode::Quick {
-        views(e.size).0
-    } else {
-        FULL.replace("320", "640")
-    };
+    let (normal, _) = scan_view(e.size, progress.mode);
     let mode = if progress.decode_failed.load(Relaxed) || !crate::ff::GPU_ON.load(Relaxed) {
         Decode::Cpu
     } else {
@@ -1105,12 +1143,10 @@ fn decode_chunk(
     let start = (e.a + offset).to_string();
     let duration = span.to_string();
     let detailed = progress.mode != Mode::Quick;
-    let (filter, tiles) = if detailed {
-        (FULL.replace("320", "640"), vec![])
-    } else {
-        views(e.size)
-    };
-    let filter = mode.filter(&filter, e.size);
+    let rate = progress.mode.sample_hz();
+    let hz = f64::from(rate);
+    let (filter, tiles) = scan_view(e.size, progress.mode);
+    let filter = mode.filter(&filter, e.size, rate);
     let mut args = mode.args();
     if e.a + offset > 0. {
         args.extend(["-ss", start.as_str()]);
@@ -1137,13 +1173,21 @@ fn decode_chunk(
         let mut image = vec![0f32; FRAME_BYTES];
         let mut out: Samples = vec![];
         let mut previous = Vec::new();
+        let mut previous_focus = None;
         let mut n = 0;
-        for batch in rx {
+        let strict = progress.mode == Mode::Strict;
+        let mut pipe_activity=std::time::Instant::now();
+        loop {
+            if progress.stop.load(Relaxed) { break; }
+            let batch=match rx.recv_timeout(std::time::Duration::from_millis(120)) {
+                Ok(batch)=>batch,
+                Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                Err(mpsc::RecvTimeoutError::Timeout) if pipe_activity.elapsed()<std::time::Duration::from_secs(30)=>continue,
+                Err(mpsc::RecvTimeoutError::Timeout)=>return Err("Чтение кадров остановилось. Отрезок не проверен.".into()),
+            };
             let Batch { frames, tensor } = batch.map_err(|e| e.to_string())?;
-            if progress.stop.load(Relaxed) {
-                break;
-            }
-            let repeated = frames.iter().all(|f| f.buf == previous);
+            let repeated = frames.iter().enumerate().all(|(k,f)| f.buf == previous
+                && (!strict || super::blur_focus::focus(e,e.a+offset+(n+k) as f64/hz) == previous_focus));
             let outputs = if repeated {
                 vec![]
             } else {
@@ -1160,21 +1204,21 @@ fn decode_chunk(
                         .predict(&image, progress)
                         .map_err(|e| e.to_string())
                 };
-                let t = n as f64 / 6.;
-                if t >= span {
+                let t = n as f64 / hz;
+                if n >= sample_count(span,rate) {
                     continue;
                 }
 
-                if buf == previous {
+                let focus = if strict { super::blur_focus::focus(e,e.a+offset+t) } else { None };
+                if buf == previous && focus == previous_focus {
                     out.push(out.last().unwrap().clone());
                     n += 1;
-                    progress.frames.store((offset * 6.) as usize + n, Relaxed);
+                    progress.frames.store((offset * hz) as usize + n, Relaxed);
                     continue;
                 }
                 let base = &outputs[k * BASE_OUTPUT..(k + 1) * BASE_OUTPUT];
                 let mut hits = vec![];
                 if detailed {
-                    let strict = progress.mode == Mode::Strict;
                     let candidates = boxes(&base, e.size, 0.045)?;
                     let recent = out.last().is_some_and(|s| !s.hits.is_empty());
                     if strict || recent || !candidates.is_empty() || n % 3 == 0 {
@@ -1186,6 +1230,17 @@ fn decode_chunk(
                             let confirmed = sure.iter().any(|&v| overlap(v, r) > 0.42)
                                 && candidates.iter().any(|&v| overlap(v, r) > 0.15);
                             hits.push((r, !confirmed));
+                        }
+                        // A small region rendered as the whole output can be missed by both
+                        // full-frame passes. Inspect that view even without a base candidate.
+                        if let Some((crop, crop_size, window)) = focus.and_then(|r|super::blur_focus::crop(&buf,e.size,r)) {
+                            let focused = predict(large,&crop)?;
+                            for r in boxes(&focused,crop_size,0.26)? {
+                                let rect=restore_tile(r,window);
+                                if !hits.iter().any(|&(v,_)|overlap(v,rect)>0.42) {
+                                    hits.push((rect,true));
+                                }
+                            }
                         }
                         // Verify small borderline regions at higher magnification.
                         for r in candidates.iter().take(2) {
@@ -1232,15 +1287,17 @@ fn decode_chunk(
                     signature: sig,
                 });
                 previous = buf;
+                previous_focus = focus;
                 n += 1;
-                progress.frames.store((offset * 6.) as usize + n, Relaxed);
+                progress.frames.store((offset * hz) as usize + n, Relaxed);
             }
+            pipe_activity=std::time::Instant::now();
         }
         if progress.stop.load(Relaxed) {
             return Err("Проверка отменена.".into());
         }
-        if n == 0 || n as f64 / 6. + 0.25 < span {
-            return Err("Не удалось прочитать весь отрывок.".into());
+        if !valid_chunk(&out,span,rate) {
+            return Err("Не удалось проверить последние кадры отрывка. Старые области сохранены.".into());
         }
         Ok(out)
     })();
@@ -1260,8 +1317,9 @@ fn clock(seconds: f64) -> String {
 }
 
 struct Job {
-    rx: mpsc::Receiver<Result<Vec<BlurRegion>, String>>,
+    rx: mpsc::Receiver<ScanResult>,
     progress: Arc<Progress>,
+    intent: VisualCoverage,
     stamp: String,
     path: String,
     span: f64,
@@ -1277,6 +1335,11 @@ pub(super) struct Scan {
     mode: Mode,
     job: Option<Job>,
     message: String,
+}
+
+impl Scan {
+    pub(super) fn requested_mode(&self)->Mode { self.mode }
+    pub(super) fn is_running(&self)->bool { self.job.is_some() }
 }
 
 impl EditorUi {
@@ -1295,12 +1358,12 @@ impl EditorUi {
         let job = self.auto_blur.job.take().unwrap();
         self.auto_blur.message = if job.progress.stop.load(Relaxed) {
             "Проверка остановлена. Запусти снова, чтобы продолжить.".into()
-        } else if self.e.path != job.path || super::stamp(&self.e) != job.stamp {
+        } else if self.e.path != job.path || super::stamp(&self.e) != job.stamp || !job.intent.matches_input(&self.e,job.progress.mode) {
             "Монтаж изменился. Запусти проверку заново.".into()
         } else {
             match result {
                 Err(msg) => msg,
-                Ok(zones) => {
+                Ok(ScanOutput {coverage,zones}) if coverage.is_current(&self.e,job.progress.mode) => {
                     self.blur_drag = None;
                     self.line_drag = None;
                     self.track_drag = None;
@@ -1332,25 +1395,29 @@ impl EditorUi {
                     }
                     let first = self.e.blurs.len();
                     let count = zones.len();
+                    if count > 0 { crate::logo::job_scenes::shield(); }
                     self.e.blurs.extend(zones);
+                    self.e.visual_coverage=Some(coverage);
                     if count > 0 && self.tool == super::BLUR_TOOL {
                         self.select_overlay(Layer::Blur(first));
                         self.jump_overlay(Layer::Blur(first), false);
                     }
                     self.commit_step();
                     if count == 0 {
-                        "Модель ничего не нашла.".into()
+                        format!("{}: в этом отрезке модель ничего не отметила. Перед экспортом просмотри клип полностью.",job.progress.mode.label())
                     } else {
-                        format!("Добавлено областей: {count}.")
+                        format!("{}: добавлено областей {count}. Проверь границы и просмотри клип целиком.",job.progress.mode.label())
                     }
                 }
+                Ok(_) => "Исходник или режим изменился. Результат не применён.".into(),
             }
         };
     }
     pub(super) fn auto_blur_ui(&mut self, ui: &mut Ui, p: &Pal) {
         if let Some(job) = &self.auto_blur.job {
             let n = job.progress.frames.load(Relaxed);
-            let f = (n as f64 / (job.span * 6.)).min(1.) as f32;
+            let hz = f64::from(job.progress.mode.sample_hz());
+            let f = (n as f64 / (job.span * hz)).min(1.) as f32;
             ui.horizontal(|ui| {
                 ui.add(
                     egui::ProgressBar::new(f)
@@ -1367,7 +1434,7 @@ impl EditorUi {
             });
             let reused = job.progress.reused.load(Relaxed);
             let fresh = n.saturating_sub(reused);
-            let mut info = format!("Проверено {} из {}", clock(n as f64 / 6.), clock(job.span));
+            let mut info = format!("Проверено {} из {}", clock(n as f64 / hz), clock(job.span));
             info += match job.progress.device.load(Relaxed) {
                 GPU => " · Видеокарта",
                 CPU => " · Процессор",
@@ -1384,13 +1451,13 @@ impl EditorUi {
                     _ => " · Чтение на GPU",
                 };
             }
-            if fresh >= 12 {
-                let left = (job.span * 6. - n as f64).max(0.) * job.started.elapsed().as_secs_f64()
+            if fresh as f64 >= 2. * hz {
+                let left = (job.span * hz - n as f64).max(0.) * job.started.elapsed().as_secs_f64()
                     / fresh as f64;
                 info += &format!(" · Осталось ≈ {}", clock(left));
             }
             if reused > 0 {
-                info += &format!(" · Из кэша {}", clock(reused as f64 / 6.));
+                info += &format!(" · Из кэша {}", clock(reused as f64 / hz));
             }
             w::wrap(ui, p, info, w::T_HINT, true);
             ui.ctx()
@@ -1408,6 +1475,9 @@ impl EditorUi {
                 &["Быстрый", "Точный", "Строгий"],
                 &mut index,
             );
+            if self.auto_blur.mode!=modes[index] {
+                self.auto_blur.message.clear();
+            }
             self.auto_blur.mode = modes[index];
             w::wrap(
                 ui,
@@ -1416,7 +1486,7 @@ impl EditorUi {
                     Mode::Quick => "Предварительная проверка · 12 МБ",
                     Mode::Accurate => "Для фильмов и сериалов · две модели, 111 МБ",
                     Mode::Strict => {
-                        "Двойная проверка каждого образца. Дольше, больше ложных срабатываний · 111 МБ"
+                        "До 15 кадров/с, две модели и дополнительная проверка увеличенной области. Дольше, возможны ложные срабатывания · 111 МБ"
                     }
                 },
                 w::T_HINT,
@@ -1437,7 +1507,7 @@ impl EditorUi {
                 p,
                 "Авторазмытие 18+",
                 Kind::Soft,
-                valid && !self.is_exporting(),
+                valid && !self.is_exporting() && !self.director.running(),
                 false,
             )
             .clicked()
@@ -1449,12 +1519,17 @@ impl EditorUi {
                     ..Default::default()
                 });
                 let e = self.e.clone();
+                let Some(intent)=VisualCoverage::capture(&e,progress.mode) else {
+                    self.auto_blur.message="Исходник недоступен. Старые области сохранены.".into();
+                    return;
+                };
                 let ctx = ui.ctx().clone();
                 self.auto_blur = Scan {
                     mode: progress.mode,
                     job: Some(Job {
                         rx,
                         progress: progress.clone(),
+                        intent,
                         stamp: super::stamp(&e),
                         path: e.path.clone(),
                         span: e.span(),
@@ -1552,6 +1627,10 @@ impl EditorUi {
             w::T_HINT,
             true,
         );
+        let mode=self.auto_blur.requested_mode();
+        if self.auto_blur.job.is_none() {
+            if let Some(note)=self.visual_review_note(mode) { w::wrap(ui,p,note,w::T_HINT,true); }
+        }
         if !self.auto_blur.message.is_empty() {
             w::wrap(ui, p, &self.auto_blur.message, w::T_TEXT, false);
         }
@@ -1591,12 +1670,32 @@ fn rejects_partial_or_invalid_cache() {
         };
         180
     ];
-    assert!(valid_chunk(&chunk, 30.));
+    assert!(valid_chunk(&chunk, 30., 6));
+    assert!(!valid_chunk(&chunk, 30., 15));
     chunk[1].hits.push(([0., 0., 1.5, 1.], true));
-    assert!(!valid_chunk(&chunk, 30.));
+    assert!(!valid_chunk(&chunk, 30., 6));
     chunk[1].hits.clear();
-    chunk.truncate(160);
-    assert!(!valid_chunk(&chunk, 30.));
+    assert!(valid_chunk(&chunk,30.,6));
+    chunk.truncate(179);
+    assert!(!valid_chunk(&chunk, 30., 6)); // Not even one missing sample is a complete chunk.
+}
+
+#[test]
+fn strict_sample_rate_is_consistent_across_decoders_and_cached_chunks() {
+    let size = (1280, 720);
+    let strict = Mode::Strict;
+    let (filter, _) = scan_view(size, strict);
+    for decode in [Decode::Cpu, Decode::D3d, Decode::Cuda, Decode::Qsv, Decode::CudaScale, Decode::QsvScale] {
+        assert!(decode.filter(&filter, size, strict.sample_hz()).starts_with("fps=15:"));
+    }
+    for mode in [Mode::Quick, Mode::Accurate] {
+        assert!(scan_view(size, mode).0.starts_with("fps=6:"));
+        assert_eq!(mode.cache_family(), format!("blur-cache-v3/{mode:?}-{LARGE_HASH}"));
+    }
+    assert!(strict.cache_family().contains("Strict-15hz-"));
+    let chunk = vec![Sample { hits: vec![], signature: vec![0; 256] }; 450];
+    assert!(valid_chunk(&chunk, CHUNK, strict.sample_hz()));
+    assert!(!valid_chunk(&chunk, CHUNK, 6));
 }
 
 #[test]
@@ -1628,7 +1727,7 @@ fn detector_smoke_video() {
     e.a = 0.;
     e.b = 2.;
     let progress = Arc::new(Progress::default());
-    assert!(scan(e, &progress, dir).unwrap().is_empty());
+    assert!(scan(e, &progress, dir).unwrap().zones.is_empty());
     assert_eq!(progress.frames.load(Relaxed), 12);
 }
 
@@ -1658,7 +1757,7 @@ fn check_scene_media() {
             ..Default::default()
         };
         let progress = Arc::new(Progress::default());
-        e.blurs = scan(e.clone(), &progress, dir.clone()).unwrap();
+        e.blurs = scan(e.clone(), &progress, dir.clone()).unwrap().zones;
         println!(
             "CASE {id} reused={} frames={} zones={}",
             progress.reused.load(Relaxed),
@@ -1668,7 +1767,7 @@ fn check_scene_media() {
         let action = fields.next();
         if action == Some("resume") {
             let next = Arc::new(Progress::default());
-            let loaded = scan(e.clone(), &next, dir.clone()).unwrap();
+            let loaded = scan(e.clone(), &next, dir.clone()).unwrap().zones;
             assert_eq!(loaded.len(), e.blurs.len());
             for (fresh, cached) in e.blurs.iter().zip(loaded) {
                 assert_eq!((fresh.at, fresh.length), (cached.at, cached.length));

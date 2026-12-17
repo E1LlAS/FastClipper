@@ -1,5 +1,7 @@
 fn main() {
-    let version = concat!(env!("CARGO_PKG_VERSION"), ".1");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    let version = env!("CARGO_PKG_VERSION");
     println!("cargo:rustc-env=FASTCLIPPER_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut r = winresource::WindowsResource::new();
@@ -41,6 +43,6 @@ fn main() {
   </application>
 </assembly>"#,
         );
-        let _ = r.compile();
+        r.compile().expect("failed to embed FastClipper Windows resources");
     }
 }

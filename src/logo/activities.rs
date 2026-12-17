@@ -60,9 +60,6 @@ pub(super) struct Routine {
     turn: usize,
     length: f32,
     variation: u32,
-    near: bool,
-    hide_at: Option<f64>,
-    hide: f32,
 }
 
 // Та же геометрия, что у большого Фастика, включая небольшую асимметрию глаз.
@@ -126,27 +123,6 @@ impl Routine {
         None
     }
 
-    pub(super) fn notice_cursor(&mut self, now: f64, near: bool) {
-        if near
-            && !self.near
-            && self.act == Some(Act::Phone)
-            && self.t > 0.85
-            && self.t < self.length - 0.7
-        {
-            self.hide_at = Some(now);
-        }
-        self.near = near;
-        if let Some(at) = self.hide_at {
-            let elapsed = (now - at) as f32;
-            self.hide = smooth((elapsed - 0.09) / 0.31);
-            if elapsed >= 0.41 {
-                self.act = None;
-                self.hide_at = None;
-                self.next = now + 5.;
-            }
-        }
-    }
-
     pub(super) fn preview(&mut self, now: f64, clicked: bool) {
         if clicked {
             let acts = [
@@ -178,8 +154,6 @@ impl Routine {
     }
 
     fn begin(&mut self, act: Act, now: f64) {
-        self.hide_at = None;
-        self.hide = 0.;
         self.length = act.duration();
         self.variation = 0;
         self.act = Some(act);
@@ -197,6 +171,7 @@ impl Routine {
         still: f32,
         seed: u32,
         asleep: bool,
+        may_start: bool,
     ) {
         if busy != self.working {
             self.working = busy;
@@ -215,6 +190,7 @@ impl Routine {
         }
         if asleep && !(busy && self.prefs.code && now >= self.job_at) {
             if self.act != Some(Act::Blanket) {
+                if !may_start { return; }
                 self.begin(Act::Blanket, now);
             }
             self.t = (now - self.start) as f32;
@@ -229,7 +205,7 @@ impl Routine {
                 self.act = None;
             }
         }
-        if self.prefs.clap && fresh && now >= self.next_clip {
+        if self.prefs.clap && fresh && now >= self.next_clip && (may_start || self.act.is_some()) {
             self.pending_clap = true;
             self.next_clip = now + 8.;
             self.next = now + 9.;
@@ -239,14 +215,14 @@ impl Routine {
             // Сначала убрать текущий предмет, даже если его только начали доставать.
             if act != Act::Clap && (self.pending_clap || (typing && act != Act::Type)
                 || (act == Act::Type && !busy && self.length.is_infinite())) {
-                if self.hide_at.is_none() {
-                    let end = self.t + act.put_away() * self.reach_phase(act);
-                    self.length = self.length.min(end);
-                }
+                let end = self.t + act.put_away() * self.reach_phase(act);
+                self.length = self.length.min(end);
                 self.next = self.next.min(now + 4.);
             }
             return;
         }
+        // Hover gates starting a new scene, never the existing epoch.
+        if !may_start { return; }
         if self.pending_clap {
             self.pending_clap = false;
             self.begin(Act::Clap, now);
@@ -358,7 +334,7 @@ impl Routine {
             Act::Peek | Act::Sweep => 0.,
             _ => 0.085 * spring(self.t - 0.43 * act.reach()),
         };
-        (accent + reach) * self.amount(act) * (1. - self.hide)
+        (accent + reach) * self.amount(act)
     }
 
     pub(super) fn lid_open(&self) -> f32 {
@@ -381,10 +357,9 @@ impl Routine {
     // Короткое приготовление, захват за корпусом, перенос через край и укладка.
     // При уборке тот же захват идёт обратно, чуть быстрее.
     fn reach_phase(&self, act: Act) -> f32 {
-        (1. - self.hide)
-            * (self.t / act.reach())
-                .min((self.length - self.t) / (act.put_away()))
-                .clamp(0., 1.)
+        (self.t / act.reach())
+            .min((self.length - self.t) / act.put_away())
+            .clamp(0., 1.)
     }
     fn elapsed(&self) -> f32 {
         (self.t - self.act.map_or(0., |a| a.reach() * 0.79)).max(0.)
@@ -631,9 +606,7 @@ impl Routine {
         };
         let k = self.amount(act);
         let t = self.action_time();
-        if self.hide_at.is_some() {
-            return (base, 0.);
-        }
+
         let (mut x, mut y, mut smile) = match act {
             Act::Ball => {
                 let (x, h) = self.toss();
@@ -1326,14 +1299,14 @@ mod tests {
         prefs.ball = false;
         r.configure(prefs);
         assert_eq!(r.act, None);
-        r.step(1., false, Some(1.), true, true, 4., 1, false);
-        r.step(2., true, None, true, false, 4., 1, false);
-        r.step(3., true, None, true, false, 4., 1, false);
+        r.step(1., false, Some(1.), true, true, 4., 1, false, true);
+        r.step(2., true, None, true, false, 4., 1, false, true);
+        r.step(3., true, None, true, false, 4., 1, false, true);
         assert_eq!(r.act, None);
         prefs.helper = true;
         prefs.peek = false;
         r.configure(prefs);
-        r.step(5., false, None, true, true, 4., 1, false);
+        r.step(5., false, None, true, true, 4., 1, false, true);
         assert_eq!(r.act, Some(Act::Sweep));
     }
 
@@ -1348,13 +1321,13 @@ mod tests {
         assert!(loaded.scenes.helper && loaded.scenes.movie);
         let mut r = Routine::default();
         r.configure(loaded.scenes);
-        r.step(0., false, None, true, true, 4., 1, false);
+        r.step(0., false, None, true, true, 4., 1, false, true);
         assert_eq!(r.act, Some(Act::Phone));
         assert_eq!(r.length, Act::Phone.duration());
         assert!(!r.watching_together());
-        r.step(1., false, None, false, true, 4., 1, false);
+        r.step(1., false, None, false, true, 4., 1, false, true);
         r.turn = 2;
-        r.step(25., false, None, true, true, 4., 1, false);
+        r.step(25., false, None, true, true, 4., 1, false, true);
         assert_eq!(r.act, Some(Act::Movie));
         assert_eq!(r.length, Act::Movie.duration());
     }
@@ -1484,19 +1457,36 @@ mod tests {
         }
     }
     #[test]
-    fn phone_reacts_once_to_approach() {
+    fn hover_preserves_all_activity_clocks() {
+        for act in [Act::Phone,Act::Movie,Act::Blanket,Act::Read,Act::Tea,Act::Ball,
+            Act::Type,Act::Clap,Act::Peek,Act::Sweep] {
+            let mut r=Routine::default();
+            r.begin(act,1.);
+            for n in 1..110 {
+                let t=n as f64/60.;
+                r.step(1.+t,act==Act::Type,None,true,false,0.,1,act==Act::Blanket,n%12==0);
+                assert_eq!(r.act,Some(act));
+                assert_eq!(r.start,1.);
+                assert!((r.t-t as f32).abs()<0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn hover_neither_starts_nor_restarts_a_phone() {
         let mut r = Routine::default();
-        r.begin(Act::Phone, 0.);
-        r.t = 3.;
-        r.notice_cursor(3., true);
-        assert_eq!(r.reach_phase(Act::Phone), 1.);
-        r.notice_cursor(3.24, true);
-        assert!((0.3..0.7).contains(&r.reach_phase(Act::Phone)));
-        r.notice_cursor(3.42, true);
+        r.step(0., false, None, true, true, 4., 1, false, false);
         assert!(!r.playing());
-        r.begin(Act::Movie, 4.);
-        r.t = 2.;
-        assert_eq!(r.reach_phase(Act::Movie), 1.);
+        r.begin(Act::Phone, 1.);
+        for (now, may_start) in [(2.6, true), (2.9, false), (3.4, true), (3.7, false)] {
+            r.step(now, false, None, true, false, 0., 1, false, may_start);
+            assert_eq!(r.act, Some(Act::Phone));
+            assert_eq!(r.start, 1.);
+            assert_eq!(r.t, (now - 1.) as f32);
+            assert_eq!(r.reach_phase(Act::Phone), 1.);
+        }
+        r.step(3.9, false, None, false, false, 0., 1, false, false);
+        assert!(!r.playing(), "intentional interruption must still work");
     }
 
     #[test]
@@ -1529,7 +1519,7 @@ mod tests {
                 turn,
                 ..Default::default()
             };
-            r.step(0., false, None, true, true, 4., 77, false);
+            r.step(0., false, None, true, true, 4., 77, false, true);
             assert_eq!(r.act, Some(act));
             assert!((min..=max).contains(&r.length));
             let end = r.length;
@@ -1537,7 +1527,7 @@ mod tests {
             let mut changed = false;
             for tick in 0..(end * 10.) as usize {
                 let t = tick as f32 / 10.;
-                r.step(t as f64, false, None, true, true, t + 4., 77, false);
+                r.step(t as f64, false, None, true, true, t + 4., 77, false, true);
                 assert_eq!(r.act, Some(act));
                 if t > period && t < end - act.put_away() {
                     assert_eq!(r.reach_phase(act), 1.);
@@ -1547,30 +1537,30 @@ mod tests {
                 }
             }
             assert!(changed);
-            r.step(end as f64, false, None, true, true, end, 77, false);
+            r.step(end as f64, false, None, true, true, end, 77, false, true);
             assert!(!r.playing());
         }
     }
 
     #[test]
-    fn approach_works_minutes_after_start() {
+    fn held_pointer_does_not_cut_a_long_phone_scene() {
         let mut r = Routine::default();
         r.begin(Act::Phone, 0.);
         r.length = 290.;
-        r.step(201., false, None, true, true, 201., 4, false);
-        r.notice_cursor(201., true);
-        r.notice_cursor(201.5, true);
-        assert!(!r.playing());
+        for now in [201., 201.5, 202., 290.] {
+            r.step(now, false, None, true, false, 0., 4, false, false);
+            assert_eq!(r.playing(), now < 290.);
+        }
     }
     #[test]
     fn phone_is_put_away_before_typing() {
         let mut r = Routine::default();
         for t in [4., 7., 7.7, 8.] {
-            r.step(t, t >= 7., None, true, true, 4., 77, false);
+            r.step(t, t >= 7., None, true, true, 4., 77, false, true);
             assert_eq!(r.act, Some(Act::Phone));
         }
         assert!((0.4..0.6).contains(&r.reach_phase(Act::Phone)));
-        r.step(8.4, true, None, true, true, 4., 77, false);
+        r.step(8.4, true, None, true, true, 4., 77, false, true);
         assert_eq!(r.act, Some(Act::Type));
         assert_eq!(r.t, 0.);
     }
@@ -1578,14 +1568,14 @@ mod tests {
     fn job_keeps_laptop_open_until_finished() {
         let mut r = Routine::default();
         for t in [0., 1., 25., 130., 601.] {
-            r.step(t, true, None, true, true, 4., 77, false);
+            r.step(t, true, None, true, true, 4., 77, false, true);
         }
         assert_eq!(r.act, Some(Act::Type));
         assert_eq!(r.start, 1.);
         assert_eq!(r.reach_phase(Act::Type), 1.);
-        r.step(602., false, None, true, true, 602., 77, false);
+        r.step(602., false, None, true, true, 602., 77, false, true);
         let close = Act::Type.put_away() as f64;
-        r.step(602. + close * 0.5, false, None, true, true, 602., 77, false);
+        r.step(602. + close * 0.5, false, None, true, true, 602., 77, false, true);
         assert!((r.reach_phase(Act::Type) - 0.5).abs() < 0.001);
         r.step(
             602. + close + 0.01,
@@ -1596,17 +1586,18 @@ mod tests {
             603.,
             77,
             false,
+            true,
         );
         assert!(!r.playing());
     }
     #[test]
     fn lingering_phone_yields_to_interaction() {
         let mut a = Routine::default();
-        a.step(4., false, None, true, true, 4., 5, false);
-        a.step(17., false, None, true, true, 17., 5, false);
+        a.step(4., false, None, true, true, 4., 5, false, true);
+        a.step(17., false, None, true, true, 17., 5, false, true);
         assert_eq!(a.act, Some(Act::Phone));
         assert_eq!(a.amount(Act::Phone), 1.);
-        a.step(17.1, false, None, false, true, 0., 5, false);
+        a.step(17.1, false, None, false, true, 0., 5, false, true);
         assert_eq!(a.act, None);
         a.preview(18., true);
         assert_eq!(a.act, Some(Act::Movie));
@@ -1631,28 +1622,28 @@ mod tests {
         .enumerate()
         {
             let now = 20. * i as f64;
-            r.step(now, false, None, true, true, 4., 1, false);
+            r.step(now, false, None, true, true, 4., 1, false, true);
             assert_eq!(r.act, Some(act));
-            r.step(now + 0.5, false, None, false, true, 4.5, 1, false);
+            r.step(now + 0.5, false, None, false, true, 4.5, 1, false, true);
             assert!(!r.playing());
         }
     }
     #[test]
     fn new_clip_interrupts_typing_once() {
         let mut r = Routine::default();
-        r.step(0., true, None, true, false, 0., 0, false);
-        r.step(1., true, None, true, false, 0., 0, false);
+        r.step(0., true, None, true, false, 0., 0, false, true);
+        r.step(1., true, None, true, false, 0., 0, false, true);
         assert_eq!(r.act, Some(Act::Type));
-        r.step(2., false, Some(2.), true, false, 0., 0, false);
+        r.step(2., false, Some(2.), true, false, 0., 0, false, true);
         assert_eq!(r.act, Some(Act::Type));
-        r.step(2.4, false, Some(2.), true, false, 0., 0, false);
+        r.step(2.4, false, Some(2.), true, false, 0., 0, false, true);
         assert!((0.2..0.5).contains(&r.reach_phase(Act::Type)));
-        r.step(3., false, Some(2.), true, false, 0., 0, false);
+        r.step(3., false, Some(2.), true, false, 0., 0, false, true);
         assert_eq!(r.act, Some(Act::Clap));
-        r.step(5., false, Some(5.), true, false, 0., 0, false);
+        r.step(5., false, Some(5.), true, false, 0., 0, false, true);
         assert_eq!(r.act, None);
-        r.step(14., false, Some(14.), false, true, 0., 0, false);
-        r.step(14.1, false, Some(14.), true, true, 0., 0, false);
+        r.step(14., false, Some(14.), false, true, 0., 0, false, true);
+        r.step(14.1, false, Some(14.), true, true, 0., 0, false, true);
         assert_eq!(r.act, None);
     }
     #[test]
@@ -1665,19 +1656,19 @@ mod tests {
         assert!(r.sleeping() && !r.playing());
         r.preview(3601., true);
         assert_eq!(r.act, Some(Act::Peek));
-        r.step(3640., false, None, true, true, 39., 0, true);
-        r.step(7200., false, None, true, true, 3599., 0, true);
+        r.step(3640., false, None, true, true, 39., 0, true, true);
+        r.step(7200., false, None, true, true, 3599., 0, true, true);
         assert!(r.sleeping() && !r.playing());
     }
     #[test]
     fn blanket_settles_and_releases() {
         let mut r = Routine::default();
-        r.step(40., false, None, true, true, 40., 0, true);
+        r.step(40., false, None, true, true, 40., 0, true, true);
         assert!(r.playing());
-        r.step(44., false, None, true, true, 44., 0, true);
+        r.step(44., false, None, true, true, 44., 0, true, true);
         assert_eq!(r.act, Some(Act::Blanket));
         assert!(!r.playing());
-        r.step(45., false, None, true, true, 0., 0, false);
+        r.step(45., false, None, true, true, 0., 0, false, true);
         assert_eq!(r.act, None);
     }
 }

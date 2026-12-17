@@ -1,27 +1,39 @@
 //! Чёткость нейросетью: Real-ESRGAN (сборка ncnn для Vulkan) увеличивает каждый кадр отрезка вдвое.
-//! Работает на любой видеокарте с Vulkan: NVIDIA, AMD, Intel. Инструмент докачивается один раз.
+//! Работает на любой видеокарте с Vulkan: NVIDIA, AMD, Intel. Инструмент устанавливается отдельно; экспорт ничего не скачивает.
 use std::path::{Path, PathBuf};
 use crate::export_progress::{Progress,Stage};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-const URL: &str = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip";
+#[cfg(windows)]
+mod vulkan_probe;
+#[cfg(windows)]
+pub(crate) const VULKAN_PROBE_ARG: &str = vulkan_probe::ARG;
+#[cfg(windows)]
+pub(crate) fn run_vulkan_probe_worker() -> ! { vulkan_probe::worker() }
+pub const SETUP_URL: &str = "https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0";
+pub const DRIVER_URL: &str = "https://www.khronos.org/vulkan/";
 const EXE: &str = "realesrgan-ncnn-vulkan.exe";
 /// модель для видео: быстрая, увеличивает вдвое
 const MODEL: &str = "realesr-animevideov3";
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     crate::store::tools_dir().join("realesrgan")
 }
 
-fn find(d: &Path) -> Option<PathBuf> {
+fn find(d: &Path, depth: u8) -> Option<PathBuf> {
+    if depth == 0 { return None; }
     for e in std::fs::read_dir(d).ok()?.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            if let Some(x) = find(&p) {
+        let kind = match e.file_type() { Ok(kind) => kind, Err(_) => continue };
+        if kind.is_dir() {
+            if let Some(x) = find(&p, depth - 1) {
                 return Some(x);
             }
-        } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EXE)) {
+        } else if kind.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EXE))
+            && p.parent().is_some_and(|base| ["realesr-animevideov3-x2.param", "realesr-animevideov3-x2.bin"]
+                .iter().all(|model| base.join("models").join(model).is_file()))
+        {
             return Some(p);
         }
     }
@@ -29,7 +41,130 @@ fn find(d: &Path) -> Option<PathBuf> {
 }
 
 pub fn exe() -> Option<PathBuf> {
-    find(&dir())
+    find(&dir(), 8)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Availability { Checking, Ready, Unsupported, Missing, NoDevice, Unknown }
+
+impl Availability {
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::Checking => Some("Проверяю установку Real-ESRGAN и Vulkan."),
+            Self::Unsupported => Some("В этой сборке чёткость доступна только в Windows."),
+            Self::Missing => Some("Нужны Real-ESRGAN для Windows и папка models из архива. Экспорт их не скачивает."),
+            Self::NoDevice => Some("Vulkan не обнаружил совместимого устройства. Проверь драйвер видеокарты."),
+            Self::Unknown => Some("Не удалось проверить доступность. Попробуй ещё раз."),
+        }
+    }
+}
+const CHECK_LIMIT: Duration = Duration::from_secs(6);
+const MISSING_RECHECK: Duration = Duration::from_secs(4);
+
+struct Capability {
+    state: Availability,
+    installed: Option<bool>,
+    at: Option<Instant>,
+    generation: u64,
+}
+impl Capability {
+    const fn new() -> Self {
+        Self { state: Availability::Unknown, installed:None, at: None, generation: 0 }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.state == Availability::Checking && self.at.is_some_and(|at| now.saturating_duration_since(at) >= CHECK_LIMIT) {
+            self.generation = self.generation.wrapping_add(1);
+            self.state = Availability::Unknown;
+            self.at = Some(now);
+        }
+    }
+
+    fn begin(&mut self, now: Instant) -> Option<u64> {
+        self.expire(now);
+        let missing_recheck=matches!(self.state, Availability::Missing|Availability::Ready)
+            && self.at.is_some_and(|at| now.saturating_duration_since(at) >= MISSING_RECHECK);
+        if self.at.is_some() && !missing_recheck { return None; }
+        self.generation = self.generation.wrapping_add(1);
+        self.state = Availability::Checking;
+        self.at = Some(now);
+        Some(self.generation)
+    }
+
+    fn complete(&mut self, generation: u64, state: Availability, now: Instant) {
+        self.expire(now);
+        if self.state == Availability::Checking && self.generation == generation {
+            self.state = state;
+            self.at = Some(now);
+        }
+    }
+
+    fn retry(&mut self, now: Instant) {
+        self.expire(now);
+        if self.state != Availability::Checking {
+            self.generation = self.generation.wrapping_add(1);
+            self.state = Availability::Unknown;
+            self.at = None;
+        }
+    }
+}
+static CAPABILITY: std::sync::Mutex<Capability> = std::sync::Mutex::new(Capability::new());
+
+pub fn refresh_capability() {
+    CAPABILITY.lock().unwrap().retry(Instant::now());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CapabilityStatus {
+    pub(crate) state: Availability,
+    pub(crate) installed: Option<bool>,
+}
+impl CapabilityStatus {
+    pub(crate) fn offers_install(self) -> bool {
+        self.state == Availability::Missing && self.installed == Some(false)
+    }
+}
+
+pub fn availability(ctx: &egui::Context) -> Availability { capability_status(ctx).state }
+
+pub(crate) fn capability_status(ctx: &egui::Context) -> CapabilityStatus {
+    if !cfg!(windows) { return CapabilityStatus { state:Availability::Unsupported, installed:None }; }
+    let mut cached = CAPABILITY.lock().unwrap();
+    if let Some(generation) = cached.begin(Instant::now()) {
+        let ctx = ctx.clone();
+        let task = std::thread::Builder::new().name("fc-check-realesrgan".into()).spawn(move || {
+            // Keep installation separate from GPU response: a broken
+            // driver is not evidence that these exact local assets vanished.
+            let installed=exe().is_some();
+            let state = if !installed {
+                Availability::Missing
+            } else {
+                #[cfg(windows)]
+                { vulkan_probe::checked(Duration::from_secs(4)) }
+                #[cfg(not(windows))]
+                { Availability::Unsupported }
+            };
+            let mut cached=CAPABILITY.lock().unwrap();
+            let now=Instant::now();
+            cached.expire(now);
+            if cached.state==Availability::Checking && cached.generation==generation {
+                cached.installed=Some(installed);
+            }
+            cached.complete(generation, state, now);
+            drop(cached);
+            ctx.request_repaint();
+        });
+        if task.is_err() { cached.complete(generation, Availability::Unknown, Instant::now()); }
+    }
+    if matches!(cached.state, Availability::Checking | Availability::Missing) {
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+    CapabilityStatus {state:cached.state,installed:cached.installed}
+}
+
+fn no_ncnn_device(stderr: &str) -> bool {
+    stderr.lines().any(|line| line.trim().eq_ignore_ascii_case("invalid gpu device"))
 }
 
 /// С прошлого запуска известна фактическая скорость и высота исходного кадра.
@@ -51,45 +186,6 @@ pub fn estimate(frames: f64, height: u32) -> f64 {
     predicted_seconds(frames,height,&history)
 }
 
-/// Докачивает инструмент (около 45 МБ), если его ещё нет.
-fn ensure(step: &dyn Fn(String), progress:&Progress) -> Result<PathBuf, String> {
-    progress.check()?;
-    if let Some(e) = exe() {
-        return Ok(e);
-    }
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-    progress.begin(Stage::Download);
-    step("Скачиваю нейросеть для чёткости, один раз, около 45 МБ…".into());
-    // Чтение из сети может блокироваться до таймаута. После отмены редактор
-    // не ждёт соединения. У каждой попытки свой временный файл, и только
-    // действующее задание имеет право приступить к распаковке.
-    let stop=progress.stop.clone();
-    let (tx,rx)=std::sync::mpsc::channel();
-    let task=std::thread::spawn(move || -> Result<crate::store::PendingFile,String> {
-        let (zip_file,handle)=crate::store::PendingFile::create(&dir().join("realesrgan.zip"),"zip")
-            .map_err(|e|crate::store::disk_hint(&e))?;
-        drop(handle);
-        crate::twitch::download(URL,zip_file.path(),Some(&stop),|part| { let _=tx.send(part); })?;
-        Ok(zip_file)
-    });
-    loop {
-        progress.check()?;
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(part)=>progress.fraction(part),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
-        }
-    }
-    let archive=task.join().map_err(|_|"не удалось загрузить нейросеть")??;
-    progress.check()?;
-    progress.begin(Stage::Unpack);
-    let f = std::fs::File::open(archive.path()).map_err(|e| e.to_string())?;
-    let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-    z.extract(dir()).map_err(|e| e.to_string())?;
-    drop(z);
-    progress.check()?;
-    exe().ok_or("в архиве нет программы для чёткости".into())
-}
 
 fn count(d: &Path) -> u32 {
     std::fs::read_dir(d).map(|r| r.flatten().filter(|entry| {
@@ -119,7 +215,18 @@ fn error_tail(mut pipe:impl Read) -> String {
 
 /// Делает отрезок `[ss, ss+t]` исходника вдвое чётче. Возвращает файл со звуком, его ширину и высоту.
 pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), progress:&Progress) -> Result<(PathBuf, u32, u32), String> {
-    let exe = ensure(step, progress)?;
+    if !cfg!(windows) { return Err("Для чёткости нейросетью нужна сборка Windows.".into()); }
+    let probe_generation = {
+        let capability = CAPABILITY.lock().unwrap();
+        if capability.state == Availability::NoDevice {
+            return Err("Не найдено устройство Vulkan. Проверь драйвер или отключи чёткость.".into());
+        }
+        capability.generation
+    };
+    let Some(exe)=exe() else {
+            refresh_capability();
+            return Err("Установи Real-ESRGAN и модели вручную или отключи чёткость перед экспортом.".into());
+        };
     progress.check()?;
     let (fin, fout) = (work.join("up_in"), work.join("up_out"));
     let _ = std::fs::remove_dir_all(&fin);
@@ -176,8 +283,16 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
     let done = count(&fout);
     if !status.success() || done < n {
         let low = err.to_lowercase();
-        return Err(if low.contains("vulkan") || low.contains("gpu") || low.contains("device") {
-            "нужна видеокарта с поддержкой Vulkan, а её не нашлось".into()
+        return Err(if no_ncnn_device(&err) {
+            let mut capability = CAPABILITY.lock().unwrap();
+            if capability.generation == probe_generation {
+                // Ignore alerts from an export started before a manual retry.
+                capability.state = Availability::NoDevice;
+                capability.at = Some(Instant::now());
+            }
+            "Real-ESRGAN не нашёл устройство Vulkan. Проверь драйвер видеокарты.".into()
+        } else if low.contains("vulkan") || low.contains("gpu") {
+            "Real-ESRGAN не смог обработать кадры через Vulkan.".into()
         } else {
             format!("нейросеть не справилась ({} из {n} кадров)", done.min(n))
         });
@@ -187,11 +302,17 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
     step("Чёткость: собираю клип обратно…".into());
     let up = work.join("up.mp4");
     let pat_out = fout.join("%06d.jpg").to_string_lossy().to_string();
-    let (v, _) = crate::ff::video_args(14, true, true);
+        let (v,hardware)=crate::ff::video_args(14,true,true);
     let mut a: Vec<String> = ["-framerate", "30", "-i", pat_out.as_str(), "-ss", sss.as_str(), "-t", ts.as_str(), "-i", src, "-map", "0:v", "-map", "1:a?"].map(String::from).to_vec();
-    a.extend(v);
+        let start=a.len();a.extend(v);let end=a.len();
     a.extend(["-c:a", "aac", "-b:a", "192k", "-shortest", &up.to_string_lossy()].map(String::from));
-    let r = progress.ffmpeg(Stage::Assemble,t,&a);
+        let mut r=progress.ffmpeg(Stage::Assemble,t,&a);
+        progress.check()?;
+        if hardware && (!crate::ff::ok(&r) || !up.is_file()) && !crate::ff::memory_error(r.status.code(),&r.stderr){
+            step("Чёткость: повторяю сборку кадров на процессоре…".into());
+            a.splice(start..end,crate::ff::video_args(14,true,false).0);
+            r=progress.ffmpeg(Stage::Assemble,t,&a);
+        }
     progress.check()?;
     let _ = std::fs::remove_dir_all(&fin);
     let _ = std::fs::remove_dir_all(&fout);
@@ -217,11 +338,69 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_probe_can_be_retried_without_a_late_response_masking_it() {
+        use super::{Availability::*, Capability, CHECK_LIMIT};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut state = Capability::new();
+        let first = state.begin(now).unwrap();
+        state.retry(now + Duration::from_secs(1));
+        assert_eq!(state.begin(now + Duration::from_secs(1)), None);
+        assert_eq!(state.state, Checking);
+        let expired = now + CHECK_LIMIT;
+        assert_eq!(state.begin(expired), None);
+        assert_eq!(state.state, Unknown);
+        state.retry(expired);
+        let next = state.begin(expired).unwrap();
+        assert_ne!(next, first);
+        state.complete(first, NoDevice, expired);
+        assert_eq!(state.state, Checking);
+        state.complete(next, Ready, expired);
+        assert_eq!(state.state, Ready);
+    }
+
+    #[test]
+    fn missing_installation_is_checked_again_without_a_manual_retry() {
+        use super::{Availability::*, Capability, MISSING_RECHECK};
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut state = Capability::new();
+        let first = state.begin(now).unwrap();
+        state.complete(first, Missing, now);
+        assert_eq!(state.state, Missing);
+        assert_eq!(state.begin(now), None);
+        assert!(state.begin(now + MISSING_RECHECK).is_some());
+        assert_eq!(state.state, Checking);
+    }
+
+    #[test]
     fn large_diagnostics_are_drained_and_bounded() {
         let mut bytes=vec![b'x';1_048_576];
         bytes.extend_from_slice(b"Vulkan device error");
         let text=super::error_tail(bytes.as_slice());
         assert_eq!(text.len(),16*1024);
         assert!(text.ends_with("Vulkan device error"));
+    }
+}
+
+#[test]
+fn gpu_errors_do_not_conflate_ffmpeg_or_other_vulkan_failures() {
+    assert!(no_ncnn_device("vulkan info\ninvalid gpu device\r\n"));
+    assert!(!no_ncnn_device("could not load CUDA / NVENC"));
+    assert!(!no_ncnn_device("Vulkan allocation failed after frame 10"));
+    assert!(Availability::Ready.reason().is_none());
+    for state in [Availability::Checking, Availability::Unsupported, Availability::Missing, Availability::NoDevice, Availability::Unknown] {
+        assert!(state.reason().is_some());
+    }
+}
+
+
+#[test]
+fn settings_download_requires_absent_files_not_a_driver_error() {
+    use Availability::*;
+    for (state, installed, expected) in [(Ready,Some(true),false),(NoDevice,Some(true),false),
+        (Unknown,Some(true),false),(Unknown,None,false),(Checking,None,false),
+        (Missing,Some(false),true),(Missing,Some(true),false),(Unsupported,None,false)] {
+        assert_eq!(CapabilityStatus {state,installed}.offers_install(),expected);
     }
 }

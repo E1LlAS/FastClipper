@@ -30,9 +30,12 @@ pub struct Snapshot {
     pub remaining: Option<u64>,
     pub stalled: Option<u64>,
     pub stopping: bool,
+    pub encoder: Option<&'static str>,
 }
 
 struct Meter {
+    encoder: Option<&'static str>,
+    activity: Option<Instant>,
     stage: Stage,
     frames: Option<(u32,u32)>,
     samples: VecDeque<(Instant,f64)>,
@@ -40,7 +43,7 @@ struct Meter {
 
 impl Meter {
     fn new(stage:Stage, now:Instant) -> Self {
-        Self { stage, frames:None, samples:VecDeque::from([(now,0.)]) }
+        Self { encoder:None, activity:None, stage, frames:None, samples:VecDeque::from([(now,0.)]) }
     }
 
     fn observe(&mut self, now:Instant, fraction:f64) {
@@ -57,7 +60,7 @@ impl Meter {
         let (start,base) = self.samples[0];
         let (last,fraction) = *self.samples.back().unwrap();
         let elapsed = last.duration_since(start).as_secs_f64();
-        let idle = now.duration_since(last).as_secs();
+        let idle = now.duration_since(self.activity.unwrap_or(last).max(last)).as_secs();
         let stall_after = if self.samples.len() > 1 {
             (4.*elapsed/(self.samples.len()-1) as f64).ceil().max(20.) as u64
         } else { 20 };
@@ -66,7 +69,7 @@ impl Meter {
             && !stopping && fraction < 1. && fraction > base {
             Some(((1.-fraction)*elapsed/(fraction-base)).ceil().max(1.) as u64)
         } else { None };
-        Snapshot {stage:self.stage, frames:self.frames, fraction, remaining, stalled, stopping}
+        Snapshot {encoder:self.encoder,stage:self.stage, frames:self.frames, fraction, remaining, stalled, stopping}
     }
 }
 
@@ -84,6 +87,19 @@ impl Default for Progress {
 impl Progress {
     pub fn snapshot(&self) -> Snapshot {
         self.meter.lock().unwrap().view(Instant::now(),self.cancelled())
+    }
+
+    pub fn can_retry_startup(&self) -> bool { self.can_retry_before_output(15) }
+
+    /// The caller must establish that an actual hardware encoder failed to
+    /// start. Slow startup alone is not evidence that CPU fallback is safe.
+    pub(crate) fn can_retry_hardware_init(&self) -> bool { self.can_retry_before_output(75) }
+
+    fn can_retry_before_output(&self, seconds: u64) -> bool {
+        let m = self.meter.lock().unwrap();
+        !self.cancelled() && m.stage == Stage::Encode && m.activity.is_none()
+            && m.samples.back().unwrap().1 == 0.
+            && m.samples[0].0.elapsed() < Duration::from_secs(seconds)
     }
 
     pub fn cancel(&self) {
@@ -118,15 +134,33 @@ impl Progress {
     }
 
     pub fn ffmpeg<S:AsRef<std::ffi::OsStr>>(&self, stage:Stage, seconds:f64, args:&[S]) -> std::process::Output {
+        self.ffmpeg_with(None, stage, seconds, args)
+    }
+
+    pub fn ffmpeg_with<S:AsRef<std::ffi::OsStr>>(&self, exe: Option<&std::path::Path>, stage:Stage, seconds:f64, args:&[S]) -> std::process::Output {
         self.begin(stage);
         let codec = args.windows(2).find(|a| a[0].as_ref()=="-c:v")
             .and_then(|a| a[1].as_ref().to_str())
             .filter(|s| matches!(*s,"libx264"|"h264_nvenc"|"h264_amf"|"h264_qsv"|"h264_mf"|"copy")).unwrap_or("auto");
+        if stage == Stage::Encode {
+            self.meter.lock().unwrap().encoder = match codec {
+                "h264_nvenc" => Some("NVIDIA NVENC"),
+                "h264_amf" => Some("AMD AMF"),
+                "h264_qsv" => Some("Intel QSV"),
+                "h264_mf" => Some("Media Foundation"),
+                "libx264" => Some("CPU"),
+                _ => None,
+            };
+        }
         let opencl=args.iter().any(|a| a.as_ref()=="-init_hw_device");
         crate::diagnostics::record(format_args!("FFmpeg | {codec} OpenCL={opencl} длина={seconds:.2}с"));
         let mut last=Instant::now();
-        let result=crate::ff::run_monitored(args,&self.stop,Duration::MAX,Some((seconds,&mut |part|{
-            self.fraction(part);
+        let result=crate::ff::run_monitored_with(exe,args,&self.stop,Duration::MAX,Some((seconds,&mut |part|{
+            let now = Instant::now();
+            let mut m = self.meter.lock().unwrap();
+            if stage == Stage::Encode { m.activity = Some(now); }
+            m.observe(now,part);
+            drop(m);
             if last.elapsed()>=Duration::from_secs(10) {
                 crate::diagnostics::record(format_args!("FFmpeg | {codec} {:.0}%",part*100.));
                 last=Instant::now();
@@ -140,6 +174,48 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_are_only_allowed_before_encoding_activity() {
+        let p = Progress::default();
+        p.begin(Stage::Encode);
+        assert!(p.can_retry_startup());
+        p.meter.lock().unwrap().activity = Some(Instant::now()); // Even without positive time.
+        assert!(!p.can_retry_startup());
+        p.begin(Stage::Encode);
+        p.fraction(0.99);
+        assert!(!p.can_retry_startup());
+        p.begin(Stage::Encode);
+        p.cancel();
+        assert!(!p.can_retry_startup());
+    }
+
+    #[test]
+    fn known_hardware_init_error_can_retry_after_slow_start_but_never_after_output() {
+        let p=Progress::default();
+        p.begin(Stage::Encode);
+        p.meter.lock().unwrap().samples[0].0 -= Duration::from_secs(20);
+        assert!(!p.can_retry_startup());
+        assert!(p.can_retry_hardware_init());
+        p.meter.lock().unwrap().activity=Some(Instant::now());
+        assert!(!p.can_retry_hardware_init());
+        p.begin(Stage::Encode);
+        p.meter.lock().unwrap().samples[0].0 -= Duration::from_secs(80);
+        assert!(!p.can_retry_hardware_init());
+        p.cancel();
+        assert!(!p.can_retry_hardware_init());
+    }
+
+    #[test]
+    fn ongoing_activity_at_99_percent_is_not_a_stall() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut m = Meter::new(Stage::Encode, start);
+        m.observe(at(1), 0.99);
+        m.activity = Some(at(29));
+        assert_eq!(m.view(at(30),false).stalled, None);
+        assert_eq!(m.view(at(59),false).stalled, Some(30));
+    }
+
     #[test]
     fn only_observed_progress_changes_remaining_time() {
         let t=Instant::now();
