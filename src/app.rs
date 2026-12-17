@@ -5548,7 +5548,7 @@ fn streamer_base_double_click_activates_only_same_row() {
             activated=simple_table(ui,&p,"base",&[("Имя",0.),("Оценка",100.)],
                 &[vec!["A".into(),"60".into()],vec!["B".into(),"55".into()]],
                 &["a".into(),"b".into()],&mut selected,240.,"");
-        });
+        }).textures_delta.clear();
         (activated, selected.clone())
     };
     frame(None,false);
