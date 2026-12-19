@@ -137,6 +137,24 @@ impl Rare {
     }
 }
 
+/// Audio-only picks are provisional until the extracted file contains the
+/// predicted passage. This also catches source/stream timestamp and track
+/// mismatches. Chat-confirmed visual moments do not require sound.
+fn verify_vod_audio(
+    check: Option<score::VodAudioCheck>, file: &str, relative_event: u64,
+    duration: u64, stop: &AtomicBool,
+) -> Result<(), String> {
+    let Some(check) = check else { return Ok(()); };
+    let from = relative_event.saturating_sub(4);
+    let to = relative_event.saturating_add(5).min(duration);
+    if to <= from { return Err("звуковой момент не вошёл в границы клипа".into()); }
+    let levels = ff::vod_levels(file, from as f64, (to - from) as f64, Some(stop), |_| {});
+    if stop.load(Ordering::Relaxed) { return Err("остановлено".into()); }
+    if levels.is_empty() { return Err("не удалось проверить звук вырезанного момента".into()); }
+    if !check.matches(&levels) { return Err("в вырезанном фрагменте звуковой момент не подтвердился".into()); }
+    Ok(())
+}
+
 /// Причина без цифр: адреса и счётчики в тексте ошибки меняются от попытки к попытке, а причина та же.
 fn same_key(why: &str) -> String {
     why.chars().filter(|c| !c.is_ascii_digit()).collect()
@@ -774,7 +792,7 @@ impl Engine {
                 return Err("остановлено".into());
             }
             let zeros = chat.as_ref().map(|c| vec![0u32; c.len()]);
-            let moments = score::find_moments(info.length as usize, chat.as_deref(), zeros.as_deref(), lv.as_deref(), cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize, (cfg.pre as u64, cfg.post as u64, cfg.context));
+            let moments = score::find_youtube_moments(info.length as usize, chat.as_deref(), zeros.as_deref(), lv.as_deref(), cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize, (cfg.pre as u64, cfg.post as u64, cfg.context));
             if moments.is_empty() {
                 self.log(format!("YouTube: моментов с оценкой от {} не нашлось", cfg.min_score));
             }
@@ -1282,11 +1300,11 @@ impl Engine {
             let mut audio: Option<Vec<f64>> = None;
             if let (true, Some(au)) = (cfg.use_audio, audio_url.as_ref().or(Some(&video_url))) {
                 let parts = if length > 1200 { 4 } else { 1 };
-                let size = length as f64 / parts as f64;
+                let boundary = |index: usize| index * length / parts;
                 let prog: Vec<AtomicUsize> = (0..parts).map(|_| AtomicUsize::new(0)).collect();
                 let idx: Vec<usize> = (0..parts).collect();
                 let chunks = extra::par_map(&idx, parts, |&i| {
-                    ff::levels(au, Some(i as f64 * size), Some(size), Some(&self.stop), |sec| {
+                    ff::vod_levels(au, boundary(i) as f64, (boundary(i + 1) - boundary(i)) as f64, Some(&self.stop), |sec| {
                         prog[i].store(sec, Ordering::Relaxed);
                         if sec % 20 == 0 {
                             let s: usize = prog.iter().map(|p| p.load(Ordering::Relaxed)).sum();
@@ -1297,7 +1315,7 @@ impl Engine {
                 });
                 let mut a = vec![];
                 for (i, ch) in chunks.into_iter().enumerate() {
-                    let want = ((i + 1) as f64 * size).round() as usize - (i as f64 * size).round() as usize;
+                    let want = boundary(i + 1) - boundary(i);
                     let mut ch = ch;
                     ch.resize(want, -90.0);
                     a.extend(ch);
@@ -1322,7 +1340,7 @@ impl Engine {
             if cr.is_none() && audio.as_ref().is_none_or(|a| a.is_empty()) {
                 return Err("нет ни чата, ни звука для разбора".into());
             }
-            let moments = score::find_moments(
+            let moments = score::find_vod_moments(
                 length,
                 cr.as_ref().map(|x| x.0.as_slice()),
                 cr.as_ref().map(|x| x.1.as_slice()),
@@ -1342,7 +1360,7 @@ impl Engine {
             let _ = std::fs::create_dir_all(&work);
             let mut saved = 0usize;
             let mut fails: Vec<String> = vec![];
-            for (i, (sc, ev, why)) in moments.into_iter().enumerate() {
+            for (i, (sc, ev, why, check)) in moments.into_iter().enumerate() {
                 if self.stopped() {
                     return Err("остановлено".into());
                 }
@@ -1358,7 +1376,8 @@ impl Engine {
                     return Err("остановлено".into());
                 }
                 let made = if ff::ok(&cut) {
-                    Self::save_clip_with_config(&cfg, &ps, &Self::output_base(&cfg, "Клипы", &login, &tag), (None, None), Some(&self.stop))
+                    verify_vod_audio(check, &ps, (ev as u64).saturating_sub(start), len, &self.stop)
+                        .and_then(|()| Self::save_clip_with_config(&cfg, &ps, &Self::output_base(&cfg, "Клипы", &login, &tag), (None, None), Some(&self.stop)))
                 } else {
                     Err(format!("ffmpeg не смог вырезать клип: {}", ff::err_text(&cut)))
                 };
