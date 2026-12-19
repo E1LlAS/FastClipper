@@ -978,34 +978,45 @@ pub fn video_duration_stoppable(path: &str, stop: &AtomicBool) -> f64 {
 
 /// Читает строки ffmpeg с метаданными и собирает числа после `key=`.
 fn read_values(args: Vec<String>, key: &str, stop: Option<&AtomicBool>, mut each: impl FnMut(usize)) -> Vec<f64> {
-    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-    let cancelled = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
-    if cancelled() { return vec![]; }
-    let Ok(mut child) = spawn(&args, true) else { return vec![] };
-    let stdout = child.stdout.take().unwrap();
-    // Статичный фильм может долго идти без единой склейки. Остальные фильтры
-    // выдают значения регулярно, поэтому для них ограничиваем именно простой.
+    // A static film can run a long time without a scene change.
     let idle = Duration::from_secs(if key == "pts_time:" { 7200 } else { 120 });
     let key = key.to_owned();
+    let mut out = vec![];
+    read_metadata(args, stop, idle, move |line| {
+        line.split_once(key.as_str()).map(|(_, raw)| raw.trim().parse::<f64>().unwrap_or(f64::NAN))
+    }, |value| {
+        out.push(value);
+        each(out.len());
+    });
+    out
+}
+
+fn read_metadata<T: Send + 'static>(
+    args: Vec<String>, stop: Option<&AtomicBool>, idle: Duration,
+    mut parse: impl FnMut(&str) -> Option<T> + Send + 'static, mut consume: impl FnMut(T),
+) {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let cancelled = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    if cancelled() { return; }
+    let Ok(mut child) = spawn(&args, true) else { return };
+    let stdout = child.stdout.take().unwrap();
     let (tx, rx) = sync_channel(256);
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line);
-            if let Some((_, value)) = line.split_once(key.as_str()) {
-                if tx.send(value.trim().parse::<f64>().unwrap_or(f64::NAN)).is_err() {
+            if let Some(value) = parse(&line) {
+                if tx.send(value).is_err() {
                     break;
                 }
             }
         }
     });
-    let mut out = vec![];
     let mut last = Instant::now();
     while !cancelled() && last.elapsed() < idle {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(value) => {
                 last = Instant::now();
-                out.push(value);
-                each(out.len());
+                consume(value);
             }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -1016,7 +1027,6 @@ fn read_values(args: Vec<String>, key: &str, stop: Option<&AtomicBool>, mut each
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader.join();
-    out
 }
 
 #[test]
@@ -1041,6 +1051,13 @@ pub fn levels(src: &str, start: Option<f64>, duration: Option<f64>, stop: Option
 }
 
 pub(crate) fn levels_on_track(src: &str, start: Option<f64>, duration: Option<f64>, track: Option<usize>, stop: Option<&AtomicBool>, on_second: impl FnMut(usize)) -> Vec<f64> {
+    read_values(levels_args(src, start, duration, track), "RMS_level=", stop, on_second)
+        .into_iter()
+        .map(|v| if v.is_finite() { v.max(-90.0) } else { -90.0 })
+        .collect()
+}
+
+fn levels_args(src: &str, start: Option<f64>, duration: Option<f64>, track: Option<usize>) -> Vec<String> {
     let mut a: Vec<String> = vec![];
     if let Some(s) = start.filter(|s| *s > 0.0) {
         a.extend(["-ss".into(), format!("{s}")]);
@@ -1055,10 +1072,65 @@ pub(crate) fn levels_on_track(src: &str, start: Option<f64>, duration: Option<f6
          "aresample=8000,asetnsamples=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
          "-f", "null", "-"].map(String::from),
     );
-    read_values(a, "RMS_level=", stop, on_second)
-        .into_iter()
-        .map(|v| if v.is_finite() { v.max(-90.0) } else { -90.0 })
-        .collect()
+    a
+}
+
+/// Timestamped per-second RMS for a bounded VOD segment. Input seeking (without
+/// -copyts) makes the filter PTS relative to the requested segment, not the VOD.
+/// Missing audio frames must stay missing, not move every later event earlier.
+pub(crate) fn vod_levels(src: &str, start: f64, duration: f64, stop: Option<&AtomicBool>, mut each: impl FnMut(usize)) -> Vec<f64> {
+    const MAX_SECONDS: usize = 7 * 24 * 3600;
+    if !start.is_finite() || start < 0.0 || !duration.is_finite() || duration <= 0.0 || duration > MAX_SECONDS as f64 {
+        return vec![];
+    }
+    let cap = duration.ceil() as usize;
+    let mut levels: Vec<f64> = Vec::new();
+    let mut stamp: Option<f64> = None;
+    read_metadata(levels_args(src, Some(start), Some(duration), None), stop, Duration::from_secs(120), move |line| {
+        if line.starts_with("frame:") {
+            stamp = line.split_ascii_whitespace().find_map(|s| s.strip_prefix("pts_time:"))
+                .and_then(|s| s.parse::<f64>().ok());
+            return None;
+        }
+        let (_, rms) = line.split_once("lavfi.astats.Overall.RMS_level=")?;
+        Some((stamp.take()?, rms.trim().parse::<f64>().unwrap_or(f64::NAN)))
+    }, |(time, rms)| {
+        // A 1 s RMS window belongs to the second with the greatest overlap.
+        // Check before allocating: corrupted/discontinuous streams can report huge PTS.
+        if !time.is_finite() || time < -0.5 || time >= duration { return; }
+        let sec = time.round().max(0.0) as usize;
+        if sec >= cap { return; }
+        let fresh = sec >= levels.len();
+        if fresh { levels.resize(sec + 1, -90.0); }
+        if rms.is_finite() { levels[sec] = levels[sec].max(rms.clamp(-90.0, 0.0)); }
+        if fresh { each(levels.len()); }
+    });
+    levels
+}
+
+#[test]
+fn vod_rms_does_not_shift_a_later_peak_across_a_timestamp_gap() {
+    if !base_cmd().arg("-version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("FFmpeg unavailable: skipping native media fixture");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("fc-vod-pts-{:016x}.mkv", rand::random::<u64>()));
+    // Seconds 8 through 11 are absent in the container; a single tone starts
+    // at 18. Counting decoded samples used to assign its RMS to silent second 14.
+    let created = base_cmd().args(["-f", "lavfi", "-i",
+        "aevalsrc='if(between(t,18,19),0.2*sin(2*PI*440*t),0)':s=8000:d=24",
+        "-af", "asetnsamples=8000,aselect='not(between(t,8,11))'", "-c:a", "pcm_s16le"])
+        .arg(&path).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let src = path.to_str().unwrap();
+    let whole = vod_levels(src, 0.0, 24.0, None, |_| {});
+    let chunk = vod_levels(src, 7.0, 13.0, None, |_| {});
+    let _ = std::fs::remove_file(path);
+    assert_eq!(whole.len(), 24);
+    assert_eq!(chunk.len(), 13);
+    assert!(whole[18] > -20.0 && chunk[11] > -20.0);
+    assert_eq!(&whole[8..=14], &[-90.0; 7]);
+    assert_eq!(&chunk[1..=7], &[-90.0; 7]);
 }
 
 /// Сколько раз в секунду меняется сцена (склейки монтажа). Нужна для фильмов: в экшене склейки идут чаще.
