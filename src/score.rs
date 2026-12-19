@@ -151,6 +151,39 @@ pub fn context_bounds(audio: Option<&[f64]>, ev: usize, pre: u64, post: u64, ext
     (start, end - start)
 }
 
+pub const AUDIO_ONLY_EXPLANATION: &str = "Вся оценка — только за звук.";
+
+fn sound_only_reason(details: String) -> String {
+    format!("{AUDIO_ONLY_EXPLANATION} {details}")
+}
+
+/// Узнаём точный источник баллов по новому разбору или однозначному
+/// старому шаблону. Нули, округлённые для интерфейса, ничего не доказывают.
+pub fn sound_only_details(why: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let why = why.trim();
+    if let Some(details) = why.strip_prefix(AUDIO_ONLY_EXPLANATION) {
+        return Some(details.trim_start().into());
+    }
+    let details = if let Some((voice, details)) = why.strip_prefix("Голосовая команда «").and_then(|s| s.rsplit_once("». ")) {
+        if let Some(audio) = details.strip_prefix(AUDIO_ONLY_EXPLANATION) {
+            return Some(format!("Голосовая команда «{voice}». {}", audio.trim_start()).into());
+        }
+        details
+    } else {
+        why
+    };
+    let awarded = |reason: &str, max: &str| {
+        reason.split_once(" дБ: ").and_then(|(_, points)| points.strip_suffix(max))
+            .and_then(|points| points.parse::<u32>().ok()).is_some_and(|points| points > 0)
+    };
+    let legacy_fallback = details.starts_with("звук громче обычного на ")
+        && details.ends_with(" из 100. Взята большая оценка")
+        && details.split_once("; вместе с чатом: ").is_some_and(|(sound, _)| awarded(sound, " из 85"));
+    let legacy_no_chat = details.strip_prefix("чат недоступен; звук громче обычного на ")
+        .is_some_and(|sound| awarded(sound, " из 100"));
+    (legacy_fallback || legacy_no_chat).then_some(why.into())
+}
+
 /// Оценка своего момента 0–100 и разбор по критериям.
 pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has_audio: bool) -> (i32, String) {
     score_signals(ratio, react_share, db_over, has_chat, has_audio, true)
@@ -180,7 +213,9 @@ fn score_signals(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has
     let independent = 85.0 * clamp((db_over - 4.0) / 13.0);
     if live_fallback && has_chat && has_audio && independent > total {
         let points = independent.round() as i32;
-        return (points, format!("звук громче обычного на {db_over:.0} дБ: {points} из 85; вместе с чатом: {total:.0} из 100. Взята большая оценка"));
+        return (points, sound_only_reason(format!(
+            "звук громче обычного на {db_over:.0} дБ: {points} из 85; вместе с чатом было бы {total:.0} из 100"
+        )));
     }
     let mut parts = vec![];
     if has_chat {
@@ -196,7 +231,14 @@ fn score_signals(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has
     if has_chat && has_audio {
         parts.push(format!("чат и звук совпали: {bonus:.0} из 15"));
     }
-    ((clamp(total / 100.0) * 100.0).round() as i32, parts.join("; "))
+    let points = (clamp(total / 100.0) * 100.0).round() as i32;
+    let details = parts.join("; ");
+    let why = if points > 0 && audio > 0.0 && chat == 0.0 && react == 0.0 {
+        sound_only_reason(details)
+    } else {
+        details
+    };
+    (points, why)
 }
 
 /// Оценка готового клипа зрителей 0–100 и разбор по критериям.
@@ -346,7 +388,7 @@ fn vod_sound(samples: &[f64], second: usize, over: f64) -> Option<(i32, String, 
     let strength = (contrast - 4.0).max(0.0);
     let points = (18.0 + 34.0 * strength / (strength + 10.0)
         + 10.0 * (n - 3) as f64 / 4.0 + 12.0 * clamp((representative + 50.0) / 25.0)).round() as i32;
-    let explain = format!("за звук: {points} из 74; {n} заметных секунд в окне 7 с, перепад {over:.0} дБ");
+    let explain = sound_only_reason(format!("за звук: {points} из 74; {n} заметных секунд в окне 7 с, перепад {over:.0} дБ"));
     // Tolerate codec changes and one-second RMS bin alignment in the output.
     Some((points, explain, VodAudioCheck {
         // The supporting seconds must still exceed the source background.
@@ -650,13 +692,46 @@ mod moment_tests {
     }
 
     #[test]
+    fn annotation_distinguishes_actual_audio_only_wins_from_mixed_scores() {
+        let (_, audio_alone) = score_moment(0.0, 0.0, 11.0, false, true);
+        let (_, audio_wins) = score_moment(2.0, 0.0, 25.0, true, true);
+        let (_, mixed) = score_moment(6.0, 1.0, 18.0, true, true);
+        let (_, chat_only) = score_moment(6.0, 1.0, 18.0, true, false);
+        let (_, rounded_zero_chat) = score_signals(1.51, 0.0, 11.0, true, true, false);
+        let (_, no_points) = score_moment(0.0, 0.0, 0.0, false, true);
+        for why in [&audio_alone, &audio_wins] {
+            assert!(why.starts_with(AUDIO_ONLY_EXPLANATION));
+            assert!(sound_only_details(why).unwrap().starts_with(if why == &audio_alone { "чат недоступен" } else { "звук" }));
+        }
+        for why in [mixed, chat_only, rounded_zero_chat, no_points] {
+            assert!(sound_only_details(&why).is_none(), "{why}");
+        }
+        let voice = format!("Голосовая команда «погнали». {audio_wins}");
+        let explanation = sound_only_details(&voice).unwrap();
+        assert!(explanation.starts_with("Голосовая команда «погнали». звук"));
+        assert!(!explanation.contains(AUDIO_ONLY_EXPLANATION));
+    }
+
+    #[test]
+    fn saved_reasons_are_recognized_only_when_audio_unambiguously_won() {
+        let legacy = "звук громче обычного на 25 дБ: 85 из 85; вместе с чатом: 25 из 100. Взята большая оценка";
+        assert_eq!(sound_only_details(legacy).as_deref(), Some(legacy));
+        let legacy_no_chat = "чат недоступен; звук громче обычного на 11 дБ: 89 из 100";
+        assert_eq!(sound_only_details(legacy_no_chat).as_deref(), Some(legacy_no_chat));
+        let mixed = "чат ускорился в 1.5 раза: 0 из 40; реакции в чате 15%: 0 из 20; звук громче обычного на 11 дБ: 13 из 25; чат и звук совпали: 0 из 15";
+        assert!(sound_only_details(mixed).is_none());
+        assert!(sound_only_details("просмотры 100: 10 из 40; перепад громкости 12 дБ: 15 из 20").is_none());
+    }
+
+    #[test]
     fn supported_vod_sound_survives_without_chat_and_checks_the_cut() {
         let mut audio = [-46.0; 80];
         audio[30..35].copy_from_slice(&[-28., -22., -16., -25., -31.]);
         let found = find_vod_moments(80, None, None, Some(&audio), 3, 45, 6, (8, 8, false));
         assert_eq!(found.len(), 1);
         let (score, sec, why, check) = &found[0];
-        assert!((45..75).contains(score) && *sec == 32 && why.contains("из 74"));
+        assert!((45..75).contains(score) && *sec == 32);
+        assert!(sound_only_details(why).unwrap().contains("из 74"));
         let check = check.unwrap();
         assert!(check.matches(&audio[28..37]));
         assert!(!check.matches(&[-90.0; 9]));
@@ -670,6 +745,7 @@ mod moment_tests {
         let agreed = find_vod_moments(80, Some(&chat), Some(&chat), Some(&audio), 3, 75, 6, (8,8,false));
         assert_eq!(agreed.len(), 1);
         assert!(agreed[0].3.is_none() && agreed[0].0 >= 75);
+        assert!(sound_only_details(&agreed[0].2).is_none());
     }
 
     #[test]
