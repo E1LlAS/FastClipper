@@ -2415,7 +2415,7 @@ impl App {
             short_meta = fit_text(&text_clip, &format!("{mark}  ·  {}  ·  {}", fmt_len(c.duration), crate::kick::show(&c.login)), w::f(w::T_TEXT), tw, false);
         }
         if short_title != title || short_meta != meta {
-            let info = Rect::from_min_max(pos2(x,r.top()),pos2(r.right(),r.bottom()));
+            let info = Rect::from_min_max(pos2(x, r.top()), pos2(r.right(), cy + 10.0)).intersect(r);
             ui.interact(info, ui.scope_id().with("preview_text"), Sense::hover()).on_hover_text(format!("{title}{suffix}\n{meta}"));
         }
         text_clip.text(pos2(x, cy), Align2::LEFT_CENTER, short_meta, w::f(w::T_TEXT), fade(p.muted));
@@ -2433,6 +2433,9 @@ impl App {
             let weak = crate::score::weak_points(&c.why);
             // «не хватило» тёплым цветом, разбор приглушённым; что не влезло до правого края, сворачивается в многоточие
             let (lead, rest) = if let Some(details) = (c.score > 0).then(|| crate::score::sound_only_details(&c.why)).flatten() {
+                let score_info = Rect::from_min_max(pos2(x, cy + 10.0), r.right_bottom());
+                ui.interact(score_info, ui.scope_id().with("preview_score"), Sense::hover())
+                    .on_hover_text(format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION));
                 (String::new(), format!("{} {}", crate::score::AUDIO_ONLY_EXPLANATION, details))
             } else if c.score < 55 && !weak.is_empty() {
                 (format!("не хватило: {}", weak.join(", ")), format!("  ·  разбор: {}", c.why.trim()))

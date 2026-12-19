@@ -181,7 +181,14 @@ pub fn sound_only_details(why: &str) -> Option<std::borrow::Cow<'_, str>> {
         && details.split_once("; вместе с чатом: ").is_some_and(|(sound, _)| awarded(sound, " из 85"));
     let legacy_no_chat = details.strip_prefix("чат недоступен; звук громче обычного на ")
         .is_some_and(|sound| awarded(sound, " из 100"));
-    (legacy_fallback || legacy_no_chat).then_some(why.into())
+    let saved_vod_sound = details.strip_prefix("за звук: ")
+        .and_then(|details| details.split_once(" из 74; "))
+        .and_then(|(points, details)| {
+            let (seconds, over) = details.split_once(" заметных секунд в окне 7 с, перепад ")?;
+            Some((points.parse::<u32>().ok()?, seconds.parse::<u32>().ok()?, over.strip_suffix(" дБ")?.parse::<u32>().ok()?))
+        })
+        .is_some_and(|(points, seconds, over)| (1..=74).contains(&points) && (3..=7).contains(&seconds) && over >= 5);
+    (legacy_fallback || legacy_no_chat || saved_vod_sound).then_some(why.into())
 }
 
 /// Оценка своего момента 0–100 и разбор по критериям.
@@ -718,6 +725,9 @@ mod moment_tests {
         assert_eq!(sound_only_details(legacy).as_deref(), Some(legacy));
         let legacy_no_chat = "чат недоступен; звук громче обычного на 11 дБ: 89 из 100";
         assert_eq!(sound_only_details(legacy_no_chat).as_deref(), Some(legacy_no_chat));
+        let recent_vod = "за звук: 63 из 74; 7 заметных секунд в окне 7 с, перепад 27 дБ";
+        assert_eq!(sound_only_details(recent_vod).as_deref(), Some(recent_vod));
+        assert!(sound_only_details("за звук: 63 из 74; 2 заметных секунд в окне 7 с, перепад 27 дБ").is_none());
         let mixed = "чат ускорился в 1.5 раза: 0 из 40; реакции в чате 15%: 0 из 20; звук громче обычного на 11 дБ: 13 из 25; чат и звук совпали: 0 из 15";
         assert!(sound_only_details(mixed).is_none());
         assert!(sound_only_details("просмотры 100: 10 из 40; перепад громкости 12 дБ: 15 из 20").is_none());
