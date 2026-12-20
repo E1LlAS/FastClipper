@@ -490,6 +490,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> Self {
+        store::layout::prepare(&store::app_dir());
         let st = Store::load();
         // новогодняя тема временная: после сезона программа сама возвращается к тёмной
         let mut st = st;
@@ -1069,7 +1070,7 @@ impl App {
         let (id, dur, tx, ctx) = (c.id.clone(), c.duration, self.thumb_tx.clone(), self.editor.ctx().clone());
         std::thread::spawn(move || {
             let img = (|| {
-                let dir = store::app_dir().join("thumbs");
+                let dir = store::cache_dir().join("thumbs");
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join(format!("{}.jpg", store::safe_name(&id)));
                 if !out.is_file() {
@@ -3098,7 +3099,7 @@ impl App {
         for id in &ready {
             if self.history.entries.iter().any(|entry| &entry.clip.id == id) { continue; }
             self.thumbs.remove(id);
-            let _ = std::fs::remove_file(store::app_dir().join("thumbs").join(format!("{}.jpg", store::safe_name(id))));
+            let _ = std::fs::remove_file(store::cache_dir().join("thumbs").join(format!("{}.jpg", store::safe_name(id))));
         }
         let summary = format!("Удалено записей: {n}. Файлов с диска: {}.", files.deleted);
         let mut notes = Vec::new();
@@ -3436,7 +3437,7 @@ impl App {
                     });
                     // остальные папки заводятся в фоне, окно не ждёт
                     std::thread::spawn(move || {
-                        for c in store::CATEGORIES {
+                        for c in store::MEDIA_DIRS.iter().chain(store::CATEGORIES) {
                             let _ = std::fs::create_dir_all(root.join(c));
                         }
                     });
@@ -3474,7 +3475,7 @@ impl App {
                 // (название, пояснение, путь)
                 let rows = [
                     ("Настройки и шаблоны", "Библиотека (если не отмечена ниже), черновики, шрифты и личные файлы останутся.".to_string(), app.clone()),
-                    ("Проверенные модели распознавания", "Удалятся только совпавшие с контрольной суммой модели. Ручные инструменты, кэш и другие файлы останутся.".to_string(), format!("{app}\\tools\\whisper")),
+                    ("Проверенные модели распознавания", "Удалятся только совпавшие с контрольной суммой модели. Ручные инструменты, кэш и другие файлы останутся.".to_string(), format!("{app}\\models\\whisper")),
                     ("Клипы из списка", clips_hint, out.clone()),
                 ];
                 for (i, (title, hint, path)) in rows.iter().enumerate() {
@@ -4124,7 +4125,7 @@ impl App {
                                 if std::fs::create_dir_all(&root).is_ok() {
                                     store::mark_own(&root);
                                 }
-                                for c in store::CATEGORIES {
+                                for c in store::MEDIA_DIRS.iter().chain(store::CATEGORIES) {
                                     let _ = std::fs::create_dir_all(root.join(c));
                                 }
                             });
@@ -4137,7 +4138,7 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     w::label(ui, p, "Открыть сразу:", w::T_HINT, true);
-                    for c in &store::CATEGORIES[..5] {
+                    for c in store::MEDIA_DIRS {
                         let d = if *c == "Отредактированные" { cfg.edited_root() } else { std::path::Path::new(&cfg.out_dir).join(c) };
                         if w::button(ui, p, if *c=="Отредактированные"{"Готовые"}else{*c}, Kind::Soft).clicked() {
                             let _ = std::fs::create_dir_all(&d);
@@ -4870,8 +4871,9 @@ fn uninstall_profile_entries(
         }
     }
     if tools {
-        let models = app.join("tools").join("whisper");
-        if uninstall_plain_dir(&app.join("tools")) && uninstall_plain_dir(&models) {
+        for root in [app.join("models"), app.join("tools")] {
+            let models = root.join("whisper");
+            if !uninstall_plain_dir(&root) || !uninstall_plain_dir(&models) { continue; }
             for (_,name,_,_) in crate::subs::MODELS {
                 remove_entry(&models.join(name), &verified_model);
             }
@@ -4923,7 +4925,7 @@ fn uninstall_clip_outputs_with(
     if !root.is_absolute() || root.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !uninstall_plain_dir(root) {
         return result;
     }
-    for category in &store::CATEGORIES[..5] {
+    for category in store::MEDIA_DIRS {
         let dir = root.join(category);
         if !originals.protects(&dir) && uninstall_plain_dir(&dir) { let _ = std::fs::remove_dir(dir); }
     }

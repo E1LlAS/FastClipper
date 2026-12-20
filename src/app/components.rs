@@ -92,10 +92,11 @@ impl Spec {
     }
     fn target(self, root: &Path) -> PathBuf {
         if self.model() {
+            let models = root.with_file_name("models");
             if self.name.ends_with(".bin") {
-                root.join("whisper")
+                models.join("whisper")
             } else {
-                root.to_owned()
+                models
             }
             .join(self.name)
         } else {
@@ -475,7 +476,8 @@ fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
     let target = spec.target(root);
     let parent = target.parent().ok_or("Нет папки")?;
     fs::create_dir_all(parent).map_err(err)?;
-    if !local(root) || !local(parent) {
+    let base = if spec.model() { root.with_file_name("models") } else { root.to_owned() };
+    if !local(&base) || !local(parent) {
         return Err("Папка компонентов недоступна".into());
     }
     let stage = parent.join(format!(".fc-{:016x}", rand::random::<u64>()));
@@ -525,7 +527,10 @@ fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
                 return Err("Компонент уже восстановлен".into());
             }
             check(stop)?;
-            let old = parent.join(format!(
+            let backups = root.with_file_name("backups");
+            fs::create_dir_all(&backups).map_err(err)?;
+            if !local(&backups) { return Err("Папка резервных копий недоступна".into()); }
+            let old = backups.join(format!(
                 ".fc-backup-{}-{:016x}",
                 spec.name,
                 rand::random::<u64>()
@@ -773,8 +778,8 @@ impl Panel {
                     ui,
                     p,
                     format!(
-                        "Выбрано · {count}. Скачать · {downloads}. Папка назначения · {}",
-                        store::tools_dir().display()
+                        "Выбрано · {count}. Скачать · {downloads}. Инструменты · {} · Модели · {}",
+                        store::tools_dir().display(), store::models_dir().display()
                     ),
                     w::T_HINT,
                     true,

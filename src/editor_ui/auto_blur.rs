@@ -530,7 +530,7 @@ type ScanResult = Result<ScanOutput, String>;
 /// downgrade. Keeping previous authored masks is handled by the caller.
 pub(super) fn analyze_for_director(e: Edit, mode: Mode, stop: Arc<AtomicBool>) -> ScanResult {
     let progress = Arc::new(Progress { stop, mode, ..Default::default() });
-    scan(e, &progress, crate::store::tools_dir())
+    scan(e, &progress, crate::store::models_dir())
 }
 
 struct Request {
@@ -549,7 +549,7 @@ fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
     if progress.stop.load(Relaxed) || VisualCoverage::capture(&e,progress.mode).is_none() {
         return Err("Исходник недоступен или границы отрезка некорректны.".into());
     }
-    let cache = dir.join(progress.mode.cache_family());
+    let cache = if dir == crate::store::models_dir() { crate::store::cache_dir() } else { dir.clone() }.join(progress.mode.cache_family());
     let large = if progress.mode != Mode::Quick {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Some(large_model(&dir, &progress.stop)?)
@@ -1538,7 +1538,7 @@ impl EditorUi {
                     message: String::new(),
                 };
                 std::thread::spawn(move || {
-                    let _ = tx.send(scan(e, &progress, crate::store::tools_dir()));
+                    let _ = tx.send(scan(e, &progress, crate::store::models_dir()));
                     ctx.request_repaint();
                 });
             }

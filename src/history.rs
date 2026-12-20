@@ -236,13 +236,13 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
         restored.id=c.id;
         return Ok(restored);
     }
-    let dir = Path::new(&e.cfg().out_dir).join(c.home()).join("Восстановленные");
+    let dir = Path::new(&e.cfg().out_dir).join(crate::store::layout::category(c.home(), &c.login)).join("Восстановленные");
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let tag = format!("{:016x}", rand::random::<u64>());
     let work = dir.join(format!("tmp_{tag}"));
     std::fs::create_dir(&work).map_err(|err| err.to_string())?;
     let out = work.join("clip.mp4");
-    let dest = dir.join(format!("clip_{tag}.mp4"));
+    let dest = dir.join(crate::store::layout::named(&c.login, &format!("clip_{tag}.mp4")));
     let result = (|| {
         e.progress("Восстанавливаю клип…", 0.02);
         let cut = |src: &str, start: f64, length: f64| {

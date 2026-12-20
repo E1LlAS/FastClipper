@@ -79,7 +79,7 @@ pub fn record(event: std::fmt::Arguments<'_>) {
         return;
     }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if append(&crate::store::app_dir(), &redact(&event.to_string())).is_err() {
+    if append(&crate::store::app_dir().join("logs"), &redact(&event.to_string())).is_err() {
         FAILED.store(true, Ordering::Relaxed);
     }
 }
@@ -100,7 +100,7 @@ fn read_tail(dir: &Path) -> io::Result<String> {
 }
 pub fn recent() -> io::Result<String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    read_tail(&crate::store::app_dir())
+    read_tail(&crate::store::app_dir().join("logs"))
 }
 
 #[cfg(test)]
@@ -135,7 +135,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(dir.join("ready").exists());
-        let log_dir = dir.join("FastClipper");
+        let log_dir = dir.join("FastClipper").join("logs");
         append(&log_dir, "Restart").unwrap();
         assert!(read_tail(&log_dir).unwrap().contains("Сохраняю видео"));
         for _ in 0..2 {

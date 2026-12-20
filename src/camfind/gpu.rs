@@ -24,7 +24,7 @@ impl Engine {
         if !crate::ff::GPU_ON.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let dir = crate::store::tools_dir();
+        let dir = crate::store::models_dir();
         let path = dir.join("ultraface-rfb640-8f4c6592.onnx");
         let bytes = include_bytes!("../../assets/ultraface-rfb640.onnx");
         if !path.exists() {

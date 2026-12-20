@@ -409,6 +409,10 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
     let work = Workspace::new(&folder)?;
     let name = store::safe_name(title).trim_end_matches(['.', ' ']).chars().take(64).collect::<String>();
     let title_part = if name.is_empty() { "Подборка" } else { &name };
+    let title_part = match clips.first() {
+        Some(first) if clips.iter().all(|c| c.login == first.login) => store::layout::named(&first.login, title_part),
+        _ => title_part.to_string(),
+    };
     let batch = format!("{title_part}_{}_{:08x}", chrono::Local::now().format("%Y%m%d_%H%M%S"), rand::random::<u32>());
     let formats = format.dimensions(cfg.quality);
     let mut completed: Vec<(PathBuf, PathBuf, f64)> = Vec::new();
