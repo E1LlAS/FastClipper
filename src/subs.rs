@@ -115,7 +115,7 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
 
 pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))->R<PathBuf> {
     std::fs::create_dir_all(p.parent().ok_or("Нет папки")?).map_err(|e|e.to_string())?;
-    let (_, file, mb, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
+    let (_, file, _, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
     let repo = if file.contains("parakeet") { "ggml-org/parakeet-GGUF" } else { "ggerganov/whisper.cpp" };
     // Hugging Face у части провайдеров закрыт: тогда берём копию из релизов этого репозитория.
     // Общедоступное зеркало hf-mirror.com не годится: оно само пересылает на huggingface.co
@@ -132,10 +132,10 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
         if stop.load(Ordering::Relaxed) {
             return Err("остановлено".into());
         }
-        let via = if i == 0 { String::new() } else { format!(" ({name})") };
+        step(format!("Источник · {name}"));
         let zipped = url.ends_with(".zip");
         let got = if zipped { tmp.with_extension("zip") } else { tmp.clone() };
-        let mut r = twitch::download(url, &got, Some(stop), |f| step(format!("Скачиваю модель распознавания{via}, один раз, примерно {mb} МБ… {:.0}%", f * 100.0)));
+        let mut r = twitch::fetch_model(url,&got,stop,step);
         if zipped && r.is_ok() {
             // из архива нужен один файл модели
             step("Распаковываю модель…".into());

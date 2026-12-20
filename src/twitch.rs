@@ -38,6 +38,17 @@ pub fn agent_long() -> ureq::Agent {
     cached(&A, || ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_per_read(Some(Duration::from_secs(60))).http_status_as_error(false).user_agent(UA).build().into())
 }
 
+pub(crate) fn model_agent() -> ureq::Agent {
+    static A: std::sync::Mutex<Option<(u64, ureq::Agent)>> = std::sync::Mutex::new(None);
+    cached(&A, || ureq::Agent::config_builder()
+        .timeout_resolve(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(3600)))
+        .http_status_as_error(false).user_agent(UA).build().into())
+}
+
 pub fn get_json(url: &str) -> R<Value> {
     let mut r = agent().get(url).call().map_err(|e| e.to_string())?;
     r.body_mut().read_json::<Value>().map_err(|e| e.to_string())
@@ -476,11 +487,63 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     if url.split('?').next().is_some_and(|u| u.ends_with(".m3u8")) {
         return crate::kick::download_hls(url, path, stop, progress);
     }
+    download_file(url,path,stop,false,|got,total| {
+        if total > 0 { progress(got as f64 / total as f64); }
+    })
+}
+
+pub(crate) fn fetch_model(url:&str,path:&std::path::Path,stop:&AtomicBool,step:&dyn Fn(String))->R<()> {
+    step(format!("Подключаюсь к {}",host_of(url)));
+    download_file(url,path,Some(stop),true,|got,total| {
+        let mb = got as f64 / 1048576.;
+        if total > 0 {
+            step(format!("Скачиваю · {mb:.1} из {:.1} МБ · {:.0}%",total as f64 / 1048576.,got as f64 * 100. / total as f64));
+        } else {
+            step(format!("Скачиваю · {mb:.1} МБ"));
+        }
+    })
+}
+
+#[test]
+fn model_transfer_progress_and_cancel() {
+    let dir = crate::live::SessionDir::new("model-progress").unwrap();
+    for (with_length, cancel) in [(true,false),(false,false),(true,true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture",listener.local_addr().unwrap());
+        let target = dir.0.join(format!("{with_length}-{cancel}.bin"));
+        let peer = std::thread::spawn(move || {
+            let (mut socket,_) = listener.accept().unwrap();
+            let mut request = [0;4096];
+            let _ = socket.read(&mut request).unwrap();
+            let size = if with_length {"Content-Length: 1048576\r\n"} else {""};
+            write!(socket,"HTTP/1.1 200 OK\r\n{size}Connection: close\r\n\r\n").unwrap();
+            socket.write_all(&[1;4096]).unwrap();
+            std::thread::sleep(Duration::from_millis(240));
+            let _ = socket.write_all(&vec![2;1048576-4096]);
+        });
+        let stop = AtomicBool::new(false);
+        let got = AtomicBool::new(false);
+        let result=fetch_model(&url,&target,&stop,&|s|{
+            if s.contains("МБ") {
+                assert_eq!(s.contains('%'),with_length);
+                got.store(true,Ordering::Relaxed);
+                stop.store(cancel,Ordering::Relaxed);
+            }
+        });
+        peer.join().unwrap();
+        assert!(got.load(Ordering::Relaxed));
+        assert_eq!(result.is_ok(),!cancel,"{result:?}");
+        assert_eq!(target.exists(),!cancel);
+    }
+}
+
+fn download_file(url:&str,path:&std::path::Path,stop:Option<&AtomicBool>,model:bool,mut report:impl FnMut(u64,u64))->R<()> {
+    if stop.is_some_and(|s|s.load(Ordering::Relaxed)) {return Err("остановлено".into())}
     // FC_DL_CURL: проверка запасного пути без поломки сети
     if std::env::var_os("FC_DL_CURL").is_some() {
-        return download_curl(url, path, stop);
+        return download_curl(url, path, stop, model, &mut report);
     }
-    let agent = agent_long();
+    let agent = if model {model_agent()} else {agent_long()};
     let mut request = agent.get(url);
     if url.starts_with("https://upload.wikimedia.org/") {
         request = request.header("User-Agent", concat!("FastClipper/", env!("FASTCLIPPER_VERSION"), " (https://github.com/E1LlAS/FastClipper)"));
@@ -488,7 +551,7 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
     let r = match request.call() {
         Ok(r) => r,
         // не соединились вовсе: у части людей программу не пускает антивирус или провайдер, а системный curl проходит
-        Err(e) => return download_curl(url, path, stop).map_err(|c| no_link(url, &e.to_string(), &c)),
+        Err(e) => return download_curl(url, path, stop, model, &mut report).map_err(|c| no_link(url, &e.to_string(), &c)),
     };
     if !r.status().is_success() {
         return Err(format!("сервер ответил {}", r.status().as_u16()));
@@ -516,18 +579,19 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
             got += k as u64;
             if got > budget || (total > 0 && got > total) { return Err("Скачивание остановлено: файл больше доступного лимита.".into()); }
             f.write_all(&buf[..k]).map_err(|e| crate::store::disk_hint(&e))?;
-            if total > 0 && last.elapsed() > Duration::from_millis(150) {
+            if last.elapsed() > Duration::from_millis(150) {
                 last = Instant::now();
-                progress(got as f64 / total as f64);
+                report(got,total);
             }
         }
+        if stop.is_some_and(|s|s.load(Ordering::Relaxed)) {return Err("остановлено".into())}
         if total > 0 && got != total {
             return Err("файл скачался не целиком".into());
         }
         f.sync_all().map_err(|e| crate::store::disk_hint(&e))
     })()?;
     std::fs::rename(pending.path(), path).map_err(|e| format!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))?;
-    progress(1.0);
+    if !model { report(1,1); }
     Ok(())
 }
 
@@ -561,13 +625,14 @@ pub fn net_hint() -> String {
 /// Запасной путь скачивания: curl из состава Windows. Доли прогресса не даёт.
 const MEDIA_LIMIT: u64 = 128 * 1024 * 1024 * 1024;
 
-fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>) -> R<()> {
+fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>,model:bool, report:&mut dyn FnMut(u64,u64)) -> R<()> {
+    if stop.is_some_and(|s|s.load(Ordering::Relaxed)) {return Err("остановлено".into())}
     let budget = download_space::budget(path, None, MEDIA_LIMIT)?;
     let (pending, handle) = crate::store::PendingFile::create(path, "fc-part").map_err(|e| crate::store::disk_hint(&e))?;
     drop(handle);
     let mut cmd = std::process::Command::new(crate::kick::curl_exe());
-    cmd.args(["-sS", "-f", "-L", "--connect-timeout", "20", "--max-time", "43200", "--max-filesize"])
-        .arg(budget.to_string()).args(["--speed-limit", "1", "--speed-time", "60", "-A", UA, "-o"])
+    cmd.args(["-sS", "-f", "-L", "--connect-timeout", "20", "--max-time", if model {"3600"} else {"43200"}, "--max-filesize"])
+        .arg(budget.to_string()).args(["--speed-limit", "1", "--speed-time", if model {"30"} else {"60"}, "-A", UA, "-o"])
         .arg(pending.path()).arg(url);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     let mut child = crate::ff::hide(&mut cmd).spawn().map_err(|e| format!("curl не запустился ({e})"))?;
@@ -577,7 +642,9 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>) -
             let _ = child.wait();
             return Err("остановлено".into());
         }
-        if pending.path().metadata().is_ok_and(|m| m.len() > budget) {
+        let bytes=pending.path().metadata().map_or(0,|m|m.len());
+        if model { report(bytes,0); }
+        if bytes > budget {
             let _ = child.kill();
             let _ = child.wait();
             return Err("Скачивание остановлено: файл больше доступного лимита.".into());

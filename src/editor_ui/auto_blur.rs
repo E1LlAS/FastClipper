@@ -325,17 +325,22 @@ impl Mode {
 
 pub(crate) const LARGE_HASH: &str = "5fd488c39acfb268efb4a92bce4fbc95967c059bd7ee1c01026fcaf81aec5c9e";
 pub(crate) fn large_model(dir: &std::path::Path, stop: &AtomicBool) -> Result<PathBuf, String> {
+    large_model_progress(dir,stop,&|_|{})
+}
+pub(crate) fn large_model_progress(dir:&std::path::Path,stop:&AtomicBool,step:&dyn Fn(String))->Result<PathBuf,String> {
     let path = dir.join("nudenet-640m-ir9.onnx");
     let valid = |data: &[u8]| format!("{:x}", Sha256::digest(data)) == LARGE_HASH;
     if fs::read(&path).is_ok_and(|v| valid(&v)) {
         return Ok(path);
     }
-    let mut response = crate::twitch::agent_long()
+    step("Подключаюсь к GitHub".into());
+    let mut response = crate::twitch::model_agent()
         .get("https://api.github.com/repos/notAI-tech/NudeNet/releases/assets/176832019")
         .header("Accept", "application/octet-stream")
         .header("User-Agent", "FastClipper")
         .call()
         .map_err(|e| format!("Ошибка загрузки NudeNet 640: {e}. Доступен быстрый режим."))?;
+    if !response.status().is_success() {return Err(format!("GitHub · HTTP {}",response.status().as_u16()))}
     let mut stream = response.body_mut().as_reader().take(103538691);
     let mut bytes = Vec::with_capacity(103538690);
     let mut block = [0; 65536];
@@ -345,7 +350,9 @@ pub(crate) fn large_model(dir: &std::path::Path, stop: &AtomicBool) -> Result<Pa
             break;
         }
         bytes.extend_from_slice(&block[..n]);
+        step(format!("Скачиваю · {:.1} из 98,7 МБ · {:.0}%",bytes.len() as f64/1048576.,bytes.len() as f64*100./103538690.));
     }
+    step("Проверяю модель".into());
     if stop.load(Relaxed) {
         return Err("Проверка отменена.".into());
     }
@@ -366,6 +373,9 @@ pub(crate) fn large_model(dir: &std::path::Path, stop: &AtomicBool) -> Result<Pa
 const URL: &str = "https://files.pythonhosted.org/packages/1c/ee/1aa02d44ba958cc77e16ff1e41a0aac5e721037db7bf62b9c9d124917f87/nudenet-3.4.2-py3-none-any.whl";
 pub(crate) const HASH: &str = "776773dd37d99aa2ffe63bec9f92a835d82f3e40d627ffb47d9c3455aec600aa";
 pub(crate) fn model(dir: PathBuf, stop: &AtomicBool) -> Result<PathBuf, String> {
+    model_progress(dir,stop,&|_|{})
+}
+pub(crate) fn model_progress(dir:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))->Result<PathBuf,String> {
     let file = dir.join("nudenet-320n-ir9.onnx");
     let checked = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)) == HASH;
     if fs::read(&file).is_ok_and(|b| checked(&b)) {
@@ -374,8 +384,9 @@ pub(crate) fn model(dir: PathBuf, stop: &AtomicBool) -> Result<PathBuf, String> 
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("model-{}.part", rand::random::<u64>()));
     let result = (|| -> Result<(), String> {
-        crate::twitch::download(URL, &tmp, Some(stop), |_| {})
+        crate::twitch::fetch_model(URL, &tmp, stop, step)
             .map_err(|e| format!("Ошибка загрузки модели: {e}"))?;
+        step("Проверяю и распаковываю модель".into());
         let wheel = fs::read(&tmp).map_err(|e| e.to_string())?;
         if format!("{:x}", Sha256::digest(&wheel))
             != "5937dbd84e5d8e5de038f08ffea5a1bb50a08475776bf2b4795914ce0eaf0331"

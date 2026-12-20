@@ -111,19 +111,19 @@ impl Spec {
                 ("nudenet-320n-ir9.onnx", "320n.onnx") | ("nudenet-640m-ir9.onnx", "640m.onnx")
             )
     }
-    fn download(self, dir: &Path, stop: &AtomicBool) -> R<PathBuf> {
+    fn download(self, dir: &Path, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
         fs::create_dir_all(dir).map_err(err)?;
         if self.hash == auto_blur::HASH {
-            auto_blur::model(dir.to_owned(), stop)
+            auto_blur::model_progress(dir.to_owned(), stop, step)
         } else if self.hash == auto_blur::LARGE_HASH {
-            auto_blur::large_model(dir, stop)
+            auto_blur::large_model_progress(dir, stop, step)
         } else {
             let quality = subs::MODELS
                 .iter()
                 .find(|m| m.1 == self.name)
                 .ok_or("Неизвестная модель")?
                 .0;
-            subs::download_model(quality, dir.join(self.name), stop, &|_| {})
+            subs::download_model(quality, dir.join(self.name), stop, step)
         }
     }
 }
@@ -296,7 +296,12 @@ struct Progress {
     skipped: AtomicUsize,
     copying: AtomicBool,
     copied: AtomicUsize,
+    current: std::sync::Mutex<String>,
+    failed: AtomicUsize,
+    active: AtomicUsize,
+    skip: AtomicUsize,
 }
+#[derive(Clone)]
 struct Row {
     spec: Spec,
     found: Vec<Candidate>,
@@ -508,7 +513,76 @@ fn roots(full: bool) -> Vec<(PathBuf, usize)> {
     dirs.retain(|(p, _)| !p.to_string_lossy().starts_with(r"\\"));
     dirs
 }
+#[cfg(test)]
 fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
+    install_tracked(root, row, stop, &|_| {}, &|| false)
+}
+// Only the queue may publish. A slow worker owns its private staging directory
+// until it finishes, even when the queue has already skipped that component.
+struct Stage(PathBuf);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn prepare_bounded<T: Send + 'static>(
+    stop: &AtomicBool,
+    skip: &dyn Fn() -> bool,
+    step: &dyn Fn(String),
+    idle: std::time::Duration,
+    work: impl FnOnce(&AtomicBool, &dyn Fn(String)) -> R<T> + Send + 'static,
+) -> R<T> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let token = cancelled.clone();
+    let (tx, rx) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let value = work(&token, &|msg| {
+                let _ = tx.send(msg);
+            });
+            let _ = done.send(value);
+        })
+        .map_err(err)?;
+    let mut last = std::time::Instant::now();
+    let mut previous = String::new();
+    loop {
+        if stop.load(Relaxed) || skip() {
+            cancelled.store(true, Relaxed);
+            return Err(if stop.load(Relaxed) {
+                "Остановлено"
+            } else {
+                "Пропущено"
+            }
+            .into());
+        }
+        for detail in rx.try_iter() {
+            if detail != previous {
+                last = std::time::Instant::now();
+                previous = detail.clone();
+                step(detail);
+            }
+        }
+        match result.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(value) => return value,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Проверка прервалась".into()),
+            Err(_) if last.elapsed() >= idle => {
+                cancelled.store(true, Relaxed);
+                return Err("Нет прогресса. Повтори установку этого компонента".into());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn install_tracked(
+    root: &Path,
+    row: &Row,
+    stop: &AtomicBool,
+    step: &dyn Fn(String),
+    skip: &dyn Fn() -> bool,
+) -> R<Option<PathBuf>> {
     check(stop)?;
     let spec = row.spec;
     let target = spec.target(root);
@@ -523,81 +597,94 @@ fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
         return Err("Папка компонентов недоступна".into());
     }
     let stage = parent.join(format!(".fc-{:016x}", rand::random::<u64>()));
-    fs::create_dir(&stage).map_err(err)?;
-    let result = (|| {
-        if let Some(src) = row.found.get(row.idx) {
-            for (name, expected) in &src.files {
-                let input = if spec.model() {
-                    src.path.clone()
-                } else {
-                    src.path.with_file_name(name)
-                };
-                let out = stage.join(name);
-                fs::create_dir_all(out.parent().unwrap()).map_err(err)?;
-                let mut dest = fs::File::create_new(&out).map_err(err)?;
-                let hash = stream(&input, &mut dest, spec.name.ends_with(".onnx"), stop)?;
-                if &hash != expected {
-                    return Err("Файлы изменились. Повтори поиск".into());
+    let candidate = row.found.get(row.idx).cloned();
+    let prepared = prepare_bounded(
+        stop,
+        skip,
+        step,
+        std::time::Duration::from_secs(120),
+        move |stop, step| {
+            fs::create_dir(&stage).map_err(err)?;
+            let guard = Stage(stage);
+            let stage = &guard.0;
+            if let Some(src) = candidate {
+                for (name, expected) in &src.files {
+                    step(format!("Копирую {name}"));
+                    let input = if spec.model() {
+                        src.path.clone()
+                    } else {
+                        src.path.with_file_name(name)
+                    };
+                    let out = stage.join(name);
+                    fs::create_dir_all(out.parent().unwrap()).map_err(err)?;
+                    let mut dest = fs::File::create_new(&out).map_err(err)?;
+                    let hash = stream(&input, &mut dest, spec.name.ends_with(".onnx"), stop)?;
+                    if &hash != expected {
+                        return Err("Файлы изменились. Повтори поиск".into());
+                    }
+                    dest.sync_all().map_err(err)?;
                 }
-                dest.sync_all().map_err(err)?;
-            }
-            if !spec.model() {
-                store::write_json(&stage.join("files.json"), &src.files).map_err(err)?;
-            }
-        } else if spec.model() {
-            spec.download(&stage, stop)?;
-        } else {
-            return Err("Нужен проверенный источник".into());
-        }
-        inspect(spec, &stage.join(spec.name), stop, true)?;
-        check(stop)?;
-        let source = if spec.model() {
-            stage.join(spec.name)
-        } else {
-            stage.clone()
-        };
-        let backup = if target.exists() {
-            if !row.repair || !local(&target) || target.is_file() != spec.model() {
-                return Err("Путь занят. Повтори поиск".into());
-            }
-            let file = if spec.model() {
-                target.clone()
+                if !spec.model() {
+                    store::write_json(&stage.join("files.json"), &src.files).map_err(err)?;
+                }
+            } else if spec.model() {
+                spec.download(&stage, stop, step)?;
             } else {
-                target.join(spec.name)
-            };
-            if inspect(spec, &file, stop, true).is_ok() {
-                return Err("Компонент уже восстановлен".into());
+                return Err("Нужен проверенный источник".into());
             }
+            step("Проверяю SHA-256".into());
+            inspect(spec, &stage.join(spec.name), stop, true)?;
             check(stop)?;
-            let backups = root.with_file_name("backups");
-            fs::create_dir_all(&backups).map_err(err)?;
-            if !local(&backups) {
-                return Err("Папка резервных копий недоступна".into());
-            }
-            let old = backups.join(format!(
-                ".fc-backup-{}-{:016x}",
-                spec.name,
-                rand::random::<u64>()
-            ));
-            fs::rename(&target, &old).map_err(err)?;
-            Some(old)
-        } else {
-            None
-        };
-        if let Err(e) = fs::rename(&source, &target) {
-            if let Some(old) = &backup
-                && fs::rename(old, &target).is_err()
-            {
-                return Err(format!("Старая копия в {}", old.display()));
-            }
-            return Err(err(e));
-        }
-        Ok(backup)
-    })();
-    if stage.exists() {
-        let _ = fs::remove_dir_all(&stage);
+            Ok(guard)
+        },
+    )?;
+    check(stop)?;
+    if skip() {
+        return Err("Пропущено".into());
     }
-    result
+    let stage = &prepared.0;
+    let source = if spec.model() {
+        stage.join(spec.name)
+    } else {
+        stage.clone()
+    };
+    let backup = if target.exists() {
+        if !row.repair || !local(&target) || target.is_file() != spec.model() {
+            return Err("Путь занят. Повтори поиск".into());
+        }
+        let file = if spec.model() {
+            target.clone()
+        } else {
+            target.join(spec.name)
+        };
+        if inspect(spec, &file, stop, true).is_ok() {
+            return Err("Компонент уже восстановлен".into());
+        }
+        check(stop)?;
+        let backups = root.with_file_name("backups");
+        fs::create_dir_all(&backups).map_err(err)?;
+        if !local(&backups) {
+            return Err("Папка резервных копий недоступна".into());
+        }
+        let old = backups.join(format!(
+            ".fc-backup-{}-{:016x}",
+            spec.name,
+            rand::random::<u64>()
+        ));
+        fs::rename(&target, &old).map_err(err)?;
+        Some(old)
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&source, &target) {
+        if let Some(old) = &backup
+            && fs::rename(old, &target).is_err()
+        {
+            return Err(format!("Старая копия в {}", old.display()));
+        }
+        return Err(err(e));
+    }
+    Ok(backup)
 }
 
 #[derive(Default)]
@@ -628,11 +715,26 @@ impl Panel {
             }
             if !progress.stop.load(Relaxed) {
                 progress.copying.store(true, Relaxed);
-                for row in rows.iter_mut().filter(|r| r.chosen) {
+                let total = rows.iter().filter(|r| r.chosen).count();
+                for (index, row) in rows.iter_mut().filter(|r| r.chosen).enumerate() {
                     if progress.stop.load(Relaxed) {
                         break;
                     }
-                    row.status = match install(&root, row, &progress.stop) {
+                    let label = row.spec.label;
+                    let step = |detail: String| {
+                        if let Ok(mut current) = progress.current.lock() {
+                            *current = format!("{} из {total} · {label} · {detail}", index + 1);
+                        }
+                    };
+                    step("Подготовка".into());
+                    crate::diagnostics::record(format_args!(
+                        "Компоненты | {label} | начало | загрузка={}",
+                        row.found.is_empty()
+                    ));
+                    progress.active.store(index + 1, Relaxed);
+                    let skipped = || progress.skip.load(Relaxed) == index + 1;
+                    row.status = match install_tracked(&root, row, &progress.stop, &step, &skipped)
+                    {
                         Ok(old) => {
                             progress.copied.fetch_add(1, Relaxed);
                             row.installed = true;
@@ -645,8 +747,18 @@ impl Panel {
                                 |path| format!("Восстановлено · копия в {}", path.display()),
                             )
                         }
-                        Err(e) => format!("Не установлено · {e}"),
+                        Err(e) => {
+                            if !progress.stop.load(Relaxed) && !skipped() {
+                                progress.failed.fetch_add(1, Relaxed);
+                            }
+                            format!("Не установлено · {e}")
+                        }
                     };
+                    progress.active.store(0, Relaxed);
+                    crate::diagnostics::record(format_args!(
+                        "Компоненты | {label} | установлен={}",
+                        row.installed
+                    ));
                     ctx.request_repaint();
                 }
             }
@@ -680,6 +792,11 @@ impl Panel {
                             progress.skipped.load(Relaxed)
                         )
                     };
+                    let failed = progress.failed.load(Relaxed);
+                    if failed > 0 {
+                        self.summary
+                            .push_str(&format!(" Ошибок · {failed}. Подробности ниже."));
+                    }
                     if stopped {
                         self.summary.insert_str(0, "Остановлено. ")
                     }
@@ -697,10 +814,23 @@ impl Panel {
                         ui.label(if stopped {
                             "Останавливаю…".to_string()
                         } else if *installing || progress.copying.load(Relaxed) {
-                            format!("Устанавливаю · готово {}", progress.copied.load(Relaxed))
+                            progress
+                                .current
+                                .lock()
+                                .ok()
+                                .filter(|v| !v.is_empty())
+                                .map(|v| v.clone())
+                                .unwrap_or_else(|| "Подготовка…".to_string())
                         } else {
                             format!("Проверяю папки · {count}")
                         });
+                        let active = progress.active.load(Relaxed);
+                        if active > 0
+                            && !stopped
+                            && w::button(ui, p, "Пропустить", Kind::Soft).clicked()
+                        {
+                            progress.skip.store(active, Relaxed);
+                        }
                         if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
                             progress.stop.store(true, Relaxed);
                         }
@@ -919,6 +1049,43 @@ mod tests {
     fn fixture() -> Arc<crate::live::SessionDir> {
         crate::live::SessionDir::new("component-tests").unwrap()
     }
+    #[test]
+    fn batch_continues_after_eighth_stalls() {
+        use std::time::Duration;
+        let stop = AtomicBool::new(false);
+        let mut completed = vec![];
+        let (tx, rx) = mpsc::channel();
+        for index in 1..=11 {
+            let tx = tx.clone();
+            let result = prepare_bounded(
+                &stop,
+                &|| false,
+                &|_| {},
+                Duration::from_millis(150),
+                move |cancel, step| {
+                    if index == 8 {
+                        for _ in 0..60 {
+                            step("Скачиваю · 0 МБ".into());
+                            std::thread::sleep(Duration::from_millis(15));
+                            if cancel.load(Relaxed) {
+                                tx.send(index).unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    Ok(index)
+                },
+            );
+            if index == 8 {
+                assert!(result.unwrap_err().contains("Нет прогресса"))
+            } else {
+                completed.push(result.unwrap())
+            }
+        }
+        assert_eq!(completed, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11]);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 8);
+    }
+
     #[test]
     fn automatic_selection_requires_verified_local_files() {
         let d = fixture();
