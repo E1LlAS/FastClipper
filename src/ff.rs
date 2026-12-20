@@ -39,13 +39,17 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// ffmpeg рядом с программой, в папке инструментов или в PATH. Пока не найден, ищется заново:
-/// его могут докачать уже во время работы программы.
+/// Each explicitly imported package has a separate directory for its own DLLs.
+pub(crate) fn imported(name:&str)->PathBuf {
+    crate::store::tools_dir().join("imported").join(name.trim_end_matches(".exe")).join(name)
+}
+
+static FFMPEG_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+pub(crate) fn refresh_path() { *FFMPEG_PATH.lock().unwrap() = None; }
 pub fn ffmpeg() -> Option<PathBuf> {
-    static F: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    let mut g = F.lock().unwrap();
-    if g.is_none() {
-        *g = [exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("manual").join("ffmpeg.exe")]
+    let mut g = FFMPEG_PATH.lock().unwrap();
+    if g.as_ref().is_none_or(|p|!p.is_file()) {
+        *g = [imported("ffmpeg.exe"), exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("manual").join("ffmpeg.exe")]
             .into_iter()
             .find(|c| c.is_file())
             .or_else(|| which("ffmpeg.exe"));
@@ -63,14 +67,20 @@ pub fn ensure_ffmpeg(_step: &dyn Fn(String)) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn ffprobe() -> Option<PathBuf> {
-    ffmpeg().map(|p|p.with_file_name("ffprobe.exe")).filter(|p|p.is_file())
-        .or_else(||which("ffprobe.exe"))
+    let probe=imported("ffprobe.exe");
+    if probe.is_file(){return Some(probe);}
+    companion("ffprobe.exe")
 }
 
 pub fn ffplay() -> Option<PathBuf> {
-    let f = ffmpeg()?;
-    let p = f.with_file_name("ffplay.exe");
-    if p.is_file() { Some(p) } else { which("ffplay.exe") }
+    let p=imported("ffplay.exe");
+    if p.is_file(){return Some(p);}
+    companion("ffplay.exe")
+}
+fn companion(name:&str)->Option<PathBuf>{
+    ffmpeg().map(|p|p.with_file_name(name)).filter(|p|p.is_file())
+        .or_else(||[exe_dir().join(name),crate::store::tools_dir().join("manual").join(name)].into_iter().find(|p|p.is_file()))
+        .or_else(||which(name))
 }
 
 pub(crate) fn base_cmd() -> Command { base_cmd_with(None) }
