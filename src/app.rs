@@ -1533,6 +1533,7 @@ impl App {
         self.modals(ui, &p);
         self.desktop_dialog(ui,&p);
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
+        self.cinema.finish_sample_frame();
         self.show_toast(ui.ctx(), &p, now);
         if self.theme.starts_with("ny") {
             w::snow(ui.ctx(), now);
