@@ -14,7 +14,7 @@ mod preview;
 mod providers;
 mod transfer;
 pub use preview::Thumbnail;
-pub use transfer::retrieve;
+pub use transfer::{retrieve,sample};
 
 type R<T> = Result<T, String>;
 const UA: &str = "FastClipper/0.9 (https://github.com/E1LlAS/FastClipper)";

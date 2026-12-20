@@ -295,7 +295,32 @@ fn voice_length_checked_before_downloading() {
     assert!(check_voice(4008., 4070., false).is_err());
 }
 
-fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection) -> R<()> {
+pub fn sample(engine:&Engine,offer:&Offer,voice:usize,start:f64)->R<std::sync::Arc<crate::live::SessionDir>>{
+    ff::ensure_ffmpeg(&|_|{})?;
+    let range = sample_range(start,offer.duration)?;
+    let dir = crate::live::SessionDir::new("cinema-sample")?;
+    load(engine,&dir.0.join("sample.mkv"),offer,Selection{voice,range:Some(range)},true)?;
+    Ok(dir)
+}
+
+fn sample_range(start:f64,duration:f64)->R<(f64,f64)>{
+    if !duration.is_finite() || duration < 0.5 || !start.is_finite() || start<0. || start>=duration {
+        return Err("Выбери момент внутри записи.".into());
+    }
+    let from=start.min(duration-0.5);
+    Ok((from,(from+15.).min(duration)))
+}
+
+#[test]
+fn sample_stays_inside_episode(){
+    assert_eq!(sample_range(90.,7200.).unwrap(),(90.,105.));
+    assert_eq!(sample_range(0.,6.).unwrap(),(0.,6.));
+    assert_eq!(sample_range(94.,100.).unwrap(),(94.,100.));
+    assert!(sample_range(f64::NAN,60.).is_err());
+    assert!(sample_range(60.,60.).is_err());
+}
+
+fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection, preview:bool) -> R<()> {
     let stop = &engine.stop;
     check(stop)?;
     let audio = if offer.audio.is_empty() {
@@ -326,6 +351,11 @@ fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection) -> R<
     } else {
         (&[][..], 0.)
     };
+    if preview && [pictures,sound].iter().any(|parts| {
+        parts.len()>80 || parts.first().zip(parts.last()).is_some_and(|(a,b)|b.end-a.start>60.)
+    }) {
+        return Err("Слишком длинные сегменты для короткого предпросмотра.".into());
+    }
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| store::disk_hint(&e))?;
     let temp = |ext| store::PendingFile::create(path, ext).map_err(|e| store::disk_hint(&e));
     let (v, mut file) = temp("ts")?;
@@ -503,7 +533,7 @@ fn open(
 ) -> R<store::Clip> {
     let path = cache_path(cfg, title, n, offer, selection);
     if !path.is_file() {
-        load(engine, &path, offer, selection)?;
+        load(engine, &path, offer, selection,false)?;
     }
     check(&engine.stop)?;
     let mut c = crate::full_recording::retrieve_at(

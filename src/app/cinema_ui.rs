@@ -136,6 +136,7 @@ pub(super) struct State {
     minutes: u32,
     seconds: u32,
     preview: preview::Preview,
+    sample: preview::Sample,
     quality: u32,
     list_open: bool,
     source_mode: usize,
@@ -153,7 +154,11 @@ pub(super) struct State {
     repeat_note: String,
 }
 impl State {
+    pub(super) fn finish_sample_frame(&mut self) {
+        self.sample.finish_frame();
+    }
     fn reset_source(&mut self) {
+        self.sample=Default::default();
         self.offer = None;
         self.preview = Default::default();
         self.offer_job = None;
@@ -219,6 +224,7 @@ impl State {
         }
     }
     fn lookup(&mut self, ctx: &egui::Context, t: &Title) {
+        self.sample=Default::default();
         self.list_open = true;
         self.offer = None;
         self.preview = Default::default();
@@ -823,6 +829,11 @@ impl State {
             } else {
                 online_controls(ui, p, t, offer, &mut self.selection, &mut self.preview, seconds, busy)
             };
+            if switch || alternative_help || go || busy {
+                self.sample=Default::default();
+            } else {
+                self.sample.show(ui,p,eng,offer,self.selection);
+            }
             if switch || (alternative_help && offer.other_provider().is_some()) {
                 let (from, number, quality) = (offer.clone(), self.number, self.quality);
                 self.switching_provider = true;
