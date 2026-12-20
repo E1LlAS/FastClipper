@@ -15,6 +15,7 @@ mod acceleration;
 pub(crate) mod audio_tools;
 pub(crate) mod clip_review;
 mod scenes;
+mod placement;
 pub(crate) mod speech_trim;
 pub(crate) mod camera_motion;
 use scenes::FrameScene;
@@ -142,6 +143,20 @@ impl FrameShape {
 
     // FFmpeg вычисляет маску один раз. alphamerge повторяет её до конца потока,
     // дорожки текста, медиа и субтитров накладываются уже после этой операции.
+    fn alpha_distance(self,fw:u32,fh:u32)->String {
+        let x = "abs(X+0.5-W/2)";
+        let v = "abs(Y+0.5-H/2)";
+        let radius = fw.min(fh) as f64 / 2.0;
+        match self {
+            Self::Rounded | Self::RoundedAt(_) => {
+                let r = radius * f64::from(self.rounded_pct().unwrap_or(18)) / 50.;
+                format!("{r:.3}-hypot(max(0,{x}-W/2+{r:.3}),max(0,{v}-H/2+{r:.3}))")
+            }
+            Self::Circle => format!("{radius}-hypot({x},{v})"),
+            Self::Oval | Self::Portrait => format!("{radius}*(1-hypot({x}*2/W,{v}*2/H))"),
+            Self::Rect => unreachable!("обычная рамка не требует маски"),
+        }
+    }
     fn shaped_graph(self, src: &str, tag: &str, canvas: (u32,u32), fit: Option<(u32,u32)>, mirror: bool, y: &str, exact: Option<(u32,u32)>) -> String {
         let (w,h) = canvas;
         let (fw,fh) = if let Some((sw,sh)) = fit {
@@ -155,18 +170,7 @@ impl FrameShape {
                 fw.min(even(fh as f64*a)), fh.min(even(fw as f64/a)))
         } else { (String::new(),fw,fh) };
         let (fw,fh) = exact.unwrap_or((fw,fh));
-        let x = "abs(X+0.5-W/2)";
-        let v = "abs(Y+0.5-H/2)";
-        let radius = fw.min(fh) as f64 / 2.0;
-        let distance = match self {
-            Self::Rounded | Self::RoundedAt(_) => {
-                let r = radius * f64::from(self.rounded_pct().unwrap_or(18)) / 50.;
-                format!("{r:.3}-hypot(max(0,{x}-W/2+{r:.3}),max(0,{v}-H/2+{r:.3}))")
-            }
-            Self::Circle => format!("{radius}-hypot({x},{v})"),
-            Self::Oval | Self::Portrait => format!("{radius}*(1-hypot({x}*2/W,{v}*2/H))"),
-            Self::Rect => unreachable!("обычная рамка не требует маски"),
-        };
+        let distance=self.alpha_distance(fw,fh);
         let flip = if mirror { "hflip," } else { "" };
         // Как в предпросмотре, поверх зеркального фона овала и круга 14 % чёрного.
         let shade=if self.dim_backdrop() {"drawbox=color=black@0.14:t=fill,"} else {""};
@@ -182,6 +186,9 @@ impl FrameShape {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameRect {
+    /// Centre relative to the main output area, plus scale of the fitted crop.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub placement: Option<[f32;3]>,
     pub name: String,
     pub rect: Rect4,
     pub weight: f64,
@@ -787,6 +794,7 @@ pub enum Src {
     Frame([f32; 4]),
     /// Размытое зеркало этой части ролика: фон под свободной рамкой.
     Mirror([f32; 4]),
+    Backdrop(usize, [f32;4]),
     Blur,
     Stock([f32; 4]),
     Black,
@@ -972,22 +980,27 @@ impl Edit {
         hs
     }
 
+    fn fitted_panel(&self, r: &FrameRect, h: u32) -> (u32,u32) {
+        let (mut width,mut height)=(1080,h);
+        if r.free {
+            let (x,y)=self.crop_size(r.rect);
+            let scale=(1080./x as f64).min(h as f64/y as f64);
+            width=even(x as f64*scale).min(1080);
+            height=even(y as f64*scale).min(h);
+        }
+        if let Some(aspect)=r.shape.mask_aspect() {
+            width=width.min(even(height as f64*aspect as f64));
+            height=height.min(even(width as f64/aspect as f64));
+        }
+        (width,height)
+    }
+
     // Width, visible height, panel height including the outside padding.
     // Keep frame weights and source crops untouched when toggling alignment.
     fn centered_panels(&self, rects: &[FrameRect], total: u32) -> Option<Vec<(u32,u32,u32)>> {
         if !self.center_stack || rects.len()<2 { return None; }
         let mut panels:Vec<_> = rects.iter().zip(Self::rect_heights(rects,total)).map(|(r,h)| {
-            let (mut width,mut height)=(1080,h);
-            if r.free {
-                let (x,y)=self.crop_size(r.rect);
-                let scale=(1080./x as f64).min(h as f64/y as f64);
-                width=even(x as f64*scale).min(1080);
-                height=even(y as f64*scale).min(h);
-            }
-            if let Some(aspect)=r.shape.mask_aspect() {
-                width=width.min(even(height as f64*aspect as f64));
-                height=height.min(even(width as f64/aspect as f64));
-            }
+            let (width,height)=self.fitted_panel(r,h);
             (width,height,height)
         }).collect();
         let spare=total.saturating_sub(panels.iter().map(|p|p.1).sum());
@@ -1072,8 +1085,8 @@ impl Edit {
 
     pub fn default_rects(&mut self) {
         self.rects = vec![
-            FrameRect { name: "Камера".into(), rect: [0.64, 0.62, 1.0, 1.0], weight: 50.0, free: false, shape: FrameShape::Rect },
-            FrameRect { name: "Игра".into(), rect: [0.0, 0.0, 1.0, 1.0], weight: 50.0, free: false, shape: FrameShape::Rect },
+            FrameRect { placement: None, name: "Камера".into(), rect: [0.64, 0.62, 1.0, 1.0], weight: 50.0, free: false, shape: FrameShape::Rect },
+            FrameRect { placement: None, name: "Игра".into(), rect: [0.0, 0.0, 1.0, 1.0], weight: 50.0, free: false, shape: FrameShape::Rect },
         ];
         self.active = 0;
         self.refit();
@@ -1137,8 +1150,8 @@ impl Edit {
                 let shape_game = if self.mode == "split" { self.rects.iter().find(|r|r.name=="Игра").map(|r|r.shape).unwrap_or_default() }
                     else { FrameShape::Rect };
                 self.rects = vec![
-                    FrameRect { name: "Камера".into(), rect: cam_r, weight: share * 100.0, free, shape: shape_cam },
-                    FrameRect { name: "Игра".into(), rect: game, weight: (1.0 - share) * 100.0, free: player.is_some(), shape: shape_game },
+                    FrameRect { placement: None, name: "Камера".into(), rect: cam_r, weight: share * 100.0, free, shape: shape_cam },
+                    FrameRect { placement: None, name: "Игра".into(), rect: game, weight: (1.0 - share) * 100.0, free: player.is_some(), shape: shape_game },
                 ];
                 self.active = 0;
                 self.mode = "split".into();
@@ -1161,7 +1174,7 @@ impl Edit {
         let y=0.2*index.saturating_sub(1) as f64;
         let (name,rect)=if game.is_some(){("Камера",[0.64,y,1.,y+0.36])}else{("Игра",[0.,0.,1.,1.])};
         let weight=if n<2 {50.}else{100./(n as f64+2.)};
-        self.rects.insert(index,FrameRect{name:name.into(),rect,weight,free:false,shape:FrameShape::Rect});
+        self.rects.insert(index,FrameRect{placement:None,name:name.into(),rect,weight,free:false,shape:FrameShape::Rect});
         self.name_cameras();
         self.active=index;
         self.mode="split".into();
@@ -1214,7 +1227,7 @@ impl Edit {
     /// Какой футаж под точкой (x, y) результата w x h: (номер рамки, где он на результате, какая часть ролика в нём).
     pub fn footage_at(&self, w: f32, h: f32, x: f32, y: f32) -> Option<(usize, [f32; 4], Rect4)> {
         let frames: Vec<([f32; 4], [f32; 4])> = self.regions(w, h).into_iter().filter_map(|(d, s)| if let Src::Frame(uv) = s { Some((d, uv)) } else { None }).collect();
-        frames.iter().enumerate().find(|(_, (d, _))| x >= d[0] && x <= d[2] && y >= d[1] && y <= d[3]).map(|(i, (d, uv))| (i, *d, [uv[0] as f64, uv[1] as f64, uv[2] as f64, uv[3] as f64]))
+        frames.iter().enumerate().rev().find(|(_, (d, _))| x >= d[0] && x <= d[2] && y >= d[1] && y <= d[3]).map(|(i, (d, uv))| (i, *d, [uv[0] as f64, uv[1] as f64, uv[2] as f64, uv[3] as f64]))
     }
 
     /// Двигает картинку в рамке i вслед за мышью: сдвиг (dx, dy) в пикселях результата, рамка на результате dst.
@@ -1409,6 +1422,21 @@ impl Edit {
             }
             "split" => {
                 if rects.is_empty() { return out; }
+                if rects.iter().any(|r| r.placement.is_some()) {
+                    let panels=self.output_panels(rects,self.main_h());
+                    let sy=mh/self.main_h() as f32;
+                    let sx=w/1080.;
+                    let mut y=0;
+                    for (i,panel) in panels.iter().enumerate() {
+                        out.push(([0.,top+y as f32*sy,w,top+(y+panel.slot) as f32*sy],Src::Backdrop(i,f(rects[i].rect))));
+                        y+=panel.slot;
+                    }
+                    for (panel,r) in panels.iter().zip(rects) {
+                        let [x,y,right,bottom]=panel.bounds;
+                        out.push(([x as f32*sx,top+y as f32*sy,right as f32*sx,top+bottom as f32*sy],Src::Frame(f(r.rect))));
+                    }
+                    return out;
+                }
                 if let Some(panels)=self.centered_panels(rects,self.main_h()) {
                     let unit=mh/self.main_h() as f32;
                     let mut y=top;

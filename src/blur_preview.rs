@@ -153,6 +153,7 @@ impl Plan {
             let (src,uv,shape) = match src {
                 Src::Black => continue,
                 Src::Stock(uv) => (Source::Stock,rect(uv),FrameShape::Rect),
+                Src::Backdrop(i,uv) => (Source::Background {mirror:true},rect(uv),edit.frame_shape(i)),
                 Src::Mirror(uv) => (Source::Background {mirror:true},rect(uv),shape),
                 Src::Blur => (Source::Background {mirror:false},
                     rect(edit.crop.unwrap_or([0.,0.,1.,1.]).map(|v|v as f32)),shape),

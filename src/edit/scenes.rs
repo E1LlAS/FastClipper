@@ -86,7 +86,7 @@ impl Edit {
             if from.len()!=to.len() { return false; }
             let moved=self.tween_at(before).is_some();
             from.iter().zip(to).enumerate().all(|(i,(a,b))| {
-                a.name==b.name && a.shape==b.shape && a.free==b.free && a.weight==b.weight
+                a.placement==b.placement && a.name==b.name && a.shape==b.shape && a.free==b.free && a.weight==b.weight
                     && (a.rect==b.rect || i==marker.frame && moved)
             })
         })
@@ -316,6 +316,37 @@ impl Edit {
                 (0..n).map(|k| format!("[i{k}]")).collect::<String>()
             )]
         };
+        if rects.iter().any(|r|r.placement.is_some()) {
+            let layout=self.output_panels(rects,mh);
+            for (k,(r,p)) in rects.iter().zip(&layout).enumerate() {
+                let crop=motion.filter(|(m,_)|m.frame==k)
+                    .and_then(|(m,source)|self.motion_crop(m,source,true))
+                    .unwrap_or_else(||self.px(r.rect));
+                let [x,y,right,bottom]=p.bounds;
+                let (w,h)=(right-x,bottom-y);
+                let slot=p.slot;
+                let q=even(slot as f64/4.).max(32);
+                let shade=if r.shape.dim_backdrop() {"drawbox=color=black@0.14:t=fill,"}else{""};
+                parts.push(format!("[i{k}]{crop},{}split[base{k}][front{k}];[base{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,eq=brightness=-0.08,{shade}scale=1080:{slot}:flags=bilinear,setsar=1[back{k}]",skin(k)));
+                let mask_crop=r.shape.mask_aspect().map(|a|format!("crop='min(iw,ih*{a:.3})':'min(ih,iw/{a:.3})',")).unwrap_or_default();
+                let scale=format!("[front{k}]{mask_crop}scale={w}:{h}:flags=lanczos,setsar=1");
+                if r.shape==FrameShape::Rect {
+                    parts.push(format!("{scale}[placed{k}]"));
+                } else {
+                    let distance=r.shape.alpha_distance(w,h);
+                    parts.push(format!("{scale}[trimmed{k}];nullsrc=s={w}x{h}:r=1,format=gray,trim=end_frame=1,geq=lum='clip(({distance}+0.5)*255,0,255)'[mask{k}];[trimmed{k}][mask{k}]alphamerge[placed{k}]"));
+                }
+            }
+            let stack=if n==1 {"null".to_owned()}else{format!("vstack=inputs={n}")};
+            let backs=(0..n).map(|i|format!("[back{i}]")).collect::<String>();
+            parts.push(format!("{backs}{stack}[canvas0]"));
+            for (k,p) in layout.iter().enumerate(){
+                let [x,y,..]=p.bounds;
+                let out=if k+1==n {"m".into()}else{format!("canvas{}",k+1)};
+                parts.push(format!("[canvas{k}][placed{k}]overlay={x}:{y}:shortest=1,setsar=1[{out}]"));
+            }
+            return parts.join(";");
+        }
         let last = rects.len() - 1;
         let panels = self.centered_panels(rects,mh);
         for (k, (r, h)) in rects.iter().zip(Self::rect_heights(rects, mh)).enumerate() {
@@ -443,7 +474,7 @@ impl Edit {
             if matches!(layout,Layout::Split{..}) {
                 self.apply_layout(layout);
             } else {
-                self.rects=vec![FrameRect{name:"Камера".into(),rect:[0.,0.,1.,1.],weight:100.,free:true,shape:FrameShape::Rect}];
+                self.rects=vec![FrameRect{placement:None,name:"Камера".into(),rect:[0.,0.,1.,1.],weight:100.,free:true,shape:FrameShape::Rect}];
             }
             scenes.push(FrameScene{at:*at,rects:self.rects.clone(),camera_tween:None});
         }

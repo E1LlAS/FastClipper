@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod overlays;
+mod placement;
 mod tracks;
 mod track_selection;
 mod camera_motion;
@@ -439,7 +440,7 @@ pub struct EditorUi {
     preset_pick: String,
     preset_name: String,
     /// тянем картинку в рамке на «Что получится»: номер рамки, с какой части ролика начали, где рамка на результате
-    foot_drag: Option<(usize, Rect4, [f32; 4])>,
+    foot_drag: Option<(usize, Rect4, [f32; 4], Option<placement::Grab>)>,
     banner_files: Vec<String>,
     banner_pick: usize,
     library: Library,
@@ -5724,10 +5725,13 @@ impl EditorUi {
                 }
             }
             if self.e.mode=="split" && (self.e.rects.len()>1 || self.e.scenes.iter().any(|s|s.rects.len()>1)) {
-                let kind=if self.e.center_stack {Kind::Accent} else {Kind::Soft};
+                let centered=self.e.center_stack && !self.e.manual_layout();
+                let kind=if centered {Kind::Accent} else {Kind::Soft};
                 if w::button(ui,p,"По центру",kind)
-                    .on_hover_text("Сдвинуть рамки вместе к центру и разделить свободное место между верхом и низом во всех сценах.").clicked() {
-                    self.e.center_stack = !self.e.center_stack;
+                    .on_hover_text("Вернуть рамки текущей сцены в центр и сбросить их масштаб. В превью тяни рамку или её угол. Alt отключает привязку, Ctrl двигает картинку внутри. Двойной щелчок сбрасывает одну рамку.").clicked() {
+                    self.e.center_stack = !centered;
+                    for frame in &mut self.e.rects {frame.placement=None;}
+                    self.e.save_scene();
                 }
             }
             if w::button(ui, p, "Сбросить рамки", Kind::Soft).on_hover_text("Вернуть стандартные рамки и обрезку").clicked() {
@@ -7440,10 +7444,11 @@ impl EditorUi {
                     }
                     frame_index += 1;
                 }
-                Src::Mirror(_) | Src::Blur => {
+                Src::Mirror(_) | Src::Backdrop(..) | Src::Blur => {
+                    let frame_index=if let Src::Backdrop(i,_)=src {i} else {frame_index};
                     if let Some(frame) = &self.frame_img {
                         let (uv,mirror) = match src {
-                            Src::Mirror(uv) => (uv,true),
+                            Src::Mirror(uv) | Src::Backdrop(_,uv) => (uv,true),
                             _ => (self.e.crop.unwrap_or([0.,0.,1.,1.]).map(|v| v as f32),false),
                         };
                         if self.frame_blurs.len() <= frame_index {
@@ -7669,7 +7674,11 @@ impl EditorUi {
             }
         }
         // За пределами «Рамок» разделитель не должен перекрывать слои и забирать жест.
-        let show_dividers = self.e.mode == "split" && self.tool == 0 && self.time_sel.is_none();
+        let show_dividers = self.e.mode == "split" && self.tool == 0 && self.time_sel.is_none()
+            && !self.e.manual_layout() && self.foot_drag.is_none();
+        let corner_hit=|pp:Pos2| self.e.footage_at(w,h,pp.x-r.left(),pp.y-r.top())
+            .is_some_and(|(_,b,_)|placement::corner_at(at(b),pp).is_some());
+        let skip_divider=resp.hover_pos().is_some_and(corner_hit);
         if !show_dividers { self.div_drag = None; }
         let edges = if show_dividers { self.split_edges(h) } else { vec![] };
         let near = |y: f32| edges.iter().enumerate().map(|(j, e)| (j, (y - r.top() - e.0).abs())).filter(|q| q.1 <= 10.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|q| q.0);
@@ -7681,7 +7690,7 @@ impl EditorUi {
         let on_corner = |pp: Pos2| sel_banner.is_some_and(|b| [b.left_top(), b.right_top(), b.left_bottom(), b.right_bottom()].iter().any(|q| (q.x - pp.x).abs() <= 9.0 && (q.y - pp.y).abs() <= 9.0));
         let (pressed, down, ppos, origin) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
         let div_was = self.div_drag.is_some();
-        if pressed && resp.contains_pointer() {
+        if pressed && resp.contains_pointer() && !skip_divider {
             if let Some(pp) = ppos.filter(|pp| !on_corner(*pp)) {
                 if let Some(j) = near(pp.y) {
                     self.div_drag = Some(j);
@@ -7714,7 +7723,7 @@ impl EditorUi {
                 }
             }
         }
-        let div_hot = self.div_drag.or_else(|| if self.out_drag.is_some() { None } else { resp.hover_pos().filter(|hp| resp.hovered() && !on_corner(*hp)).and_then(|hp| near(hp.y)) });
+        let div_hot = self.div_drag.or_else(|| if skip_divider || self.out_drag.is_some() { None } else { resp.hover_pos().filter(|hp| resp.hovered() && !on_corner(*hp)).and_then(|hp| near(hp.y)) });
         if show_dividers {
             let ppp = ui.pixels_per_point();
             let sh = self.e.shares();
@@ -7784,7 +7793,12 @@ impl EditorUi {
                         if hit.is_none() {
                             // мимо надписей и баннеров: тянем саму картинку в рамке
                             if let Some((i, dst, src)) = self.e.footage_at(w, h, pp.x - r.left(), pp.y - r.top()) {
-                                self.foot_drag = Some((i, src, dst));
+                                let grab=self.placement_grab(i,at(dst),pp,ui.input(|s|s.modifiers.ctrl));
+                                if resp.double_clicked() && grab.is_some() {
+                                    self.e.rects[i].placement=None;
+                                    self.e.save_scene();
+                                }
+                                self.foot_drag = Some((i, src, dst,grab));
                                 if self.e.mode == "split" {
                                     self.e.active = i;
                                     self.time_sel=None;self.tool=0;
@@ -7810,11 +7824,15 @@ impl EditorUi {
                 self.out_drag = Some((pp, anchor, resize));
             }
         }
-        if resp.dragged() {
+        if resp.dragged() || (resp.drag_stopped() && self.foot_drag.is_some()) {
             if let (Some(pp), Some((start, pan0, resize))) = (resp.interact_pointer_pos(), self.out_drag) {
                 let [x, y] = fx(pp);
-                if let (Some((i, src, dst)), None) = (self.foot_drag, self.e.layer) {
-                    self.e.move_footage(i, src, dst, pp.x - start.x, pp.y - start.y);
+                if let (Some((i, src, dst,grab)), None) = (self.foot_drag, self.e.layer) {
+                    if let Some(grab)=grab {
+                        self.place_frame(ui,p,r,i,at(dst),pp-start,grab);
+                    } else {
+                        self.e.move_footage(i, src, dst, pp.x - start.x, pp.y - start.y);
+                    }
                 } else {
                     match self.e.layer {
                         Some(Layer::Text(i)) => {
@@ -7860,6 +7878,7 @@ impl EditorUi {
                 if on_layer || foot.is_some() || self.foot_drag.is_some() {
                     ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                 }
+                if !on_layer { self.placement_handles(ui,p,r,resp); }
                 // колесо над картинкой в рамке: ближе или дальше
                 let wheel: f32 = ui.input(|i| i.raw.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. } = e { Some(delta.y) } else { None }).sum());
                 if let (Some((i, _, _)), true) = (foot, wheel.abs() > 0.5) {
@@ -7880,7 +7899,7 @@ impl EditorUi {
             mh = h - (y1 - y0);
             top = if self.e.sdvg_top { y1 } else { 0.0 };
         }
-        let hs = self.e.heights(self.e.main_h());
+        let hs = self.e.panel_slots();
         let total: u32 = hs.iter().sum();
         let px: Vec<f32> = hs.iter().map(|x| mh * *x as f32 / total as f32).collect();
         let mut out = vec![];
