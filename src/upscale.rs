@@ -41,6 +41,8 @@ fn find(d: &Path, depth: u8) -> Option<PathBuf> {
 }
 
 pub fn exe() -> Option<PathBuf> {
+    let exe = crate::ff::imported(EXE);
+    if exe.is_file() && let Some(base)=exe.parent() && let Some(found)=find(base,2) { return Some(found); }
     find(&dir(), 8)
 }
 

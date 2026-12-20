@@ -106,7 +106,7 @@ mod description_tests {
 
 pub fn ytdlp_path() -> PathBuf {
     let path = tools_dir().join("manual").join("yt-dlp.exe");
-    [ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
+    [ff::imported("yt-dlp.exe"), ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
         .or_else(||ff::which("yt-dlp.exe")).unwrap_or(path)
 }
 

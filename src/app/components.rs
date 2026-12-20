@@ -1,0 +1,944 @@
+use crate::{
+    editor_ui::auto_blur,
+    ff, store, subs,
+    w::{self, Kind, Pal},
+};
+use egui::Ui;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
+};
+type R<T> = Result<T, String>;
+const REAL: &str = "realesrgan-ncnn-vulkan.exe";
+const REAL_FILES: [&str; 2] = [
+    "models/realesr-animevideov3-x2.bin",
+    "models/realesr-animevideov3-x2.param",
+];
+const FFMPEG: &str = "https://ffmpeg.org/download.html#build-windows";
+#[derive(Clone, Copy)]
+struct Spec {
+    label: &'static str,
+    name: &'static str,
+    hash: &'static str,
+    url: &'static str,
+}
+fn specs() -> Vec<Spec> {
+    let mut out = vec![];
+    for (label, name, url) in [
+        ("FFmpeg", "ffmpeg.exe", FFMPEG),
+        ("FFprobe", "ffprobe.exe", FFMPEG),
+        ("FFplay", "ffplay.exe", FFMPEG),
+        (
+            "yt-dlp",
+            "yt-dlp.exe",
+            "https://github.com/yt-dlp/yt-dlp/releases",
+        ),
+        (
+            "Whisper CLI",
+            "whisper-cli.exe",
+            "https://github.com/ggml-org/whisper.cpp/releases",
+        ),
+        (
+            "Parakeet CLI",
+            "parakeet-cli.exe",
+            "https://github.com/ggml-org/whisper.cpp/releases",
+        ),
+        ("Real-ESRGAN", REAL, crate::upscale::SETUP_URL),
+    ] {
+        out.push(Spec {
+            label,
+            name,
+            hash: "",
+            url,
+        })
+    }
+    for &(name, hash) in subs::MODEL_SHA {
+        out.push(Spec {
+            label: if name.contains("parakeet") {
+                "Речь · Parakeet"
+            } else {
+                "Речь · Whisper"
+            },
+            name,
+            hash,
+            url: "",
+        });
+    }
+    out.push(Spec {
+        label: "NudeNet 320",
+        name: "nudenet-320n-ir9.onnx",
+        hash: auto_blur::HASH,
+        url: "",
+    });
+    out.push(Spec {
+        label: "NudeNet 640",
+        name: "nudenet-640m-ir9.onnx",
+        hash: auto_blur::LARGE_HASH,
+        url: "",
+    });
+    out
+}
+impl Spec {
+    fn model(self) -> bool {
+        !self.hash.is_empty()
+    }
+    fn target(self, root: &Path) -> PathBuf {
+        if self.model() {
+            if self.name.ends_with(".bin") {
+                root.join("whisper")
+            } else {
+                root.to_owned()
+            }
+            .join(self.name)
+        } else {
+            root.join("imported")
+                .join(self.name.trim_end_matches(".exe"))
+        }
+    }
+    fn matches(self, name: &str) -> bool {
+        name == self.name
+            || matches!(
+                (self.name, name),
+                ("nudenet-320n-ir9.onnx", "320n.onnx") | ("nudenet-640m-ir9.onnx", "640m.onnx")
+            )
+    }
+    fn download(self, dir: &Path, stop: &AtomicBool) -> R<PathBuf> {
+        fs::create_dir_all(dir).map_err(err)?;
+        if self.hash == auto_blur::HASH {
+            auto_blur::model(dir.to_owned(), stop)
+        } else if self.hash == auto_blur::LARGE_HASH {
+            auto_blur::large_model(dir, stop)
+        } else {
+            let quality = subs::MODELS
+                .iter()
+                .find(|m| m.1 == self.name)
+                .ok_or("Неизвестная модель")?
+                .0;
+            subs::download_model(quality, dir.join(self.name), stop, &|_| {})
+        }
+    }
+}
+fn err(e: std::io::Error) -> String {
+    e.to_string()
+}
+fn local(p: &Path) -> bool {
+    let Ok(m) = p.symlink_metadata() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0 {
+            return false;
+        }
+    }
+    !m.is_symlink()
+}
+fn check(stop: &AtomicBool) -> R<()> {
+    if stop.load(Relaxed) {
+        Err("Остановлено".into())
+    } else {
+        Ok(())
+    }
+}
+fn stream(p: &Path, mut dst: impl Write, onnx: bool, stop: &AtomicBool) -> R<String> {
+    if !local(p) || !p.is_file() {
+        return Err("Нет локального файла".into());
+    }
+    let mut file = fs::File::open(p).map_err(err)?;
+    let mut buf = vec![0; 256 * 1024];
+    let mut hash = Sha256::new();
+    let mut first = true;
+    loop {
+        check(stop)?;
+        let n = file.read(&mut buf).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        if first && onnx && buf[..n].starts_with(&[8, 10]) {
+            buf[1] = 9;
+        }
+        first = false;
+        hash.update(&buf[..n]);
+        dst.write_all(&buf[..n]).map_err(err)?;
+    }
+    if first {
+        return Err("Пустой файл".into());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+fn pe64(path: &Path) -> bool {
+    fn inspect(p: &Path) -> std::io::Result<bool> {
+        let mut f = fs::File::open(p)?;
+        let mut header = [0; 64];
+        f.read_exact(&mut header)?;
+        let offset = u32::from_le_bytes(header[60..].try_into().unwrap());
+        f.seek(SeekFrom::Start(offset as u64))?;
+        let mut pe = [0; 26];
+        f.read_exact(&mut pe)?;
+        Ok(&header[..2] == b"MZ"
+            && &pe[..6] == b"PE\0\0\x64\x86"
+            && pe[24..] == [11, 2]
+            && f.metadata()?.len() > offset as u64 + 256)
+    }
+    inspect(path).unwrap_or(false)
+}
+#[derive(Clone)]
+struct Candidate {
+    version: Option<String>,
+    path: PathBuf,
+    files: Vec<(String, String)>,
+}
+fn inspect(spec: Spec, path: &Path, stop: &AtomicBool, installed: bool) -> R<Candidate> {
+    let base = path.parent().ok_or("Нет папки")?;
+    let mut files = vec![];
+    if spec.model() {
+        let digest = stream(
+            path,
+            std::io::sink(),
+            !installed && spec.name.ends_with(".onnx"),
+            stop,
+        )?;
+        if digest != spec.hash {
+            return Err("Не совпала SHA-256".into());
+        }
+        files.push((spec.name.to_string(), digest));
+    } else {
+        if !local(path) || !pe64(path) {
+            return Err("Нужна сборка Windows x64".into());
+        }
+        let mut names = vec![spec.name.to_owned()];
+        if spec.name == REAL {
+            if !local(&base.join("models")) {
+                return Err("Нет папки models".into());
+            }
+            names.extend(REAL_FILES.map(str::to_string));
+        }
+        if spec.name != "yt-dlp.exe" {
+            for entry in fs::read_dir(base).map_err(err)?.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                let allowed = if spec.name.starts_with("ff") {
+                    &[
+                        "avcodec-",
+                        "avformat-",
+                        "avfilter-",
+                        "avdevice-",
+                        "avutil-",
+                        "swresample-",
+                        "swscale-",
+                        "postproc-",
+                        "sdl2.",
+                    ][..]
+                } else {
+                    &[
+                        "ggml",
+                        "whisper.",
+                        "parakeet.",
+                        "libomp",
+                        "libgcc",
+                        "libstdc++",
+                        "libwinpthread",
+                        "vcomp",
+                        "vcruntime",
+                        "msvcp",
+                        "cublas",
+                        "cudart",
+                        "vcomp",
+                        "ncnn.",
+                    ][..]
+                };
+                if name.ends_with(".dll")
+                    && allowed.iter().any(|a| name.starts_with(a))
+                    && !name.contains(['/', '\\', ':'])
+                {
+                    if names.len() > 64 || !local(&entry.path()) || !pe64(&entry.path()) {
+                        return Err("Не удалось проверить DLL".into());
+                    }
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        for name in names {
+            files.push((
+                name.clone(),
+                stream(&base.join(&name), std::io::sink(), false, stop)?,
+            ))
+        }
+        if installed {
+            let receipt: Vec<(String, String)> =
+                store::read_json(&base.join("files.json")).ok_or("Нет отчёта установки")?;
+            if receipt != files {
+                return Err("Компонент изменился".into());
+            }
+        }
+    }
+    Ok(Candidate {
+        version: if spec.model() { None } else { version(path) },
+        path: path.to_owned(),
+        files,
+    })
+}
+
+#[derive(Default)]
+struct Progress {
+    stop: AtomicBool,
+    count: AtomicUsize,
+    skipped: AtomicUsize,
+}
+struct Row {
+    spec: Spec,
+    found: Vec<Candidate>,
+    idx: usize,
+    chosen: bool,
+    installed: bool,
+    repair: bool,
+    status: String,
+}
+impl Row {
+    fn new(spec: Spec, root: &Path, progress: &Progress) -> Self {
+        let target = spec.target(root);
+        let file = if spec.model() {
+            target.clone()
+        } else {
+            target.join(spec.name)
+        };
+        let installed = local(&target) && inspect(spec, &file, &progress.stop, true).is_ok();
+        let repair = !installed && target.exists();
+        let status = if installed {
+            "Установлено и проверено"
+        } else if repair {
+            "Нужно восстановление"
+        } else {
+            "Не найдено"
+        };
+        Self {
+            spec,
+            found: vec![],
+            idx: 0,
+            chosen: false,
+            installed,
+            repair,
+            status: status.into(),
+        }
+    }
+}
+fn scan(root: &Path, roots: Vec<(PathBuf, usize)>, progress: &Progress) -> Vec<Row> {
+    let mut rows: Vec<_> = specs()
+        .into_iter()
+        .map(|s| Row::new(s, root, progress))
+        .collect();
+    let mut visited = std::collections::HashMap::new();
+    let mut queue = VecDeque::from(roots);
+    let mut seen = HashSet::new();
+    while let Some((dir, depth)) = queue.pop_front() {
+        if progress.stop.load(Relaxed) {
+            break;
+        }
+        if !dir.is_absolute() || dir == root.join("imported") || !local(&dir) {
+            continue;
+        }
+        if visited.get(&dir).is_some_and(|d| *d >= depth) {
+            continue;
+        }
+        visited.insert(dir.clone(), depth);
+        progress.count.fetch_add(1, Relaxed);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            progress.skipped.fetch_add(1, Relaxed);
+            continue;
+        };
+        for entry in entries.flatten() {
+            if progress.stop.load(Relaxed) {
+                break;
+            }
+            let Ok(ty) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if ty.is_dir() {
+                if depth > 0
+                    && !matches!(
+                        name.as_str(),
+                        "windows"
+                            | "$recycle.bin"
+                            | "system volume information"
+                            | ".git"
+                            | "node_modules"
+                            | "winsxs"
+                            | "recovery"
+                            | "cache"
+                            | "temp"
+                    )
+                    && !name.starts_with(".fc-")
+                {
+                    queue.push_back((entry.path(), depth - 1));
+                }
+                continue;
+            }
+            if !ty.is_file()
+                || !(name.ends_with(".exe") || name.ends_with(".bin") || name.ends_with(".onnx"))
+            {
+                continue;
+            }
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|r| !r.installed && r.found.len() < 8 && r.spec.matches(&name))
+            {
+                let path = entry.path();
+                if path == row.spec.target(root) || !seen.insert(path.clone()) || !local(&path) {
+                    continue;
+                }
+                match inspect(row.spec, &path, &progress.stop, false) {
+                    Ok(c) => {
+                        if !row.found.iter().any(|v| v.files == c.files) {
+                            row.found.push(c);
+                        }
+                        row.chosen = row.spec.model();
+                        row.status = if row.repair {
+                            "Для восстановления"
+                        } else if row.spec.model() {
+                            "Проверена SHA-256"
+                        } else {
+                            "Windows x64 · проверь источник"
+                        }
+                        .into();
+                    }
+                    Err(e) if row.found.is_empty() => row.status = format!("Пропущено · {e}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    rows
+}
+fn roots(full: bool) -> Vec<(PathBuf, usize)> {
+    let mut dirs = vec![(store::tools_dir(), 6), (ff::exe_dir(), 1)];
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).map(|p| (p, 0)))
+    }
+    for key in [
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Some(root) = std::env::var_os(key) {
+            for folder in [
+                "Programs",
+                "Microsoft/WinGet/Packages",
+                "ffmpeg",
+                "FastClipper",
+                "chocolatey/lib",
+            ] {
+                dirs.push((PathBuf::from(&root).join(folder), 5));
+            }
+        }
+    }
+    for folder in [
+        "Downloads",
+        "Desktop",
+        "Documents",
+        "scoop/apps",
+        ".cache/huggingface",
+    ] {
+        dirs.push((store::home().join(folder), 5));
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        for disk in b'A'..=b'Z' {
+            let path = format!("{}:\\", disk as char);
+            let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+            if unsafe { GetDriveTypeW(wide.as_ptr()) } == 3 {
+                let p = PathBuf::from(path);
+                dirs.push((p.join("ffmpeg"), 3));
+                dirs.push((p.join("Tools"), 4));
+                dirs.push((p, if full { usize::MAX } else { 1 }));
+            }
+        }
+    }
+    dirs.retain(|(p, _)| !p.to_string_lossy().starts_with(r"\\"));
+    dirs
+}
+fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
+    check(stop)?;
+    let spec = row.spec;
+    let target = spec.target(root);
+    let parent = target.parent().ok_or("Нет папки")?;
+    fs::create_dir_all(parent).map_err(err)?;
+    if !local(root) || !local(parent) {
+        return Err("Папка компонентов недоступна".into());
+    }
+    let stage = parent.join(format!(".fc-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&stage).map_err(err)?;
+    let result = (|| {
+        if let Some(src) = row.found.get(row.idx) {
+            for (name, expected) in &src.files {
+                let input = if spec.model() {
+                    src.path.clone()
+                } else {
+                    src.path.with_file_name(name)
+                };
+                let out = stage.join(name);
+                fs::create_dir_all(out.parent().unwrap()).map_err(err)?;
+                let mut dest = fs::File::create_new(&out).map_err(err)?;
+                let hash = stream(&input, &mut dest, spec.name.ends_with(".onnx"), stop)?;
+                if &hash != expected {
+                    return Err("Файлы изменились. Повтори поиск".into());
+                }
+                dest.sync_all().map_err(err)?;
+            }
+            if !spec.model() {
+                store::write_json(&stage.join("files.json"), &src.files).map_err(err)?;
+            }
+        } else if spec.model() {
+            spec.download(&stage, stop)?;
+        } else {
+            return Err("Нужен проверенный источник".into());
+        }
+        inspect(spec, &stage.join(spec.name), stop, true)?;
+        check(stop)?;
+        let source = if spec.model() {
+            stage.join(spec.name)
+        } else {
+            stage.clone()
+        };
+        let backup = if target.exists() {
+            if !row.repair || !local(&target) || target.is_file() != spec.model() {
+                return Err("Путь занят. Повтори поиск".into());
+            }
+            let file = if spec.model() {
+                target.clone()
+            } else {
+                target.join(spec.name)
+            };
+            if inspect(spec, &file, stop, true).is_ok() {
+                return Err("Компонент уже восстановлен".into());
+            }
+            check(stop)?;
+            let old = parent.join(format!(
+                ".fc-backup-{}-{:016x}",
+                spec.name,
+                rand::random::<u64>()
+            ));
+            fs::rename(&target, &old).map_err(err)?;
+            Some(old)
+        } else {
+            None
+        };
+        if let Err(e) = fs::rename(&source, &target) {
+            if let Some(old) = &backup
+                && fs::rename(old, &target).is_err()
+            {
+                return Err(format!("Старая копия в {}", old.display()));
+            }
+            return Err(err(e));
+        }
+        Ok(backup)
+    })();
+    if stage.exists() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    rows: Vec<Row>,
+    job: Option<(Arc<Progress>, mpsc::Receiver<Vec<Row>>, bool)>,
+    summary: String,
+    full: bool,
+}
+impl Panel {
+    fn start(&mut self, ctx: egui::Context, installing: bool, folder: Option<PathBuf>) {
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        self.job = Some((progress.clone(), rx, installing));
+        let mut rows = std::mem::take(&mut self.rows);
+        let full = self.full;
+        self.summary.clear();
+        std::thread::spawn(move || {
+            let root = store::tools_dir();
+            if installing {
+                for row in rows.iter_mut().filter(|r| r.chosen) {
+                    if progress.stop.load(Relaxed) {
+                        break;
+                    }
+                    row.status = match install(&root, row, &progress.stop) {
+                        Ok(old) => {
+                            row.installed = true;
+                            row.chosen = false;
+                            row.repair = false;
+                            row.found.clear();
+                            ff::refresh_path();
+                            old.map_or_else(
+                                || "Установлено и проверено".into(),
+                                |path| format!("Восстановлено · копия в {}", path.display()),
+                            )
+                        }
+                        Err(e) => format!("Не установлено · {e}"),
+                    };
+                    progress.count.fetch_add(1, Relaxed);
+                    ctx.request_repaint();
+                }
+            } else {
+                let locations = folder
+                    .map(|dir| vec![(dir, usize::MAX)])
+                    .unwrap_or_else(|| roots(full));
+                rows = scan(&root, locations, &progress);
+            }
+            let _ = tx.send(rows);
+            ctx.request_repaint();
+        });
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        let mut refresh = false;
+        if let Some((progress, rx, installing)) = &self.job {
+            let count = progress.count.load(Relaxed);
+            let stopped = progress.stop.load(Relaxed);
+            match rx.try_recv() {
+                Ok(rows) => {
+                    if stopped && !*installing {
+                        self.summary = "Поиск остановлен. Файлы не изменены.".into();
+                        self.job = None;
+                        return false;
+                    }
+                    let ready = rows.iter().filter(|r| r.installed).count();
+                    let found = rows.iter().filter(|r| !r.found.is_empty()).count();
+                    self.summary = if *installing {
+                        format!(
+                            "В папках FastClipper · {ready} из {}. Остальные компоненты необязательны для части функций.",
+                            rows.len()
+                        )
+                    } else {
+                        format!(
+                            "Папок проверено · {count}. Недоступно · {}. Установлено · {ready}. Найдено для копирования · {found}.",
+                            progress.skipped.load(Relaxed)
+                        )
+                    };
+                    if stopped {
+                        self.summary.insert_str(0, "Остановлено. ")
+                    }
+                    self.rows = rows;
+                    self.job = None;
+                    refresh = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.summary = "Проверка прервалась. Повтори поиск.".into();
+                    self.job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(if stopped {
+                            "Останавливаю…".to_string()
+                        } else if *installing {
+                            format!("Устанавливаю · завершено {count}")
+                        } else {
+                            format!("Проверяю папки · {count}")
+                        });
+                        if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
+                            progress.stop.store(true, Relaxed);
+                        }
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                    return false;
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if w::button(ui, p, "Найти компоненты на компьютере", Kind::Accent).clicked()
+            {
+                self.start(ui.ctx().clone(), false, None);
+            }
+            if w::button(ui, p, "Выбрать папку…", Kind::Soft).clicked()
+                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            {
+                self.start(ui.ctx().clone(), false, Some(path));
+            }
+            w::check(ui, p, &mut self.full, "Глубокий поиск по дискам");
+        });
+        if self.job.is_some() {
+            return refresh;
+        }
+        if self.rows.is_empty() {
+            w::wrap(
+                ui,
+                p,
+                "Ищу в загрузках, документах, папках программ и PATH. Исходники останутся на месте. Для восстановления сначала запусти поиск.",
+                w::T_HINT,
+                true,
+            );
+        }
+        if !self.summary.is_empty() {
+            w::wrap(ui, p, &self.summary, w::T_HINT, true);
+        }
+        if !self.rows.is_empty() {
+            if self.rows.iter().any(|r| r.repair) {
+                w::wrap(
+                    ui,
+                    p,
+                    "Отметь компоненты для восстановления. Старые копии сохранятся рядом с новыми.",
+                    w::T_HINT,
+                    true,
+                );
+            }
+            w::wrap(
+                ui,
+                p,
+                "Модели проверены по SHA-256. Для программ проверяю формат Windows x64, но не издателя. Отмечай только знакомые EXE и их библиотеки. Ничего найденного при поиске не запускается.",
+                w::T_HINT,
+                true,
+            );
+            for row in &mut self.rows {
+                let spec = row.spec;
+                ui.push_id(spec.name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if row.installed || (row.found.is_empty() && !spec.model()) {
+                            ui.strong(spec.label).on_hover_text(
+                                spec.target(&store::tools_dir()).display().to_string(),
+                            );
+                        } else {
+                            w::check(ui, p, &mut row.chosen, spec.label);
+                        }
+                        w::label(ui, p, &row.status, w::T_HINT, true);
+                        if !row.installed && row.found.is_empty() {
+                            if spec.model() {
+                                ui.label(match spec.name {
+                                    "nudenet-320n-ir9.onnx" => "Скачать · 12 МБ",
+                                    "nudenet-640m-ir9.onnx" => "Скачать · 104 МБ",
+                                    name if name.contains("parakeet") => "Скачать · 670 МБ",
+                                    _ => "Скачать · 574 МБ",
+                                });
+                            } else {
+                                w::setup_hyperlink(ui, p, "Где скачать", spec.url);
+                            }
+                        }
+                    });
+                    if row.found.len() > 1 {
+                        egui::ComboBox::from_id_salt(spec.name)
+                            .selected_text(format!("Копия {} из {}", row.idx + 1, row.found.len()))
+                            .show_ui(ui, |ui| {
+                                for (i, c) in row.found.iter().enumerate() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut row.idx,
+                                            i,
+                                            c.path.display().to_string(),
+                                        )
+                                        .changed()
+                                    {
+                                        row.chosen = spec.model();
+                                    }
+                                }
+                            });
+                    }
+                    if let Some(c) = row.found.get(row.idx) {
+                        if let Some(v) = &c.version {
+                            ui.label(format!("Версия {v}"));
+                        }
+                        w::wrap(ui, p, c.path.display().to_string(), w::T_HINT, true);
+                        if !spec.model() {
+                            ui.collapsing(
+                                format!("Состав и SHA-256 · {}", c.files.len()),
+                                |ui| {
+                                    for (name, hash) in &c.files {
+                                        ui.label(name);
+                                        ui.monospace(hash);
+                                    }
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            let count = self.rows.iter().filter(|r| r.chosen).count();
+            let downloads = self
+                .rows
+                .iter()
+                .filter(|r| r.chosen && r.found.is_empty())
+                .count();
+            if count > 0 {
+                w::wrap(
+                    ui,
+                    p,
+                    format!(
+                        "Выбрано · {count}. Скачать · {downloads}. Папка назначения · {}",
+                        store::tools_dir().display()
+                    ),
+                    w::T_HINT,
+                    true,
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.rows.iter().any(|r| !r.installed && r.repair) {
+                    "Восстановить компоненты"
+                } else {
+                    "Установить выбранное"
+                };
+                if w::button_dim(ui, p, label, Kind::Accent, count > 0, false).clicked()
+                    && count > 0
+                {
+                    self.start(ui.ctx().clone(), true, None);
+                }
+                if w::button(ui, p, "Скрыть отчёт", Kind::Soft).clicked() {
+                    self.rows.clear();
+                    self.summary.clear();
+                }
+            });
+        }
+        refresh
+    }
+}
+
+#[cfg(windows)]
+fn version(path: &Path) -> Option<String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(file: *const u16, handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(file: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32;
+        fn VerQueryValueW(
+            data: *const c_void,
+            key: *const u16,
+            value: *mut *const u32,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Read the fixed resource only. No process or library from the candidate is loaded.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut());
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+        let data = buf.as_mut_ptr().cast();
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, data) == 0 {
+            return None;
+        }
+        let mut ptr = std::ptr::null();
+        let mut len = 0;
+        if VerQueryValueW(data, [92, 0].as_ptr(), &mut ptr, &mut len) == 0
+            || len < 16
+            || ptr.is_null()
+        {
+            return None;
+        }
+        let offset = (ptr as usize).checked_sub(data as usize)?;
+        if offset % 4 != 0 {
+            return None;
+        }
+        let info = buf.get(offset / 4..offset / 4 + 4)?;
+        if info[0] != 0xfeef04bd {
+            return None;
+        }
+        Some(format!(
+            "{}.{}.{}.{}",
+            info[2] >> 16,
+            info[2] & 65535,
+            info[3] >> 16,
+            info[3] & 65535
+        ))
+    }
+}
+#[cfg(not(windows))]
+fn version(_: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Arc<crate::live::SessionDir> {
+        crate::live::SessionDir::new("component-tests").unwrap()
+    }
+    #[test]
+    fn component_model_repair_and_cancel() {
+        let dir = fixture();
+        let root = dir.0.join("tools");
+        let progress = Progress::default();
+        let spec = Spec {
+            label: "test",
+            name: "test.onnx",
+            hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            url: "",
+        };
+        let input = dir.0.join("test.onnx");
+        fs::write(&input, b"abc").unwrap();
+        let mut row = Row::new(spec, &root, &progress);
+        row.found
+            .push(inspect(spec, &input, &progress.stop, false).unwrap());
+        install(&root, &row, &progress.stop).unwrap();
+        let target = spec.target(&root);
+        assert_eq!(fs::read(&input).unwrap(), b"abc");
+        assert!(Row::new(spec, &root, &progress).installed);
+        fs::write(&target, b"partial").unwrap();
+        row.repair = true;
+        fs::write(&input, b"changed").unwrap();
+        assert!(install(&root, &row, &progress.stop).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"partial");
+        fs::write(&input, b"abc").unwrap();
+        let backup = install(&root, &row, &progress.stop).unwrap().unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"partial");
+        assert_eq!(fs::read(&target).unwrap(), b"abc");
+        progress.stop.store(true, Relaxed);
+        assert!(install(&root, &row, &progress.stop).is_err());
+    }
+    #[test]
+    fn component_search_rejects_bad_files() {
+        let dir = fixture();
+        for name in ["ffmpeg.exe", "320n.onnx", "ggml-large-v3-turbo-q5_0.bin"] {
+            fs::write(dir.0.join(name), b"incomplete").unwrap();
+        }
+        let rows = scan(
+            &dir.0.join("tools"),
+            vec![(dir.0.clone(), 1)],
+            &Progress::default(),
+        );
+        assert!(rows.iter().all(|r| !r.chosen && r.found.is_empty()));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.status.contains("Пропущено"))
+                .count(),
+            3
+        );
+    }
+    #[test]
+    #[ignore = "requires trusted local FFmpeg on PATH"]
+    fn component_ffmpeg_roundtrip() {
+        let dir = fixture();
+        let root = dir.0.join("tools");
+        let exe = ff::which("ffmpeg.exe").unwrap();
+        let p = Progress::default();
+        let rows = scan(&root, vec![(exe.parent().unwrap().to_path_buf(), 0)], &p);
+        for row in rows.iter().filter(|r| r.spec.name.starts_with("ff")) {
+            assert!(!row.chosen);
+            if row.spec.name != "ffmpeg.exe" && row.found.is_empty() {
+                continue;
+            }
+            assert!(!row.found.is_empty());
+            install(&root, row, &p.stop).unwrap();
+            assert!(Row::new(row.spec, &root, &p).installed);
+            let path = row.spec.target(&root).join(row.spec.name);
+            let out = ff::hide(std::process::Command::new(path).arg("-version"))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            println!(
+                "{}",
+                String::from_utf8_lossy(&out.stdout).lines().next().unwrap()
+            );
+        }
+    }
+}

@@ -8587,7 +8587,7 @@ pub(crate) use draft_source::{DraftGate,PreparedMedia};
 use draft_source::SourceId;
 mod analysis_scope;
 pub(crate) use analysis_scope::{SpeechOrigin, SpeechSignal, VisualCoverage};
-mod auto_blur;
+pub(crate) mod auto_blur;
 #[cfg(any(windows, test))]
 mod blur_focus;
 mod director;

@@ -323,8 +323,8 @@ impl Mode {
     }
 }
 
-const LARGE_HASH: &str = "5fd488c39acfb268efb4a92bce4fbc95967c059bd7ee1c01026fcaf81aec5c9e";
-fn large_model(dir: &std::path::Path, stop: &AtomicBool) -> Result<PathBuf, String> {
+pub(crate) const LARGE_HASH: &str = "5fd488c39acfb268efb4a92bce4fbc95967c059bd7ee1c01026fcaf81aec5c9e";
+pub(crate) fn large_model(dir: &std::path::Path, stop: &AtomicBool) -> Result<PathBuf, String> {
     let path = dir.join("nudenet-640m-ir9.onnx");
     let valid = |data: &[u8]| format!("{:x}", Sha256::digest(data)) == LARGE_HASH;
     if fs::read(&path).is_ok_and(|v| valid(&v)) {
@@ -364,8 +364,8 @@ fn large_model(dir: &std::path::Path, stop: &AtomicBool) -> Result<PathBuf, Stri
 }
 
 const URL: &str = "https://files.pythonhosted.org/packages/1c/ee/1aa02d44ba958cc77e16ff1e41a0aac5e721037db7bf62b9c9d124917f87/nudenet-3.4.2-py3-none-any.whl";
-const HASH: &str = "776773dd37d99aa2ffe63bec9f92a835d82f3e40d627ffb47d9c3455aec600aa";
-fn model(dir: PathBuf, stop: &AtomicBool) -> Result<PathBuf, String> {
+pub(crate) const HASH: &str = "776773dd37d99aa2ffe63bec9f92a835d82f3e40d627ffb47d9c3455aec600aa";
+pub(crate) fn model(dir: PathBuf, stop: &AtomicBool) -> Result<PathBuf, String> {
     let file = dir.join("nudenet-320n-ir9.onnx");
     let checked = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)) == HASH;
     if fs::read(&file).is_ok_and(|b| checked(&b)) {

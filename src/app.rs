@@ -375,6 +375,7 @@ struct ClipList {
     anchor: Option<String>,
 }
 
+mod components;
 mod live_options;
 pub(crate) mod desktop;
 mod update_ui;
@@ -396,6 +397,7 @@ pub struct App {
     pub pal: Pal,
     theme: String,
     tab: usize,
+    components: components::Panel,
     desk:desktop::State,
     tab_t0: f64,
     page: usize,
@@ -561,6 +563,7 @@ impl App {
             pal,
             theme,
             tab: 0,
+            components: Default::default(),
             desk:Default::default(),
             tab_t0: -10.0,
             page: 0,
@@ -4007,7 +4010,12 @@ impl App {
                 crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
                 crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
             }),
-            "dependencies" => section(ui, p, "Дополнительные модели", |ui| {
+            "dependencies" => section(ui, p, "Инструменты и модели", |ui| {
+                if self.components.show(ui,p) {
+                    self.editor.semantic_probe.retry();
+                    crate::upscale::refresh_capability();
+                }
+                ui.separator();
                 if self.settings_anchor == Some(SettingsAnchor::SubtitleSearch) {
                     self.settings_anchor=None;
                     ui.scroll_to_cursor(Some(egui::Align::Center));

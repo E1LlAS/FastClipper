@@ -35,7 +35,7 @@ fn whisper_dir() -> PathBuf {
 }
 
 fn trusted_cli(name: &str) -> Option<PathBuf> {
-    [ff::exe_dir().join("speech-tools").join(name), tools_dir().join("manual").join("speech-tools").join(name)]
+    [ff::imported(name), ff::exe_dir().join("speech-tools").join(name), tools_dir().join("manual").join("speech-tools").join(name)]
         .into_iter().find(|p| p.is_file()).or_else(|| ff::which(name))
 }
 
@@ -61,7 +61,7 @@ pub fn models_page() -> String {
 }
 
 /// Контрольные суммы моделей: файл с запасного адреса принимается, только если совпал с настоящим.
-const MODEL_SHA: &[(&str, &str)] = &[
+pub(crate) const MODEL_SHA: &[(&str, &str)] = &[
     ("ggml-parakeet-tdt-0.6b-v3-q8_0.bin", "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e"),
     ("ggml-large-v3-turbo-q5_0.bin", "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
 ];
@@ -110,7 +110,11 @@ fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Pa
     if p.is_file() {
         return checked_model(&p);
     }
-    std::fs::create_dir_all(whisper_dir()).map_err(|e|e.to_string())?;
+    download_model(quality,p,stop,step)
+}
+
+pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))->R<PathBuf> {
+    std::fs::create_dir_all(p.parent().ok_or("Нет папки")?).map_err(|e|e.to_string())?;
     let (_, file, mb, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
     let repo = if file.contains("parakeet") { "ggml-org/parakeet-GGUF" } else { "ggerganov/whisper.cpp" };
     // Hugging Face у части провайдеров закрыт: тогда берём копию из релизов этого репозитория.
