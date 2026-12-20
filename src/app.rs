@@ -354,7 +354,7 @@ fn tone(t: &str) -> Option<u8> {
 }
 const TRANS: f64 = 0.34;
 
-pub const SCALE_TEXT: &str = "75 и выше: Огонь. 55–74: Хороший. 35–54: Средний. Ниже 35: Слабый.\n\nСвои моменты (эфир, записи, YouTube):\n  • чат резко ускорился: до 40 баллов\n  • в чате смайлики 7TV, смех, «))», капс: до 20\n  • звук громче обычного (крик, смех): до 25\n  • чат и звук сработали вместе: ещё 15\nСильный скачок громкости оценивается и отдельно, до 85 баллов. Берём большую оценку. Без чата звук даёт до 100 баллов.\n\nГотовые клипы зрителей:\n  • просмотры: до 40 баллов\n  • скорость набора просмотров: до 15\n  • длина 12–45 секунд: до 15\n  • перепад громкости внутри клипа: до 20\n  • зритель дал клипу своё название: 10";
+pub const SCALE_TEXT: &str = "75 и выше: Огонь. 55–74: Хороший. 35–54: Средний. Ниже 35: Слабый.\n\nСвои моменты (эфир, записи, YouTube):\n  • чат резко ускорился: до 40 баллов\n  • в чате смайлики 7TV, смех, «))», капс: до 20\n  • звук громче обычного (крик, смех): до 25\n  • чат и звук сработали вместе: ещё 15\nВ записи Twitch один скачок громкости не даёт баллов сам по себе. Без реакции чата заметный звук за несколько секунд даёт до 74 баллов. В эфире и YouTube сильный звук может дать до 85 баллов отдельно, а без чата — до 100.\n\nГотовые клипы зрителей:\n  • просмотры: до 40 баллов\n  • скорость набора просмотров: до 15\n  • длина 12–45 секунд: до 15\n  • перепад громкости внутри клипа: до 20\n  • зритель дал клипу своё название: 10";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
@@ -2418,7 +2418,7 @@ impl App {
             short_meta = fit_text(&text_clip, &format!("{mark}  ·  {}  ·  {}", fmt_len(c.duration), crate::kick::show(&c.login)), w::f(w::T_TEXT), tw, false);
         }
         if short_title != title || short_meta != meta {
-            let info = Rect::from_min_max(pos2(x,r.top()),pos2(r.right(),r.bottom()));
+            let info = Rect::from_min_max(pos2(x, r.top()), pos2(r.right(), cy + 10.0)).intersect(r);
             ui.interact(info, ui.scope_id().with("preview_text"), Sense::hover()).on_hover_text(format!("{title}{suffix}\n{meta}"));
         }
         text_clip.text(pos2(x, cy), Align2::LEFT_CENTER, short_meta, w::f(w::T_TEXT), fade(p.muted));
@@ -2435,7 +2435,12 @@ impl App {
             // у слабого и среднего клипа сначала говорим, чего ему не хватило, потом разбор баллов
             let weak = crate::score::weak_points(&c.why);
             // «не хватило» тёплым цветом, разбор приглушённым; что не влезло до правого края, сворачивается в многоточие
-            let (lead, rest) = if c.score < 55 && !weak.is_empty() {
+            let (lead, rest) = if let Some(details) = (c.score > 0).then(|| crate::score::sound_only_details(&c.why)).flatten() {
+                let score_info = Rect::from_min_max(pos2(x, cy + 10.0), r.right_bottom());
+                ui.interact(score_info, ui.scope_id().with("preview_score"), Sense::hover())
+                    .on_hover_text(format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION));
+                (String::new(), format!("{} {}", crate::score::AUDIO_ONLY_EXPLANATION, details))
+            } else if c.score < 55 && !weak.is_empty() {
                 (format!("не хватило: {}", weak.join(", ")), format!("  ·  разбор: {}", c.why.trim()))
             } else {
                 (String::new(), format!("за что: {}", c.why.trim()))
@@ -2625,9 +2630,21 @@ impl App {
                         if c.is_slice() || c.is_full_recording() {
                             pnt.text(pos2(cell.left() + 13.0, cy), Align2::CENTER_CENTER, "—", w::f(w::T_HINT), p.muted);
                         } else {
-                            pnt.text(pos2(cell.left() + 13.0, cy), Align2::CENTER_CENTER, w::grade_icon(&grade), w::f(17.0), gc);
-                            pnt.text(pos2(cell.left() + 30.0, cy), Align2::LEFT_CENTER, c.score.to_string(), w::fb(w::T_TEXT), gc);
-                            if cw>=130.0 { pnt.text(pos2(cell.left() + 60.0, cy), Align2::LEFT_CENTER, &grade, w::f(w::T_HINT), gc); }
+                            let audio_only = (c.score > 0).then(|| crate::score::sound_only_details(&c.why)).flatten();
+                            let score_y = if audio_only.is_some() { cy - 7.0 } else { cy };
+                            pnt.text(pos2(cell.left() + 13.0, score_y), Align2::CENTER_CENTER, w::grade_icon(&grade), w::f(17.0), gc);
+                            pnt.text(pos2(cell.left() + 30.0, score_y), Align2::LEFT_CENTER, c.score.to_string(), w::fb(w::T_TEXT), gc);
+                            if cw >= 130.0 { pnt.text(pos2(cell.left() + 60.0, score_y), Align2::LEFT_CENTER, &grade, w::f(w::T_HINT), gc); }
+                            if audio_only.is_some() {
+                                pnt.text(pos2(cell.left() + 6.0, cy + 10.0), Align2::LEFT_CENTER, "Только звук", w::f(w::T_HINT), p.muted);
+                            }
+                            if ui.rect_contains_pointer(cell) && !c.why.trim().is_empty() {
+                                let tip = match audio_only {
+                                    Some(details) => format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION),
+                                    None => c.why.trim().to_owned(),
+                                };
+                                resp.clone().on_hover_text(tip);
+                            }
                         }
                         x += cw;
                         continue;

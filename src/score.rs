@@ -151,8 +151,52 @@ pub fn context_bounds(audio: Option<&[f64]>, ev: usize, pre: u64, post: u64, ext
     (start, end - start)
 }
 
+pub const AUDIO_ONLY_EXPLANATION: &str = "Вся оценка — только за звук.";
+
+fn sound_only_reason(details: String) -> String {
+    format!("{AUDIO_ONLY_EXPLANATION} {details}")
+}
+
+/// Узнаём точный источник баллов по новому разбору или однозначному
+/// старому шаблону. Нули, округлённые для интерфейса, ничего не доказывают.
+pub fn sound_only_details(why: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let why = why.trim();
+    if let Some(details) = why.strip_prefix(AUDIO_ONLY_EXPLANATION) {
+        return Some(details.trim_start().into());
+    }
+    let details = if let Some((voice, details)) = why.strip_prefix("Голосовая команда «").and_then(|s| s.rsplit_once("». ")) {
+        if let Some(audio) = details.strip_prefix(AUDIO_ONLY_EXPLANATION) {
+            return Some(format!("Голосовая команда «{voice}». {}", audio.trim_start()).into());
+        }
+        details
+    } else {
+        why
+    };
+    let awarded = |reason: &str, max: &str| {
+        reason.split_once(" дБ: ").and_then(|(_, points)| points.strip_suffix(max))
+            .and_then(|points| points.parse::<u32>().ok()).is_some_and(|points| points > 0)
+    };
+    let legacy_fallback = details.starts_with("звук громче обычного на ")
+        && details.ends_with(" из 100. Взята большая оценка")
+        && details.split_once("; вместе с чатом: ").is_some_and(|(sound, _)| awarded(sound, " из 85"));
+    let legacy_no_chat = details.strip_prefix("чат недоступен; звук громче обычного на ")
+        .is_some_and(|sound| awarded(sound, " из 100"));
+    let saved_vod_sound = details.strip_prefix("за звук: ")
+        .and_then(|details| details.split_once(" из 74; "))
+        .and_then(|(points, details)| {
+            let (seconds, over) = details.split_once(" заметных секунд в окне 7 с, перепад ")?;
+            Some((points.parse::<u32>().ok()?, seconds.parse::<u32>().ok()?, over.strip_suffix(" дБ")?.parse::<u32>().ok()?))
+        })
+        .is_some_and(|(points, seconds, over)| (1..=74).contains(&points) && (3..=7).contains(&seconds) && over >= 5);
+    (legacy_fallback || legacy_no_chat || saved_vod_sound).then_some(why.into())
+}
+
 /// Оценка своего момента 0–100 и разбор по критериям.
 pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has_audio: bool) -> (i32, String) {
+    score_signals(ratio, react_share, db_over, has_chat, has_audio, true)
+}
+
+fn score_signals(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has_audio: bool, live_fallback: bool) -> (i32, String) {
     let chat = if has_chat { 40.0 * clamp((ratio.max(1e-6) / 1.5).ln() / 4f64.ln()) } else { 0.0 };
     let react = if has_chat { 20.0 * clamp((react_share - 0.15) / 0.55) } else { 0.0 };
     // без чата звук — единственный признак: шкала мягче, в готовых роликах громкость уже выровнена
@@ -174,9 +218,11 @@ pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, 
     // Даже единственное сообщение в записи включает смешанную шкалу.
     // Оцениваем всплеск и отдельно, без двойного начисления за один звук.
     let independent = 85.0 * clamp((db_over - 4.0) / 13.0);
-    if has_chat && has_audio && independent > total {
+    if live_fallback && has_chat && has_audio && independent > total {
         let points = independent.round() as i32;
-        return (points, format!("звук громче обычного на {db_over:.0} дБ: {points} из 85; вместе с чатом: {total:.0} из 100. Взята большая оценка"));
+        return (points, sound_only_reason(format!(
+            "звук громче обычного на {db_over:.0} дБ: {points} из 85; вместе с чатом было бы {total:.0} из 100"
+        )));
     }
     let mut parts = vec![];
     if has_chat {
@@ -192,7 +238,14 @@ pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, 
     if has_chat && has_audio {
         parts.push(format!("чат и звук совпали: {bonus:.0} из 15"));
     }
-    ((clamp(total / 100.0) * 100.0).round() as i32, parts.join("; "))
+    let points = (clamp(total / 100.0) * 100.0).round() as i32;
+    let details = parts.join("; ");
+    let why = if points > 0 && audio > 0.0 && chat == 0.0 && react == 0.0 {
+        sound_only_reason(details)
+    } else {
+        details
+    };
+    (points, why)
 }
 
 /// Оценка готового клипа зрителей 0–100 и разбор по критериям.
@@ -300,11 +353,64 @@ fn is_peak(signal: &[f64], t: usize) -> bool {
         && (t + 1 == signal.len() || current >= signal[t + 1])
 }
 
+/// Only acoustic VOD picks need confirmation in the actual cut. A legitimate
+/// visual moment selected by viewers may have no audio at all.
+#[derive(Clone, Copy, Debug)]
+pub struct VodAudioCheck {
+    support_floor: f64,
+    peak_floor: f64,
+}
+
+impl VodAudioCheck {
+    /// Measure at the predicted event, not at an unrelated loud point in a long cut.
+    pub fn matches(self, levels: &[f64]) -> bool {
+        let audible = |&v: &&f64| v.is_finite() && *v >= self.support_floor;
+        levels.iter().filter(audible).count() >= 3
+            && levels.iter().any(|&v| v.is_finite() && v >= self.peak_floor)
+    }
+}
+
+/// A peak is only a locator. Score its surrounding audible *seconds*, not the
+/// difference between one RMS bin and a nearly silent floor. Three separate
+/// elevated seconds in a seven-second neighbourhood are the minimum support.
+/// Uncorroborated sound is never enough for the "Огонь" grade.
+fn vod_sound(samples: &[f64], second: usize, over: f64) -> Option<(i32, String, VodAudioCheck)> {
+    let peak = *samples.get(second)?;
+    if !peak.is_finite() || peak < -45.0 || over < 5.0 { return None; }
+    let base = peak - over;
+    let floor = (base + 4.0).max(-50.0);
+    let lo = second.saturating_sub(3);
+    let hi = (second + 4).min(samples.len());
+    let mut support = [0.0; 7];
+    let mut n = 0;
+    for &v in &samples[lo..hi] {
+        if v.is_finite() && v >= floor { support[n] = v; n += 1; }
+    }
+    if n < 3 { return None; }
+    support[..n].sort_by(|a, b| b.total_cmp(a));
+    // The third-loudest second resists individual impulses. Contrast has
+    // diminishing returns, rather than abruptly saturating at +17 dB.
+    let representative = support[2];
+    let contrast = 0.4 * over + 0.6 * (representative - base);
+    let strength = (contrast - 4.0).max(0.0);
+    let points = (18.0 + 34.0 * strength / (strength + 10.0)
+        + 10.0 * (n - 3) as f64 / 4.0 + 12.0 * clamp((representative + 50.0) / 25.0)).round() as i32;
+    let explain = sound_only_reason(format!("за звук: {points} из 74; {n} заметных секунд в окне 7 с, перепад {over:.0} дБ"));
+    // Tolerate codec changes and one-second RMS bin alignment in the output.
+    Some((points, explain, VodAudioCheck {
+        // The supporting seconds must still exceed the source background.
+        // Otherwise one chirp on steady room tone passes as the whole phrase.
+        support_floor: (floor - 1.5).max(representative - 6.0),
+        peak_floor: (peak - 8.0).max(-52.0),
+    }))
+}
+
 struct Candidate {
     score: i32,
     second: usize,
     strength: f64,
     why: String,
+    audio_check: Option<VodAudioCheck>,
 }
 
 fn select_moments(
@@ -313,7 +419,7 @@ fn select_moments(
     length: usize,
     top_n: usize,
     (pre, post, context): (u64, u64, bool),
-) -> Vec<(i32, usize, String)> {
+) -> Vec<Candidate> {
     candidates.sort_by(|a, b| {
         b.score.cmp(&a.score)
             .then_with(|| b.strength.total_cmp(&a.strength))
@@ -328,7 +434,7 @@ fn select_moments(
             continue;
         }
         windows.push((start, end));
-        picked.push((candidate.score, candidate.second, candidate.why));
+        picked.push(candidate);
         if picked.len() == top_n {
             break;
         }
@@ -397,13 +503,13 @@ pub fn find_movie_moments(
             let why = format!(
                 "звук громче обычного на {db:.0} дБ: {audio_points:.0} из 60; склейки чаще обычного в {pace:.1} раза: {cut_points:.0} из 40; звук и монтаж совпали: {bonus:.0} из 20"
             );
-            candidates.push(Candidate { score, second: t, strength: db + pace, why });
+            candidates.push(Candidate { score, second: t, strength: db + pace, why, audio_check: None });
         }
     }
 
     let mut picked = select_moments(candidates, Some(audio), length, top_n, margins);
-    picked.sort_by_key(|pick| pick.1);
-    picked
+    picked.sort_by_key(|pick| pick.second);
+    picked.into_iter().map(|p| (p.score, p.second, p.why)).collect()
 }
 
 fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<f64>) {
@@ -436,6 +542,7 @@ fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<
 }
 
 /// Ищет лучшие моменты на шкале записи. Возвращает [(оценка, секунда, разбор)].
+#[allow(dead_code)] // Pure scoring entry point for offline tools and regression fixtures.
 pub fn find_moments(
     length: usize,
     chat_counts: Option<&[u32]>,
@@ -446,6 +553,50 @@ pub fn find_moments(
     top_n: usize,
     margins: (u64, u64, bool),
 ) -> Vec<(i32, usize, String)> {
+    find_vod_moments(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins)
+        .into_iter().map(|(score, sec, why, _)| (score, sec, why)).collect()
+}
+
+pub fn find_vod_moments(
+    length: usize,
+    chat_counts: Option<&[u32]>,
+    chat_reacts: Option<&[u32]>,
+    audio: Option<&[f64]>,
+    sens: u32,
+    min_score: i32,
+    top_n: usize,
+    margins: (u64, u64, bool),
+) -> Vec<(i32, usize, String, Option<VodAudioCheck>)> {
+    rank_recording(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins, true)
+}
+
+/// YouTube's chat signal is motion in a selected image region, not distinct
+/// Twitch users. Keep that existing ranking policy separate from Twitch VODs.
+pub fn find_youtube_moments(
+    length: usize,
+    chat_counts: Option<&[u32]>,
+    chat_reacts: Option<&[u32]>,
+    audio: Option<&[f64]>,
+    sens: u32,
+    min_score: i32,
+    top_n: usize,
+    margins: (u64, u64, bool),
+) -> Vec<(i32, usize, String)> {
+    rank_recording(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins, false)
+        .into_iter().map(|(score, sec, why, _)| (score, sec, why)).collect()
+}
+
+fn rank_recording(
+    length: usize,
+    chat_counts: Option<&[u32]>,
+    chat_reacts: Option<&[u32]>,
+    audio: Option<&[f64]>,
+    sens: u32,
+    min_score: i32,
+    top_n: usize,
+    margins: (u64, u64, bool),
+    twitch_vod: bool,
+) -> Vec<(i32, usize, String, Option<VodAudioCheck>)> {
     if top_n == 0 || length < 4 {
         return Vec::new();
     }
@@ -465,7 +616,8 @@ pub fn find_moments(
     };
     let over = loud_over(samples, length);
     let rthr = ratio_threshold(sens);
-    let athr = if has_chat { audio_threshold(sens) } else { [9.0, 8.0, 7.0, 6.0, 5.0][(sens.clamp(1, 5) - 1) as usize] };
+    let athr = if !twitch_vod && has_chat { audio_threshold(sens) }
+        else { [9.0, 8.0, 7.0, 6.0, 5.0][(sens.clamp(1, 5) - 1) as usize] };
     let mut candidates = Vec::new();
 
     for t in 0..length {
@@ -484,21 +636,39 @@ pub fn find_moments(
         } else {
             t
         };
-        let chat_peak = nearby.filter(|&i| is_peak(&counts, i))
-            .max_by(|&a, &b| ratio[a].total_cmp(&ratio[b]).then_with(|| counts[a].total_cmp(&counts[b])))
-            .unwrap_or(t);
         let db = over[event];
-        let (score, why) = score_moment(ratio[chat_peak], share[chat_peak], db, has_chat, has_audio);
+        let (score, why, audio_check, chat_strength) = if twitch_vod {
+            let chat_peak = (event.saturating_sub(5)..=(event + 5).min(length - 1))
+                .filter(|&i| ratio[i] >= rthr && is_peak(&counts, i))
+                .max_by(|&a, &b| ratio[a].total_cmp(&ratio[b]).then_with(|| counts[a].total_cmp(&counts[b])));
+            let mixed = chat_peak.map(|p| score_signals(ratio[p], share[p], db, true, has_audio, false));
+            let acoustic = vod_sound(samples, event, db);
+            let (score, why, check) = match (mixed, acoustic) {
+                (Some((mixed, why)), Some((solo, _, _))) if mixed >= solo => (mixed, why, None),
+                (_, Some((solo, why, check))) => (solo, why, Some(check)),
+                (Some((mixed, why)), None) => (mixed, why, None),
+                (None, None) => continue,
+            };
+            (score, why, check, chat_peak.map_or(0.0, |i| ratio[i]))
+        } else {
+            let p = nearby.filter(|&i| is_peak(&counts, i))
+                .max_by(|&a, &b| ratio[a].total_cmp(&ratio[b]).then_with(|| counts[a].total_cmp(&counts[b])))
+                .unwrap_or(t);
+            let (score, why) = score_moment(ratio[p], share[p], db, has_chat, has_audio);
+            (score, why, None, ratio[p])
+        };
         if score >= min_score {
             candidates.push(Candidate {
                 score,
                 second: event,
-                strength: db + ratio[chat_peak] + counts[t] / 100.0,
+                strength: db + chat_strength + counts[t] / 100.0,
                 why,
+                audio_check,
             });
         }
     }
     select_moments(candidates, audio, length, top_n, margins)
+        .into_iter().map(|p| (p.score, p.second, p.why, p.audio_check)).collect()
 }
 
 #[cfg(test)]
@@ -512,18 +682,80 @@ mod moment_tests {
     }
 
     #[test]
-    fn loud_event_survives_an_inactive_chat() {
-        let mut audio = [-32.0; 120];
-        audio[80] = -18.0;
-        let mut chat = [0; 120];
+    fn vod_rejects_six_isolated_25_db_spikes_even_with_inactive_chat() {
+        let mut audio = [-50.0; 180];
+        for t in [10, 36, 62, 88, 114, 140] { audio[t] = -25.0; }
+        let mut chat = [0; 180];
         chat[1] = 1;
-        let found = find_moments(120, Some(&chat), None, Some(&audio), 3, 55, 5, (10,10,false));
-        assert_eq!(peaks(&found), [80]);
-        assert_eq!(found[0].0, 65);
+        for counts in [None, Some(&chat[..])] {
+            assert!(find_moments(180, counts, None, Some(&audio), 3, 0, 6, (10, 15, false)).is_empty());
+        }
+        let yt = find_youtube_moments(180, Some(&chat), None, Some(&audio), 3, 45, 6, (10,15,false));
+        assert_eq!(yt.iter().map(|r| r.0).collect::<Vec<_>>(), vec![85; 6]);
+        // Live and viewer-clip scoring are not changed by the VOD fallback.
         assert_eq!(score_moment(0.,0.,14.,true,true).0, 65);
         assert_eq!(score_moment(0.,0.,14.,true,false).0, 0);
         assert_eq!(score_moment(6.,1.,18.,true,true).0, 100);
-        assert!(score_moment(1.,0.,6.,true,true).0 < 35);
+    }
+
+    #[test]
+    fn annotation_distinguishes_actual_audio_only_wins_from_mixed_scores() {
+        let (_, audio_alone) = score_moment(0.0, 0.0, 11.0, false, true);
+        let (_, audio_wins) = score_moment(2.0, 0.0, 25.0, true, true);
+        let (_, mixed) = score_moment(6.0, 1.0, 18.0, true, true);
+        let (_, chat_only) = score_moment(6.0, 1.0, 18.0, true, false);
+        let (_, rounded_zero_chat) = score_signals(1.51, 0.0, 11.0, true, true, false);
+        let (_, no_points) = score_moment(0.0, 0.0, 0.0, false, true);
+        for why in [&audio_alone, &audio_wins] {
+            assert!(why.starts_with(AUDIO_ONLY_EXPLANATION));
+            assert!(sound_only_details(why).unwrap().starts_with(if why == &audio_alone { "чат недоступен" } else { "звук" }));
+        }
+        for why in [mixed, chat_only, rounded_zero_chat, no_points] {
+            assert!(sound_only_details(&why).is_none(), "{why}");
+        }
+        let voice = format!("Голосовая команда «погнали». {audio_wins}");
+        let explanation = sound_only_details(&voice).unwrap();
+        assert!(explanation.starts_with("Голосовая команда «погнали». звук"));
+        assert!(!explanation.contains(AUDIO_ONLY_EXPLANATION));
+    }
+
+    #[test]
+    fn saved_reasons_are_recognized_only_when_audio_unambiguously_won() {
+        let legacy = "звук громче обычного на 25 дБ: 85 из 85; вместе с чатом: 25 из 100. Взята большая оценка";
+        assert_eq!(sound_only_details(legacy).as_deref(), Some(legacy));
+        let legacy_no_chat = "чат недоступен; звук громче обычного на 11 дБ: 89 из 100";
+        assert_eq!(sound_only_details(legacy_no_chat).as_deref(), Some(legacy_no_chat));
+        let recent_vod = "за звук: 63 из 74; 7 заметных секунд в окне 7 с, перепад 27 дБ";
+        assert_eq!(sound_only_details(recent_vod).as_deref(), Some(recent_vod));
+        assert!(sound_only_details("за звук: 63 из 74; 2 заметных секунд в окне 7 с, перепад 27 дБ").is_none());
+        let mixed = "чат ускорился в 1.5 раза: 0 из 40; реакции в чате 15%: 0 из 20; звук громче обычного на 11 дБ: 13 из 25; чат и звук совпали: 0 из 15";
+        assert!(sound_only_details(mixed).is_none());
+        assert!(sound_only_details("просмотры 100: 10 из 40; перепад громкости 12 дБ: 15 из 20").is_none());
+    }
+
+    #[test]
+    fn supported_vod_sound_survives_without_chat_and_checks_the_cut() {
+        let mut audio = [-46.0; 80];
+        audio[30..35].copy_from_slice(&[-28., -22., -16., -25., -31.]);
+        let found = find_vod_moments(80, None, None, Some(&audio), 3, 45, 6, (8, 8, false));
+        assert_eq!(found.len(), 1);
+        let (score, sec, why, check) = &found[0];
+        assert!((45..75).contains(score) && *sec == 32);
+        assert!(sound_only_details(why).unwrap().contains("из 74"));
+        let check = check.unwrap();
+        assert!(check.matches(&audio[28..37]));
+        assert!(!check.matches(&[-90.0; 9]));
+        assert!(!check.matches(&[-90., -90., -12., -90., f64::NAN]));
+        assert!(!check.matches(&[-50.; 9])); // no peak comparable to the source
+        let mut wrong_cut = [-46.; 9]; // same room tone, one equally loud chirp
+        wrong_cut[4] = -16.;
+        assert!(!check.matches(&wrong_cut));
+        let mut chat = [0; 80];
+        chat[35] = 24;
+        let agreed = find_vod_moments(80, Some(&chat), Some(&chat), Some(&audio), 3, 75, 6, (8,8,false));
+        assert_eq!(agreed.len(), 1);
+        assert!(agreed[0].3.is_none() && agreed[0].0 >= 75);
+        assert!(sound_only_details(&agreed[0].2).is_none());
     }
 
     #[test]
@@ -535,11 +767,11 @@ mod moment_tests {
     }
 
     #[test]
-    fn short_vod_includes_a_last_sample_with_no_chat() {
+    fn last_second_alone_is_not_enough_evidence_in_a_short_vod() {
         let audio = [-38.0, -33.0, -37.0, -8.0];
         let none = find_moments(4, None, None, Some(&audio), 3, 85, 10, (0, 1, false));
         let zeros = find_moments(4, Some(&[0; 4]), Some(&[0; 4]), Some(&audio), 3, 85, 10, (0, 1, false));
-        assert_eq!(peaks(&none), [3]);
+        assert!(none.is_empty());
         assert_eq!(zeros, none);
         assert!(find_moments(4, None, None, Some(&audio), 3, 101, 10, (0, 1, false)).is_empty());
     }
@@ -570,7 +802,7 @@ mod moment_tests {
         audio[25..43].fill(-8.0);
         audio[60] = -5.0;
         assert_eq!(peaks(&find_movie_moments(75, &[], &audio, 5, 30, 10, (0, 1, false))), [60]);
-        assert_eq!(peaks(&find_moments(75, None, None, Some(&audio), 5, 30, 10, (0, 1, false))), [60]);
+        assert!(find_moments(75, None, None, Some(&audio), 5, 30, 10, (0, 1, false)).is_empty());
         let silence = [-90.0, f64::NAN, f64::NEG_INFINITY, -92.0];
         assert!(find_movie_moments(4, &[], &silence, 5, 0, 10, (0, 1, false)).is_empty());
         assert!(find_moments(4, None, None, Some(&silence), 5, 0, 10, (0, 1, false)).is_empty());
@@ -581,7 +813,9 @@ mod moment_tests {
         let len = 42;
         let mut audio = vec![-40.0; len];
         for (t, db) in [(2, -3.0), (9, -9.0), (18, -7.0), (23, -10.0), (35, -12.0)] {
+            audio[t - 1] = db - 7.;
             audio[t] = db;
+            audio[t + 1] = db - 9.;
         }
         let finders: [&dyn Fn(usize, (u64, u64, bool)) -> Vec<(i32, usize, String)>; 2] = [
             &|count, margins| find_movie_moments(len, &[], &audio, 4, 30, count, margins),
@@ -606,10 +840,9 @@ mod moment_tests {
     #[test]
     fn context_extension_participates_in_overlap_detection() {
         let mut audio = [-35.0; 80];
-        audio[20] = -4.0;
+        audio[19..22].copy_from_slice(&[-12., -4., -13.]);
         audio[23] = -90.0;
-        audio[29] = -90.0;
-        audio[30] = -8.0;
+        audio[29..32].copy_from_slice(&[-17., -8., -18.]);
         let finders: [&dyn Fn(bool) -> Vec<(i32, usize, String)>; 2] = [
             &|context| find_movie_moments(80, &[], &audio, 3, 40, 10, (3, 5, context)),
             &|context| find_moments(80, None, None, Some(&audio), 3, 40, 10, (3, 5, context)),
