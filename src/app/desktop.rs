@@ -377,7 +377,8 @@ pub(super) struct State {
     imports: Option<std::sync::mpsc::Receiver<(u64, std::io::Result<Vec<String>>)>>,
     step: StartStep,
     pub(super) tidy: bool,
-    selection: Vec<String>,
+    selection: Vec<Item>,
+    marquee: Option<Marquee>,
     focus_contents: bool,
     pub(super) start: bool,
     pub(super) advanced: bool,
@@ -387,7 +388,68 @@ pub(super) struct State {
     dialog: Option<Dialog>,
     error: String,
 }
+struct Marquee {
+    id: Id,
+    origin: egui::Vec2,
+    base: Vec<Item>,
+    live: Vec<Item>,
+}
+
 impl State {
+    fn moving(&self, item: &Item) -> Vec<Item> {
+        if self.selection.contains(item) { self.selection.clone() } else { vec![item.clone()] }
+    }
+
+    fn select_area(&mut self, ui: &mut Ui, p: &Pal, area: Rect, layout: &[(Item, usize)],
+                   grid: impl Fn(usize) -> Rect) -> egui::Response {
+        let response = ui.allocate_rect(area, Sense::click_and_drag());
+        let primary = egui::PointerButton::Primary;
+        let (origin, pos, add, cancel) = ui.input(|i| (
+            i.pointer.press_origin(), i.pointer.interact_pos(),
+            i.modifiers.command || i.modifiers.shift,
+            i.key_pressed(Key::Escape) || !i.focused || i.pointer.secondary_down()
+        ));
+        if cancel || self.marquee.as_ref().is_some_and(|m| m.id != response.id) {
+            self.marquee = None;
+        }
+        if response.clicked_by(primary) && !add {
+            self.selection.clear();
+        }
+        if !cancel && response.drag_started_by(primary) && let Some(from) = origin {
+            self.marquee = Some(Marquee {
+                id: response.id,
+                origin: from - area.min,
+                base: if add { self.selection.clone() } else { vec![] },
+                live: vec![],
+            });
+        }
+        if let Some(m) = &mut self.marquee {
+            let released = response.drag_stopped_by(primary);
+            if !(response.dragged_by(primary) || released) {
+                self.marquee = None;
+            } else if let Some(mouse) = pos {
+                let bounds = area.intersect(ui.clip_rect());
+                let band = Rect::from_two_pos(area.min + m.origin, bounds.clamp(mouse));
+                m.live.clone_from(&m.base);
+                for (item,slot) in layout {
+                    if band.intersects(grid(*slot)) && !m.base.contains(item) {
+                        m.live.push(item.clone());
+                    }
+                }
+                if released {
+                    self.selection = std::mem::take(&mut m.live);
+                    self.marquee = None;
+                    ui.ctx().request_repaint();
+                } else {
+                    let paint = ui.painter_at(bounds);
+                    paint.rect_filled(band, 2, p.accent.gamma_multiply(0.13));
+                    paint.rect_stroke(band, 2, Stroke::new(1.,p.accent), StrokeKind::Inside);
+                }
+            }
+        }
+        response
+    }
+
     fn show(&mut self, d: Dialog) {
         self.dialog = Some(d);
         self.error.clear()
@@ -668,7 +730,7 @@ fn folder_tile_icon(ui: &Ui, p: &Pal, area: Rect, filled: bool, id: Id, hovered:
     let tint = w::accent_glyph_between(p, p.text, p.bg, p.soft, surface, false);
     w::icon_hover_for(ui, area.center(), '\u{e24a}', 54., tint, id, hovered);
     if filled {
-        let mark = area.center() + vec2(16., 11.);
+        let mark = area.center() + w::folder_mark_offset(ui,id,hovered);
         ui.painter().circle_filled(mark, 3.5, p.text);
         ui.painter().circle_stroke(mark, 3.5, Stroke::new(1.0, p.card));
     }
@@ -1137,23 +1199,31 @@ impl App {
                 .map(|c| (c.id.clone(), c.clone()))
                 .collect()
         };
-        self.desk.selection.retain(|k| videos.contains_key(k));
-        if !self.desk.selection.is_empty() {
+        self.desk.selection.retain(|item| items.contains(item));
+        if self.desk.dialog.is_none() && ui.is_enabled() && self.compilation_dlg.is_none() && !egui::Popup::is_any_open(ui.ctx()) {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND,Key::A)) {
+                self.desk.selection.clone_from(&items);
+            }
+            if self.desk.marquee.is_none() && ui.input(|i|i.key_pressed(Key::Escape)) {
+                self.desk.selection.clear();
+            }
+        }
+        if !matches!(self.desk.selection.as_slice(), [] | [Item::Folder(_)]) {
             let selected: Vec<_> = self
                 .desk
                 .selection
                 .iter()
-                .filter_map(|k| videos.get(k).cloned())
+                .filter_map(|i| if let Item::Video(k)=i { videos.get(k).cloned() } else { None })
                 .collect();
             ui.horizontal_wrapped(|ui| {
                 w::label(
                     ui,
                     p,
-                    format!("Выбрано · {}", selected.len()),
+                    format!("Выбрано · {}", self.desk.selection.len()),
                     w::T_TEXT,
                     true,
                 );
-                if w::button(ui, p, "Редактор", Kind::Soft).clicked() {
+                if !selected.is_empty() && w::button(ui, p, "Редактор", Kind::Soft).clicked() {
                     match self.editor.open_many(&selected) {
                         Ok(_) => self.go_tab(1, now),
                         Err(e) => self.say_err(e),
@@ -1169,12 +1239,7 @@ impl App {
                 if smart == Smart::Normal && !d.folders.is_empty() && w::button(ui, p, "Переместить…", Kind::Soft).clicked()
                 {
                     self.desk.show(Dialog::To(
-                        self.desk
-                            .selection
-                            .iter()
-                            .cloned()
-                            .map(Item::Video)
-                            .collect(),
+                        self.desk.selection.clone(),
                         true,
                     ));
                 }
@@ -1204,7 +1269,40 @@ impl App {
                     start,
                     vec2(step.x * cols as f32, (bottom as f32 * step.y).max(height)),
                 );
-                ui.allocate_rect(area, Sense::hover());
+                let canvas = self.desk.select_area(ui,p,area,&layout,grid);
+                canvas.context_menu(|ui| {
+                    ui.set_min_width(182.);
+                    if smart == Smart::Normal {
+                        for (label, dialog) in [
+                            ("Создать папку", Dialog::Name(None,String::new(),true)),
+                            ("Добавить стримера", Dialog::Add(0,String::new(),vec![])),
+                            ("Добавить клипы", Dialog::Add(1,String::new(),vec![])),
+                        ] {
+                            if ui.fc_button(label).clicked() {
+                                self.desk.show(dialog);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.fc_button("Выровнять по сетке").clicked() {
+                            d.slots.retain(|(f,_,_)|*f!=at);
+                            metadata_changed=true;
+                            ui.close();
+                        }
+                    }
+                    if !items.is_empty() && ui.fc_button("Выделить всё").clicked() {
+                        self.desk.selection.clone_from(&items);
+                        ui.close();
+                    }
+                    if !self.desk.selection.is_empty() && ui.fc_button("Снять выделение").clicked() {
+                        self.desk.selection.clear();
+                        ui.close();
+                    }
+                    if ui.fc_button("Корзина").clicked() {
+                        self.desk.show(Dialog::Trash);
+                        ui.close();
+                    }
+                });
                 if items.is_empty() {
                     let center = area.center();
                     folder_icon(
@@ -1264,6 +1362,16 @@ impl App {
                             },
                         );
                     }
+                    let selected = self.desk.marquee.as_ref().map_or(&self.desk.selection,|m| &m.live).contains(item);
+                    if selected {
+                        ui.painter().rect_filled(tile,12,p.accent.gamma_multiply(0.14));
+                        ui.painter().rect_stroke(tile,12,Stroke::new(1.5,p.accent),StrokeKind::Inside);
+                    }
+                    let toggle = r.clicked_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                    if toggle {
+                        if selected { self.desk.selection.retain(|k|k!=item); }
+                        else { self.desk.selection.push(item.clone()); }
+                    }
                     let media =
                         Rect::from_center_size(tile.center_top() + vec2(0., 52.), vec2(126., 74.));
                     let title: String;
@@ -1321,14 +1429,16 @@ impl App {
                                 if count == 0 { ui.label("Пусто"); }
                                 ui.small("Открыть: двойной щелчок или Enter");
                             });
-                            if desktop_folder_activate(ui, p, &r, &title) {
+                            if desktop_folder_activate(ui, p, &r, &title) && !toggle {
                                 keyboard_enter = !r.clicked_by(egui::PointerButton::Primary);
                                 enter = Some(*k);
+                            } else if r.clicked() && !toggle {
+                                self.desk.selection = vec![item.clone()];
                             }
                         }
                         Item::Video(key) => {
                             if let Some(c) = videos.get(key) {
-                                if drop && r.dnd_hover_payload::<Item>().is_some_and(|v| matches!(*v, Item::Video(_))) {
+                                if drop && r.dnd_hover_payload::<Item>().is_some_and(|v| matches!(*v, Item::Video(_)) && !(self.desk.selection.len()>1 && self.desk.selection.contains(v.as_ref()))) {
                                     over_folder = true;
                                     if let Some(origin) = r.dnd_release_payload::<Item>()
                                         && let Item::Video(from) = origin.as_ref() && from != key
@@ -1371,30 +1481,11 @@ impl App {
                                     w::icon_hover_for(ui, media.center(), '\u{e3d0}', 24., p.muted, r.id,
                                         r.enabled() && r.hovered() && !r.dragged());
                                 }
-                                let selected = self.desk.selection.contains(key);
-                                if selected {
-                                    ui.painter().rect_stroke(
-                                        tile,
-                                        12,
-                                        Stroke::new(2., p.accent),
-                                        StrokeKind::Inside,
-                                    );
-                                }
-                                let (open, pointer) = desktop_video_activate(ui, p, &r, &title);
-                                if open {
-                                    self.open_editor(Some(c.clone()), now);
-                                } else if pointer {
-                                    if ui.input(|i| i.modifiers.command || i.modifiers.shift)
-                                        || !self.desk.selection.is_empty()
-                                    {
-                                        if selected {
-                                            self.desk.selection.retain(|k| k != key)
-                                        } else {
-                                            self.desk.selection.push(key.clone())
-                                        }
-                                    } else {
-                                        self.open_editor(Some(c.clone()), now);
-                                    }
+                                let (open, pointer) = desktop_video_activate(ui,p,&r,&title);
+                                if open || (pointer && !toggle && (r.double_clicked() || self.desk.selection.is_empty())) {
+                                    self.open_editor(Some(c.clone()),now);
+                                } else if pointer && !toggle {
+                                    self.desk.selection = vec![item.clone()];
                                 }
                             } else {
                                 title = "Клип недоступен".into();
@@ -1454,7 +1545,7 @@ impl App {
                                 } else {
                                     format!("Слежу · {n}/{}", rows.len())
                                 };
-                                if r.clicked() {
+                                if r.clicked() && !toggle {
                                     self.edit_live(s.clone());
                                 }
                             } else {
@@ -1552,8 +1643,8 @@ impl App {
                                     }
                                 });
                                 if ui.fc_button("Выделить").clicked() {
-                                    if !self.desk.selection.contains(k) {
-                                        self.desk.selection.push(k.clone());
+                                    if !self.desk.selection.contains(item) {
+                                        self.desk.selection.push(item.clone());
                                     }
                                     ui.close();
                                 }
@@ -1585,7 +1676,7 @@ impl App {
                             || at != 0)
                         {
                             if ui.fc_button("Переместить…").clicked() {
-                                self.desk.show(Dialog::To(vec![item.clone()], true));
+                                self.desk.show(Dialog::To(self.desk.moving(item), true));
                                 ui.close();
                             }
                         }
@@ -1644,16 +1735,7 @@ impl App {
             }
         }
         if let Some((item, target)) = drop_to {
-            let moving = if matches!(&item,Item::Video(k) if self.desk.selection.contains(k)) {
-                self.desk
-                    .selection
-                    .iter()
-                    .cloned()
-                    .map(Item::Video)
-                    .collect()
-            } else {
-                vec![item]
-            };
+            let moving = self.desk.moving(&item);
             if let Err(msg) = d.place(&moving, target, true) {
                 self.say_hint(msg);
                 return;
@@ -1907,6 +1989,63 @@ mod tests {
         d.replace_channel("new@kick", None);
         assert!(d.pins(k).is_empty());
     }
+    #[test]
+    fn desktop_folder_content_follows_flap_and_returns() {
+        let ctx = egui::Context::default();
+        let sample = |time, hovered| {
+            let mut offset = egui::Vec2::ZERO;
+            ctx.run_ui(egui::RawInput {time:Some(time),..Default::default()},|ui|{
+                let id = Id::new("occupied-folder");
+                let area = Rect::from_min_size(ui.cursor().min,vec2(89.,66.));
+                folder_tile_icon(ui,&w::palette("dark"),area,true,id,hovered);
+                offset = w::folder_mark_offset(ui,id,hovered);
+            }).textures_delta.clear();
+            offset
+        };
+        let rest = sample(0.,false);
+        sample(0.1,true);
+        assert!(sample(0.5,true).x < rest.x - 4.);
+        sample(0.6,false);
+        assert_eq!(sample(1.,false),rest);
+    }
+
+    #[test]
+    fn desktop_marquee_selects_mixed_items_and_respects_tile_drags() {
+        use egui::{Event, PointerButton, pos2};
+        let ctx = egui::Context::default();
+        let p = w::palette("dark");
+        let mut desk = State::default();
+        let layout = vec![(Item::Folder(2),0),(Item::Channel("test".into()),1),(Item::Video("1".into()),2)];
+        let grid = |i:usize| Rect::from_min_size(pos2(20.+100.*i as f32,20.),vec2(80.,80.));
+        let button = |pos,pressed| Event::PointerButton {pos,button:PointerButton::Primary,pressed,modifiers:Default::default()};
+        let mut draw = |events| {
+            let mut menu = false;
+            ctx.run_ui(egui::RawInput {events,..Default::default()},|ui|{
+                egui::ScrollArea::vertical().show(ui,|ui|{
+                    let area=Rect::from_min_size(ui.cursor().min,vec2(440.,400.));
+                    let bg=desk.select_area(ui,&p,area,&layout,grid);
+                    bg.context_menu(|ui|{menu=true;ui.label("Создать папку");});
+                    for (_,i) in &layout {ui.interact(grid(*i),Id::new(i),Sense::click_and_drag());}
+                });
+            }).textures_delta.clear();
+            (desk.selection.len(),desk.marquee.is_some(),menu)
+        };
+        let a=pos2(360.,190.);
+        let b=pos2(50.,50.);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(a),button(a,true)]);
+        assert!(draw(vec![Event::PointerMoved(b)]).1);
+        assert_eq!(draw(vec![button(b,false)]).0,3);
+        draw(vec![button(b,true)]);
+        assert!(!draw(vec![Event::PointerMoved(a)]).1);
+        assert_eq!(draw(vec![button(a,false)]).0,3);
+        draw(vec![button(a,true)]);
+        assert_eq!(draw(vec![button(a,false)]).0,0);
+        let right = |pressed| Event::PointerButton {pos:a,button:PointerButton::Secondary,pressed,modifiers:Default::default()};
+        draw(vec![right(true)]);
+        assert!(draw(vec![right(false)]).2);
+    }
+
     #[test]
     fn desktop_video_has_focus_ring_and_separates_keyboard_open_from_mouse_selection() {
         let ctx = egui::Context::default();

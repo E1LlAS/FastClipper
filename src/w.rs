@@ -1262,6 +1262,24 @@ pub fn icon(ui: &Ui, center: egui::Pos2, c: char, size: f32, col: Color32) {
     paint_ui_icon(ui, center, c, size, col, None, false);
 }
 
+/// Follow the same flap transition as the desktop tile, including reverse hover.
+pub(crate) fn folder_mark_offset(ui: &Ui, id: Id, hovered: bool) -> egui::Vec2 {
+    let skin = ui_icons::Skin::load(ui.ctx());
+    let base = '\u{e24a}';
+    let mut offset = egui::Vec2::ZERO;
+    let mut total = 0.;
+    blend_icon(ui,skin,base,Some((id.with(base),hovered)),false,|glyph,weight| {
+        let point = match glyph {
+            '\u{e256}' => vec2(8., 10.),
+            '\u{e25a}' | '\u{e260}' => vec2(10., 10.),
+            _ => vec2(16., 11.),
+        };
+        offset += point * weight;
+        total += weight;
+    });
+    offset / total.max(0.001)
+}
+
 /// Directly painted controls share the existing response's stable ID and hit box.
 pub(crate) fn icon_hover_for(
     ui: &Ui, center: egui::Pos2, base: char, size: f32, col: Color32, id: Id, hovered: bool,
