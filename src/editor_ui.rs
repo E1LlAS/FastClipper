@@ -6048,7 +6048,7 @@ impl EditorUi {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(subs::models_page()));
                     }
                     if w::button(ui, p, "Открыть папку моделей", Kind::Soft).on_hover_text("Сюда кладётся файл .bin из архива").clicked() {
-                        let dir = store::tools_dir().join("whisper");
+                        let dir = store::models_dir().join("whisper");
                         let _ = std::fs::create_dir_all(&dir);
                         crate::app::open_path(&dir.to_string_lossy());
                     }
@@ -8569,7 +8569,7 @@ fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> 
 /// Кнопки «Добавить шрифт» и «Папка шрифтов». Возвращает подсказку для строки состояния.
 fn font_buttons(ui: &mut Ui, p: &Pal) -> Option<String> {
     let mut note = None;
-    if w::button_compact(ui, p, "Добавить шрифт…", Kind::Soft, true).on_hover_text("Файлы .ttf, .otf, .ttc копируются в папку «Шрифты» программы").clicked() {
+    if w::button_compact(ui, p, "Добавить шрифт…", Kind::Soft, true).on_hover_text("Файлы .ttf, .otf, .ttc копируются в папку fonts программы").clicked() {
         if let Some(files) = rfd::FileDialog::new().add_filter("Шрифты", &["ttf", "otf", "ttc"]).pick_files() {
             let n = paint::add_files(&files);
             note = Some(if n > 0 { format!("Добавлено шрифтов: {n}. Они в начале списка, в разделе «Свои шрифты».") } else { "Не получилось скопировать шрифт.".into() });

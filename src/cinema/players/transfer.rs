@@ -265,11 +265,7 @@ fn cache_path(
         selection.range
     );
     let hash = Sha256::digest(key.as_bytes());
-    Path::new(&cfg.out_dir)
-        .join("Записи")
-        .join("Для редактора")
-        .join(format!("cinema-{hash:x}"))
-        .join("source.mkv")
+    store::layout::cinema_path(Path::new(&cfg.out_dir), title.series, &format!("cinema-{hash:x}"))
 }
 
 fn duration_tolerance(duration: f64) -> f64 {

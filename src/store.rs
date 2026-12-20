@@ -47,7 +47,9 @@ pub fn tmp_dir() -> PathBuf {
     std::env::temp_dir().join("FastClipper").join(format!("{key:016x}"))
 }
 
-/// Папка для скачанных инструментов (yt-dlp, распознавание речи) и моделей.
+pub mod layout;
+pub fn models_dir() -> PathBuf { app_dir().join("models") }
+pub fn cache_dir() -> PathBuf { app_dir().join("cache") }
 pub fn tools_dir() -> PathBuf {
     app_dir().join("tools")
 }
@@ -984,6 +986,11 @@ impl Store {
                 *notice = Some(format!("Восстановление списка готовых клипов отложено. {}", disk_hint(&err)));
             }
         }
+        if let Err(e) = layout::migrate_clips(&dir, Path::new(&cfg.out_dir), &mut clips) {
+            if let Ok(mut notice) = SAVE_ERROR.lock() {
+                notice.get_or_insert_with(||format!("Перенос клипов отложен. {}",disk_hint(&e)));
+            }
+        }
         Self { cfg, clips }
     }
 
@@ -1173,7 +1180,8 @@ pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
 }
 
 /// Папки внутри общей папки FastClipper: по вкладкам программы и для заготовок редактора.
-pub const CATEGORIES: &[&str] = &["Клипы", "Записи", "YouTube", "Фильмы", "Отредактированные", "баннеры", "стоки"];
+pub const MEDIA_DIRS: &[&str] = &["Twitch", "Kick", "Записи", "YouTube", "Фильмы", "Сериалы", "Отредактированные", "Подборки", "Нарезки"];
+pub const CATEGORIES: &[&str] = &["баннеры", "стоки"];
 
 /// Папка настроек прежней версии программы (тогда она называлась TwitchClipper).
 pub fn legacy_dir() -> PathBuf {
@@ -1284,7 +1292,7 @@ pub fn new_edit_path(root: &Path, login: &str, stem: &str, format: ExportFormat)
     let dir = root.join(shortened(login, (room-30).min(80)));
     std::fs::create_dir_all(&dir).map_err(|e|format!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
     let max = 250usize.saturating_sub(dir.to_string_lossy().encode_utf16().count()+16);
-    let stem = shortened(stem,max);
+    let stem = shortened(&layout::named(login,stem),max);
     for n in 1..=99_999 {
         let out = dir.join(format!("{stem}_edit{n}.{}", format.extension()));
         let exists = |path:&Path| path.try_exists().map_err(|e|disk_hint(&e));

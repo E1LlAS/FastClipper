@@ -31,7 +31,7 @@ pub struct Phrase {
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn whisper_dir() -> PathBuf {
-    tools_dir().join("whisper")
+    crate::store::models_dir().join("whisper")
 }
 
 fn trusted_cli(name: &str) -> Option<PathBuf> {

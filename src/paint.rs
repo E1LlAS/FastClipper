@@ -46,13 +46,13 @@ pub struct FontEntry {
     pub path: PathBuf,
     pub index: u32,
     pub cyr: bool,
-    /// 0 — основные (жирные для клипов), 1 — свои из папки «Шрифты», 2 — остальные шрифты Windows
+    /// 0 — основные (жирные для клипов), 1 — свои из папки fonts, 2 — остальные шрифты Windows
     pub group: u8,
 }
 
 /// Папка для своих шрифтов: что туда положили (.ttf, .otf, .ttc), появится в списке.
 pub fn user_fonts_dir() -> PathBuf {
-    let p = crate::store::app_dir().join("Шрифты");
+    let p = crate::store::app_dir().join("fonts");
     let _ = std::fs::create_dir_all(&p);
     p
 }

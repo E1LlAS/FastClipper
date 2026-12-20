@@ -387,9 +387,9 @@ impl Engine {
     }
 
     pub(crate) fn output_base(cfg: &store::Config, cat: &str, login: &str, tag: &str) -> PathBuf {
-        let folder = Path::new(&cfg.out_dir).join(cat).join(store::safe_name(login));
+        let folder = Path::new(&cfg.out_dir).join(store::layout::category(cat, login)).join(store::safe_name(login));
         let _ = std::fs::create_dir_all(&folder);
-        folder.join(format!("{}_{}_{:016x}", store::safe_name(login), tag, rand::random::<u64>()))
+        folder.join(format!("{}_{}_{:016x}", store::safe_name(crate::kick::slug(login)), tag, rand::random::<u64>()))
     }
 
     /// Сохраняет клип в выбранном формате и исходник для редактора. Возвращает (файлы, исходник).
