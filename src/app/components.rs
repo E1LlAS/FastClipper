@@ -294,6 +294,8 @@ struct Progress {
     stop: AtomicBool,
     count: AtomicUsize,
     skipped: AtomicUsize,
+    copying: AtomicBool,
+    copied: AtomicUsize,
 }
 struct Row {
     spec: Spec,
@@ -304,7 +306,43 @@ struct Row {
     repair: bool,
     status: String,
 }
+// Exact standalone builds only. An extra DLL or an unrecognized variant
+// requires explicit approval of the entire package in the report.
+fn trusted_local(spec: Spec, candidate: &Candidate) -> bool {
+    let [(name, digest)] = candidate.files.as_slice() else {
+        return false;
+    };
+    if name != spec.name {
+        return false;
+    }
+    let expected = if spec.model() {
+        spec.hash
+    } else {
+        match spec.name {
+            // Gyan.FFmpeg 9.0.2 full_build, checked against the WinGet archive.
+            "ffmpeg.exe" => "589e50b766d251afdf181dd664d40bd94407e200b019989fd7468c7d118a28d0",
+            "ffplay.exe" => "6de07c2f9e5580f6250220341a449b62e03b7b6619848011d9178b1f7599630e",
+            "ffprobe.exe" => "02264dfa4f56baaa31e443ece8aa16d397f6b008200e7fd184d22b9009e75fd3",
+            // yt-dlp/yt-dlp, Windows x64, 2026.12.12.
+            "yt-dlp.exe" => "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+            _ => return false,
+        }
+    };
+    digest == expected
+}
+
 impl Row {
+    fn choose_verified(&mut self) {
+        self.chosen = false;
+        if !self.installed
+            && !self.repair
+            && let Some(i) = self.found.iter().position(|c| trusted_local(self.spec, c))
+        {
+            self.idx = i;
+            self.chosen = true;
+        }
+    }
+
     fn new(spec: Spec, root: &Path, progress: &Progress) -> Self {
         let target = spec.target(root);
         let file = if spec.model() {
@@ -476,7 +514,11 @@ fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
     let target = spec.target(root);
     let parent = target.parent().ok_or("Нет папки")?;
     fs::create_dir_all(parent).map_err(err)?;
-    let base = if spec.model() { root.with_file_name("models") } else { root.to_owned() };
+    let base = if spec.model() {
+        root.with_file_name("models")
+    } else {
+        root.to_owned()
+    };
     if !local(&base) || !local(parent) {
         return Err("Папка компонентов недоступна".into());
     }
@@ -529,7 +571,9 @@ fn install(root: &Path, row: &Row, stop: &AtomicBool) -> R<Option<PathBuf>> {
             check(stop)?;
             let backups = root.with_file_name("backups");
             fs::create_dir_all(&backups).map_err(err)?;
-            if !local(&backups) { return Err("Папка резервных копий недоступна".into()); }
+            if !local(&backups) {
+                return Err("Папка резервных копий недоступна".into());
+            }
             let old = backups.join(format!(
                 ".fc-backup-{}-{:016x}",
                 spec.name,
@@ -573,13 +617,24 @@ impl Panel {
         self.summary.clear();
         std::thread::spawn(move || {
             let root = store::tools_dir();
-            if installing {
+            if !installing {
+                let locations = folder
+                    .map(|dir| vec![(dir, usize::MAX)])
+                    .unwrap_or_else(|| roots(full));
+                rows = scan(&root, locations, &progress);
+                for row in &mut rows {
+                    row.choose_verified();
+                }
+            }
+            if !progress.stop.load(Relaxed) {
+                progress.copying.store(true, Relaxed);
                 for row in rows.iter_mut().filter(|r| r.chosen) {
                     if progress.stop.load(Relaxed) {
                         break;
                     }
                     row.status = match install(&root, row, &progress.stop) {
                         Ok(old) => {
+                            progress.copied.fetch_add(1, Relaxed);
                             row.installed = true;
                             row.chosen = false;
                             row.repair = false;
@@ -592,14 +647,8 @@ impl Panel {
                         }
                         Err(e) => format!("Не установлено · {e}"),
                     };
-                    progress.count.fetch_add(1, Relaxed);
                     ctx.request_repaint();
                 }
-            } else {
-                let locations = folder
-                    .map(|dir| vec![(dir, usize::MAX)])
-                    .unwrap_or_else(|| roots(full));
-                rows = scan(&root, locations, &progress);
             }
             let _ = tx.send(rows);
             ctx.request_repaint();
@@ -612,21 +661,22 @@ impl Panel {
             let stopped = progress.stop.load(Relaxed);
             match rx.try_recv() {
                 Ok(rows) => {
-                    if stopped && !*installing {
+                    if stopped && !*installing && !progress.copying.load(Relaxed) {
                         self.summary = "Поиск остановлен. Файлы не изменены.".into();
                         self.job = None;
                         return false;
                     }
                     let ready = rows.iter().filter(|r| r.installed).count();
                     let found = rows.iter().filter(|r| !r.found.is_empty()).count();
+                    let copied = progress.copied.load(Relaxed);
                     self.summary = if *installing {
                         format!(
-                            "В папках FastClipper · {ready} из {}. Остальные компоненты необязательны для части функций.",
+                            "Установлено сейчас · {copied}. Всего в FastClipper · {ready} из {}.",
                             rows.len()
                         )
                     } else {
                         format!(
-                            "Папок проверено · {count}. Недоступно · {}. Установлено · {ready}. Найдено для копирования · {found}.",
+                            "Проверено папок · {count}. Недоступно · {}. Установлено автоматически · {copied}. Всего готово · {ready}. Требуют внимания · {found}.",
                             progress.skipped.load(Relaxed)
                         )
                     };
@@ -646,8 +696,8 @@ impl Panel {
                         ui.spinner();
                         ui.label(if stopped {
                             "Останавливаю…".to_string()
-                        } else if *installing {
-                            format!("Устанавливаю · завершено {count}")
+                        } else if *installing || progress.copying.load(Relaxed) {
+                            format!("Устанавливаю · готово {}", progress.copied.load(Relaxed))
                         } else {
                             format!("Проверяю папки · {count}")
                         });
@@ -662,11 +712,11 @@ impl Panel {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if w::button(ui, p, "Найти компоненты на компьютере", Kind::Accent).clicked()
+            if w::button(ui, p, "Найти и установить проверенные", Kind::Accent).clicked()
             {
                 self.start(ui.ctx().clone(), false, None);
             }
-            if w::button(ui, p, "Выбрать папку…", Kind::Soft).clicked()
+            if w::button(ui, p, "Найти и установить из папки…", Kind::Soft).clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
                 self.start(ui.ctx().clone(), false, Some(path));
@@ -680,7 +730,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Ищу в загрузках, документах, папках программ и PATH. Исходники останутся на месте. Для восстановления сначала запусти поиск.",
+                "Автоматически скопирую найденные модели и программы с известной SHA-256. Исходники останутся на месте. Остальные сборки и замену файлов можно выбрать в отчёте.",
                 w::T_HINT,
                 true,
             );
@@ -693,7 +743,7 @@ impl Panel {
                 w::wrap(
                     ui,
                     p,
-                    "Отметь компоненты для восстановления. Старые копии сохранятся рядом с новыми.",
+                    "Отметь компоненты для восстановления. Старые копии сохранятся в папке backups.",
                     w::T_HINT,
                     true,
                 );
@@ -701,7 +751,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Модели проверены по SHA-256. Для программ проверяю формат Windows x64, но не издателя. Отмечай только знакомые EXE и их библиотеки. Ничего найденного при поиске не запускается.",
+                "Автоматически устанавливаются только проверенные по SHA-256 файлы. Вручную выбирай только знакомые EXE и библиотеки. Поиск ничего не запускает.",
                 w::T_HINT,
                 true,
             );
@@ -779,7 +829,8 @@ impl Panel {
                     p,
                     format!(
                         "Выбрано · {count}. Скачать · {downloads}. Инструменты · {} · Модели · {}",
-                        store::tools_dir().display(), store::models_dir().display()
+                        store::tools_dir().display(),
+                        store::models_dir().display()
                     ),
                     w::T_HINT,
                     true,
@@ -869,6 +920,35 @@ mod tests {
         crate::live::SessionDir::new("component-tests").unwrap()
     }
     #[test]
+    fn automatic_selection_requires_verified_local_files() {
+        let d = fixture();
+        let root = d.0.join("tools");
+        let p = Progress::default();
+        let spec = specs()[0];
+        let mut row = Row::new(spec, &root, &p);
+        let mut file = Candidate {
+            path: d.0.join(spec.name),
+            version: None,
+            files: vec![(spec.name.into(), "unknown".into())],
+        };
+        row.found.push(file.clone());
+        row.choose_verified();
+        assert!(!row.chosen);
+        file.files[0].1 = "589e50b766d251afdf181dd664d40bd94407e200b019989fd7468c7d118a28d0".into();
+        row.found.push(file.clone());
+        row.choose_verified();
+        assert!(row.chosen && row.idx == 1);
+        row.repair = true;
+        row.choose_verified();
+        assert!(!row.chosen);
+        file.files
+            .push(("avcodec-62.dll".into(), "unverified".into()));
+        assert!(!trusted_local(spec, &file));
+        let mut model = Row::new(*specs().last().unwrap(), &root, &p);
+        model.choose_verified();
+        assert!(!model.chosen);
+    }
+    #[test]
     fn component_model_repair_and_cancel() {
         let dir = fixture();
         let root = dir.0.join("tools");
@@ -884,6 +964,8 @@ mod tests {
         let mut row = Row::new(spec, &root, &progress);
         row.found
             .push(inspect(spec, &input, &progress.stop, false).unwrap());
+        row.choose_verified();
+        assert!(row.chosen);
         install(&root, &row, &progress.stop).unwrap();
         let target = spec.target(&root);
         assert_eq!(fs::read(&input).unwrap(), b"abc");
@@ -918,6 +1000,42 @@ mod tests {
                 .count(),
             3
         );
+    }
+    #[test]
+    #[ignore = "requires isolated empty profile and Gyan 9.0.2 on PATH"]
+    fn one_click_verified_tools() {
+        let dir = fixture();
+        if std::env::var_os("FC_ONE_CLICK_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::components::tests::one_click_verified_tools",
+                    "--ignored",
+                ])
+                .env("FC_PROFILE_DIR", dir.0.join("profile"))
+                .env("FC_ONE_CLICK_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let exe = ff::which("ffmpeg.exe").unwrap();
+        let folder = exe.parent().unwrap();
+        let mut panel = Panel::default();
+        for expected in [3, 0] {
+            panel.start(egui::Context::default(), false, Some(folder.to_owned()));
+            let (progress, rx, _) = panel.job.take().unwrap();
+            let rows = rx
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap();
+            assert_eq!(progress.copied.load(Relaxed), expected);
+            for row in rows.iter().filter(|r| r.spec.name.starts_with("ff")) {
+                assert!(row.installed && !row.chosen);
+                assert!(folder.join(row.spec.name).is_file());
+                assert!(ff::imported(row.spec.name).is_file());
+            }
+            assert!(rows.iter().filter(|r| r.spec.model()).all(|r| !r.installed));
+        }
     }
     #[test]
     #[ignore = "requires trusted local FFmpeg on PATH"]
