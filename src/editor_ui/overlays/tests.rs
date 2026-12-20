@@ -536,3 +536,35 @@ fn automatic_regions_share_a_lane_but_delete_separately() {
     assert_eq!(ed.e.blurs.len(),50);
     assert!(!ed.e.blurs[0].auto);
 }
+
+#[test]
+fn preview_magnet_drag() {
+    let mut ed = editor();
+    ed.e.texts.clear();
+    ed.e.layer = None;
+    ed.tool = 0;
+    ed.time_sel = None;
+    ed.e.mode = "split".into();
+    ed.e.size = (1920,1080);
+    ed.e.default_rects();
+    let draw = |ed:&mut EditorUi,ui:&mut Ui| {
+        let (r,resp) = ui.allocate_exact_size(vec2(270.,480.),Sense::click_and_drag());
+        ed.result_view(ui,&w::palette("dark"),r,&resp);
+    };
+    let crop = ed.e.rects[0].rect;
+    drag(&mut ed,draw,pos2(267.,237.),pos2(132.,117.));
+    assert_eq!(ed.e.rects[0].placement,Some([0.25,0.125,0.5]));
+    drag(&mut ed,draw,pos2(60.,60.),pos2(60.,177.));
+    assert_eq!(ed.e.rects[0].placement,Some([0.25,0.375,0.5]));
+    assert_eq!(ed.e.rects[0].rect,crop);
+    assert!(ed.e.rects[1].placement.is_none());
+    drag(&mut ed,draw,pos2(60.,350.),pos2(60.,300.));
+    assert!(ed.e.rects[1].placement.is_some());
+    let pos = pos2(65.,150.);
+    for _ in 0..2 {
+        frame(&mut ed,vec![Event::PointerMoved(pos),button(pos,true)],draw);
+        frame(&mut ed,vec![button(pos,false)],draw);
+    }
+    assert!(ed.e.rects[0].placement.is_none());
+    assert!(ed.e.rects[1].placement.is_some());
+}
