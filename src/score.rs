@@ -197,83 +197,53 @@ pub fn score_moment(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, 
 }
 
 fn score_signals(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has_audio: bool, live_fallback: bool) -> (i32, String) {
-    let chat = if has_chat { 40.0 * clamp((ratio.max(1e-6) / 1.5).ln() / 4f64.ln()) } else { 0.0 };
-    let react = if has_chat { 20.0 * clamp((react_share - 0.15) / 0.55) } else { 0.0 };
-    // без чата звук — единственный признак: шкала мягче, в готовых роликах громкость уже выровнена
-    let audio = if !has_audio {
-        0.0
-    } else if has_chat {
-        25.0 * clamp((db_over - 4.0) / 14.0)
-    } else {
-        25.0 * clamp((db_over - 3.0) / 9.0)
-    };
-    let bonus = if chat >= 15.0 && audio >= 10.0 { 15.0 } else { 0.0 };
-    let total = if has_chat && has_audio {
-        chat + react + audio + bonus
-    } else if has_chat {
-        (chat + react) / 60.0 * 85.0
-    } else {
-        audio / 25.0 * 100.0
-    };
-    // Даже единственное сообщение в записи включает смешанную шкалу.
-    // Оцениваем всплеск и отдельно, без двойного начисления за один звук.
-    let independent = 85.0 * clamp((db_over - 4.0) / 13.0);
-    if live_fallback && has_chat && has_audio && independent > total {
-        let points = independent.round() as i32;
-        return (points, sound_only_reason(format!(
-            "звук громче обычного на {db_over:.0} дБ: {points} из 85; вместе с чатом было бы {total:.0} из 100"
+    // Наличие тихой аудиодорожки не должно уменьшать оценку реакции зрителей.
+    let rise = if has_chat { clamp((ratio.max(1e-6) / 1.5).ln() / 4f64.ln()) } else { 0.0 };
+    let chat = (55.0 * rise).round() as i32;
+    let react = (30.0 * clamp((react_share - 0.15) / 0.55) * clamp(rise * 2.0)).round() as i32;
+    let bonus = if has_audio && chat >= 15 {
+        (15.0 * clamp((db_over - 4.0) / 14.0)).round() as i32
+    } else { 0 };
+    let total = chat + react + bonus;
+    let independent = if live_fallback && has_audio {
+        (65.0 * clamp((db_over - 4.0) / 15.0)).round() as i32
+    } else { 0 };
+    if independent > total {
+        let prefix = if has_chat { "" } else { "чат недоступен; " };
+        return (independent, sound_only_reason(format!(
+            "{prefix}звук громче обычного на {db_over:.0} дБ: {independent} из 65"
         )));
     }
-    let mut parts = vec![];
-    if has_chat {
-        parts.push(format!("чат ускорился в {ratio:.1} раза: {chat:.0} из 40"));
-        parts.push(format!("реакции в чате {:.0}%: {react:.0} из 20", react_share * 100.0));
+    let why = if !has_chat {
+        "чат недоступен".to_owned()
     } else {
-        parts.push("чат недоступен".into());
-    }
-    if has_audio {
-        let (points, max) = if has_chat { (audio, 25) } else { (total, 100) };
-        parts.push(format!("звук громче обычного на {:.0} дБ: {points:.0} из {max}", db_over.max(0.0)));
-    }
-    if has_chat && has_audio {
-        parts.push(format!("чат и звук совпали: {bonus:.0} из 15"));
-    }
-    let points = (clamp(total / 100.0) * 100.0).round() as i32;
-    let details = parts.join("; ");
-    let why = if points > 0 && audio > 0.0 && chat == 0.0 && react == 0.0 {
-        sound_only_reason(details)
-    } else {
-        details
+        let mut why = format!("чат ускорился в {ratio:.1} раза: {chat} из 55; реакции в чате {:.0}%: {react} из 30", react_share * 100.0);
+        if has_audio {why.push_str(&format!("; совпадение со звуком: {bonus} из 15"));}
+        why
     };
-    (points, why)
+    (total, why)
 }
 
-/// Оценка готового клипа зрителей 0–100 и разбор по критериям.
+/// Популярность и скорость набора просмотров важнее оформления и громкости.
 pub fn score_ready_clip(views: u64, age_hours: f64, duration: f64, title: &str, stream_title: &str, dyn_db: f64) -> (i32, String) {
-    let v = 40.0 * clamp(((views.max(1) as f64).log10() - 1.0) / 4.0);
-    let per_hour = views as f64 / age_hours.max(1.0);
-    let vel = 15.0 * clamp(per_hour.max(1.0).log10() / 3.0);
-    let dur = if (12.0..=45.0).contains(&duration) {
-        15.0
-    } else if (8.0..12.0).contains(&duration) || (45.0 < duration && duration <= 60.0) {
-        10.0
-    } else if duration < 8.0 {
-        4.0
-    } else {
-        6.0
-    };
-    let dynm = 20.0 * clamp((dyn_db - 3.0) / 12.0);
-    let custom = !title.trim().is_empty() && title.trim().to_lowercase() != stream_title.trim().to_lowercase();
-    let ttl = if custom { 10.0 } else { 0.0 };
-    let total = v + vel + dur + dynm + ttl;
+    // Сглаживаем первые часы, чтобы несколько первых просмотров не создавали ложный пик.
+    let per_hour = views as f64 / (age_hours.max(0.0) + 2.0);
+    let v = (50.0 * clamp((1.0 + views as f64 / 10.0).log10() / 3.3)).round() as i32;
+    let vel = (25.0 * clamp((1.0 + per_hour).log10() / 3.0)).round() as i32;
+    let dur = if (8.0..=60.0).contains(&duration) { 10 }
+        else if (5.0..=90.0).contains(&duration) { 6 } else { 2 };
+    let dynm = (10.0 * clamp((dyn_db - 3.0) / 12.0)).round() as i32;
+    let title = title.trim().to_lowercase();
+    let ttl = if title.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+        && title != stream_title.trim().to_lowercase() { 5 } else { 0 };
     let parts = [
-        format!("просмотры {views}: {v:.0} из 40"),
-        format!("набирает {per_hour:.0} в час: {vel:.0} из 15"),
-        format!("длина {duration:.0} с: {dur:.0} из 15"),
-        format!("перепад громкости {:.0} дБ: {dynm:.0} из 20", dyn_db.max(0.0)),
-        format!("своё название: {ttl:.0} из 10"),
+        format!("просмотры {views}: {v} из 50"),
+        format!("набирает около {per_hour:.1} в час с поправкой на возраст: {vel} из 25"),
+        format!("длина {duration:.0} с: {dur} из 10"),
+        format!("перепад громкости {:.0} дБ: {dynm} из 10", dyn_db.max(0.0)),
+        format!("своё название: {ttl} из 5"),
     ];
-    (total.round() as i32, parts.join("; "))
+    (v + vel + dur + dynm + ttl, parts.join("; "))
 }
 
 /// Чего клипу не хватило: критерии из разбора оценки, набравшие меньше половины своих баллов.
@@ -290,9 +260,9 @@ pub fn weak_points(why: &str) -> Vec<&'static str> {
         out.push(match label {
             l if l.starts_with("просмотры") => "мало просмотров",
             l if l.starts_with("набирает") => "просмотры растут медленно",
-            l if l.starts_with("длина") => "неудобная длина (лучше 12–45 секунд)",
-            l if l.starts_with("перепад громкости") => "ровный звук, нет яркой реакции",
-            l if l.starts_with("своё название") => "название как у стрима",
+            l if l.starts_with("длина") => "длина за пределами 8–60 секунд",
+            l if l.starts_with("перепад громкости") => "небольшой перепад громкости",
+            l if l.starts_with("своё название") => "нет отдельного развёрнутого названия",
             _ => continue,
         });
     }
@@ -301,13 +271,12 @@ pub fn weak_points(why: &str) -> Vec<&'static str> {
 
 /// Перепад громкости в клипе: громкие секунды против обычных.
 pub fn dynamics(lv: &[f64]) -> f64 {
-    let mut s: Vec<f64> = lv.iter().copied().filter(|x| *x > -80.0).collect();
-    if s.len() < 3 {
-        return 0.0;
-    }
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let hi = if s.len() > 20 { s[(s.len() as f64 * 0.95) as usize - 1] } else { s[s.len() - 1] };
-    hi - median(&s)
+    let audible: Vec<f64> = lv.iter().copied().filter(|x| x.is_finite() && *x > -80.0).collect();
+    if audible.len() < 3 { return 0.0; }
+    let base = median(&audible).max(-55.0);
+    // Подъём должен длиться хотя бы две секунды подряд.
+    lv.windows(2).filter(|pair|pair.iter().all(|v|v.is_finite()))
+        .map(|pair|pair[0].min(pair[1])-base).fold(0.,f64::max)
 }
 
 pub fn ratio_threshold(sens: u32) -> f64 {
@@ -393,9 +362,9 @@ fn vod_sound(samples: &[f64], second: usize, over: f64) -> Option<(i32, String, 
     let representative = support[2];
     let contrast = 0.4 * over + 0.6 * (representative - base);
     let strength = (contrast - 4.0).max(0.0);
-    let points = (18.0 + 34.0 * strength / (strength + 10.0)
-        + 10.0 * (n - 3) as f64 / 4.0 + 12.0 * clamp((representative + 50.0) / 25.0)).round() as i32;
-    let explain = sound_only_reason(format!("за звук: {points} из 74; {n} заметных секунд в окне 7 с, перепад {over:.0} дБ"));
+    let points = (16.0 + 30.0 * strength / (strength + 10.0)
+        + 9.0 * (n - 3) as f64 / 4.0 + 10.0 * clamp((representative + 50.0) / 25.0)).round() as i32;
+    let explain = sound_only_reason(format!("за звук: {points} из 65; {n} заметных секунд в окне 7 с, перепад {over:.0} дБ"));
     // Tolerate codec changes and one-second RMS bin alignment in the output.
     Some((points, explain, VodAudioCheck {
         // The supporting seconds must still exceed the source background.
@@ -654,8 +623,12 @@ fn rank_recording(
             let p = nearby.filter(|&i| is_peak(&counts, i))
                 .max_by(|&a, &b| ratio[a].total_cmp(&ratio[b]).then_with(|| counts[a].total_cmp(&counts[b])))
                 .unwrap_or(t);
-            let (score, why) = score_moment(ratio[p], share[p], db, has_chat, has_audio);
-            (score, why, None, ratio[p])
+            let (mixed, why) = score_signals(ratio[p], share[p], db, has_chat, has_audio, false);
+            match vod_sound(samples, event, db) {
+                Some((solo, reason, _)) if solo > mixed => (solo, reason, None, ratio[p]),
+                _ if ratio[p] >= rthr => (mixed, why, None, ratio[p]),
+                _ => continue,
+            }
         };
         if score >= min_score {
             candidates.push(Candidate {
@@ -682,6 +655,30 @@ mod moment_tests {
     }
 
     #[test]
+    fn viewer_ranking_favors_sustained_interest_over_noise() {
+        let rank=|views,age,duration,db|score_ready_clip(views,age,duration,"Пример","Эфир",db).0;
+        assert!(rank(8894,4447.,13.,2.) > rank(556,1500.,25.,17.));
+        assert_eq!(rank(235,117.,10.,20.), 50);
+        assert!(rank(500,1.,10.,2.) > rank(500,500.,10.,2.));
+        assert_eq!(rank(500,1.,10.,2.),rank(500,1.,12.,2.));
+        assert_eq!(dynamics(&[-30.,-30.,-1.,-30.,-30.]),0.);
+        assert!(dynamics(&[-30.,-30.,-1.,-10.,-30.])>15.);
+    }
+
+    #[test]
+    fn quiet_chat_highlight_beats_loud_background() {
+        let quiet=score_moment(6.,0.9,0.,true,true).0;
+        assert_eq!(quiet,score_moment(6.,0.9,0.,true,false).0);
+        assert!(quiet>=75 && quiet>score_moment(1.,0.,40.,true,true).0);
+        assert!(score_moment(1.,0.,40.,false,true).0<=65);
+        let mut audio=[-40.;120];
+        audio[12..17].copy_from_slice(&[-20.,-14.,-10.,-16.,-22.]);
+        let mut chat=[0;120];chat[70]=25;
+        let found=find_vod_moments(120,Some(&chat),Some(&chat),Some(&audio),3,45,1,(8,8,false));
+        assert_eq!(found[0].1,70);
+    }
+
+    #[test]
     fn vod_rejects_six_isolated_25_db_spikes_even_with_inactive_chat() {
         let mut audio = [-50.0; 180];
         for t in [10, 36, 62, 88, 114, 140] { audio[t] = -25.0; }
@@ -691,9 +688,8 @@ mod moment_tests {
             assert!(find_moments(180, counts, None, Some(&audio), 3, 0, 6, (10, 15, false)).is_empty());
         }
         let yt = find_youtube_moments(180, Some(&chat), None, Some(&audio), 3, 45, 6, (10,15,false));
-        assert_eq!(yt.iter().map(|r| r.0).collect::<Vec<_>>(), vec![85; 6]);
-        // Live and viewer-clip scoring are not changed by the VOD fallback.
-        assert_eq!(score_moment(0.,0.,14.,true,true).0, 65);
+        assert!(yt.is_empty());
+        assert_eq!(score_moment(0.,0.,14.,true,true).0, 43);
         assert_eq!(score_moment(0.,0.,14.,true,false).0, 0);
         assert_eq!(score_moment(6.,1.,18.,true,true).0, 100);
     }
@@ -741,7 +737,7 @@ mod moment_tests {
         assert_eq!(found.len(), 1);
         let (score, sec, why, check) = &found[0];
         assert!((45..75).contains(score) && *sec == 32);
-        assert!(sound_only_details(why).unwrap().contains("из 74"));
+        assert!(sound_only_details(why).unwrap().contains("из 65"));
         let check = check.unwrap();
         assert!(check.matches(&audio[28..37]));
         assert!(!check.matches(&[-90.0; 9]));

@@ -194,6 +194,7 @@ pub(crate) fn scan_frames(
     if !a.is_finite() || !b.is_finite() || b <= a {
         return Err("Проверь границы отрезка.".into());
     }
+    crate::store::require_neural()?;
     let mut det = Finder::new();
     #[cfg(windows)]
     let accelerated = det.gpu.is_some();

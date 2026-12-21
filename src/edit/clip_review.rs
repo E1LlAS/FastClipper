@@ -461,6 +461,7 @@ pub(crate) struct SemanticProbe {
 }
 impl SemanticProbe {
     pub(crate) fn poll(&mut self, ctx: &egui::Context, enabled: bool) -> Option<SemanticAvailability> {
+        if !crate::store::neural() {return None;}
         if let Some(rx) = &self.pending {
             use std::sync::mpsc::TryRecvError;
             let done = match rx.try_recv() {
@@ -545,6 +546,7 @@ fn only_a_confirmed_missing_model_shows_the_install_action() {
 
 /// This optional provider never enables itself, downloads a model, follows redirects or uses a proxy.
 pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<usize>, String> {
+    crate::store::require_neural()?;
     if query.trim().is_empty() || phrases.is_empty() || phrases.len() > MAX_SEMANTIC_PHRASES {
         return Err("Для поиска по смыслу выбери клип с 1–240 фразами.".into());
     }

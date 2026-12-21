@@ -453,7 +453,7 @@ pub fn clip_download_url_q(slug: &str, max_h: u32) -> R<String> {
     Ok(format!("{}?{}", s(&q[pick], "sourceURL"), query(&[("sig", &s(t, "signature")), ("token", &s(t, "value"))])))
 }
 
-mod download_space;
+pub(crate) mod download_space;
 
 /// Strictly bounded download for verified release assets (no media/HLS
 /// dispatch and no alternate transport with a different size limit).

@@ -32,7 +32,7 @@ jobs:
         run: |
           cargo "+$env:RUST_VERSION" build --locked
           if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
-          $version = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $version = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value.Replace('+', '.')
           $info = (Get-Item target/debug/fastclipper.exe).VersionInfo
           if ($info.OriginalFilename -cne 'FastClipper.exe' -or
               $info.ProductName -cne 'FastClipper' -or

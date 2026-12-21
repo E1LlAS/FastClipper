@@ -143,7 +143,7 @@ mod tests {
         for glyph in ['\u{e4fc}', '\u{e5ce}', '\u{e398}', '\u{e4e0}', '\u{eb56}', '\u{e4a6}', '\u{e46c}'] {
             assert!(protected(glyph));
         }
-        for glyph in ['\u{e248}', '\u{e0f2}', '\u{e6c8}', '\u{e1de}', '\u{e5da}', '\u{e270}', '\u{eae0}', '\u{e210}'] {
+        for glyph in ['\u{e248}', '\u{e0f2}', '\u{e6c8}', '\u{e74e}', '\u{e5da}', '\u{e270}', '\u{eae0}', '\u{e210}'] {
             assert!(!protected(glyph));
         }
     }

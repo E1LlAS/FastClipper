@@ -286,6 +286,8 @@ mod tests {
 
     #[test]
     fn version_order() {
+        assert!(newer("v1.0.1.1", "1.0.1"));
+        assert!(!newer("v1.0.1", "1.0.1.1"));
         assert!(newer("v1.0.0", "0.9.1.1"));
         assert!(!newer("v0.9.1.1", "1.0.0"));
         assert!(newer("v0.4.0", "0.3.5"));

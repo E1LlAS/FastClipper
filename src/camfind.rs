@@ -6,6 +6,8 @@ mod scan;
 #[cfg(windows)]
 mod gpu;
 
+static GPU_FALLBACK: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn gpu_fallback()->bool { GPU_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) }
 struct Finder {
     #[cfg(windows)]
     gpu: Option<gpu::Engine>,
@@ -15,7 +17,11 @@ impl Finder {
     fn new()->Self {
         Self {
             #[cfg(windows)]
-            gpu:gpu::Engine::open(),
+            gpu:{
+                let engine=gpu::Engine::open();
+                GPU_FALLBACK.store(engine.is_none() && crate::store::neural_gpu(),std::sync::atomic::Ordering::Relaxed);
+                engine
+            },
             cpu:None,
         }
     }
@@ -26,6 +32,7 @@ impl Finder {
                 Ok(faces)=>return faces,
                 Err(err)=>{
                     self.gpu=None;
+                    GPU_FALLBACK.store(true,std::sync::atomic::Ordering::Relaxed);
                     crate::diagnostics::record(format_args!("Вебка | сбой DirectX {:?}, дальше CPU",err.code()));
                 }
             }
@@ -247,6 +254,7 @@ fn grab(path: &str, t: f64, w: usize, h: usize) -> Option<Vec<u8>> {
 /// or the existing layout detector. A missing or ambiguous face is not a cut.
 pub(crate) fn track_window(path: &str, times: &[f64], bounds: Rect4, stop: &std::sync::atomic::AtomicBool) -> Vec<(f64, Option<Rect4>)> {
     use std::sync::atomic::Ordering;
+    if !crate::store::neural() {return vec![];}
     let mut model=Finder::new();
     let [x0,y0,x1,y1] = bounds;
     let (left,top,right,bottom) = ((x0*FW as f64) as usize,(y0*FH as f64) as usize,
@@ -339,7 +347,7 @@ pub fn analyze(path: &str, dur: f64) -> Layout {
 }
 
 pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout {
-    if !current() || !dur.is_finite() || dur <= 0. { return Layout::Unknown; }
+    if !crate::store::neural() || !current() || !dur.is_finite() || dur <= 0. { return Layout::Unknown; }
     let mut det=Finder::new();
     let mut gray: Vec<Vec<f32>> = vec![];
     let mut faces: Vec<Face> = vec![];

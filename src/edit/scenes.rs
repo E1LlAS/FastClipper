@@ -323,7 +323,7 @@ impl Edit {
                     .and_then(|(m,source)|self.motion_crop(m,source,true))
                     .unwrap_or_else(||self.px(r.rect));
                 let [x,y,right,bottom]=p.bounds;
-                let (w,h)=(right-x,bottom-y);
+                let (w,h)=((right-x) as u32,(bottom-y) as u32);
                 let slot=p.slot;
                 let q=even(slot as f64/4.).max(32);
                 let shade=if r.shape.dim_backdrop() {"drawbox=color=black@0.14:t=fill,"}else{""};
@@ -365,7 +365,7 @@ impl Edit {
                     (1080, h),
                     fit,
                     true,
-                    if !r.free && panel.is_none() { "(H-h)/2" } else { oy },
+                    "(W-w)/2", if !r.free && panel.is_none() { "(H-h)/2" } else { oy },
                     panel.map(|_|(fw,fh)),
                 ));
             } else if r.free || fh<h {

@@ -97,7 +97,7 @@ pub fn hint(mode: &str) -> &'static str {
         "split" => "Области ролика встают друг под другом: вебка сверху, игра снизу. Выбери рамку и выдели её на ролике, углы тянутся мышью.",
         "wide" => "Горизонтальный клип 1920 × 1080. В кадре весь ролик или выбранная область. По краям размытый фон.",
         "fit" => "Ролик целиком по центру, по краям размытый фон. Можно выделить область мышью. На «Что получится» колесо мыши приближает ролик, мышью его можно двигать.",
-        _ => "Сохраняется только выделенная область, как есть, без поворота в вертикаль.",
+        _ => "Размер видео задаёт выделенная область. Справа можно двигать картинку и менять масштаб.",
     }
 }
 
@@ -157,7 +157,7 @@ impl FrameShape {
             Self::Rect => unreachable!("обычная рамка не требует маски"),
         }
     }
-    fn shaped_graph(self, src: &str, tag: &str, canvas: (u32,u32), fit: Option<(u32,u32)>, mirror: bool, y: &str, exact: Option<(u32,u32)>) -> String {
+    fn shaped_graph(self, src: &str, tag: &str, canvas: (u32,u32), fit: Option<(u32,u32)>, mirror: bool, x: &str, y: &str, exact: Option<(u32,u32)>) -> String {
         let (w,h) = canvas;
         let (fw,fh) = if let Some((sw,sh)) = fit {
             let k = (w as f64 / sw.max(1) as f64).min(h as f64 / sh.max(1) as f64);
@@ -180,7 +180,7 @@ impl FrameShape {
             [sb{tag}]{crop}scale={fw}:{fh}:flags=lanczos,setsar=1[fg{tag}];\
             nullsrc=s={fw}x{fh}:r=1,format=gray,trim=end_frame=1,geq=lum='clip(({distance}+0.5)*255,0,255)'[alpha{tag}];\
             [fg{tag}][alpha{tag}]alphamerge[oval{tag}];\
-            [bg{tag}][oval{tag}]overlay=(W-w)/2:{y},setsar=1[{tag}]")
+            [bg{tag}][oval{tag}]overlay={x}:{y},setsar=1[{tag}]")
     }
 }
 
@@ -684,6 +684,7 @@ pub struct Preset {
     pub scenes: Vec<FrameScene>,
     pub crop: Option<Rect4>,
     pub fill_x: f64,
+    pub placements: [Option<[f32;3]>;4],
     pub sdvg: bool,
     pub sdvg_top: bool,
     pub sdvg_h: u32,
@@ -816,6 +817,7 @@ pub struct Edit {
     pub shape: FrameShape,
     pub crop: Option<Rect4>,
     pub fill_x: f64,
+    pub placements: [Option<[f32;3]>;4],
     pub rects: Vec<FrameRect>,
     #[serde(default)]
     pub center_stack: bool,
@@ -872,6 +874,7 @@ impl Default for Edit {
             shape: FrameShape::Rect,
             crop: None,
             fill_x: 0.5,
+            placements: [None;4],
             center_stack: true, rects: vec![], scenes: vec![], scene: 0,
             active: 0,
             texts: vec![],
@@ -973,6 +976,7 @@ impl Edit {
 
     pub fn heights(&self, total: u32) -> Vec<u32> {Self::rect_heights(&self.rects,total)}
     fn rect_heights(rects:&[FrameRect],total:u32)->Vec<u32>{
+        if rects.is_empty() {return Vec::new();}
         let sum: f64 = rects.iter().map(|r| r.weight).sum::<f64>().max(1e-9);
         let mut hs: Vec<u32> = rects.iter().map(|r| even(total as f64 * r.weight / sum)).collect();
         let head: u32 = hs[..hs.len() - 1].iter().sum();
@@ -1226,6 +1230,10 @@ impl Edit {
 
     /// Какой футаж под точкой (x, y) результата w x h: (номер рамки, где он на результате, какая часть ролика в нём).
     pub fn footage_at(&self, w: f32, h: f32, x: f32, y: f32) -> Option<(usize, [f32; 4], Rect4)> {
+        if self.has_sdvg() {
+            let (a,b)=self.sdvg_box(h);
+            if y>=a && y<b {return None;}
+        }
         let frames: Vec<([f32; 4], [f32; 4])> = self.regions(w, h).into_iter().filter_map(|(d, s)| if let Src::Frame(uv) = s { Some((d, uv)) } else { None }).collect();
         frames.iter().enumerate().rev().find(|(_, (d, _))| x >= d[0] && x <= d[2] && y >= d[1] && y <= d[3]).map(|(i, (d, uv))| (i, *d, [uv[0] as f64, uv[1] as f64, uv[2] as f64, uv[3] as f64]))
     }
@@ -1280,6 +1288,7 @@ impl Edit {
             center_stack: self.center_stack, rects: self.rects.clone(), scenes:self.preset_scenes(),
             crop: self.crop,
             fill_x: self.fill_x,
+            placements: self.placements,
             sdvg: self.sdvg,
             sdvg_top: self.sdvg_top,
             sdvg_h: self.sdvg_h,
@@ -1312,6 +1321,7 @@ impl Edit {
         self.crop = p.crop;
         self.shape = p.shape;
         self.fill_x = p.fill_x;
+        self.placements = p.placements;
         self.sdvg = p.sdvg;
         self.sdvg_top = p.sdvg_top;
         self.sdvg_h = if p.sdvg_h == 0 { SDVG_H } else { p.sdvg_h };
@@ -1413,6 +1423,14 @@ impl Edit {
             out.push(([0.0, y0, w, y1], src));
         }
         let f = |r: Rect4| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
+        if let Some(((cw,ch),crop,[x,y,right,bottom]))=self.single_layout(){
+            let (sx,sy)=(w/cw as f32,mh/ch as f32);
+            let bg=if matches!(self.mode.as_str(),"fit"|"wide"){Src::Blur}
+                else if self.shape!=FrameShape::Rect {Src::Mirror(f(crop))}else{Src::Black};
+            out.push(([0.,top,w,top+mh],bg));
+            out.push(([x as f32*sx,top+y as f32*sy,right as f32*sx,top+bottom as f32*sy],Src::Frame(f(crop))));
+            return out;
+        }
         match self.mode.as_str() {
             "fill" => {
                 if self.shape != FrameShape::Rect {
@@ -1859,13 +1877,15 @@ impl Edit {
     fn try_graph(&self, work: &Path, banner_imgs: &[Option<String>]) -> Result<(String, Vec<String>, String), String> {
         let mh = self.main_h();
         let mut inputs: Vec<String> = vec![];
-        let mut chain = match self.mode.as_str() {
+        let mut chain = if let Some((canvas,crop,bounds))=self.single_layout() {
+            self.placed_graph(canvas,crop,bounds)
+        } else {match self.mode.as_str() {
             mode if mode != "split" && self.shape != FrameShape::Rect => {
                 let crop = if mode == "fill" { self.fill_rect() } else { self.crop.unwrap_or([0.,0.,1.,1.]) };
                 let canvas = if matches!(mode,"frame"|"wide") { self.out_size() } else { (1080,mh) };
                 let skin = self.look.skin_filter().map(|f| f + ",").unwrap_or_default();
                 self.shape.shaped_graph(&format!("[0:v]{},{skin}", self.px(crop)), "m", canvas,
-                    matches!(mode,"fit"|"wide").then(|| self.crop_size(crop)), !matches!(mode,"fit"|"wide"), "(H-h)/2", None)
+                    matches!(mode,"fit"|"wide").then(|| self.crop_size(crop)), !matches!(mode,"fit"|"wide"), "(W-w)/2", "(H-h)/2", None)
             }
             "fill" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
             "split" => self.scene_graph(mh),
@@ -1882,7 +1902,7 @@ impl Edit {
                 let pre = self.crop.map(|c| format!("{},", self.px(c))).unwrap_or_default();
                 format!("[0:v]{pre}{}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[m]", self.look.skin_filter().map(|f| f + ",").unwrap_or_default())
             }
-        };
+        }};
         // вырезка: кадры и звук вырезанных участков выбрасываются в самом начале, дальше вся цепочка
         // живёт во времени уже урезанного клипа, а секунды отрезка переводятся в него через cm
         let cuts = self.cuts();

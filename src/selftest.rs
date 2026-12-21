@@ -272,7 +272,7 @@ const OVERLAY_PLAN: &[S] = &[
     S::Do(|a,_,_| a.editor.tool_top_test(4)), S::Wait(0.6), S::Shot("background"),
     S::Do(|a,_,_| a.editor.tool_top_test(5)), S::Wait(0.6), S::Shot("look"),
     S::Do(|a,_,_| a.editor.tool_top_test(0)), S::Wait(0.6), S::Shot("frames"),
-    S::Do(|a,_,_| {a.go_tab(5,a.now());a.test_page(1,a.now());}), S::Wait(0.7), S::Shot("database"),
+    S::Do(|a,_,_| {a.go_tab(5,a.now());a.test_preferences(4);}), S::Wait(0.7), S::Shot("neural"),
     S::Do(|a,_,_| a.test_page(2,a.now())), S::Wait(0.7), S::Shot("log"),
     S::Do(|a,_,_| a.test_page(0,a.now())), S::Wait(0.6), S::Shot("settings"),
     S::Do(|a,_,_| a.go_tab(0,a.now())), S::Wait(0.6), S::Shot("clips"),
@@ -356,9 +356,9 @@ const PLAN: &[S] = &[
     S::Wait(0.7),
     S::Shot("04_settings"),
     S::Wait(0.2),
-    S::Do(|a, _, _| a.test_page(1, a.now())),
+    S::Do(|a, _, _| a.test_preferences(4)),
     S::Wait(0.7),
-    S::Shot("05_base"),
+    S::Shot("05_neural"),
     S::Wait(0.2),
     S::Do(|a, _, log| {
         a.test_page(2, a.now());

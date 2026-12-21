@@ -105,12 +105,12 @@ fn reject_truncated_local_model() {
     assert!(checked_model(&p).is_err());
 }
 
-fn ensure_model(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
+fn ensure_model(quality: &str, _stop: &AtomicBool, _step: &dyn Fn(String)) -> R<PathBuf> {
     let p = model_path(quality);
     if p.is_file() {
         return checked_model(&p);
     }
-    download_model(quality,p,stop,step)
+    Err("Установи модель речи в «Настройки → Нейросети».".into())
 }
 
 pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))->R<PathBuf> {
@@ -214,6 +214,7 @@ pub fn transcribe_range(path: &str, start: f64, end: f64, quality: &str, lang: &
 #[allow(clippy::too_many_arguments)]
 pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &str, stop: &AtomicBool,
     report: &dyn Fn(String, f64), track: Option<usize>) -> R<Vec<Word>> {
+    crate::store::require_neural()?;
     let span = end - start;
     if span <= 0.0 || !span.is_finite() { return Err("Не задан отрезок для распознавания.".into()); }
     let mut words = Vec::new();
@@ -246,6 +247,7 @@ pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &
 fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String), track: Option<usize>) -> R<Vec<Word>> {
     let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
     let cli = ensure_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }, step)?;
+    crate::store::require_neural()?;
     let model = ensure_model(quality, stop, step)?;
     if stop.load(Ordering::Relaxed) {
         return Err("остановлено".into());
@@ -399,6 +401,7 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
 /// Распознавание звука эфира идёт отдельно от субтитров. Для всех эфиров
 /// одновременно запускаем не больше одного процесса с моделью.
 pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurate:bool, stop:&AtomicBool, started:impl FnOnce(), report:impl Fn(String))->R<Vec<Word>> {
+    crate::store::require_neural()?;
     static LIVE: Mutex<()> = Mutex::new(());
     if stop.load(Ordering::Acquire){return Err("остановлено".into())}
     let (quality,_,mb,preset)=MODELS[accurate as usize];

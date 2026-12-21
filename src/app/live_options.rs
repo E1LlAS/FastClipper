@@ -70,7 +70,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
         let download = if crate::subs::have_model(name) {
             "уже скачана".into()
         } else {
-            format!("скачается один раз (≈ {mb} МБ)")
+            format!("установи в «Настройки → Нейросети» (≈ {mb} МБ)")
         };
         w::wrap(
             ui,

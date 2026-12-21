@@ -665,7 +665,7 @@ fn sample_scaled_banner_without_background() {
 /// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
 fn stamp(e: &Edit) -> String {
     let frames=if e.scenes.is_empty(){&e.rects[..]}else{&[]};
-    let mut stamp=format!("{:?}", ((e.a, e.b, &e.mode, e.shape, e.crop, e.fill_x, frames, &e.scenes), (&e.texts, &e.banners, &e.blurs, &e.track_order), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume, e.speed), (&e.ranges, &e.music, e.improve_audio), &e.look));
+    let mut stamp=format!("{:?}", ((e.a, e.b, &e.mode, e.shape, e.crop, e.fill_x, e.placements, frames, &e.scenes), (&e.texts, &e.banners, &e.blurs, &e.track_order), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume, e.speed), (&e.ranges, &e.music, e.improve_audio), &e.look));
     if e.center_stack {stamp.push_str("/center-stack");}
     if let Some(n)=e.audio_track {stamp.push_str(&format!("/audio/{n}"));}
     stamp
@@ -1061,6 +1061,31 @@ mod censor_ui_tests {
 
     fn signal(t: f64, volume: f32, sound: Sound) -> edit::Range {
         edit::Range { t0: t, t1: t + 0.25, cut: false, beep: volume, sound }
+    }
+
+    #[test]
+    fn preview_drag_and_reset_are_individually_undoable() {
+        for mode in ["fill","fit","wide","frame","split"] {
+            let mut ed=editor();
+            ed.e.mode=mode.into();
+            ed.e.default_rects();
+            ed.commit_step();
+            let n=ed.undo.len();
+            let placed=Some([0.3,0.65,1.4]);
+            ed.e.set_placement(0,Some([0.4,0.6,1.2]));
+            ed.e.set_placement(0,placed);
+            ed.commit_step();
+            assert_eq!(ed.undo.len(),n+1,"{mode}");
+            ed.undo_step();
+            assert_eq!(ed.e.placement(0),None,"{mode}");
+            ed.redo_step();
+            assert_eq!(ed.e.placement(0),placed,"{mode}");
+            ed.e.set_placement(0,None);
+            ed.undo_step();
+            assert_eq!(ed.e.placement(0),placed,"{mode}");
+            ed.redo_step();
+            assert_eq!(ed.e.placement(0),None,"{mode}");
+        }
     }
 
     #[test]
@@ -5728,15 +5753,16 @@ impl EditorUi {
                 let centered=self.e.center_stack && !self.e.manual_layout();
                 let kind=if centered {Kind::Accent} else {Kind::Soft};
                 if w::button(ui,p,"По центру",kind)
-                    .on_hover_text("Вернуть рамки текущей сцены в центр и сбросить их масштаб. В превью тяни рамку или её угол. Alt отключает привязку, Ctrl двигает картинку внутри. Двойной щелчок сбрасывает одну рамку.").clicked() {
+                    .on_hover_text("Вернуть рамки текущей сцены в центр и сбросить их масштаб. Тяни верхний или нижний край, чтобы убрать размытые полосы. Угол меняет масштаб, середина двигает рамку. Alt отключает привязку, Ctrl двигает картинку внутри. Двойной щелчок сбрасывает одну рамку.").clicked() {
                     self.e.center_stack = !centered;
                     for frame in &mut self.e.rects {frame.placement=None;}
                     self.e.save_scene();
                 }
             }
-            if w::button(ui, p, "Сбросить рамки", Kind::Soft).on_hover_text("Вернуть стандартные рамки и обрезку").clicked() {
+            if w::button(ui, p, "Сбросить рамки", Kind::Soft).on_hover_text("Вернуть стандартные рамки и обрезку. Справа тяни изображение, край или угол. Колесо меняет масштаб, Alt отключает привязку, двойной щелчок сбрасывает положение.").clicked() {
                 self.e.crop = None;
                 self.e.fill_x = 0.5;
+                if self.e.mode!="split" {self.e.set_placement(0,None);}
                 self.e.center_stack = true;
                 self.e.shape = FrameShape::Rect;
                 self.e.default_rects();
@@ -6032,7 +6058,7 @@ impl EditorUi {
             {
                 let (name, _, mb, _) = subs::MODELS[self.sub_quality.min(subs::MODELS.len() - 1)];
                   let what = if self.e.span()>180.0 {"Длинную запись распознаём по частям. Время зависит от длины и модели."} else if self.sub_quality == 0 { "Для обычной речи. Язык определяется автоматически." } else { "Лучше распознаёт имена и тихую речь. Занимает больше времени." };
-                let load = if subs::have_model(name) { String::new() } else { format!(" При первом запуске скачается модель, {mb} МБ.") };
+                let load = if subs::have_model(name) { String::new() } else { format!(" Установи модель в «Настройки → Нейросети», {mb} МБ.") };
                 w::label(ui, p, &format!("{what}{load}"), w::T_HINT, true);
             }
 
@@ -7440,7 +7466,7 @@ impl EditorUi {
                 Src::Frame(uv) => {
                     if let Some(t) = &self.frame_tex {
                         let source = Rect::from_min_max(pos2(uv[0], uv[1]), pos2(uv[2], uv[3]));
-                        frame_ui::paint(&pnt, t.id(), d, source, self.e.frame_shape(frame_index));
+                        frame_ui::paint(&pnt.with_clip_rect(self.placement_area(r)), t.id(), d, source, self.e.frame_shape(frame_index));
                     }
                     frame_index += 1;
                 }
@@ -7793,10 +7819,9 @@ impl EditorUi {
                         if hit.is_none() {
                             // мимо надписей и баннеров: тянем саму картинку в рамке
                             if let Some((i, dst, src)) = self.e.footage_at(w, h, pp.x - r.left(), pp.y - r.top()) {
-                                let grab=self.placement_grab(i,at(dst),pp,ui.input(|s|s.modifiers.ctrl));
+                                let grab=self.placement_grab(i,at(dst),self.placement_area(r),pp,ui.input(|s|s.modifiers.ctrl));
                                 if resp.double_clicked() && grab.is_some() {
-                                    self.e.rects[i].placement=None;
-                                    self.e.save_scene();
+                                    self.e.set_placement(i,None);
                                 }
                                 self.foot_drag = Some((i, src, dst,grab));
                                 if self.e.mode == "split" {
@@ -7881,8 +7906,18 @@ impl EditorUi {
                 if !on_layer { self.placement_handles(ui,p,r,resp); }
                 // колесо над картинкой в рамке: ближе или дальше
                 let wheel: f32 = ui.input(|i| i.raw.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. } = e { Some(delta.y) } else { None }).sum());
-                if let (Some((i, _, _)), true) = (foot, wheel.abs() > 0.5) {
-                    if self.e.zoom_footage(i, if wheel > 0.0 { 0.92 } else { 1.0 / 0.92 }) && self.e.mode == "split" {
+                if let (Some((i, dst, _)), true) = (foot, wheel.abs() > 0.5) {
+                    if self.tool==0 && !ui.input(|s|s.modifiers.ctrl) {
+                        let d=at(dst);
+                        let a=self.placement_area(r);
+                        if d.is_positive() && a.is_positive(){
+                            let scale=self.e.placement(i).map_or(1.,|v|v[2]);
+                            let k=if wheel>0. {1./0.92}else{0.92_f32};
+                            let k=k.min(3.*a.width()/d.width()).min(3.*a.height()/d.height()).min(16./scale).max(0.05/scale);
+                            let c=hp+(d.center()-hp)*k-a.min;
+                            self.e.set_placement(i,Some([c.x/a.width(),c.y/a.height(),scale*k]));
+                        }
+                    } else if self.e.zoom_footage(i, if wheel > 0.0 { 0.92 } else { 1.0 / 0.92 }) && self.e.mode == "split" {
                         self.e.active = i;
                     }
                     self.hist_hold = ui.input(|i| i.time) + 0.4;

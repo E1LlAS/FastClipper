@@ -1,15 +1,81 @@
 use super::*;
 
 pub(super) struct Panel {
-    pub bounds: [u32; 4],
+    pub bounds: [i32; 4],
     pub slot: u32,
 }
 
-fn aligned(value: f32, limit: u32) -> u32 {
-    ((value / 2.).round() as u32).min(limit / 2) * 2
+fn aligned(center: f32, size: i32, canvas: i32) -> i32 {
+    let visible=(size/4*2).min(canvas/10*2).max(2);
+    let offset = (center * canvas as f32 - size as f32 * 0.5) / 2.;
+    (offset.round().clamp((visible-size) as f32 / 2., (canvas-visible) as f32 / 2.) as i32) * 2
 }
 
 impl Edit {
+    pub fn placement_slot(&self)->Option<usize>{
+        match self.mode.as_str(){
+            "fill"=>Some(0),"fit"=>Some(1),"frame"=>Some(2),"wide"=>Some(3),_=>None,
+        }
+    }
+
+    pub fn placement(&self,i:usize)->Option<[f32;3]>{
+        let v=if let Some(slot)=self.placement_slot(){self.placements[slot]}else{self.rects.get(i)?.placement};
+        v.filter(|p|p.iter().all(|n|n.is_finite()) && p[2]>=0.05 && p[2]<=16.)
+    }
+
+    pub fn set_placement(&mut self,i:usize,value:Option<[f32;3]>) {
+        if let Some(slot)=self.placement_slot() {
+            self.placements[slot]=value;
+        }else if self.mode=="split" && let Some(frame)=self.rects.get_mut(i) {
+            frame.placement=value;
+            self.save_scene();
+        }
+    }
+
+    // Same pixel rounding and visible bounds for the editor and FFmpeg.
+    pub(super) fn single_layout(&self)->Option<((u32,u32),Rect4,[i32;4])>{
+        self.placement_slot()?;
+        let [cx,cy,scale]=self.placement(0)?;
+        let (w,h)=if self.has_sdvg(){(1080,self.main_h())}else{self.out_size()};
+        let crop=if self.mode=="fill"{self.fill_rect()}else{self.crop.unwrap_or([0.,0.,1.,1.])};
+        let (mut fw,mut fh)=(w,h);
+        if matches!(self.mode.as_str(),"fit"|"wide"){
+            let (sw,sh)=self.crop_size(crop);
+            let k=(w as f64/sw as f64).min(h as f64/sh as f64);
+            fw=even(sw as f64*k).min(w);
+            fh=even(sh as f64*k).min(h);
+        }
+        if let Some(a)=self.shape.mask_aspect(){
+            fw=fw.min(even(fh as f64*a as f64));
+            fh=fh.min(even(fw as f64/a as f64));
+        }
+        let k=(scale as f64).min(3.*w as f64/fw as f64).min(3.*h as f64/fh as f64);
+        let width=even(fw as f64*k) as i32;
+        let height=even(fh as f64*k) as i32;
+        let x=aligned(cx,width,w as i32);
+        let y=aligned(cy,height,h as i32);
+        Some(((w,h),crop,[x,y,x+width,y+height]))
+    }
+
+    pub(super) fn placed_graph(&self,canvas:(u32,u32),crop:Rect4,bounds:[i32;4])->String {
+        let (w,h)=canvas;
+        let [x,y,right,bottom]=bounds;
+        let (fw,fh)=((right-x) as u32,(bottom-y) as u32);
+        let skin=self.look.skin_filter().map(|s|s+",").unwrap_or_default();
+        let src=format!("[0:v]{},{skin}",self.px(crop));
+        let blurred=matches!(self.mode.as_str(),"fit"|"wide");
+        if self.shape!=FrameShape::Rect {
+            return self.shape.shaped_graph(&src,"m",canvas,None,!blurred,&x.to_string(),&y.to_string(),Some((fw,fh)));
+        }
+        let bg=if blurred {
+            let (bw,bh)=(even(w as f64/4.).max(32),even(h as f64/4.).max(32));
+            format!("scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=6:2,scale={w}:{h}:flags=bilinear,eq=brightness=-0.08")
+        }else{
+            format!("scale={w}:{h}:flags=fast_bilinear,drawbox=color=black:t=fill")
+        };
+        format!("{src}split[still][moving];[still]{bg}[bg];[moving]scale={fw}:{fh}:flags=lanczos,setsar=1[fg];[bg][fg]overlay={x}:{y}:shortest=1,setsar=1[m]")
+    }
+
     pub fn panel_slots(&self) -> Vec<u32> {
         if self.rects.is_empty() {
             return vec![];
@@ -25,7 +91,7 @@ impl Edit {
     pub(super) fn output_panels(&self, frames: &[FrameRect], total: u32) -> Vec<Panel> {
         let centered = self.centered_panels(frames, total);
         let mut start = 0;
-        let last = frames.len() - 1;
+        let last = frames.len().saturating_sub(1);
         frames
             .iter()
             .zip(Self::rect_heights(frames, total))
@@ -44,13 +110,13 @@ impl Edit {
                 {
                     let scale = scale
                         .clamp(0.05, 16.)
-                        .min(1080. / width as f32)
-                        .min(total as f32 / height as f32);
-                    let w = even(width as f64 * scale as f64).min(1080);
-                    let h = even(height as f64 * scale as f64).min(total);
+                        .min(3240. / width as f32)
+                        .min(3. * total as f32 / height as f32);
+                    let w = even(width as f64 * scale as f64) as i32;
+                    let h = even(height as f64 * scale as f64) as i32;
                     (
-                        aligned(cx * 1080. - w as f32 / 2., 1080 - w),
-                        aligned(cy * total as f32 - h as f32 / 2., total - h),
+                        aligned(cx, w, 1080),
+                        aligned(cy, h, total as i32),
                         w,
                         h,
                     )
@@ -63,7 +129,7 @@ impl Edit {
                     } else {
                         0
                     };
-                    ((1080 - width) / 4 * 2, top + offset / 2 * 2, width, height)
+                    (((1080 - width) / 4 * 2) as i32, (top + offset / 2 * 2) as i32, width as i32, height as i32)
                 };
                 Panel {
                     bounds: [x, y, x + w, y + h],
@@ -71,6 +137,49 @@ impl Edit {
                 }
             })
             .collect()
+    }
+}
+
+#[test]
+fn overscan_keeps_the_join_and_trims_both_sides() {
+    check_overscan(false);
+}
+
+#[test]
+#[ignore = "requires FFmpeg on PATH"]
+fn overscan_export() {
+    check_overscan(true);
+}
+
+fn check_overscan(export:bool) {
+    let mut e = Edit::default();
+    e.mode = "split".into();
+    e.size = (1920,1080);
+    e.default_rects();
+    for (i,frame) in e.rects.iter_mut().enumerate() {
+        frame.rect=[0.,0.,1.,1.];
+        frame.free=true;
+        frame.placement=Some([0.5,0.25+0.5*i as f32,960./608.]);
+    }
+    let panels=e.output_panels(&e.rects,1920);
+    assert_eq!(panels[0].bounds,[-314,0,1392,960]);
+    assert_eq!(panels[1].bounds,[-314,960,1392,1920]);
+    assert_eq!(e.footage_at(108.,192.,1.,191.).unwrap().0,1);
+    let graph=e.scene_graph(1920);
+    assert!(graph.contains("overlay=-314:960"),"{graph}");
+    if export {
+        let out=std::process::Command::new("ffmpeg").args([
+            "-v","error","-f","lavfi","-i","color=red:s=1920x1080:d=1,drawbox=y=540:h=540:color=lime:t=fill",
+            "-filter_complex_threads","2","-filter_complex",&graph,"-map","[m]",
+            "-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1"
+        ]).output().unwrap();
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.len(),1080*1920*3);
+        for y in [0,959,960,1919] {
+            for x in [0,540,1079] {
+                assert!(out.stdout[(1080*y+x)*3+usize::from(y%960>480)]>230,"{x} {y}");
+            }
+        }
     }
 }
 
@@ -176,5 +285,53 @@ fn preview_magnet_export() {
         assert!(pixel(x, 185)[0] > 230 && pixel(other, 185)[0] < 230, "frame {i} {colors:?} {:?}",pixel(other,185));
         assert!(pixel(x, 238)[0] > pixel(x, 238)[1] && pixel(x, 241)[1] > pixel(x, 241)[0], "frame {i} {colors:?}");
         if i==0 || i==15 {println!("{i} {colors:?}");}
+    }
+}
+#[test]
+fn single_modes_keep_independent_positions_and_reset() {
+    let mut e=Edit::default();
+    e.size=(640,360);
+    e.rects.clear();
+    for mode in ["fill","wide","frame","fit"] {
+        e.mode=mode.into();
+        assert_eq!(e.placement(0),None);
+        e.set_placement(0,Some([0.3,0.6,1.5]));
+        let ((w,h),_,bounds)=e.single_layout().unwrap();
+        assert!(bounds[0]<0);
+        let hit=e.footage_at(w as f32,h as f32,w as f32*0.3,h as f32*0.6).unwrap();
+        assert_eq!(hit.1,bounds.map(|v|v as f32));
+    }
+    let mut restored:Edit=serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+    assert_eq!(restored.placements,e.placements);
+    restored.set_placement(0,None);
+    assert!(restored.single_layout().is_none());
+    restored.mode="frame".into();
+    assert!(restored.single_layout().is_some());
+    restored.apply_preset(&e.to_preset("test"));
+    assert_eq!(restored.placements,e.placements);
+}
+
+#[test]
+#[ignore="requires FFmpeg on PATH"]
+fn single_output_matches_preview() {
+    let mut e=Edit::default();
+    e.size=(640,360);
+    e.dur=1.;e.b=1.;
+    for mode in ["fill","wide","frame","fit"] {
+        e.mode=mode.into();
+        for shape in [FrameShape::Rect,FrameShape::Rounded] {
+            e.shape=shape;
+            e.set_placement(0,Some([0.25,0.3,0.6]));
+            let ((w,h),_,[x,y,right,bottom])=e.single_layout().unwrap();
+            let (graph,_,_)=e.graph(&std::env::temp_dir(),&[]);
+            let out=std::process::Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=white:s=640x360:r=30:d=1",
+                "-filter_complex_threads","2","-filter_complex",&graph,"-map","[v]","-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]).output().unwrap();
+            assert!(out.status.success(),"{mode} {} {graph}",String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout.len(),(w*h) as usize);
+            let px=|i:i32,j:i32|out.stdout[(j*w as i32+i) as usize];
+            let (cx,cy)=((x+right)/2,(y+bottom)/2);
+            assert!(px(cx,cy)>245 && px(right-6,cy)>245 && px(cx,bottom-6)>245,"{mode}");
+            assert!(px(right+6,cy)<245 && px(cx,bottom+6)<245,"{mode}");
+        }
     }
 }

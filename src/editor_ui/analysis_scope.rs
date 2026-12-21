@@ -124,7 +124,7 @@ impl VisualCoverage {
 pub(super) fn visual_layout_key(e:&Edit)->String {
     let frames=if e.scenes.is_empty(){&e.rects[..]}else{&[]};
     // No dependence on the current playhead/selected scene or authored masks.
-    let layout=format!("{:?}",(e.size, &e.mode,e.shape,e.crop,e.fill_x,frames,&e.scenes,e.sdvg,e.sdvg_top,e.sdvg_h,e.sdvg_pan,&e.stock));
+    let layout=format!("{:?}",(e.size, &e.mode,e.shape,e.crop,(e.fill_x,e.placements),frames,&e.scenes,e.sdvg,e.sdvg_top,e.sdvg_h,e.sdvg_pan,&e.stock));
     format!("{:x}", Sha256::digest(layout))
 }
 

@@ -341,6 +341,7 @@ fn main() -> eframe::Result {
             engine::RecordingSource::FileOrUrl(args[2].clone())
         };
         let cfg = eng.cfg();
+        store::set_neural(cfg.neural_enabled,cfg.neural_cpu);
         ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
         eng.cut_recording(source, cfg, seconds);
         let mut lines = vec![];

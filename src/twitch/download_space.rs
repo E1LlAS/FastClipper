@@ -22,7 +22,7 @@ fn budget_with(probe: impl FnOnce() -> io::Result<Option<u64>>, expected: Option
 }
 
 #[cfg(windows)]
-fn available_on(dir: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn available_on(dir: &Path) -> io::Result<Option<u64>> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -44,7 +44,7 @@ fn available_on(dir: &Path) -> io::Result<Option<u64>> {
 }
 
 #[cfg(not(windows))]
-fn available_on(_dir: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn available_on(_dir: &Path) -> io::Result<Option<u64>> {
     // The application is packaged for Windows; portable QA keeps the hard cap.
     Ok(None)
 }
