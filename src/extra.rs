@@ -1,22 +1,14 @@
-//! Описания клипов, YouTube (через yt-dlp), база стримеров, стоковые видео.
+//! Описания клипов, YouTube (через yt-dlp), стоковые видео.
 use crate::ff;
-use crate::store::{tools_dir, BaseRow};
+use crate::store::tools_dir;
 use crate::twitch::{self, R};
 use std::time::Duration;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-
-/// Русскоязычные стримеры Twitch с 200 тысячами фолловеров и больше (проверено 29.11.2026).
-pub const SEED: &[&str] = &[
-    "buster", "bratishkinoff", "deepins02", "zubarefff", "evelone2004", "paradeev1ch", "n3koglai", "evelone192", "t2x2", "koreshzy",
-    "strogo", "recrent", "gensyxa", "dmitry_lixxx", "sasavot", "jesusavgn", "stintik", "rostislav_999", "ravshann", "kussia88", "nix",
-    "jojohf", "akyuliych", "morphe_ya", "alohadancetv", "stariy_bog", "by_owl", "karavay46", "guacamolemolly", "ct0m", "dinablin",
-    "c_a_k_e", "melharucos", "fruktozka", "quickhuntik", "mapke", "lagoda1337", "muhanjan", "dunduk",
-];
 
 const TITLES: &[&str] = &[
     "{name} выдал момент на стриме",
@@ -421,29 +413,6 @@ pub fn yt_frame(url: &str, at: u64, out: &Path) -> R<(PathBuf, u64)> {
     Ok((out.to_path_buf(), dur as u64))
 }
 
-// ---------- база стримеров ----------
-
-fn one(login: &str, old: Option<&BaseRow>) -> Option<BaseRow> {
-    let q = "query($l:String!){user(login:$l){login displayName followers{totalCount} stream{viewersCount}}}";
-    let d = twitch::gql(q, json!({"l": login})).ok()?;
-    let u = &d["user"];
-    if u.is_null() {
-        return None;
-    }
-    let clips = twitch::top_clips(login, "LAST_WEEK", 10).ok();
-    let name = u["displayName"].as_str().unwrap_or(login).to_string();
-    let yt = yt_search(&format!("{name} нарезка"), 8).ok();
-    Some(BaseRow {
-        login: u["login"].as_str().unwrap_or(login).into(),
-        name,
-        followers: u["followers"]["totalCount"].as_u64().unwrap_or(0),
-        live: !u["stream"].is_null(),
-        clip_views: clips.as_ref().map_or_else(|| old.map_or(0, |r|r.clip_views), |v| v.iter().map(|c|c.views).sum()),
-        clips: clips.as_ref().map_or_else(|| old.map_or(0, |r|r.clips), |v|v.len() as u32),
-        yt_views: yt.map_or_else(|| old.map_or(0, |r|r.yt_views), |v|v.iter().map(|e|e.views).sum()),
-        score: 0,
-    })
-}
 
 /// Параллельно обрабатывает список в `threads` потоках, сохраняя порядок.
 pub fn par_map<T: Send + Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
@@ -464,70 +433,6 @@ pub fn par_map<T: Send + Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(
     let mut v = out.into_inner().unwrap();
     v.sort_by_key(|x| x.0);
     v.into_iter().map(|x| x.1).collect()
-}
-
-/// Собирает рейтинг: насколько стримера клипают на Twitch и ищут его нарезки на YouTube.
-pub fn build_base(logins: &[String], previous: &[BaseRow], progress: impl Fn(f64) + Sync) -> Vec<BaseRow> {
-    let done = AtomicUsize::new(0);
-    let mut rows: Vec<BaseRow> = par_map(logins, 3, |l| {
-        let r = one(l, previous.iter().find(|r|r.login.eq_ignore_ascii_case(l)));
-        progress((done.fetch_add(1, Ordering::SeqCst) + 1) as f64 / logins.len() as f64);
-        r
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    if rows.is_empty() {
-        return rows;
-    }
-    for old in previous {
-        if logins.iter().any(|l|l.eq_ignore_ascii_case(&old.login)) &&
-           !rows.iter().any(|r|r.login.eq_ignore_ascii_case(&old.login)) {
-            rows.push(old.clone());
-        }
-    }
-    let lg = |x: u64| ((x + 1) as f64).log10();
-    let mc = rows.iter().map(|r| lg(r.clip_views)).fold(0.0, f64::max).max(1e-9);
-    let my = rows.iter().map(|r| lg(r.yt_views)).fold(0.0, f64::max).max(1e-9);
-    let mf = rows.iter().map(|r| lg(r.followers)).fold(0.0, f64::max).max(1e-9);
-    for r in rows.iter_mut() {
-        r.score = (45.0 * lg(r.clip_views) / mc + 40.0 * lg(r.yt_views) / my + 15.0 * lg(r.followers) / mf).round() as i32;
-    }
-    rows.sort_by(|a, b| b.score.cmp(&a.score));
-    rows
-}
-
-#[derive(Clone, Debug)]
-pub struct LiveRow {
-    pub login: String,
-    pub id: String,
-    pub name: String,
-    pub viewers: u64,
-}
-
-/// Кто из списка сейчас в эфире, по убыванию зрителей.
-pub fn live_now(logins: &[String], progress: impl Fn(f64) + Sync) -> Vec<LiveRow> {
-    let q = "query($l:String!){user(login:$l){id login displayName stream{viewersCount}}}";
-    let done = AtomicUsize::new(0);
-    let mut rows: Vec<LiveRow> = par_map(logins, 8, |l| {
-        let u = twitch::gql(q, json!({"l": l})).ok().map(|d| d["user"].clone());
-        progress((done.fetch_add(1, Ordering::SeqCst) + 1) as f64 / logins.len() as f64);
-        let u = u?;
-        if u["stream"].is_null() {
-            return None;
-        }
-        Some(LiveRow {
-            login: u["login"].as_str()?.into(),
-            id: u["id"].as_str().unwrap_or("").into(),
-            name: u["displayName"].as_str().unwrap_or("").into(),
-            viewers: u["stream"]["viewersCount"].as_u64().unwrap_or(0),
-        })
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    rows.sort_by(|a, b| b.viewers.cmp(&a.viewers));
-    rows
 }
 
 // ---------- стоковые СДВГ-видео ----------

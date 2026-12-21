@@ -1,5 +1,5 @@
 //! Слежение за эфирами, разбор записей, YouTube и готовых клипов. Всё в фоновых потоках, окну шлются события.
-use crate::extra::{self, LiveRow};
+use crate::extra;
 use crate::ff;
 use crate::live::{self, Pending};
 use crate::score;
@@ -42,9 +42,6 @@ pub enum Event {
     ClipAdded,
     Clips,
     Status,
-    BaseProgress(usize),
-    Base(Result<Vec<store::BaseRow>, String>),
-    LiveFound(Vec<LiveRow>),
     Vods(String, Result<Vec<Vod>, String>),
     RecordingDuration(u64, f64),
     SliceFinished(Result<(usize, usize), String>),
@@ -289,7 +286,7 @@ impl Engine {
         self.emit(Event::ClipAdded);
         // название по речи: для клипов, которые режет сама программа; у клипов зрителей название дали люди.
         // Модель не качаем ради этого: если её ещё нет, остаётся прежнее название
-        if self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
+        if crate::store::neural() && self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
             self.title_queue(c);
         }
     }
@@ -1178,46 +1175,6 @@ impl Engine {
         Ok((saved, total))
     }
 
-    // ----- база стримеров -----
-
-    // This background refresh must not claim the global export/analysis controls.
-    pub fn build_base(&self, previous: Vec<store::BaseRow>) {
-        let tx = self.tx.clone();
-        let mut logins: Vec<String> = extra::SEED.iter().map(|s| s.to_string()).collect();
-        for s in self.cfg().streamers {
-            if !s.login.is_empty() && s.login.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'_')
-                && !logins.iter().any(|l| l.eq_ignore_ascii_case(&s.login)) {
-                logins.push(s.login);
-            }
-        }
-        let worker=std::thread::Builder::new().name("streamer-base".into()).spawn(move || {
-            let result = std::panic::catch_unwind(|| {
-                let rows = extra::build_base(&logins, &previous, |p| {
-                    let _ = tx.send(Event::BaseProgress((p*100.) as usize));
-                });
-                if rows.is_empty() { Err("Twitch не ответил".to_owned()) } else { Ok(rows) }
-            }).unwrap_or_else(|_| Err("Не удалось собрать базу".to_owned()));
-            let _ = tx.send(Event::Base(result));
-        });
-        if worker.is_err() { self.emit(Event::Base(Err("Не удалось начать обновление".into()))); }
-    }
-
-    /// Ищет, кто из базы и списка известных стримеров сейчас в эфире.
-    pub fn add_live(&self, have: HashSet<String>) {
-        self.start(move |e| {
-            let mut logins: Vec<String> = store::load_base().into_iter().map(|r| r.login).collect();
-            for s in extra::SEED {
-                if !logins.iter().any(|l| l == s) {
-                    logins.push(s.to_string());
-                }
-            }
-            logins.retain(|l| !have.contains(l));
-            let rows = extra::live_now(&logins, |p| e.progress(format!("Смотрю, кто в эфире {:.0}%", p * 100.0), p));
-            e.emit(Event::LiveFound(rows));
-            e.progress("Готово", 1.0);
-        });
-    }
-
     // ----- запись стрима -----
 
     fn vod_job(&self, id: String, cfg: store::Config) {
@@ -1669,6 +1626,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
     let mut audio: VecDeque<(f64, f64)> = VecDeque::new();
     let mut pending = Vec::new();
     let mut last_moment = 0.0;
+    let mut last_sound = f64::NEG_INFINITY;
     let mut last_command = 0.0;
     let started = now();
     let mut last_check = started;
@@ -1768,9 +1726,9 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                     audio.push_back((at+(seg.end-seg.start)*i as f64/lv.len() as f64,v));
                 }
                 if let Some(hit)=audio_hit(&audio,at,opts.sensitivity) {
-                    if t-last_moment>45.0 {
+                    if t-last_moment>45.0 && t-last_sound>45.0 {
                         pending.push(Pending::new(hit,"звук",None,&opts));
-                        last_moment=t;
+                        last_sound=hit;
                     }
                 }
             }
@@ -1781,7 +1739,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
             while c.front().is_some_and(|x|t-x.0>400.0){c.pop_front();}
             c.iter().copied().collect()
         };
-        if opts.use_chat && t-last_moment>45.0 && t-started>20.0 {
+        if opts.use_chat && chat_window_open(t,started,last_moment,last_sound) {
             let (ratio,_) = chat_ratio(&snap,t,8.0);
             if ratio>=score::ratio_threshold(opts.sensitivity) {
                 pending.push(Pending::new(t-4.0,"чат",None,&opts));
@@ -1827,6 +1785,19 @@ fn segment_args(buf:&Path)->Vec<String> {
      "-segment_list_type","csv","-segment_list_size","180","-segment_list_flags","+live",
      "-segment_list",&buf.join("segments.csv").to_string_lossy(),&buf.join("seg_%06d.ts").to_string_lossy()].map(String::from).to_vec()
 }
+// Within the same reaction window finish() already looks for delayed chat.
+// A sound candidate must not otherwise silence chat for its full cooldown.
+fn chat_window_open(now:f64, started:f64, last_moment:f64, last_sound:f64)->bool {
+    now-started>20.0 && now-last_moment>45.0 && now-4.0-last_sound>12.0
+}
+
+#[test]
+fn sound_does_not_hide_the_next_chat_burst() {
+    assert!(!chat_window_open(108.,0.,0.,100.));
+    assert!(chat_window_open(122.,0.,0.,100.));
+    assert!(!chat_window_open(122.,0.,110.,100.));
+}
+
 /// Во сколько раз чат быстрее обычного в окне перед моментом at, и доля реакций.
 fn chat_ratio(snap: &[(f64, bool)], at: f64, window: f64) -> (f64, f64) {
     let (mut cur, mut hist, mut reactions) = (0usize, 0usize, 0usize);
@@ -1892,12 +1863,22 @@ fn audio_hit(audio: &VecDeque<(f64, f64)>, seg_time: f64, sens: u32) -> Option<f
 
 fn audio_over(audio: &[(f64, f64)], event: f64) -> f64 {
     let hist: Vec<f64> = audio.iter().filter(|(t, v)| event - 190.0 < *t && *t < event - 10.0 && *v > -80.0).map(|x| x.1).collect();
-    let mut near: Vec<f64> = audio.iter().filter(|(t, _)| event - 8.0 <= *t && *t <= event + 8.0).map(|x| x.1).collect();
-    if hist.len() < 20 || near.len() < 2 {
-        return 0.0;
-    }
-    near.sort_by(|a, b| b.partial_cmp(a).unwrap());
-    (near[0] + near[1]) / 2.0 - score::median(&hist)
+    if hist.len() < 20 { return 0.0; }
+    let base=score::median(&hist).max(-55.0);
+    audio.windows(2).filter(|pair| {
+        let gap=pair[1].0-pair[0].0;
+        gap>0.0 && gap<=1.5 && pair.iter().all(|(t,v)| (t-event).abs()<=8.0 && v.is_finite())
+    }).map(|pair|pair[0].1.min(pair[1].1)-base).fold(0.,f64::max)
+}
+
+#[test]
+fn live_spikes_need_adjacent_seconds() {
+    let mut audio=(0..60).map(|t|(t as f64,-40.)).collect::<Vec<_>>();
+    audio[48].1=-5.;
+    audio[54].1=-6.;
+    assert_eq!(audio_over(&audio,50.),0.);
+    audio[49].1=-19.;
+    assert_eq!(audio_over(&audio,50.),21.);
 }
 
 fn permits_live_clip(previous: &store::Config, current: &store::Config, login: &str) -> bool {
@@ -1932,7 +1913,8 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     if opts.use_chat {
         for off in -2..13 {
             let pair=chat_ratio(snap,m.event+4.+off as f64,8.);
-            if pair.0>best.0 { best=pair; }
+            if score::score_moment(pair.0,pair.1,0.,true,false).0 >
+               score::score_moment(best.0,best.1,0.,true,false).0 { best=pair; }
         }
     }
     let db=if opts.use_audio { audio_over(audio,m.event) } else {0.};

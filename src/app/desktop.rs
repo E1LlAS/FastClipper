@@ -1770,7 +1770,7 @@ impl App {
         let s = self.store.lock().unwrap();
         s.clips.is_empty() && s.cfg.streamers.is_empty() && s.cfg.desktop.empty()
     }
-    fn first_source(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
+    fn first_source(&mut self, ui: &mut Ui, p: &Pal, _now: f64) {
         let area = ui.available_rect_before_wrap();
         let streamer = self.desk.step == StartStep::Streamer;
         let width = (area.width() - 24.).min(486.);
@@ -1796,9 +1796,6 @@ impl App {
                 if w::button(ui, p, "Назад", Kind::Soft).clicked() {
                     self.picker.cancel_lookup();
                     self.desk.step = StartStep::Choose;
-                }
-                if streamer && w::button(ui, p, "Выбрать из базы", Kind::Soft).clicked() {
-                    self.open_streamer_base(now);
                 }
             });
         });
@@ -1845,7 +1842,7 @@ impl App {
                 paint.circle_filled(point, 21., p.accent);
             }
             if let Some(ch) = w::icon_for(if i == 0 {
-                "Добавить тех, кто в эфире"
+                "Эфир"
             } else {
                 icon
             }) {

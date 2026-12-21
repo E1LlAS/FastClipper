@@ -131,6 +131,7 @@ impl CapabilityStatus {
 pub fn availability(ctx: &egui::Context) -> Availability { capability_status(ctx).state }
 
 pub(crate) fn capability_status(ctx: &egui::Context) -> CapabilityStatus {
+    if !crate::store::neural() {return CapabilityStatus {state:Availability::Unsupported,installed:None};}
     if !cfg!(windows) { return CapabilityStatus { state:Availability::Unsupported, installed:None }; }
     let mut cached = CAPABILITY.lock().unwrap();
     if let Some(generation) = cached.begin(Instant::now()) {
@@ -217,6 +218,7 @@ fn error_tail(mut pipe:impl Read) -> String {
 
 /// Делает отрезок `[ss, ss+t]` исходника вдвое чётче. Возвращает файл со звуком, его ширину и высоту.
 pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), progress:&Progress) -> Result<(PathBuf, u32, u32), String> {
+    crate::store::require_neural()?;
     if !cfg!(windows) { return Err("Для чёткости нейросетью нужна сборка Windows.".into()); }
     let probe_generation = {
         let capability = CAPABILITY.lock().unwrap();

@@ -5,7 +5,7 @@ use crate::engine::{Engine, Event, Notice, RecordingSource};
 use crate::extra;
 use crate::yt_preview::{self, Preview};
 use crate::history::{self, History};
-use crate::store::{self, BaseRow, Clip, Shared, Store, Streamer};
+use crate::store::{self, Clip, Shared, Store, Streamer};
 use crate::twitch::{self, Vod};
 use crate::w::{self, Kind, Pal};
 use crossbeam_channel::Receiver;
@@ -23,7 +23,7 @@ pub(crate) enum SettingsAnchor { #[default] Gpu, SubtitleSearch, Upscale }
 
 impl SettingsAnchor {
     fn page(self) -> usize {
-        match self { Self::Gpu => 0, Self::SubtitleSearch | Self::Upscale => 3 }
+        match self { Self::Gpu => 0, Self::SubtitleSearch | Self::Upscale => 4 }
     }
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn library_tab(home: &str) -> usize {
 }
 
 /// Страницы настроек в переключателе. Журнал (страница 2) открывается кнопкой внизу настроек.
-const PAGES: &[&str] = &["Сохранение", "Эфир", "Внешний вид", "База стримеров", "Программа"];
+const PAGES: &[&str] = &["Сохранение", "Эфир", "Внешний вид", "Нейросети", "Программа"];
 
 #[test]
 fn settings_tabs_have_distinct_bundled_icons() {
@@ -354,7 +354,22 @@ fn tone(t: &str) -> Option<u8> {
 }
 const TRANS: f64 = 0.34;
 
-pub const SCALE_TEXT: &str = "75 и выше: Огонь. 55–74: Хороший. 35–54: Средний. Ниже 35: Слабый.\n\nСвои моменты (эфир, записи, YouTube):\n  • чат резко ускорился: до 40 баллов\n  • в чате смайлики 7TV, смех, «))», капс: до 20\n  • звук громче обычного (крик, смех): до 25\n  • чат и звук сработали вместе: ещё 15\nВ записи Twitch один скачок громкости не даёт баллов сам по себе. Без реакции чата заметный звук за несколько секунд даёт до 74 баллов. В эфире и YouTube сильный звук может дать до 85 баллов отдельно, а без чата — до 100.\n\nГотовые клипы зрителей:\n  • просмотры: до 40 баллов\n  • скорость набора просмотров: до 15\n  • длина 12–45 секунд: до 15\n  • перепад громкости внутри клипа: до 20\n  • зритель дал клипу своё название: 10";
+pub const SCALE_TEXT: &str = "75 и выше — Огонь. 55–74 — Хороший. 35–54 — Средний. Ниже 35 — Слабый.
+
+Эфиры и записи
+  • ускорение чата — до 55 баллов
+  • доля реакций во время всплеска — до 30
+  • совпадение чата и громкого звука — до 15
+Сильный звук сам по себе даёт до 65 баллов. Из двух оценок берётся большая. На YouTube активность чата оценивается по движению в выбранной области.
+
+Клипы зрителей
+  • просмотры — до 50 баллов
+  • темп набора с поправкой на возраст — до 25
+  • длина 8–60 секунд — до 10
+  • перепад громкости за несколько секунд — до 10
+  • отдельное название — до 5
+
+У ранее сохранённых клипов остаётся прежняя оценка.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
@@ -448,9 +463,6 @@ pub struct App {
     history: History,
     restore: Option<history::Confirm>,
     chat_pick: Option<(egui::TextureHandle, [f32; 4], Option<egui::Pos2>)>,
-    base: Vec<BaseRow>,
-    refresh_base: BaseRefresh,
-    base_sel: Option<String>,
     token_input: String,
     token_state: (String, bool),
     token_checking: bool,
@@ -515,6 +527,7 @@ impl App {
         w::ui_fonts::setup_config(&cc.egui_ctx,&store.lock().unwrap().cfg);
         let pal = { let c = &store.lock().unwrap().cfg; w::configured(&theme, c) };
         crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+        {let data=store.lock().unwrap(); store::set_neural(data.cfg.neural_enabled,data.cfg.neural_cpu);}
         crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
         crate::ff::set_export_ffmpeg_path(&store.lock().unwrap().cfg.export_ffmpeg);
         crate::diagnostics::start();
@@ -553,10 +566,6 @@ impl App {
             })
         };
         let (thumb_tx, thumb_rx) = crossbeam_channel::unbounded();
-        let base=store::load_base();
-        let age=store::base_path().metadata().ok().and_then(|m|m.modified().ok())
-            .and_then(|t|t.elapsed().ok()).map(|d|d.as_secs());
-        let refresh_base=BaseRefresh::new(!base.is_empty(),age);
         let mut app = Self {
             store,
             eng,
@@ -610,9 +619,6 @@ impl App {
             history: History::load(),
             restore: None,
             chat_pick: None,
-            base,
-            refresh_base,
-            base_sel: None,
             token_input: String::new(),
             token_state: (String::new(), has_token),
             token_checking: false,
@@ -1253,30 +1259,6 @@ impl App {
                     Err(_) if self.eng.stopped() => self.say_hint("Восстановление остановлено."),
                     Err(e) => self.say_err(friendly(format!("Клип не удалось восстановить. {e}"))),
                 },
-                Event::BaseProgress(n) => {
-                    if let Some(p)=&mut self.refresh_base.progress { *p=(*p).max(n.min(99)); }
-                }
-                Event::Base(result) => {
-                    let result=result.and_then(|rows| {
-                        store::save_base(&rows).map_err(|e|store::disk_hint(&e))?;
-                        Ok(rows)
-                    });
-                    self.refresh_base.finish(now,result.is_ok());
-                    match result {
-                        Ok(rows) => {
-                            self.eng.log(format!("База стримеров обновлена · {} каналов",rows.len()));
-                            self.base_sel.take_if(|l| !rows.iter().any(|r|r.login==*l));
-                            self.base=rows;
-                        }
-                        Err(err)=>self.eng.log(format!("База стримеров не обновлена · {err}")),
-                    }
-                }
-                Event::LiveFound(rows) => {
-                    let streamers = rows.into_iter().map(|r| Streamer {
-                        login: r.login, id: r.id, name: r.name, watch: true, live: None, linked_to: None,
-                    }).collect();
-                    self.queue_streamers(streamers, true);
-                }
                 Event::SliceFinished(result) => self.slice_result = Some(result),
                 Event::RecordingDuration(id, duration) => {
                     if let Some(dialog) = &mut self.recording_dlg {
@@ -1424,10 +1406,6 @@ impl App {
         ui.ctx().options_mut(|opts| opts.zoom_with_keyboard = self.tab != 1);
         let now = self.t_start.elapsed().as_secs_f64();
         self.events(now);
-        if self.setup_dir.is_none() && self.refresh_base.due(now)
-            && std::env::var_os("FC_TEST").is_none() {
-            self.start_base_refresh();
-        }
         if let Some(anchor)=ui.ctx().data_mut(|d| d.remove_temp::<SettingsAnchor>(egui::Id::unique("dependency_settings_link"))) {
             self.page=0;
             self.page_from=0;
@@ -1770,14 +1748,11 @@ impl App {
         }
     }
 
-    fn streamer_controls(&mut self, ui:&mut Ui, p:&Pal, now:f64, count:usize) {
+    fn streamer_controls(&mut self, ui:&mut Ui, p:&Pal, _now:f64, count:usize) {
             if std::mem::take(&mut self.desk.focus){ui.ctx().data_mut(|d|d.insert_temp(Id::unique("focus_first_login"),true));}
             self.pick_channels(ui, p, false);
-            if w::button_sized(ui, p, "Выбрать из базы", Kind::Soft, ui.available_width()).on_hover_text("Найти стримера в базе").clicked() {
-                self.open_streamer_base(now);
-            }
             ui.add_space(w::GAP_XS);
-            let bottom_h = if count>1 {86.0}else{45.0};
+            let bottom_h = if count>1 {45.0}else{4.0};
             let h = (ui.available_height() - bottom_h).max(1.0);
             crate::frame_ui::scroll_hint(ui);
             egui::ScrollArea::vertical().id_salt("streamers").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
@@ -1796,11 +1771,6 @@ impl App {
                     self.watch_all(false);
                 }
             });}
-            if w::button_sized(ui, p, "Добавить тех, кто в эфире", Kind::Soft, ui.available_width()).on_hover_text("Добавить в список стримеров из базы, которые сейчас в эфире").clicked() {
-                self.say("Смотрю, кто из базы сейчас в эфире…");
-                let have = self.cfg(|c| c.streamers.iter().map(|s| s.login.clone()).collect());
-                self.eng.add_live(have);
-            }
     }
 
     fn streamer_cards(&mut self, ui: &mut Ui, p: &Pal) {
@@ -2094,15 +2064,6 @@ impl App {
                 Some(_) => self.say_hint("Дождись завершения текущей задачи или останови её."),
                 None => self.focus_clip_link = true,
             }
-        }
-    }
-
-    fn open_streamer_base(&mut self, now: f64) {
-        self.go_tab(SETTINGS_TAB, now);
-        if self.page != 1 {
-            self.page_from = self.page;
-            self.page = 1;
-            self.page_t0 = now;
         }
     }
 
@@ -3816,10 +3777,11 @@ impl App {
 
     fn tab_settings(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         // Внутренний индекс «Программы» остаётся прежним для сохранённых настроек.
-        let mut pg=match self.page{0 if self.desk.settings==3=>4,0=>self.desk.settings,1=>3,_=>PAGES.len()};
+        let mut pg=if self.page!=0 {PAGES.len()}else{match self.desk.settings {3=>4,4=>3,i=>i}};
         if w::seg_fit(ui, p, "pages", PAGES, &mut pg) {
             self.page_from=self.page;
-            self.page=if pg==3 {1}else{self.desk.settings=pg.min(3);0};
+            self.desk.settings=match pg {3=>4,4=>3,i=>i};
+            self.page=0;
             self.page_t0=now;
         }
         if self.page == PAGE_LOG {
@@ -3852,7 +3814,6 @@ impl App {
         child.multiply_opacity(e.max(0.02));
         match self.page {
             0 => self.page_settings(&mut child, p),
-            1 => self.page_base(&mut child, p),
             _ => self.page_log(&mut child, p),
         }
         ui.allocate_rect(rect, Sense::hover());
@@ -3913,7 +3874,7 @@ impl App {
                     });
             };
             // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
-            let groups=[["clips","gpu","folder","find"],["live","twitch","",""],["look","fastik","",""],["dependencies","update","",""]];
+            let groups=[["clips","gpu","folder","find"],["live","twitch","",""],["look","fastik","",""],["dependencies","update","",""],["neural","extras","summary",""]];
             for sec in groups[self.desk.settings] {
             match sec {
             "look" => section(ui, p, "Оформление", |ui| {
@@ -4034,12 +3995,44 @@ impl App {
                     self.editor.semantic_probe.retry();
                     crate::upscale::refresh_capability();
                 }
-                ui.separator();
+            }),
+            "neural" => section(ui,p,"Нейросети",|ui| {
+                ui.horizontal_wrapped(|ui|{
+                    w::toggle(ui,p,&mut cfg.neural_enabled);
+                    w::title(ui,p,"Использовать нейросети",w::T_TEXT);
+                });
+                if cfg.neural_enabled {
+                    ui.horizontal_wrapped(|ui|{
+                        w::label(ui,p,"Вебка и размытие 18+",w::T_TEXT,false);
+                        let mut device=usize::from(cfg.neural_cpu);
+                        let selector=ui.scope(|ui|w::seg_fit(ui,p,"neural_device",&["GPU","CPU"],&mut device));
+                        if selector.inner {cfg.neural_cpu=device==1;}
+                        selector.response.on_hover_text("GPU — видеокарта. CPU — центральный процессор. Если видеокарта недоступна, анализ продолжится на CPU.");
+                        if !cfg.neural_cpu {
+                            let note=if !cfg.gpu_encode {"Сейчас CPU · ускорение отключено в разделе «Сохранение»"}
+                            else if !store::models_dir().join("ultraface-rfb640-8f4c6592.onnx").is_file() {"Вебка на CPU · для GPU установи UltraFace"}
+                            else if crate::camfind::gpu_fallback() {"Последний поиск вебки перешёл на CPU"}
+                            else {"При сбое GPU анализ продолжится на CPU"};
+                            w::label(ui,p,note,w::T_HINT,true);
+                        }
+                    });
+                }
+                store::set_neural(cfg.neural_enabled,cfg.neural_cpu);
+                w::wrap(ui,p,"Включение разрешает запуск моделей. Скачивание и удаление выполняются отдельно. Обычный монтаж и экспорт доступны всегда.",w::T_HINT,true);
+                self.components.models_ui(ui,p);
+            }),
+            "summary" => section(ui,p,"Место на диске",|ui| self.components.model_summary(ui,p)),
+            "extras" => section(ui,p,"Отдельные компоненты",|ui| {
+                w::wrap(ui,p,"SeetaFace v1.0 · 1,2 МБ · поиск вебки на CPU. Встроена в программу. Общие модели Ollama и сторонние инструменты не входят в расчёт и удаление.",w::T_HINT,true);
+                if !cfg.neural_enabled {
+                    w::wrap(ui,p,"BGE-M3 · ≈ 1,2 ГБ · поиск по смыслу через Ollama. Real-ESRGAN AnimeVideo v3 ×2 · улучшение видео через Vulkan. Проверка отключена.",w::T_HINT,true);
+                    return;
+                }
                 if self.settings_anchor == Some(SettingsAnchor::SubtitleSearch) {
                     self.settings_anchor=None;
                     ui.scroll_to_cursor(Some(egui::Align::Center));
                 }
-                w::title(ui,p,"Поиск по смыслу",w::T_TEXT);
+                w::title(ui,p,"Поиск по смыслу · BGE-M3 · ≈ 1,2 ГБ · Ollama",w::T_TEXT);
                 let semantic=self.editor.semantic_probe.poll(ui.ctx(),true);
                 if matches!(semantic,Some(crate::edit::clip_review::SemanticAvailability::Offline)) {
                     w::setup_hyperlink(ui,p,"Установить Ollama","https://ollama.com/download/windows");
@@ -4069,8 +4062,16 @@ impl App {
                     self.settings_anchor=None;
                     ui.scroll_to_cursor(Some(egui::Align::Center));
                 }
-                w::title(ui,p,"Чётче нейросетью",w::T_TEXT);
+                w::title(ui,p,"Чётче нейросетью · Real-ESRGAN AnimeVideo v3 ×2 · Vulkan",w::T_TEXT);
                 let upscale=crate::upscale::capability_status(ui.ctx());
+                if upscale.state==crate::upscale::Availability::Ready {
+                    let bytes=crate::upscale::exe().and_then(|path|{
+                        let dir=path.parent()?.join("models");
+                        Some(dir.join("realesr-animevideov3-x2.bin").metadata().ok()?.len()
+                            +dir.join("realesr-animevideov3-x2.param").metadata().ok()?.len())
+                    });
+                    if let Some(size)=bytes {w::label(ui,p,format!("Веса модели · {:.2} МБ",size as f64/1e6),w::T_HINT,true);}
+                }
                 let message=if upscale.offers_install() {
                     "Нужны Real-ESRGAN и Vulkan. В папке установки файл .exe и папка models должны быть рядом."
                 } else if let Some(reason)=upscale.state.reason() { reason }
@@ -4180,7 +4181,7 @@ impl App {
                         } else if fast {
                             "из того, что сказано в клипе · быстрая модель"
                         } else {
-                            "Для загрузки модели открой клип в редакторе и выбери «Субтитры» → «Распознать речь»."
+                            "Установи модель речи в «Настройки → Нейросети»."
                         };
                         w::wrap(ui, p, note, w::T_HINT, true);
                     });
@@ -4395,51 +4396,6 @@ impl App {
                 };
             }
         });
-    }
-
-    fn start_base_refresh(&mut self) {
-        if self.refresh_base.progress.is_none() {
-            self.refresh_base.progress=Some(0);
-            self.eng.build_base(self.base.clone());
-        }
-    }
-
-    fn page_base(&mut self, ui: &mut Ui, p: &Pal) {
-        let mut add = false;
-        ui.horizontal_wrapped(|ui| {
-            if let Some(n)=self.refresh_base.progress {
-                w::label(ui,p,&format!("Обновляю базу · {n}%"),w::T_TEXT,false);
-            } else if w::button(ui, p, "Обновить базу", Kind::Accent).clicked() {
-                self.start_base_refresh();
-            }
-            add = w::button(ui, p, "Добавить в слежение", Kind::Soft).clicked();
-            if self.refresh_base.progress.is_none() {
-                let hint=if self.refresh_base.failed {"Обновить не удалось. Повторю через 15 минут."}
-                    else {"Автообновление каждые 12 часов"};
-                w::label(ui,p,hint,w::T_HINT,true);
-            }
-        });
-        let rows: Vec<Vec<String>> = self
-            .base
-            .iter()
-            .enumerate()
-            .map(|(i, r)| vec![(i + 1).to_string(), if r.name.is_empty() { r.login.clone() } else { r.name.clone() }, human(r.followers), human(r.clip_views), human(r.yt_views), r.score.to_string(), if r.live { "в эфире".into() } else { String::new() }])
-            .collect();
-        let ids: Vec<String> = self.base.iter().map(|r| r.login.clone()).collect();
-        let h = ui.available_height() - (w::GAP_S + 36.0);
-        let cols = if ui.available_width() < 790.0 {
-            [("№", 42.0), ("Стример", 0.0), ("Фолловеры", 92.0), ("Twitch за 7 дн.", 108.0), ("YouTube", 82.0), ("Оценка", 69.0), ("Эфир", 72.0)]
-        } else {
-            [("№", 44.0), ("Стример", 0.0), ("Фолловеры", 110.0), ("Клипы Twitch за неделю", 170.0), ("Нарезки на YouTube", 150.0), ("Оценка", 80.0), ("Эфир", 80.0)]
-        };
-        let double_clicked = simple_table(ui, p, "base", &cols, &rows, &ids, &mut self.base_sel, h, if self.refresh_base.progress.is_some() {"Загружаю стримеров…"} else if self.refresh_base.failed {"База пока недоступна"} else {"База пока пуста"});
-        if add || double_clicked {
-            match self.base_sel.clone() {
-                Some(login) => self.add_streamer(login),
-                None => self.say_hint("Сначала выбери стримера в таблице."),
-            }
-        }
-        w::wrap(ui, p, "Оценка показывает, насколько стример подходит для нарезок: просмотры его клипов на Twitch за неделю, просмотры роликов по запросу «ник нарезка» на YouTube и число фолловеров.", w::T_HINT, true);
     }
 
     fn page_log(&mut self, ui: &mut Ui, p: &Pal) {
@@ -4855,14 +4811,13 @@ fn uninstall_profile_entries(
     if settings {
         // Explicit settings formats only. Damaged/unknown data is left on
         // disk rather than trusted based on a matching filename.
-        for name in ["config.json","base.json","presets.json","censor-words.json"] {
+        for name in ["config.json","presets.json","censor-words.json"] {
             remove_entry(&app.join(name), &|p| {
                 use serde_json::Value;
                 if !p.metadata().is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024) { return false; }
                 store::read_json::<Value>(p).is_some_and(|value| match name {
                     "config.json" => value["theme"].is_string() && value["out_dir"].is_string()
                         && value["streamers"].is_array(),
-                    "base.json" => value.as_array().is_some_and(|rows| rows.iter().all(|row| row["login"].is_string())),
                     "presets.json" => value["list"].is_array(),
                     "censor-words.json" => value.as_array().is_some_and(|words| words.iter().all(Value::is_string)),
                     _ => false,
@@ -5518,43 +5473,8 @@ impl App {
     }
 }
 
-struct BaseRefresh {
-    next: f64,
-    progress: Option<usize>,
-    failed: bool,
-}
-
-impl BaseRefresh {
-    const INTERVAL: u64 = 12 * 60 * 60;
-    fn new(has_rows:bool, age:Option<u64>)->Self {
-        let remaining=if has_rows {Self::INTERVAL.saturating_sub(age.unwrap_or(Self::INTERVAL))} else {0};
-        Self {next:remaining as f64, progress:None, failed:false}
-    }
-    fn due(&self,now:f64)->bool { self.progress.is_none() && now>=self.next }
-    fn finish(&mut self,now:f64,success:bool) {
-        self.progress=None;
-        self.failed=!success;
-        self.next=now+if success {Self::INTERVAL as f64} else {900.};
-    }
-}
-
 #[test]
-fn streamer_base_refresh_schedule() {
-    assert!(BaseRefresh::new(false,Some(0)).due(0.));
-    assert!(BaseRefresh::new(true,None).due(0.));
-    assert!(BaseRefresh::new(true,Some(43200)).due(0.));
-    let mut state=BaseRefresh::new(true,Some(43199));
-    assert!(!state.due(0.) && state.due(1.));
-    state.progress=Some(52);
-    assert!(!state.due(10000.));
-    state.finish(100.,false);
-    assert!(!state.due(999.) && state.due(1000.));
-    state.finish(1010.,true);
-    assert!(!state.due(44209.) && state.due(44210.));
-}
-
-#[test]
-fn streamer_base_double_click_activates_only_same_row() {
+fn table_double_click_activates_only_same_row() {
     let ctx=egui::Context::default();
     w::setup_fonts(&ctx);
     let p=w::palette("dark");
@@ -5573,7 +5493,7 @@ fn streamer_base_double_click_activates_only_same_row() {
         }
         let mut activated=false;
         let _=ctx.run_ui(input,|ui|{
-            activated=simple_table(ui,&p,"base",&[("Имя",0.),("Оценка",100.)],
+            activated=simple_table(ui,&p,"vods",&[("Имя",0.),("Длина",100.)],
                 &[vec!["A".into(),"60".into()],vec!["B".into(),"55".into()]],
                 &["a".into(),"b".into()],&mut selected,240.,"");
         }).textures_delta.clear();

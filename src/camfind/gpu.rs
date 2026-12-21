@@ -21,19 +21,12 @@ pub(super) struct Engine {
 
 impl Engine {
     pub(super) fn open() -> Option<Self> {
-        if !crate::ff::GPU_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        if !crate::store::neural_gpu() {
             return None;
         }
         let dir = crate::store::models_dir();
         let path = dir.join("ultraface-rfb640-8f4c6592.onnx");
         let bytes = include_bytes!("../../assets/ultraface-rfb640.onnx");
-        if !path.exists() {
-            use std::io::Write;
-            std::fs::create_dir_all(&dir).ok()?;
-            if let Ok(mut file) = std::fs::File::create_new(&path) {
-                file.write_all(bytes).ok()?;
-            }
-        }
         if std::fs::metadata(&path).ok()?.len() != bytes.len() as u64
             || std::fs::read(&path).ok()?.as_slice() != bytes
         {

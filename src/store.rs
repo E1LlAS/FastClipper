@@ -48,6 +48,20 @@ pub fn tmp_dir() -> PathBuf {
 }
 
 pub mod layout;
+static NEURAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+static NEURAL_CPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_neural(on:bool,cpu:bool) {
+    NEURAL_CPU.store(cpu,std::sync::atomic::Ordering::Relaxed);
+    NEURAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn neural_gpu()->bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    !NEURAL_CPU.load(Relaxed) && crate::ff::GPU_ON.load(Relaxed)
+}
+pub fn neural() -> bool { NEURAL.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn require_neural() -> Result<(),String> {
+    if neural() {Ok(())} else {Err("Включи нейросети в «Настройки → Нейросети».".into())}
+}
 pub fn models_dir() -> PathBuf { app_dir().join("models") }
 pub fn cache_dir() -> PathBuf { app_dir().join("cache") }
 pub fn tools_dir() -> PathBuf {
@@ -117,6 +131,8 @@ pub struct Config {
     /// у кого собирать: запомненный выбор стримеров в окне сбора
     pub ready_pick: Vec<String>,
     pub ready_remember: bool,
+    pub neural_enabled: bool,
+    pub neural_cpu: bool,
     /// сохранять клипы на видеокарте, если она есть
     pub gpu_encode: bool,
     /// Доверенная сборка FFmpeg для NVENC-экспорта; другие задачи используют основной файл.
@@ -203,6 +219,8 @@ impl Default for Config {
             ready_min: 45,
             ready_pick: vec![],
             ready_remember: true,
+            neural_enabled: false,
+            neural_cpu: false,
             gpu_encode: true,
             export_ffmpeg: String::new(),
             speech_title: true,
@@ -1214,31 +1232,6 @@ pub fn mark_own(root: &Path) {
 pub fn root_in(picked: &Path) -> PathBuf {
     let same = picked.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("FastClipper")).unwrap_or(false);
     if same { picked.to_path_buf() } else { picked.join("FastClipper") }
-}
-
-pub fn base_path() -> PathBuf {
-    app_dir().join("base.json")
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct BaseRow {
-    pub login: String,
-    pub name: String,
-    pub followers: u64,
-    pub live: bool,
-    pub clip_views: u64,
-    pub clips: u32,
-    pub yt_views: u64,
-    pub score: i32,
-}
-
-pub fn load_base() -> Vec<BaseRow> {
-    read_json(&base_path()).unwrap_or_default()
-}
-
-pub fn save_base(rows: &[BaseRow]) -> io::Result<()> {
-    write_json(&base_path(), &rows)
 }
 
 /// Подставляет в имя файла только допустимые символы.

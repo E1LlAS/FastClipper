@@ -53,22 +53,6 @@ impl Detector {
         })
     }
 
-    fn benchmark(
-        session: &LearningModelSession,
-        image: &[f32],
-    ) -> windows::core::Result<(std::time::Duration, Vec<f32>)> {
-        Self::evaluate(session, image)?;
-        let mut times =
-            vec![std::time::Duration::ZERO; if image.len() > FRAME_BYTES { 3 } else { 9 }];
-        for t in &mut times {
-            let start = std::time::Instant::now();
-            Self::evaluate(session, image)?;
-            *t = start.elapsed();
-        }
-        times.sort_unstable();
-        Ok((times[times.len() / 2], Self::evaluate(session, image)?))
-    }
-
     fn choose(&mut self, image: &[f32]) -> windows::core::Result<()> {
         let gpu = match self.gpu.take() {
             Some(session) => session,
@@ -78,17 +62,14 @@ impl Detector {
                 LearningModelSession::CreateFromModelOnDevice(&self.model, &device)?
             }
         };
-        let (cpu_time, reference) = Self::benchmark(&self.cpu, image)?;
-        let (gpu_time, output) = Self::benchmark(&gpu, image)?;
-        let comparable = compatible(&reference, &output);
-        #[cfg(test)]
-        eprintln!("WinML CPU {cpu_time:?} GPU {gpu_time:?} compatible={comparable}");
-        // A small margin avoids oscillating when the two devices are equally fast.
-        if !comparable {
-            self.choice = Some(CPU);
+        // Verify correctness on the same input before trusting a GPU session.
+        let reference=Self::evaluate(&self.cpu,image)?;
+        let output=Self::evaluate(&gpu,image)?;
+        if compatible(&reference,&output) {
+            self.gpu=Some(gpu);
+            self.choice=Some(GPU);
         } else {
-            self.gpu = Some(gpu);
-            self.choice = Some(if faster(cpu_time, gpu_time) { GPU } else { CPU });
+            self.choice=Some(FALLBACK);
         }
         // About five minutes of source footage at six samples per second.
         self.until_recheck = 1800;
@@ -96,7 +77,7 @@ impl Detector {
     }
 
     fn predict(&mut self, image: &[f32], progress: &Progress) -> windows::core::Result<Vec<f32>> {
-        if crate::ff::GPU_ON.load(Relaxed) {
+        if crate::store::neural_gpu() {
             if self.choice.is_none() || (self.gpu.is_some() && self.until_recheck == 0) {
                 progress.device.store(BENCHMARK, Relaxed);
                 if self.choose(image).is_err() {
@@ -130,7 +111,7 @@ impl Detector {
             && self.pairs == Some(true)
             && self.choice == Some(GPU)
             && self.until_recheck > 1
-            && crate::ff::GPU_ON.load(Relaxed)
+            && crate::store::neural_gpu()
             && let Some(gpu) = &self.gpu
         {
             if let Ok(data) = Self::evaluate(gpu, images)
@@ -150,7 +131,7 @@ impl Detector {
         if images.len() == FRAME_BYTES * 2
             && self.pairs.is_none()
             && self.choice == Some(GPU)
-            && crate::ff::GPU_ON.load(Relaxed)
+            && crate::store::neural_gpu()
             && let Some(gpu) = &self.gpu
         {
             let time = |pair: bool| -> Option<(std::time::Duration, Vec<f32>)> {
@@ -333,6 +314,7 @@ pub(crate) fn large_model_progress(dir:&std::path::Path,stop:&AtomicBool,step:&d
     if fs::read(&path).is_ok_and(|v| valid(&v)) {
         return Ok(path);
     }
+    if dir==crate::store::models_dir(){return Err("Проверь NudeNet 640 в настройках программы.".into());}
     step("Подключаюсь к GitHub".into());
     let mut response = crate::twitch::model_agent()
         .get("https://api.github.com/repos/notAI-tech/NudeNet/releases/assets/176832019")
@@ -381,6 +363,7 @@ pub(crate) fn model_progress(dir:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))-
     if fs::read(&file).is_ok_and(|b| checked(&b)) {
         return Ok(file);
     }
+    if dir==crate::store::models_dir(){return Err("Проверь NudeNet 320 в настройках программы.".into());}
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("model-{}.part", rand::random::<u64>()));
     let result = (|| -> Result<(), String> {
@@ -556,6 +539,11 @@ struct Request {
 // Keep WinML and its apartment on one thread for the process lifetime.
 // Reinitializing WinML between clips can crash inside the native runtime.
 fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
+    crate::store::require_neural()?;
+    if dir == crate::store::models_dir() && (!dir.join("nudenet-320n-ir9.onnx").is_file()
+        || (progress.mode!=Mode::Quick && !dir.join("nudenet-640m-ir9.onnx").is_file())) {
+        return Err("Установи NudeNet 320 в «Настройки → Нейросети». Для точного и строгого режимов нужна также NudeNet 640.".into());
+    }
     static WORKER: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
     if progress.stop.load(Relaxed) || VisualCoverage::capture(&e,progress.mode).is_none() {
         return Err("Исходник недоступен или границы отрезка некорректны.".into());
@@ -971,7 +959,7 @@ fn similar(a: &[u8], b: &[u8]) -> bool {
 }
 fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> Decode {
     use Decode::*;
-    if !crate::ff::GPU_ON.load(Relaxed) || e.span() - offset < 15. {
+    if !crate::store::neural_gpu() || e.span() - offset < 15. {
         return Cpu;
     }
     let start = (e.a + offset).to_string();
@@ -1072,7 +1060,7 @@ fn scan_chunk(
     span: f64,
 ) -> Result<Samples, String> {
     let (normal, _) = scan_view(e.size, progress.mode);
-    let mode = if progress.decode_failed.load(Relaxed) || !crate::ff::GPU_ON.load(Relaxed) {
+    let mode = if progress.decode_failed.load(Relaxed) || !crate::store::neural_gpu() {
         Decode::Cpu
     } else {
         *progress
@@ -1449,7 +1437,7 @@ impl EditorUi {
             info += match job.progress.device.load(Relaxed) {
                 GPU => " · Видеокарта",
                 CPU => " · Процессор",
-                BENCHMARK => " · Сравниваю процессор и видеокарту…",
+                BENCHMARK => " · Проверяю GPU…",
                 FALLBACK => " · Процессор (видеокарта недоступна)",
                 _ => "",
             };
@@ -1634,7 +1622,7 @@ impl EditorUi {
         w::wrap(
             ui,
             p,
-            "Сначала выбери формат кадра. Анализ сохраняется каждые 30 с видео. Модели загрузятся один раз.",
+            "Сначала выбери формат кадра. Анализ сохраняется каждые 30 с видео. Модели доступны в «Настройки → Нейросети».",
             w::T_HINT,
             true,
         );

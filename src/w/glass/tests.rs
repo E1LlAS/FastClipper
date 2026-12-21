@@ -79,7 +79,7 @@ fn trace(ctx:&Context,p:&Pal)->(Vec<Rect>,egui::FullOutput) {
         hit.push(tg_button(ui,p,32.).rect);
         hit.push(ui.fc_button("Меню").rect);
         hit.push(egui::ComboBox::from_id_salt("m").selected_text("Пример").show_combo(ui,|ui|{ui.fc_choice(false,"Строка");}).response.rect);
-        seg(ui,p,"s",&["Сохранение","Эфир","Внешний вид","База стримеров","Программа"],&mut 2);
+        seg(ui,p,"s",&["Сохранение","Эфир","Внешний вид","Нейросети","Программа"],&mut 2);
     });
     (hit,out)
 }

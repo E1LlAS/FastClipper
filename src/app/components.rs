@@ -17,6 +17,7 @@ use std::{
     },
 };
 type R<T> = Result<T, String>;
+mod models;
 const REAL: &str = "realesrgan-ncnn-vulkan.exe";
 const REAL_FILES: [&str; 2] = [
     "models/realesr-animevideov3-x2.bin",
@@ -113,6 +114,11 @@ impl Spec {
     }
     fn download(self, dir: &Path, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
         fs::create_dir_all(dir).map_err(err)?;
+        if self.name == models::FACE {
+            let path=dir.join(self.name);
+            fs::File::create_new(&path).map_err(err)?.write_all(include_bytes!("../../assets/ultraface-rfb640.onnx")).map_err(err)?;
+            return Ok(path);
+        }
         if self.hash == auto_blur::HASH {
             auto_blur::model_progress(dir.to_owned(), stop, step)
         } else if self.hash == auto_blur::LARGE_HASH {
@@ -689,6 +695,7 @@ fn install_tracked(
 
 #[derive(Default)]
 pub(super) struct Panel {
+    models: models::Manager,
     rows: Vec<Row>,
     job: Option<(Arc<Progress>, mpsc::Receiver<Vec<Row>>, bool)>,
     summary: String,
@@ -700,6 +707,7 @@ impl Panel {
         let progress = Arc::new(Progress::default());
         self.job = Some((progress.clone(), rx, installing));
         let mut rows = std::mem::take(&mut self.rows);
+        self.models.confirm.clear();
         let full = self.full;
         self.summary.clear();
         std::thread::spawn(move || {
@@ -767,6 +775,10 @@ impl Panel {
         });
     }
     pub(super) fn show(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        if self.models.busy(ui,p) {return false;}
+        self.progress_ui(ui,p,false)
+    }
+    fn progress_ui(&mut self,ui:&mut Ui,p:&Pal,models_only:bool)->bool {
         let mut refresh = false;
         if let Some((progress, rx, installing)) = &self.job {
             let count = progress.count.load(Relaxed);
@@ -841,6 +853,7 @@ impl Panel {
                 }
             }
         }
+        if models_only {return refresh;}
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Найти и установить проверенные", Kind::Accent).clicked()
             {

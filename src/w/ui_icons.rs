@@ -1,9 +1,9 @@
 //! Stable icon geometry with app-owned, semantic pointer transitions. Accent changes only ink.
 use egui::{Color32, Context, Id, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
-// Storage, on-air, appearance, streamer directory, application.
-const SETTINGS_BASE: [u16; 5] = [0xe248, 0xe0f2, 0xe6c8, 0xe1de, 0xe5da];
-const SETTINGS_HOVER: [u16; 5] = [0xe24a, 0xebaa, 0xe6f0, 0xe68e, 0xe0f4];
+// Storage, on-air, appearance, neural networks, application.
+const SETTINGS_BASE: [u16; 5] = [0xe248, 0xe0f2, 0xe6c8, 0xe74e, 0xe5da];
+const SETTINGS_HOVER: [u16; 5] = [0xe24a, 0xebaa, 0xe6f0, 0xe762, 0xe0f4];
 
 // App-owned glyphs used by navigation, editor tools, buttons and cards. Alternates
 // have the same meaning; status, platform, and unsafe action states stay invariant.
@@ -263,6 +263,9 @@ mod tests {
             assert_ne!(font.glyph_id(rune(n)).0, 0, "missing bundled PUA U+{n:X}");
         }
         let skin = Skin::default();
+        let neural = super::super::icon_for("Нейросети").unwrap();
+        assert_eq!(skin.glyph(neural, false, false), rune(0xe74e));
+        assert_eq!(skin.glyph(neural, true, false), rune(0xe762));
         for (base, hover) in SETTINGS_BASE.into_iter().zip(SETTINGS_HOVER) {
             assert_eq!(skin.glyph(rune(base), false, false), rune(base));
             assert_eq!(skin.glyph(rune(base), true, false), rune(hover));
