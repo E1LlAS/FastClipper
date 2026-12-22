@@ -224,26 +224,28 @@ fn score_signals(ratio: f64, react_share: f64, db_over: f64, has_chat: bool, has
     (total, why)
 }
 
-/// Популярность и скорость набора просмотров важнее оформления и громкости.
-pub fn score_ready_clip(views: u64, age_hours: f64, duration: f64, title: &str, stream_title: &str, dyn_db: f64) -> (i32, String) {
-    // Сглаживаем первые часы, чтобы несколько первых просмотров не создавали ложный пик.
+/// Для зрительского клипа популярность — дополнительный сигнал, а не сама оценка.
+pub fn score_ready_clip(views: u64, age_hours: f64, duration: f64, title: &str, stream_title: &str, levels: &[f64]) -> (i32, String) {
+    // Два часа сглаживания защищают от ложного пика у только что созданного клипа.
     let per_hour = views as f64 / (age_hours.max(0.0) + 2.0);
-    let v = (50.0 * clamp((1.0 + views as f64 / 10.0).log10() / 3.3)).round() as i32;
-    let vel = (25.0 * clamp((1.0 + per_hour).log10() / 3.0)).round() as i32;
+    let v = (25.0 * clamp((1.0 + views as f64 / 10.0).log10() / 3.3)).round() as i32;
+    let vel = (10.0 * clamp((1.0 + per_hour).log10() / 3.0)).round() as i32;
     let dur = if (8.0..=60.0).contains(&duration) { 10 }
         else if (5.0..=90.0).contains(&duration) { 6 } else { 2 };
-    let dynm = (10.0 * clamp((dyn_db - 3.0) / 12.0)).round() as i32;
+    let (dyn_db, sustained, run) = viewer_audio_evidence(levels);
+    let dynm = (30.0 * clamp((dyn_db - 3.0) / 12.0)).round() as i32;
     let title = title.trim().to_lowercase();
     let ttl = if title.chars().filter(|c| c.is_alphanumeric()).count() >= 3
         && title != stream_title.trim().to_lowercase() { 5 } else { 0 };
     let parts = [
-        format!("просмотры {views}: {v} из 50"),
-        format!("набирает около {per_hour:.1} в час с поправкой на возраст: {vel} из 25"),
+        format!("просмотры {views}: {v} из 25"),
+        format!("набирает около {per_hour:.1} в час с поправкой на возраст: {vel} из 10"),
         format!("длина {duration:.0} с: {dur} из 10"),
-        format!("перепад громкости {:.0} дБ: {dynm} из 10", dyn_db.max(0.0)),
+        format!("перепад громкости {dyn_db:.0} дБ: {dynm} из 30"),
+        format!("устойчивый подъём звука ({run} с): {sustained} из 20"),
         format!("своё название: {ttl} из 5"),
     ];
-    (v + vel + dur + dynm + ttl, parts.join("; "))
+    (v + vel + dur + dynm + sustained + ttl, parts.join("; "))
 }
 
 /// Чего клипу не хватило: критерии из разбора оценки, набравшие меньше половины своих баллов.
@@ -262,6 +264,7 @@ pub fn weak_points(why: &str) -> Vec<&'static str> {
             l if l.starts_with("набирает") => "просмотры растут медленно",
             l if l.starts_with("длина") => "длина за пределами 8–60 секунд",
             l if l.starts_with("перепад громкости") => "небольшой перепад громкости",
+            l if l.starts_with("устойчивый подъём звука") => "нет длительного подъёма звука",
             l if l.starts_with("своё название") => "нет отдельного развёрнутого названия",
             _ => continue,
         });
@@ -269,14 +272,28 @@ pub fn weak_points(why: &str) -> Vec<&'static str> {
     out
 }
 
-/// Перепад громкости в клипе: громкие секунды против обычных.
-pub fn dynamics(lv: &[f64]) -> f64 {
-    let audible: Vec<f64> = lv.iter().copied().filter(|x| x.is_finite() && *x > -80.0).collect();
-    if audible.len() < 3 { return 0.0; }
+/// За один щелчок баллов нет. Первые две слышимые секунды дают
+/// перепад относительно фона; дополнительные секунды усиливают оценку
+/// только в той же непрерывной серии. Пропуски не склеиваются.
+fn viewer_audio_evidence(levels: &[f64]) -> (f64, i32, usize) {
+    let audible: Vec<f64> = levels.iter().copied().filter(|x| x.is_finite() && *x > -80.0).collect();
+    if audible.len() < 3 { return (0.0, 0, 0); }
     let base = median(&audible).max(-55.0);
-    // Подъём должен длиться хотя бы две секунды подряд.
-    lv.windows(2).filter(|pair|pair.iter().all(|v|v.is_finite()))
-        .map(|pair|pair[0].min(pair[1])-base).fold(0.,f64::max)
+    let (mut pair_rise, mut sustained, mut run) = (0.0_f64, 0, 0);
+    for start in 0..levels.len() {
+        let mut low = f64::INFINITY;
+        for (i, &db) in levels[start..].iter().take(6).enumerate() {
+            if !db.is_finite() || db < -45.0 { break; }
+            low = low.min(db);
+            let rise = low - base;
+            if i == 1 { pair_rise = pair_rise.max(rise); }
+            if i >= 2 {
+                let pts = (5.0 * (i - 1) as f64 * clamp((rise - 5.0) / 10.0)).round() as i32;
+                if pts > sustained { sustained = pts; run = i + 1; }
+            }
+        }
+    }
+    (pair_rise, sustained, run)
 }
 
 pub fn ratio_threshold(sens: u32) -> f64 {
@@ -655,14 +672,43 @@ mod moment_tests {
     }
 
     #[test]
-    fn viewer_ranking_favors_sustained_interest_over_noise() {
-        let rank=|views,age,duration,db|score_ready_clip(views,age,duration,"Пример","Эфир",db).0;
-        assert!(rank(8894,4447.,13.,2.) > rank(556,1500.,25.,17.));
-        assert_eq!(rank(235,117.,10.,20.), 50);
-        assert!(rank(500,1.,10.,2.) > rank(500,500.,10.,2.));
-        assert_eq!(rank(500,1.,10.,2.),rank(500,1.,12.,2.));
-        assert_eq!(dynamics(&[-30.,-30.,-1.,-30.,-30.]),0.);
-        assert!(dynamics(&[-30.,-30.,-1.,-10.,-30.])>15.);
+    fn viewer_popularity_is_bounded_even_on_a_viral_clip() {
+        let rank = |views, age, lv: &[f64]| score_ready_clip(views, age, 30., "Пример", "Эфир", lv);
+        let (quiet, why) = rank(u64::MAX, 0., &[]);
+        assert_eq!(quiet, 50); // 25 + 10 + length and title; never “Огонь” from views alone.
+        assert_eq!(rank(0, 0., &[]).0, 15);
+        assert!(why.contains("25 из 25") && why.contains("10 из 10"));
+        assert!(rank(500, 1., &[]).0 > rank(500, 500., &[]).0);
+        let mut lv = [-38.; 30];
+        lv[8..14].fill(-19.);
+        assert!(rank(10, 4., &lv).0 > quiet);
+        let (score, why) = rank(u64::MAX, 0., &lv);
+        assert_eq!(score, 100);
+        assert!(weak_points(&why).is_empty());
+        for v in [0, 100, 1_000, 1_000_000] {
+            let (total, why) = rank(v, 12., &lv);
+            let shown: i32 = why.split("; ").map(|s| s.rsplit_once(": ").unwrap().1
+                .split_once(" из ").unwrap().0.parse::<i32>().unwrap()).sum();
+            assert_eq!(total, shown);
+        }
+    }
+
+    #[test]
+    fn viewer_sound_needs_audible_consecutive_samples() {
+        let mut lv = [-40.; 30];
+        for n in 0..=6 {
+            lv[10..10+n].fill(-20.);
+            let (rise, pts, len) = viewer_audio_evidence(&lv);
+            assert_eq!(rise, if n >= 2 {20.} else {0.});
+            assert_eq!(pts, 5 * n.saturating_sub(2) as i32);
+            assert_eq!(len, if n >= 3 {n} else {0});
+        }
+        lv[12] = f64::NAN;
+        assert_eq!(viewer_audio_evidence(&lv), (20., 5, 3));
+        assert_eq!(viewer_audio_evidence(&[-30.; 20]), (0., 0, 0));
+        let mut low = [-65.; 30];
+        low[8..14].fill(-48.);
+        assert_eq!(viewer_audio_evidence(&low), (0., 0, 0));
     }
 
     #[test]

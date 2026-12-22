@@ -43,6 +43,18 @@ enum S {
 
 // Реальный путь открытия и применения фонового результата. Фиксированная
 // пауза пропускает медленные машины и не гарантирует, что рамки уже видны.
+const CLIP_THUMBS_PLAN: &[S] = &[
+    S::Wait(2.0),
+    S::Do(|a,_,log| log.push(a.test_clip_thumbs())),
+    S::Shot("clip-thumbs-wide"),
+    S::Do(|_,ctx,_| ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)))),
+    S::Wait(0.7),
+    S::Shot("clip-thumbs-compact"),
+    S::Do(|a,_,log| { a.test_select_first(); log.push(a.test_clip_thumbs()); }),
+    S::Wait(0.7),
+    S::Shot("clip-thumbs-selected"),
+];
+
 const START_PLAN: &[S] = &[
     S::Wait(0.7), S::Shot("start"),
     S::Pointer(445.,410.,Some(true)), S::Pointer(445.,410.,Some(false)),
@@ -829,7 +841,8 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let plan = if std::env::var_os("FC_TEST_GLASS").is_some() { GLASS_PLAN }
+    let plan = if std::env::var_os("FC_TEST_CLIP_THUMBS").is_some() { CLIP_THUMBS_PLAN }
+        else if std::env::var_os("FC_TEST_GLASS").is_some() { GLASS_PLAN }
         else if std::env::var_os("FC_TEST_START").is_some() { START_PLAN }
         else if std::env::var_os("FC_TEST_CINEMA").is_some() && std::env::var_os("FC_TEST_CINEMA_REMOTE").is_some() { CINEMA_ONLINE }
         else if std::env::var_os("FC_TEST_CINEMA").is_some() { CINEMA_PLAN }

@@ -297,10 +297,29 @@ impl RecordingDlg {
     }
 }
 
+// Preserve the title and timestamp at compact widths without increasing row height.
+fn clip_table_thumb_rect(cell: Rect) -> Rect {
+    let width = (cell.width() * 0.35).clamp(44.0, 64.0);
+    let height = (width * 9.0 / 16.0).min((cell.height() - 6.0).max(1.0));
+    Rect::from_min_size(pos2(cell.left() + 4.0, cell.center().y - height / 2.0), vec2(width, height))
+}
+
+#[test]
+fn clip_table_thumb_keeps_title_space() {
+    for width in [132.0, 180.0, 250.0, 450.0] {
+        let cell = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 42.0));
+        let preview = clip_table_thumb_rect(cell);
+        assert!(cell.contains_rect(preview));
+        assert!(preview.width() >= 44.0 && preview.height() <= 36.0);
+        assert!(cell.right() - preview.right() - 5.0 >= 75.0);
+        assert!((preview.width() / preview.height() - 16.0 / 9.0).abs() < 0.001);
+    }
+}
+
 enum Thumb {
     Loading,
     Ready(egui::TextureHandle),
-    Failed,
+    Failed(std::time::Instant),
 }
 
 /// Сообщения из фоновой работы показываем без названий служебных программ: человеку они ничего не говорят.
@@ -363,10 +382,11 @@ pub const SCALE_TEXT: &str = "75 и выше — Огонь. 55–74 — Хор�
 Сильный звук сам по себе даёт до 65 баллов. Из двух оценок берётся большая. На YouTube активность чата оценивается по движению в выбранной области.
 
 Клипы зрителей
-  • просмотры — до 50 баллов
-  • темп набора с поправкой на возраст — до 25
+  • просмотры — до 25 баллов
+  • темп набора с поправкой на возраст — до 10
   • длина 8–60 секунд — до 10
-  • перепад громкости за несколько секунд — до 10
+  • устойчивый перепад громкости — до 30
+  • слышимый подъём от 3 до 6 секунд подряд — до 20
   • отдельное название — до 5
 
 У ранее сохранённых клипов остаётся прежняя оценка.";
@@ -488,6 +508,8 @@ pub struct App {
     job: Option<(usize, usize)>,
     /// Кадры клипов для полосы просмотра: по номеру клипа.
     thumbs: std::collections::HashMap<String, Thumb>,
+    thumb_lru: std::collections::VecDeque<String>,
+    thumb_pending: std::collections::HashSet<String>,
     thumb_tx: crossbeam_channel::Sender<(String, Option<egui::ColorImage>)>,
     thumb_rx: Receiver<(String, Option<egui::ColorImage>)>,
     /// Раскрыт блок «Чат на видео» на вкладке YouTube.
@@ -636,6 +658,8 @@ impl App {
             vods_failed: false,
             job: None,
             thumbs: Default::default(),
+            thumb_lru: Default::default(),
+            thumb_pending: Default::default(),
             thumb_tx,
             thumb_rx,
             yt_more: false,
@@ -1064,33 +1088,73 @@ impl App {
     /// Ставит кадр клипа в очередь, если его ещё нет: кадр берётся один раз и хранится на диске.
     fn want_thumb(&mut self, c: &Clip) {
         // неудачу не запоминаем навсегда: кадр мог не получиться, пока программа для видео ещё скачивалась
-        if matches!(self.thumbs.get(&c.id), Some(Thumb::Loading | Thumb::Ready(_))) {
+        // A visible row is a cache access even when a thumbnail is already ready.
+        if self.thumbs.contains_key(&c.id) {
+            self.thumb_lru.retain(|id| id != &c.id);
+            self.thumb_lru.push_back(c.id.clone());
+        }
+        match self.thumbs.get(&c.id) {
+            Some(Thumb::Loading | Thumb::Ready(_)) => return,
+            Some(Thumb::Failed(at)) if at.elapsed() < std::time::Duration::from_secs(15) => return,
+            _ => {}
+        }
+        // Decode only a few rows at once; visible rows are retried after each
+        // worker requests a repaint. Never evict a running worker.
+        if self.thumb_pending.contains(&c.id) || self.thumb_pending.len() >= 4 {
             return;
         }
-        // текстуры просмотренных клипов не копим без предела
-        if self.thumbs.len() > 60 {
-            self.thumbs.clear();
+        while self.thumbs.len() >= 96 {
+            let Some(i) = self.thumb_lru.iter().position(|id| {
+                id != &c.id && self.thumbs.get(id).is_some_and(|t| !matches!(t, Thumb::Loading))
+            }) else { break };
+            if let Some(id) = self.thumb_lru.remove(i) {
+                self.thumbs.remove(&id);
+            }
         }
+        self.thumb_lru.retain(|id| id != &c.id && self.thumbs.contains_key(id));
+        self.thumb_lru.push_back(c.id.clone());
+        self.thumb_pending.insert(c.id.clone());
         self.thumbs.insert(c.id.clone(), Thumb::Loading);
-        let file = c.file().cloned().or_else(|| (!c.src.is_empty()).then(|| c.src.clone()));
+        let files = c.files.clone();
+        let src = if c.edited() { String::new() } else { c.src.clone() };
         let (id, dur, tx, ctx) = (c.id.clone(), c.duration, self.thumb_tx.clone(), self.editor.ctx().clone());
         std::thread::spawn(move || {
             let img = (|| {
                 let dir = store::cache_dir().join("thumbs");
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join(format!("{}.jpg", store::safe_name(&id)));
-                if !out.is_file() {
-                    let f = file.filter(|f| Path::new(f).is_file())?;
-                    // кадр из первой трети клипа: в самом начале часто чёрный экран или переход
-                    let at = format!("{:.2}", (dur * 0.3).clamp(0.0, 20.0));
-                    let o = out.to_string_lossy().to_string();
-                    let r = crate::ff::run(&["-ss", at.as_str(), "-i", f.as_str(), "-frames:v", "1", "-vf", "scale=-2:360", "-q:v", "4", o.as_str()]);
-                    if !crate::ff::ok(&r) || !out.is_file() {
-                        // короткий файл: берём самый первый кадр
-                        let _ = crate::ff::run(&["-i", f.as_str(), "-frames:v", "1", "-vf", "scale=-2:360", "-q:v", "4", o.as_str()]);
+                let im = match image::open(&out) {
+                    Ok(im) => im,
+                    Err(_) => {
+                        // A broken cache entry is not a permanent failure. File
+                        // probing and decoding stay entirely off the UI thread.
+                        let f = files.into_iter().chain(std::iter::once(src))
+                            .find(|f| !f.is_empty() && Path::new(f).is_file())?;
+                        let tmp = out.with_extension("part.jpg");
+                        let o = tmp.to_string_lossy().to_string();
+                        let stop = std::sync::atomic::AtomicBool::new(false);
+                        let timeout = std::time::Duration::from_secs(8);
+                        let at = format!("{:.2}", if dur.is_finite() { (dur * 0.3).clamp(0.0, 20.0) } else { 0.0 });
+                        let decode = |at: &str| {
+                            let _ = std::fs::remove_file(&tmp);
+                            let r = crate::ff::run_stoppable(&[
+                                "-ss", at, "-threads", "1", "-i", f.as_str(), "-frames:v", "1",
+                                "-filter_threads", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                                "-q:v", "4", "-threads", "1", o.as_str()
+                            ], &stop, timeout);
+                            if crate::ff::ok(&r) { image::open(&tmp).ok() } else { None }
+                        };
+                        let result = decode(&at).or_else(|| if at == "0.00" { None } else { decode("0.00") });
+                        if result.is_some() {
+                            // Promote only a fully decoded JPEG. An interrupted
+                            // write will be retried rather than poisoning cache.
+                            let _ = std::fs::remove_file(&out);
+                            let _ = std::fs::rename(&tmp, &out);
+                        }
+                        let _ = std::fs::remove_file(&tmp);
+                        result?
                     }
-                }
-                let im = image::open(&out).ok()?.to_rgb8();
+                }.thumbnail(640, 360).to_rgb8();
                 Some(egui::ColorImage::from_rgb([im.width() as usize, im.height() as usize], im.as_raw()))
             })();
             let _ = tx.send((id, img));
@@ -1254,6 +1318,7 @@ impl App {
                             }
                         }
                         self.thumbs.remove(&c.id);
+                        let _ = std::fs::remove_file(store::cache_dir().join("thumbs").join(format!("{}.jpg", store::safe_name(&c.id))));
                         self.open_editor(Some(c), now);
                     }
                     Err(_) if self.eng.stopped() => self.say_hint("Восстановление остановлено."),
@@ -1381,9 +1446,14 @@ impl App {
         }
         // готовые кадры клипов из фоновых потоков
         while let Ok((id, img)) = self.thumb_rx.try_recv() {
+            self.thumb_pending.remove(&id);
+            if !matches!(self.thumbs.get(&id), Some(Thumb::Loading)) {
+                let _ = std::fs::remove_file(store::cache_dir().join("thumbs").join(format!("{}.jpg", store::safe_name(&id))));
+                continue;
+            }
             let t = match img {
                 Some(ci) => Thumb::Ready(self.editor.ctx().load_texture(format!("thumb_{id}"), ci, egui::TextureOptions::LINEAR)),
-                None => Thumb::Failed,
+                None => Thumb::Failed(std::time::Instant::now()),
             };
             self.thumbs.insert(id, t);
         }
@@ -2247,9 +2317,6 @@ impl App {
         const H: f32 = 44.0;
         const TW: f32 = 64.0;
         let items = self.editor.queue_view();
-        for (c, _, _) in &items {
-            self.want_thumb(c);
-        }
         let mut go = None;
         egui::ScrollArea::horizontal().id_salt("queue_strip").max_height(H + 2.0).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2264,6 +2331,7 @@ impl App {
                     let mark = if *st > 0 { 18.0 } else { 6.0 };
                     let wdt = 6.0 + TW + 10.0 + galley.size().x + mark + 8.0;
                     let (r, resp) = ui.allocate_exact_size(vec2(wdt, H), Sense::click());
+                    if ui.is_rect_visible(r) { self.want_thumb(c); }
                     let hov = resp.hovered() && !open;
                     let pnt = ui.painter();
                     pnt.rect_filled(r, CornerRadius::same(10), if hov { p.soft_hover } else { p.card });
@@ -2343,7 +2411,7 @@ impl App {
             }
             None => {
                 pnt.rect_filled(tr, CornerRadius::same(8), fade(p.soft));
-                let failed = matches!(self.thumbs.get(&c.id), Some(Thumb::Failed));
+                let failed = matches!(self.thumbs.get(&c.id), Some(Thumb::Failed(_)));
                 w::icon(&cu, tr.center(), if failed { '\u{eae0}' } else { '\u{e3d0}' }, 18.0, fade(p.idle));
             }
         }
@@ -2585,7 +2653,23 @@ impl App {
                 let mut x = r.left() + 10.0;
                 for col in &cols {
                     let cw = width(col);
-                    let cell = Rect::from_min_size(pos2(x, r.top()), vec2(cw - 8.0, r.height()));
+                    let mut cell = Rect::from_min_size(pos2(x, r.top()), vec2(cw - 8.0, r.height()));
+                    if col.0 == Col::Title {
+                        self.want_thumb(c);
+                        let media = clip_table_thumb_rect(cell);
+                        let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
+                        painter.rect_filled(media, CornerRadius::same(5), Color32::BLACK);
+                        if let Some(Thumb::Ready(t)) = self.thumbs.get(&c.id) {
+                            let sz = t.size_vec2();
+                            let fitted = Rect::from_center_size(media.center(), sz * (media.width() / sz.x.max(1.0)).min(media.height() / sz.y.max(1.0)));
+                            egui::Image::new((t.id(), fitted.size())).corner_radius(5).paint_at(ui, fitted);
+                        } else {
+                            let failed = matches!(self.thumbs.get(&c.id), Some(Thumb::Failed(_)));
+                            w::icon(ui, media.center(), if failed { '\u{eae0}' } else { '\u{e3d0}' }, 14.0, p.muted);
+                            if failed { ui.ctx().request_repaint_after(std::time::Duration::from_secs(15)); }
+                        }
+                        cell.min.x = media.right() + 5.0;
+                    }
                     if col.0 == Col::Score {
                         // иконка, число и слово стоят в своих местах: числа в столбце не прыгают
                         let pnt = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
@@ -5296,6 +5380,22 @@ impl App {
         }
         format!("История {} · в работе {} · вкладка {} · скорость {} · подтверждение {}",
             self.history.entries.len(), self.editor.has_draft("qa-first"), TABS[self.tab], self.editor.e.speed, self.restore.is_some())
+    }
+
+    pub fn test_clip_thumbs(&self) -> String {
+        let clips = self.visible(0);
+        let mut ready = 0;
+        let mut failed = 0;
+        let mut loading = 0;
+        for clip in &clips {
+            match self.thumbs.get(&clip.id) {
+                Some(Thumb::Ready(_)) => ready += 1,
+                Some(Thumb::Failed(_)) => failed += 1,
+                Some(Thumb::Loading) => loading += 1,
+                None => {}
+            }
+        }
+        format!("clips={} ready={} failed={} loading={}", clips.len(), ready, failed, loading)
     }
 
     pub fn test_visible(&self) -> usize {
