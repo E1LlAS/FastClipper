@@ -590,7 +590,7 @@ impl Engine {
                 let age = chrono::DateTime::parse_from_rfc3339(&c.created)
                     .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 3600.0)
                     .unwrap_or(24.0);
-                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, score::dynamics(&lv));
+                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, &lv);
                 scored.push((sc, why, c, path));
             }
             if !gave_up {
@@ -710,7 +710,7 @@ impl Engine {
                 let age = chrono::DateTime::parse_from_rfc3339(&c.created)
                     .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 3600.0)
                     .unwrap_or(24.0);
-                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, score::dynamics(&lv));
+                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, &lv);
                 let mut clip = Clip {
                     files,
                     src,
