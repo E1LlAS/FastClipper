@@ -83,6 +83,7 @@ pub struct Engine {
     pub tx: Sender<Event>,
     pub stop: Arc<AtomicBool>,
     pub busy: Arc<AtomicUsize>,
+    pub(crate) reviews: crate::review::Queue,
     shutdown:Arc<AtomicBool>,
     finishing:Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub watchers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -201,6 +202,7 @@ impl Engine {
             store,
             tx,
             stop: Arc::new(AtomicBool::new(false)),
+            reviews: Default::default(),
             busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),
             watchers: Default::default(),
             status: Default::default(),
@@ -281,9 +283,16 @@ impl Engine {
         self.add_clip(clip);
     }
 
+    pub(crate) fn review_new(&self, c:&Clip) {
+        if !self.shutdown.load(Ordering::Acquire) && c.neural_review.is_none() && crate::review::eligible(c) {
+            self.reviews.submit(&self.store,vec![c.id.clone()]);
+        }
+    }
+
     pub fn add_clip(&self, c: Clip) {
         let c = self.store.lock().unwrap().add_clip(c);
         self.emit(Event::ClipAdded);
+        self.review_new(&c);
         // название по речи: для клипов, которые режет сама программа; у клипов зрителей название дали люди.
         // Модель не качаем ради этого: если её ещё нет, остаётся прежнее название
         if crate::store::neural() && self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
@@ -479,6 +488,7 @@ impl Engine {
 
     pub fn stop_all(&self) {
         self.shutdown.store(true,Ordering::Release);
+        self.reviews.cancel();
         self.stop.store(true, Ordering::SeqCst);
         for (_, f) in self.watchers.lock().unwrap().drain() {
             f.store(true, Ordering::SeqCst);

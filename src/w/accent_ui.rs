@@ -141,7 +141,7 @@ fn custom_modal(ui: &mut Ui, p: &Pal, theme: &str, draft: &mut Draft) -> (bool, 
             if picker.changed() {
                 draft.hex=format!("#{}",to_hex(draft.color).to_ascii_uppercase());
             }
-            let hex=ui.add(egui::TextEdit::singleline(&mut draft.hex)
+            let hex=super::edit_field(ui,p,true,egui::TextEdit::singleline(&mut draft.hex)
                 .id_salt("accent_custom_hex").desired_width(112.)
                 .hint_text("#9146FF").font(FontId::monospace(14.)));
             hex.widget_info(||egui::WidgetInfo::labeled(egui::Role::TextInput,hex.enabled(),"HEX цвета акцента"));
@@ -188,7 +188,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
     let id=ui.make_persistent_id("appearance_accent_custom");
     if locked(theme) {
         ui.ctx().data_mut(|d| d.remove::<Draft>(id));
-        fixed_controls(ui, &configured(theme, cfg));
+        wrap(ui,p,FIXED_HINT,T_HINT,true);
         return false;
     }
     let mut draft=ui.ctx().data(|d|d.get_temp::<Draft>(id));

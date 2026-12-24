@@ -22,9 +22,9 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
         );
         ui.horizontal_wrapped(|ui| {
             w::label(ui, p, "До", w::T_TEXT, false);
-            ui.add(egui::DragValue::new(pre).range(3..=120).suffix(" с"));
+            crate::w::number(ui,egui::DragValue::new(pre).range(3..=120).suffix(" с"));
             w::label(ui, p, "После", w::T_TEXT, false);
-            ui.add(egui::DragValue::new(post).range(1..=60).suffix(" с"));
+            crate::w::number(ui,egui::DragValue::new(post).range(1..=60).suffix(" с"));
             w::label(ui, p, format!("Всего {} с", *pre + *post), w::T_HINT, true);
         });
         ui.end_row();

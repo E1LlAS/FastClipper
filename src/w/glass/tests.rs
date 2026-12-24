@@ -99,7 +99,13 @@ fn one_texture_all_families_no_idle_repaint_solid_and_plain_fallback() {
         if active(&p) {
             let texture=Room::new(&ctx,p.dark).texture;
             let faces=frame.shapes.iter().filter(|s|matches!(&s.shape,Shape::Vec(v) if v.iter().any(|e|matches!(e,Shape::Mesh(m) if m.texture_id==texture)))).count();
-            assert_eq!(faces,8,"six controls, a shared rail and one selection");
+            assert_eq!(faces,8,"six resting surfaces, a shared rail and one selection");
+            // Full-size and compact secondary actions both get a clear lens at rest.
+            for index in [0,2] {
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape,Shape::Vec(v)
+                    if v.iter().any(|e|matches!(e,Shape::Mesh(m)
+                        if m.texture_id==texture && m.calc_bounds().contains(r[index].center()))))));
+            }
             let y=r.last().unwrap().bottom();
             let mut parts: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Vec(shapes) => shapes.iter().find_map(|s| match s {
@@ -163,6 +169,7 @@ fn moving_prism_is_finite_local_directional_and_has_distinct_uvs() {
         assert!(af.vertices.iter().filter(|v| v.color.a() > 0).all(|v| v.pos.distance(stationary.pointer.unwrap()) < 25.));
         assert!(a.vertices.iter().zip(&b.vertices).any(|(x,y)| x.uv.distance(y.uv) > 0.0005 && x.color.a() > 0 && y.color.a() > 0));
         assert!(af.vertices.iter().zip(&bf.vertices).any(|(x,y)| x.color != y.color));
+        assert!(af.vertices.iter().any(|v| v.color.r().abs_diff(v.color.b()) > 2));
         let (base1, paint1) = lens_mesh(room, dark, lens, stationary, 1.);
         let (base2, paint2) = lens_mesh(room, dark, lens, Light { motion: Some(right), ..stationary }, 1.);
         assert_eq!(base1.vertices, base2.vertices);
@@ -224,5 +231,47 @@ fn glass_reflection_tracks_pointer_and_preserves_label_surface() {
         assert_ne!(rim,&b.vertices[STEPS..2*STEPS]);
         assert_eq!(&a.vertices[4*STEPS..],&b.vertices[4*STEPS..]);
         assert!(contrast_ratio(p.text,p.sel)>=4.5);
+    }
+}
+
+#[test]
+fn continuous_glass_in_fields_checks_switches_and_group_surfaces() {
+    let ctx=Context::default();
+    setup_fonts(&ctx);
+    let mut baseline=None;
+    for (name,solid) in [("glass_light",false),("glass_dark",false),("glass_dark",true),("dark",false)]{
+        let mut p=palette_with(name,"","");
+        p.glass_opaque=solid;
+        apply_style(&ctx,&p);
+        let mut items=Vec::new();
+        let mut captured=None;
+        for _ in 0..4 {
+            let mut out=ctx.run_ui(RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(840.,700.))),
+                focused:true,..Default::default()
+            },|ui|{
+                items.clear();
+                let mut value=String::new();
+                let mut state=true;
+                items.push(input(ui,&p,&mut value,"Ник или ссылка",240.).rect);
+                items.push(toggle(ui,&p,&mut state).rect);
+                items.push(check(ui,&p,&mut state,"Выбор").rect);
+                items.push(glass_group(ui,&p,section_frame(&p),|ui|{
+                    ui.set_width(390.);
+                    ui.set_height(160.);
+                    ui.label("Текст");
+                }).response.rect);
+            });
+            out.textures_delta.clear();
+            captured=Some(out);
+        }
+        let frame=captured.unwrap();
+        let sizes:Vec<_>=items.iter().map(|r|r.size()).collect();
+        if let Some(first)=&baseline {
+            assert_eq!(first,&sizes,"hit areas changed in {name}, solid={solid}");
+        }else{baseline=Some(sizes);}
+        let lenses=frame.shapes.iter().filter(|s|matches!(&s.shape,Shape::Vec(v)
+            if v.iter().any(|e|matches!(e,Shape::Mesh(m) if m.texture_id!=TextureId::default())))).count();
+        assert_eq!(lenses,if active(&p){4}else{0});
     }
 }

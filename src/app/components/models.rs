@@ -1,4 +1,5 @@
 use super::*;
+use crate::review::install::{self as pack, QWEN, SPEECH};
 
 pub(super) const FACE: &str = "ultraface-rfb640-8f4c6592.onnx";
 #[derive(Clone, Copy)]
@@ -50,6 +51,39 @@ fn catalog() -> Vec<Model> {
         use_for: "Поиск вебки · DirectX · копируется из приложения без скачивания",
         bytes: 1_588_012,
     });
+    for (name, label, use_for) in [
+        (
+            SPEECH,
+            "Модули речи",
+            "Запускают Whisper и Parakeet на этом ПК",
+        ),
+        (
+            QWEN,
+            "Qwen3‑VL 2B Instruct",
+            "Оценка клипов · 1,93 ГБ модель и 1,43 ГБ локальная Ollama",
+        ),
+    ] {
+        list.push(Model {
+            spec: Spec {
+                name,
+                label,
+                hash: "",
+                url: "",
+            },
+            bytes: pack::bytes(name),
+            use_for,
+        });
+    }
+    // A small built-in model is available first, then speech and the heavier downloads.
+    list.sort_by_key(|m| match m.spec.name {
+        FACE => 0,
+        SPEECH => 1,
+        "nudenet-320n-ir9.onnx" => 2,
+        "ggml-large-v3-turbo-q5_0.bin" => 3,
+        "nudenet-640m-ir9.onnx" => 4,
+        QWEN => 5,
+        _ => 6,
+    });
     list
 }
 fn size(bytes: u64) -> String {
@@ -77,6 +111,9 @@ fn allowed(root: &Path, path: &Path) -> bool {
         && path.is_file()
 }
 fn installed(root: &Path, s: Spec) -> Option<u64> {
+    if pack::is_pack(s.name) {
+        return pack::installed(root, s.name);
+    }
     let path = s.target(root);
     if !allowed(root, &path) {
         return None;
@@ -84,6 +121,9 @@ fn installed(root: &Path, s: Spec) -> Option<u64> {
     fs::metadata(path).ok().map(|m| m.len())
 }
 fn remove(root: &Path, s: Spec, stop: &AtomicBool) -> R<()> {
+    if pack::is_pack(s.name) {
+        return pack::remove(root, s.name, stop);
+    }
     let path = s.target(root);
     if !allowed(root, &path) {
         return Err("Нет локальной копии".into());
@@ -106,38 +146,61 @@ pub(super) struct Manager {
     all: bool,
     job: Option<(Arc<Progress>, mpsc::Receiver<String>)>,
     message: String,
+    deleting: bool,
+    pub(in crate::app) external_qwen: bool,
+    pub(in crate::app) stop_reviews: bool,
 }
 impl Manager {
-    pub(super) fn busy(&mut self, ui: &mut Ui, p: &Pal) -> bool {
-        let Some((progress, rx)) = &self.job else {
+    fn poll(&mut self) -> bool {
+        let Some((_, rx)) = &self.job else {
             return false;
         };
         match rx.try_recv() {
             Ok(msg) => self.message = msg,
             Err(mpsc::TryRecvError::Disconnected) => self.message = "Операция прервана".into(),
-            Err(mpsc::TryRecvError::Empty) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    if let Ok(msg) = progress.current.lock() {
-                        ui.label(msg.clone());
-                    }
-                    if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
-                        progress.stop.store(true, Relaxed);
-                    }
-                });
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(150));
-                return true;
-            }
+            Err(mpsc::TryRecvError::Empty) => return false,
         }
         self.job = None;
-        false
+        self.deleting = false;
+        true
+    }
+    pub(super) fn busy(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        let Some((progress, _)) = &self.job else {
+            return false;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            if let Ok(msg) = progress.current.lock() {
+                w::wrap(
+                    ui,
+                    p,
+                    if progress.stop.load(Relaxed) {
+                        "Останавливаю…"
+                    } else {
+                        msg.as_str()
+                    },
+                    w::T_HINT,
+                    true,
+                );
+            }
+            if !self.deleting
+                && !progress.stop.load(Relaxed)
+                && w::button(ui, p, "Остановить", Kind::Soft).clicked()
+            {
+                progress.stop.store(true, Relaxed);
+            }
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(180));
+        true
     }
     fn run(&mut self, ctx: egui::Context, items: Vec<Spec>, delete: bool) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         self.job = Some((progress.clone(), rx));
         self.message.clear();
+        self.deleting = delete;
+        self.stop_reviews = delete;
         self.confirm.clear();
         std::thread::spawn(move || {
             let root = store::tools_dir();
@@ -155,6 +218,8 @@ impl Manager {
                 step("Проверка".into());
                 let result = if delete {
                     remove(&root, s, &progress.stop)
+                } else if pack::is_pack(s.name) {
+                    pack::install(&root, s.name, &progress.stop, &step)
                 } else {
                     let row = Row::new(s, &root, &progress);
                     if row.installed {
@@ -170,7 +235,9 @@ impl Manager {
                     Err(e) => errors.push(format!("{} — {e}", s.label)),
                 }
             }
-            let action = if delete {
+            let action = if progress.stop.load(Relaxed) {
+                "Остановлено · завершено"
+            } else if delete {
                 "Удалено"
             } else {
                 "Установлено"
@@ -184,11 +251,63 @@ impl Manager {
         });
     }
 }
+impl Drop for Manager {
+    fn drop(&mut self) {
+        if let Some((p, _)) = &self.job {
+            p.stop.store(true, Relaxed);
+        }
+    }
+}
 impl Panel {
+    pub(in crate::app) fn model_poll(&mut self) -> bool {
+        self.models.poll()
+    }
+    pub(in crate::app) fn model_active(&self) -> bool {
+        self.models.job.is_some()
+    }
+    pub(in crate::app) fn model_progress(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        self.models.busy(ui, p)
+    }
+    pub(in crate::app) fn stopping(&self) -> bool {
+        self.models
+            .job
+            .as_ref()
+            .is_some_and(|(p, _)| p.stop.load(Relaxed))
+    }
+    pub(in crate::app) fn stop_download(&mut self) {
+        if let Some((p, _)) = &self.models.job
+            && !self.models.deleting
+        {
+            p.stop.store(true, Relaxed);
+        }
+    }
+    pub(in crate::app) fn managed_delete_started(&mut self) -> bool {
+        std::mem::take(&mut self.models.stop_reviews)
+    }
+    pub(in crate::app) fn external_rating(&mut self, available: bool) {
+        self.models.external_qwen = available;
+    }
+    pub(in crate::app) fn model_install(&mut self, ui: &Ui, only: Option<&str>) -> bool {
+        if self.job.is_some() || self.model_active() {
+            return false;
+        }
+        let root = store::tools_dir();
+        let todo = catalog()
+            .into_iter()
+            .map(|m| m.spec)
+            .filter(|s| only.is_none_or(|name| name == s.name))
+            .filter(|s| !(s.name == QWEN && self.models.external_qwen))
+            .filter(|s| installed(&root, *s).is_none())
+            .collect::<Vec<_>>();
+        if !todo.is_empty() {
+            self.start_models(ui, todo, false);
+        }
+        true
+    }
     pub(in crate::app) fn models_ui(&mut self, ui: &mut Ui, p: &Pal) {
         let root = store::tools_dir();
         self.progress_ui(ui, p, true);
-        let busy = self.job.is_some() || self.models.busy(ui, p);
+        let busy = self.job.is_some() || self.models.job.is_some();
         if !self.models.message.is_empty() {
             w::wrap(ui, p, &self.models.message, w::T_HINT, true);
         }
@@ -200,7 +319,9 @@ impl Panel {
             ui.push_id(spec.name, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     w::title(ui, p, spec.label, w::T_TEXT);
-                    if let Some(len) = disk {
+                    if self.models.external_qwen && spec.name == QWEN && disk.is_none() {
+                        w::label(ui, p, "Уже в Ollama · 1,93 ГБ", w::T_HINT, true);
+                    } else if let Some(len) = disk {
                         let status = if len.abs_diff(m.bytes) > m.bytes / 5 {
                             "Проверь файл"
                         } else {
@@ -208,7 +329,7 @@ impl Panel {
                         };
                         w::label(ui, p, format!("{status} · {}", size(len)), w::T_HINT, true);
                         if !busy
-                            && w::button(ui, p, "×", Kind::Danger)
+                            && w::button_sized(ui, p, "✕", Kind::Ghost, 32.)
                                 .on_hover_text(format!("Удалить {}", spec.label))
                                 .clicked()
                         {
@@ -222,7 +343,12 @@ impl Panel {
                         }
                     }
                 });
-                w::wrap(ui, p, m.use_for, w::T_HINT, true);
+                let desc = if spec.name == QWEN && self.models.external_qwen && disk.is_none() {
+                    "Внешняя модель. FastClipper не удаляет файлы общей Ollama."
+                } else {
+                    m.use_for
+                };
+                w::wrap(ui, p, desc, w::T_HINT, true);
                 if !self.models.all
                     && self.models.confirm.len() == 1
                     && self.models.confirm[0].name == spec.name
@@ -275,6 +401,12 @@ impl Panel {
         let mut disk = 0;
         let mut left = 0;
         for m in catalog() {
+            if self.models.external_qwen
+                && m.spec.name == QWEN
+                && installed(&root, m.spec).is_none()
+            {
+                continue;
+            }
             if let Some(bytes) = installed(&root, m.spec) {
                 disk += bytes;
                 added.push(m.spec);
@@ -314,7 +446,7 @@ impl Panel {
                 true,
             );
         }
-        if self.job.is_some() || self.models.job.is_some() {
+        if self.job.is_some() || self.models.busy(ui, p) {
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -342,8 +474,8 @@ fn catalog_counts_shared_models_once() {
     let items = catalog();
     let names: HashSet<_> = items.iter().map(|m| m.spec.name).collect();
     assert_eq!(names.len(), items.len());
-    assert_eq!(items.len(), 5);
-    assert_eq!(size(items.iter().map(|m| m.bytes).sum()), "1,36 ГБ");
+    assert_eq!(items.len(), 7);
+    assert_eq!(size(items.iter().map(|m| m.bytes).sum()), "4,74 ГБ");
     assert!(!store::Config::default().neural_enabled);
 }
 #[test]

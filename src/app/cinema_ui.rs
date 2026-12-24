@@ -622,9 +622,9 @@ impl State {
             if let Some(mut n) = self.new_number {
                 ui.horizontal_wrapped(|ui| {
                     w::label(ui, p, "Сезон", w::T_TEXT, true);
-                    ui.add(egui::DragValue::new(&mut n.season).range(0..=999));
+                    crate::w::number(ui,egui::DragValue::new(&mut n.season).range(0..=999));
                     w::label(ui, p, "Серия", w::T_TEXT, true);
-                    ui.add(egui::DragValue::new(&mut n.episode).range(1..=9999));
+                    crate::w::number(ui,egui::DragValue::new(&mut n.episode).range(1..=9999));
                     self.new_number = Some(n);
                     if w::button(ui, p, "Выбрать", Kind::Soft).clicked() {
                         t.ensure(n);
@@ -647,13 +647,13 @@ impl State {
                 &mut self.parts,
             );
             if self.parts == 4 {
-                ui.add(
+                crate::w::number(ui,
                     egui::DragValue::new(&mut self.minutes)
                         .range(0..=999)
                         .suffix(" мин"),
                 );
                 let min = if self.minutes == 0 { 1 } else { 0 };
-                ui.add(
+                crate::w::number(ui,
                     egui::DragValue::new(&mut self.seconds)
                         .range(min..=59)
                         .suffix(" с"),
@@ -1183,7 +1183,7 @@ fn online_controls(
 ) -> (bool, bool) {
     let mut go = false;
     let mut help = false;
-    w::panel(p).show(ui, |ui| {
+    w::glass_group(ui,p,w::panel(p),|ui| {
         if busy {
             ui.disable();
         }
@@ -1269,7 +1269,7 @@ fn online_controls(
                     if let Some((a, b)) = &mut selection.range {
                         w::label(ui, p, "С", w::T_TEXT, true);
                         let before = *b - *a;
-                        let start = ui.add(
+                        let start = crate::w::number(ui,
                             w::time_field(a, 1)
                                 .speed(0.25)
                                 .range(0.0..=(offer.duration - 0.5).max(0.)),
@@ -1279,7 +1279,7 @@ fn online_controls(
                         }
                         start.on_hover_text("Введи время, например 1:15:30");
                         w::label(ui, p, "до", w::T_TEXT, true);
-                        ui.add(
+                        crate::w::number(ui,
                             w::time_field(b, 1)
                                 .speed(0.25)
                                 .range((*a + 0.5).min(offer.duration)..=offer.duration),

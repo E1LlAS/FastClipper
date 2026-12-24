@@ -74,8 +74,8 @@ const SETUP_PLAN: &[S] = &[
 const GLASS_PLAN: &[S] = &[
     S::Wait(0.65), S::Shot("clips"),
     S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.65), S::Shot("appearance"),
-    S::Pointer(311.,175.,None), S::Wait(0.2),
-    S::Pointer(332.,175.,None), S::Pointer(352.,175.,None), S::Pointer(368.,175.,None),
+    S::Pointer(444.,240.,None), S::Wait(0.2),
+    S::Pointer(462.,240.,None), S::Pointer(478.,240.,None), S::Pointer(493.,240.,None),
     S::Shot("reflection"), S::Wait(0.36), S::Shot("settled"),
     S::Pointer(680.,92.,None),S::Wait(0.3), S::Shot("rest"),S::Wait(0.3),
 ];
@@ -585,6 +585,88 @@ const PLAN: &[S] = &[
 
 // Два запуска с одной тестовой библиотекой. Второй должен открыть проект с диска.
 // Изолированный профиль содержит черновик с коротким тестовым видео.
+fn survey_size() -> egui::Vec2 {
+    if std::env::var("FC_TEST_SURVEY").as_deref()==Ok("wide"){egui::vec2(1480.,900.)}else{egui::vec2(1100.,680.)}
+}
+// Isolated sample library. The test driver provides the local files and a
+// public channel with watching turned off. This plan never starts an export.
+const LIBRARY: &[S] = &[
+    S::Do(|a,ctx,_|{
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1331.,798.)));
+        a.go_tab(0,a.now());
+    }),
+    S::Wait(2.2), S::Shot("clips"), S::Wait(0.15),
+    S::Do(|a,_,_|a.go_tab(2,a.now())), S::Wait(5.2), S::Shot("records"), S::Wait(0.15),
+    S::Do(|a,_,_|a.go_tab(6,a.now())), S::Wait(0.5), S::Shot("history"), S::Wait(0.15),
+    S::Do(|a,_,_|a.go_tab(3,a.now())), S::Wait(0.5), S::Shot("video"), S::Wait(0.15),
+    S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.5), S::Shot("style"), S::Wait(0.15),
+    S::Do(|a,_,_|a.test_preferences(4)), S::Wait(0.5), S::Shot("models"), S::Wait(0.15),
+    S::Do(|a,_,_| {
+        a.go_tab(0,a.now());
+        a.test_kind(3);
+        let fixture=a.visible(0).into_iter().find(|c|c.id=="qa-first")
+            .expect("QA library requires the local qa-first clip");
+        a.open_editor(Some(fixture),a.now());
+    }),
+    S::Wait(1.0), S::Do(|a,_,_|{
+        a.editor.survey_test(0);
+        a.editor.e.mode="split".into();
+        a.editor.e.default_rects();
+    }),
+    S::Wait(0.6), S::Shot("frames"), S::Wait(0.2),
+    S::Pointer(1284.,88.,None), S::Wait(0.15),
+    S::Pointer(1284.,88.,Some(true)), S::Wait(0.04), S::Pointer(1284.,88.,Some(false)),
+    S::Wait(0.3), S::Shot("clicked"), S::Wait(0.18),
+    S::Do(|_,ctx,log|{
+        let id=egui::Id::unique("export_container_picker");
+        log.push(format!("format picker by click: {}",egui::Popup::is_id_open(ctx,id)));
+        egui::Popup::open_id(ctx,id);
+    }),
+    S::Wait(0.4), S::Shot("formats"), S::Wait(0.18),
+];
+
+const SURVEY: &[S] = &[
+    S::Do(|_,ctx,_|ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(survey_size()))),
+    S::Do(|a,_,_| a.go_tab(0,a.now())), S::Wait(0.45), S::Shot("clips"), S::Wait(0.12),
+    S::Pointer(1024.,28.,None), S::Wait(0.08), S::Shot("gear1"),
+    S::Wait(0.21), S::Shot("gear2"), S::Pointer(1024.,28.,Some(true)),
+    S::Wait(0.10), S::Shot("press"), S::Wait(0.15), S::Pointer(455.,28.,Some(false)),
+    S::Wait(0.4), S::Shot("gear3"),
+    S::Do(|a,_,_| a.go_tab(2,a.now())), S::Wait(0.45), S::Shot("records"), S::Wait(0.12),
+    S::Do(|a,_,_| a.go_tab(4,a.now())), S::Wait(0.45), S::Shot("desk"), S::Wait(0.12),
+    S::Do(|a,_,_| a.go_tab(3,a.now())), S::Wait(0.45), S::Shot("video"), S::Wait(0.12),
+    S::Do(|a,_,_| a.go_tab(6,a.now())), S::Wait(0.45), S::Shot("history"), S::Wait(0.12),
+    S::Do(|a,_,_| a.test_preferences(0)), S::Wait(0.45), S::Shot("save"), S::Wait(0.12),
+    S::Do(|a,_,_| a.test_preferences(1)), S::Wait(0.45), S::Shot("live"), S::Wait(0.12),
+    S::Do(|a,_,_| a.test_preferences(2)), S::Wait(0.45), S::Shot("style"), S::Wait(0.12),
+    S::Do(|a,_,_| a.test_preferences(3)), S::Wait(0.45), S::Shot("program"), S::Wait(0.12),
+    S::Do(|a,_,_| a.test_preferences(4)), S::Wait(0.45), S::Shot("models"), S::Wait(0.12),
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(survey_size()));
+        a.test_yt_clips();
+        a.go_tab(crate::app::VIDEO_TAB,a.now());
+        a.test_kind(3);
+        let fixture = a.visible(crate::app::VIDEO_LIST).into_iter().find(|c|c.id=="qa-first")
+            .expect("QA export needs local qa-first in isolated Video library");
+        a.open_editor(Some(fixture),a.now());
+        assert!(!a.editor.e.path.is_empty(), "QA export could not open the local fixture");
+    }),
+    S::Wait(0.9),
+    S::Do(|a,_,_| a.editor.survey_test(0)), S::Wait(0.45), S::Shot("frames"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(12)), S::Wait(1.), S::Shot("splice"), S::Wait(0.18),
+    S::Do(|a,_,_| a.editor.survey_test(1)), S::Wait(0.45), S::Shot("text"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(2)), S::Wait(0.45), S::Shot("subs"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(3)), S::Wait(0.45), S::Shot("media"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(4)), S::Wait(0.45), S::Shot("background"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(5)), S::Wait(0.45), S::Shot("picture"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(6)), S::Wait(0.45), S::Shot("blur"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(7)), S::Wait(0.45), S::Shot("sound"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(8)), S::Wait(0.45), S::Shot("more"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(9)), S::Wait(0.45), S::Shot("director"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(10)), S::Wait(0.45), S::Shot("publish"), S::Wait(0.12),
+    S::Do(|a,_,_| a.editor.survey_test(11)), S::Wait(0.45), S::Shot("tracks"), S::Wait(0.12),
+];
+
 const EXPORT_PROGRESS_PLAN: &[S] = &[
     S::Do(|a,ctx,_| {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.)));
@@ -609,7 +691,8 @@ const EXPORT_PROGRESS_PLAN: &[S] = &[
     S::Do(|a,_,log| {
         log.push(format!("Черновик {} · экспорт {:?}",a.editor.has_draft("qa-first"),a.test_edited_file()));
     }),
-    S::Wait(0.4),
+    S::Wait(0.4), S::Do(|a,_,_| a.editor.test_output_options()),
+    S::Wait(0.4), S::Shot("publication"), S::Wait(0.35),
 ];
 
 const DRAFT_PLAN: &[S] = &[
@@ -841,7 +924,8 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let plan = if std::env::var_os("FC_TEST_CLIP_THUMBS").is_some() { CLIP_THUMBS_PLAN }
+    let plan = if std::env::var_os("FC_TEST_LIBRARY").is_some() { LIBRARY }
+        else if std::env::var_os("FC_TEST_CLIP_THUMBS").is_some() { CLIP_THUMBS_PLAN }
         else if std::env::var_os("FC_TEST_GLASS").is_some() { GLASS_PLAN }
         else if std::env::var_os("FC_TEST_START").is_some() { START_PLAN }
         else if std::env::var_os("FC_TEST_CINEMA").is_some() && std::env::var_os("FC_TEST_CINEMA_REMOTE").is_some() { CINEMA_ONLINE }
@@ -864,6 +948,7 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         else if std::env::var_os("FC_TEST_SPEED").is_some() { SPEED_PLAN }
         else if std::env::var_os("FC_TEST_HISTORY").is_some() { HISTORY_PLAN }
         else if std::env::var_os("FC_TEST_PREVIEW").is_some() { PREVIEW_PLAN }
+        else if std::env::var_os("FC_TEST_SURVEY").is_some() { SURVEY }
         else if std::env::var_os("FC_TEST_EXPORT_PROGRESS").is_some() { EXPORT_PROGRESS_PLAN }
         else if std::env::var_os("FC_TEST_DRAFTS").is_some() { DRAFT_PLAN }
         else if std::env::var_os("FC_TEST_RECORDING").is_some() { RECORDING_PLAN } else { PLAN };

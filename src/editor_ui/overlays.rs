@@ -248,7 +248,7 @@ impl EditorUi {
             ui.horizontal(|ui| {
                 w::form_label(ui,p,"Сила",74.,true);
                 ui.spacing_mut().slider_width = (ui.available_width()-72.).clamp(48.,200.);
-                ui.add(egui::Slider::new(&mut self.e.blurs[i].strength,1.0..=100.0).integer().suffix(" %"));
+                crate::w::number(ui,egui::Slider::new(&mut self.e.blurs[i].strength,1.0..=100.0).integer().suffix(" %"));
             });
             w::check(ui,p,&mut self.e.blurs[i].feather,"Мягкие края");
             self.overlay_times(ui,p,Layer::Blur(i));

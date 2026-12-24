@@ -351,7 +351,7 @@ fn chat_access(channel_id: u64) -> R<(String, String, String)> {
     Ok((host.to_string(), format!("/{path}"), token))
 }
 
-fn b64(data: &[u8]) -> String {
+pub(crate) fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for ch in data.chunks(3) {
@@ -694,7 +694,11 @@ fn public_vod(row: &Value, login: &str) -> Option<Vod> {
     let title = s(row, "session_title");
     let date = row["start_time"].as_str().filter(|s| !s.is_empty())
         .or_else(|| row["created_at"].as_str()).unwrap_or_default();
+    // The top-level thumbnail is the channel's current broadcast (shared
+    // across the entire list). Use the video's own public cover instead.
+    let cover=format!("https://web.kick.com/api/v1/videos/{uuid}/thumbnail.jpeg");
     Some(Vod {
+        cover,
         id: format!("{CLIP_PREFIX}{login}:{}", uuid.to_ascii_lowercase()),
         title,
         length: n(row, "duration") / 1_000,
@@ -782,7 +786,9 @@ mod vod_tests {
             "created_at": "2026-12-01T10:59:49Z",
             "categories": [{"name": "Chess"}]
         });
+        row["thumbnail"]=json!({"src":"https://web.kick.com/api/v1/channels/1/thumbnail.jpeg"});
         let result = public_vod(&row, "test-nick").unwrap();
+        assert_eq!(result.cover,format!("https://web.kick.com/api/v1/videos/{UUID}/thumbnail.jpeg"));
         assert_eq!((result.length, result.views, result.game.as_str()), (83, 17, "Chess"));
         row["video"]["is_private"] = json!(true);
         assert!(public_vod(&row, "test-nick").is_none());

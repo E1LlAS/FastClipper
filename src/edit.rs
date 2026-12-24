@@ -547,7 +547,11 @@ pub fn banner_at(anim: &str, out: &str, k: f64, left: f64) -> (f64, f64, f64, f6
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubStyle {
+    pub plate_color:String,
+    pub plate_alpha:u8,
+    pub pad_x:u8, pub pad_y:u8,pub radius:u8,
     pub font: String,
     pub size: f32,
     pub color: String,
@@ -563,6 +567,7 @@ impl Default for SubStyle {
         let fonts = paint::available();
         Self {
             font: fonts.first().map(|s| s.to_string()).unwrap_or_default(),
+            plate_color:"Чёрный".into(),plate_alpha:59,pad_x:23,pad_y:16,radius:20,
             size: 72.0,
             color: "Белый".into(),
             y: 0.7,
@@ -804,6 +809,8 @@ pub enum Src {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Edit {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub(crate) reel: Option<crate::editor_ui::sequence::Reel>,
     pub path: String,
     pub dur: f64,
     pub size: (u32, u32),
@@ -863,6 +870,7 @@ pub struct Edit {
 impl Default for Edit {
     fn default() -> Self {
         let mut e = Self {
+            reel:None,
             path: String::new(),
             dur: 0.0,
             size: (1280, 720),
@@ -1599,19 +1607,17 @@ impl Edit {
     }
 
     pub fn sub_strip_h(&self, w: u32) -> u32 {
-        ((self.sub.size * w as f32 / 1080.0 * 2.8) as u32 / 2 * 2 + 8).max(16)
+        let extra=if self.sub.plate {2.*self.sub.pad_y as f32}else{0.};
+        (((self.sub.size.clamp(8.,240.)*2.8+extra)*w as f32/1080.) as u32 /2*2+8).max(16)
     }
 
     /// Размер шрифта: как в настройке, но длинная фраза сжимается до ширины кадра.
     pub fn sub_px(&self, text: &str, w: u32) -> f32 {
         let Some(f) = paint::font(&self.sub.font) else { return 20.0 };
         let mut size = (self.sub.size * w as f32 / 1080.0).max(8.0);
-        for _ in 0..12 {
-            if paint::width(&f, size, text) <= w as f32 * 0.92 {
-                break;
-            }
-            size *= 0.92;
-        }
+        let pad=if self.sub.plate{self.sub.pad_x as f32*w as f32/1080.}else{0.};
+        let space=(w as f32*0.94-2.*pad).max(1.);
+        size*= (space/paint::width(&f,size,text).max(1.)).min(1.);
         size.max(6.0)
     }
 
@@ -1694,8 +1700,14 @@ impl Edit {
         let cap = asc * 0.72;
         let basey = sh as f32 / 2.0 + cap / 2.0 + drop * base;
         if self.sub.plate {
-            let pad = base * 0.32;
-            paint::fill_rounded(&mut im, left - pad, basey - cap - pad * 0.9, left + total + pad, basey + (-desc).min(base * 0.25) + pad * 0.6, base * 0.28, Rgba([0, 0, 0, (150.0 * alpha) as u8]));
+            let k=w as f32/1080.;
+            let px=self.sub.pad_x as f32*k;
+            let py=self.sub.pad_y as f32*k;
+            let [r,g,b]=paint::color(&self.sub.plate_color);
+            let x0=left-px;let x1=left+total+px;
+            let y0=basey-cap-py;let y1=basey+(-desc).min(base*0.25)+py;
+            let radius=(self.sub.radius as f32*k).min(0.499*(x1-x0).min(y1-y0)).max(0.);
+            paint::fill_rounded(&mut im,x0,y0,x1,y1,radius,Rgba([r,g,b,(2.55*self.sub.plate_alpha.min(100) as f32*alpha).round() as u8]));
         }
         // «Печатается»: место под фразу то же, видны только первые буквы
         let shown: String = if chars >= 0 { text.chars().take(chars as usize).collect() } else { text.clone() };

@@ -19,11 +19,11 @@ pub(crate) const VIDEO_TAB: usize = 3;
 pub(crate) const DESKTOP_TAB: usize = 4;
 const SETTINGS_TAB: usize = 5;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SettingsAnchor { #[default] Gpu, SubtitleSearch, Upscale }
+pub(crate) enum SettingsAnchor { #[default] Gpu, SubtitleSearch, Upscale, Review }
 
 impl SettingsAnchor {
     fn page(self) -> usize {
-        match self { Self::Gpu => 0, Self::SubtitleSearch | Self::Upscale => 4 }
+        match self { Self::Gpu => 0, Self::SubtitleSearch | Self::Upscale | Self::Review => 4 }
     }
 }
 
@@ -371,7 +371,7 @@ fn tone(t: &str) -> Option<u8> {
         None
     }
 }
-const TRANS: f64 = 0.34;
+const TRANS: f64 = 0.155;
 
 pub const SCALE_TEXT: &str = "75 и выше — Огонь. 55–74 — Хороший. 35–54 — Средний. Ниже 35 — Слабый.
 
@@ -389,7 +389,7 @@ pub const SCALE_TEXT: &str = "75 и выше — Огонь. 55–74 — Хор�
   • слышимый подъём от 3 до 6 секунд подряд — до 20
   • отдельное название — до 5
 
-У ранее сохранённых клипов остаётся прежняя оценка.";
+При включённой оценке ИИ это первичные баллы. После разбора учитываются событие, развязка, контекст, завершённость и темп. Сохранённые клипы можно оценить в «Настройки → Нейросети».";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
@@ -403,6 +403,7 @@ enum Col {
 
 #[derive(Default)]
 struct ClipList {
+    rows: bool,
     kind: usize,
     search: String,
     sort: Option<(Col, bool)>,
@@ -411,6 +412,10 @@ struct ClipList {
 }
 
 mod components;
+mod review_ui;
+mod clip_thumb;
+mod cards;
+mod recordings;
 mod live_options;
 pub(crate) mod desktop;
 mod update_ui;
@@ -433,10 +438,10 @@ pub struct App {
     theme: String,
     tab: usize,
     components: components::Panel,
+    model_check: crate::review::Installer,
     desk:desktop::State,
     tab_t0: f64,
     page: usize,
-    page_from: usize,
     page_t0: f64,
     status: String,
     progress: f32,
@@ -461,6 +466,8 @@ pub struct App {
     confirm_uninstall: Option<[bool; 3]>,
     vod_login: String,
     vods: Vec<Vod>,
+    vod_covers: recordings::Covers,
+    vod_rows: bool,
     vod_sel: Option<String>,
     vod_url: String,
     /// Проверяем формат ссылки только при изменении поля, а не в каждом кадре.
@@ -493,6 +500,7 @@ pub struct App {
     /// Левый и правый край карточки вкладки: по ним плашка встаёт по центру.
     card_x: (f32, f32),
     /// Ник из приветственного окна и стример, у которого надо собрать клипы зрителей сразу после добавления.
+    setup_models: bool,
     setup_nick: String,
     collect_after: Option<String>,
     /// Стример, у которого нажали крестик, и когда: второй клик за три секунды убирает его из списка.
@@ -596,10 +604,10 @@ impl App {
             theme,
             tab: 0,
             components: Default::default(),
+            model_check: Default::default(),
             desk:Default::default(),
             tab_t0: -10.0,
             page: 0,
-            page_from: 0,
             page_t0: -10.0,
             // пока ничего не случилось, строка состояния сама пишет, что сейчас делает программа (см. statusbar)
             status: String::new(),
@@ -622,6 +630,8 @@ impl App {
             confirm_uninstall: std::env::var("FC_UNINSTALL").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| [true, true, false]),
             vod_login: first,
             vods: vec![],
+            vod_covers: Default::default(),
+            vod_rows: false,
             vod_sel: None,
             vod_url: String::new(),
             video: video::State::default(),
@@ -648,6 +658,7 @@ impl App {
             t_start: std::time::Instant::now(),
             toast: None,
             card_x: (0.0, 0.0),
+            setup_models:false,
             setup_nick: String::new(),
             collect_after: None,
             remove_group: None,
@@ -988,16 +999,16 @@ impl App {
                         w::slider_u32(ui, &mut cfg.sensitivity, 1, 5, "");
                         ui.horizontal_wrapped(|ui| {
                             w::label(ui, p, "До момента", w::T_TEXT, false);
-                            ui.add(egui::DragValue::new(&mut cfg.pre).range(3..=60).suffix(" с"));
+                            crate::w::number(ui,egui::DragValue::new(&mut cfg.pre).range(3..=60).suffix(" с"));
                             w::label(ui, p, "После", w::T_TEXT, false);
-                            ui.add(egui::DragValue::new(&mut cfg.post).range(3..=30).suffix(" с"));
+                            crate::w::number(ui,egui::DragValue::new(&mut cfg.post).range(3..=30).suffix(" с"));
                         });
                         w::check(ui, p, &mut cfg.context, "Захватить фразу и реакцию целиком");
                     }
                 } else if d.mode == 1 {
                     w::label(ui, p, "Длительность части", w::T_TEXT, false);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(" с"));
+                        crate::w::number(ui,egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(" с"));
                         let presets = [30, 60, 120, 300];
                         let mut preset = presets.iter().position(|&s| s == d.seconds).unwrap_or(presets.len());
                         if w::seg(ui, p, "recording_seconds", &["30 с", "1 мин", "2 мин", "5 мин"], &mut preset) {
@@ -1115,48 +1126,10 @@ impl App {
         self.thumb_lru.push_back(c.id.clone());
         self.thumb_pending.insert(c.id.clone());
         self.thumbs.insert(c.id.clone(), Thumb::Loading);
-        let files = c.files.clone();
-        let src = if c.edited() { String::new() } else { c.src.clone() };
+        let paths=clip_thumb::candidates(c);
         let (id, dur, tx, ctx) = (c.id.clone(), c.duration, self.thumb_tx.clone(), self.editor.ctx().clone());
         std::thread::spawn(move || {
-            let img = (|| {
-                let dir = store::cache_dir().join("thumbs");
-                let _ = std::fs::create_dir_all(&dir);
-                let out = dir.join(format!("{}.jpg", store::safe_name(&id)));
-                let im = match image::open(&out) {
-                    Ok(im) => im,
-                    Err(_) => {
-                        // A broken cache entry is not a permanent failure. File
-                        // probing and decoding stay entirely off the UI thread.
-                        let f = files.into_iter().chain(std::iter::once(src))
-                            .find(|f| !f.is_empty() && Path::new(f).is_file())?;
-                        let tmp = out.with_extension("part.jpg");
-                        let o = tmp.to_string_lossy().to_string();
-                        let stop = std::sync::atomic::AtomicBool::new(false);
-                        let timeout = std::time::Duration::from_secs(8);
-                        let at = format!("{:.2}", if dur.is_finite() { (dur * 0.3).clamp(0.0, 20.0) } else { 0.0 });
-                        let decode = |at: &str| {
-                            let _ = std::fs::remove_file(&tmp);
-                            let r = crate::ff::run_stoppable(&[
-                                "-ss", at, "-threads", "1", "-i", f.as_str(), "-frames:v", "1",
-                                "-filter_threads", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2",
-                                "-q:v", "4", "-threads", "1", o.as_str()
-                            ], &stop, timeout);
-                            if crate::ff::ok(&r) { image::open(&tmp).ok() } else { None }
-                        };
-                        let result = decode(&at).or_else(|| if at == "0.00" { None } else { decode("0.00") });
-                        if result.is_some() {
-                            // Promote only a fully decoded JPEG. An interrupted
-                            // write will be retried rather than poisoning cache.
-                            let _ = std::fs::remove_file(&out);
-                            let _ = std::fs::rename(&tmp, &out);
-                        }
-                        let _ = std::fs::remove_file(&tmp);
-                        result?
-                    }
-                }.thumbnail(640, 360).to_rgb8();
-                Some(egui::ColorImage::from_rgb([im.width() as usize, im.height() as usize], im.as_raw()))
-            })();
+            let img=clip_thumb::load(&id,dur,&paths);
             let _ = tx.send((id, img));
             ctx.request_repaint();
         });
@@ -1337,6 +1310,7 @@ impl App {
                     if login != self.vod_login {
                         continue;
                     }
+                    self.vod_covers = Default::default();
                     self.vods_loading = false;
                     self.vods_failed = r.is_err();
                     self.vods_for = login.clone();
@@ -1472,13 +1446,13 @@ impl App {
     // ---------- окно ----------
 
     pub fn frame(&mut self, ui: &mut Ui) {
+        self.model_tick(ui);
         self.cfg(|cfg| w::sync_icon_skin(ui.ctx(), cfg));
         ui.ctx().options_mut(|opts| opts.zoom_with_keyboard = self.tab != 1);
         let now = self.t_start.elapsed().as_secs_f64();
         self.events(now);
         if let Some(anchor)=ui.ctx().data_mut(|d| d.remove_temp::<SettingsAnchor>(egui::Id::unique("dependency_settings_link"))) {
             self.page=0;
-            self.page_from=0;
             self.desk.settings=anchor.page();
             self.page_t0=now-TRANS;
             self.settings_anchor=Some(anchor);
@@ -1496,7 +1470,7 @@ impl App {
             self.compact_streamers_refocus=false;
         }
         let hide = minimal || streamer_overlay || TABS[self.tab] == "Редактор";
-        let compactness = w::ease_out(ui.ctx().animate_bool_with_time(Id::unique("side_hide"), hide, 0.3));
+        let compactness=w::glide(ui,Id::unique("side_hide"),f32::from(hide),0.17);
         // Reserve the header before laying out the streamer drawer.
         self.main_navigation(ui,&p,now,streamer_overlay);
         self.sidebar(ui,&p,now,compactness);
@@ -1515,7 +1489,9 @@ impl App {
             let inner = rect.shrink(w::GAP_L);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt(("tab", self.tab)).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(rect.shrink(1.0));
-            child.multiply_opacity(e.max(0.02));
+            if w::motion(ui) {
+                child.multiply_opacity(0.84+0.16*e);
+            }
             let tab = TABS[self.tab];
             let mut draw = |child: &mut Ui| match tab {
                 "Рабочий стол" => self.tab_desktop(child,&p,now),
@@ -1584,7 +1560,7 @@ impl App {
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
         self.cinema.finish_sample_frame();
         self.show_toast(ui.ctx(), &p, now);
-        if self.theme.starts_with("ny") {
+        if self.theme.starts_with("ny") && !crate::logo::CALM.load(std::sync::atomic::Ordering::Relaxed) {
             w::snow(ui.ctx(), now);
         }
         // Сначала сохраняем черновик при уходе из редактора, потом выбираем нужный список.
@@ -1724,7 +1700,7 @@ impl App {
                 let right = if t > 0.01 { 360.0 * t } else { 0.0 };
                 let (ir, _) = ui.allocate_exact_size(vec2(16.0, 22.0), Sense::hover());
                 // в редакторе строка молчит, пока нечего сказать: тогда и значка нет
-                if !(self.status.is_empty() && quiet) {
+                if self.toast.is_none() && !(self.status.is_empty() && quiet) {
                     w::icon(ui, ir.center(), '\u{e2ce}', 15.0, p.muted);
                 }
                 let wv = (ui.available_width() - right).max(100.0);
@@ -1741,7 +1717,7 @@ impl App {
                             _ => format!("Слежу за каналами · {on}"),
                         }
                     };
-                    ui.add(egui::Label::new(egui::RichText::new(if self.status.is_empty() { &idle } else { &self.status }).font(w::f(w::T_HINT)).color(p.muted)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(if self.toast.is_some() { "" } else if self.status.is_empty() { idle.as_str() } else { self.status.as_str() }).font(w::f(w::T_HINT)).color(p.muted)).truncate());
                 });
                 if t > 0.01 {
                     ui.multiply_opacity(t);
@@ -1846,7 +1822,7 @@ impl App {
     fn streamer_cards(&mut self, ui: &mut Ui, p: &Pal) {
         let streamers = self.cfg(|c| c.streamers.clone());
         if streamers.is_empty() {
-            w::wrap(ui, p, "Здесь появятся каналы, за которыми ты следишь.", w::T_HINT, true);
+            w::wrap(ui, p, "Введи ник или ссылку на канал и нажми «Добавить».", w::T_HINT, true);
             return;
         }
         let now = self.now();
@@ -1873,7 +1849,8 @@ impl App {
         let folded=self.cfg(|c|c.folded_cards.clone());
         for s in &streamers {
             let fill = if p.side == p.card { p.field } else { p.card };
-            egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin { left: 12, right: 10, top: 10, bottom: 10 }).show(ui, |ui| {
+            let frame=egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin { left: 12, right: 10, top: 10, bottom: 10 });
+            w::glass_group(ui,p,frame,|ui| {
                 ui.set_width(ui.available_width());
                 let others = linked.get(&s.login);
                 let closed=folded.contains(&s.login);
@@ -2145,6 +2122,20 @@ impl App {
         if mode==0 && self.first_home(){self.simple_home(ui,p,now);return;}
         let live = mode == 1;
         let li = mode;
+        let gallery=!live && ui.available_width()>=490. && ui.available_height()>=360.;
+        if gallery {
+            ui.horizontal(|ui|{
+                w::title(ui,p,if mode==0 {"Мои клипы"} else {"Видеотека"},22.);
+                let labels=["Карточки","Список"];
+                let free=ui.available_width()-w::seg_width(ui,&labels);
+                if free>=222. {self.score_order(ui,p,li);}
+                if free>=132. {self.review_menu(ui,p,li);}
+                ui.add_space((ui.available_width()-w::seg_width(ui,&labels)-14.).max(0.));
+                let mut v=usize::from(self.lists[li].rows);
+                if w::seg(ui,p,("display",li),&labels,&mut v){self.lists[li].rows=v==1;}
+            });
+            ui.add_space(4.);
+        }
         if live {
             let status = self.eng.status.lock().unwrap().clone();
             let names: Vec<String> = self.cfg(|c| c.streamers.iter().filter(|s| s.watch && status.get(&s.login).is_some_and(|x| x.live)).map(|s| if s.name.is_empty() { s.login.clone() } else { s.name.clone() }).collect());
@@ -2176,7 +2167,7 @@ impl App {
                     self.lists[li].kind = k;
                 }
                 let clear = !self.lists[li].search.is_empty();
-                let sw = (ui.available_width() - if clear { w::CTL_H + 8.0 } else { 0.0 }).clamp(120.0, 280.0);
+                let sw = (ui.available_width() - 26. - if clear { w::CTL_H + 8.0 } else { 0.0 }).clamp(120.0, 280.0);
                 w::input(ui, p, &mut self.lists[li].search, if sw < 215.0 { "\u{e30c}  Поиск" } else if mode == 2 { "\u{e30c}  Название клипа" } else { "\u{e30c}  Стример или название" }, sw);
                 if clear && w::button(ui, p, "✕", Kind::Soft).on_hover_text("Очистить поиск").clicked() {
                     self.lists[li].search.clear();
@@ -2195,7 +2186,11 @@ impl App {
             ((PREVIEW_H + w::GAP_S) * pk).round()
         } else { 0.0 };
         let list_h=ui.available_height()-if has_sel{w::GAP_S*2.+18.+w::CTL_H+strip_h}else{0.};
-        self.table(ui, p, &clips, li, list_h);
+        if gallery && !self.lists[li].rows && !clips.is_empty() {
+            self.clip_grid(ui,p,&clips,li,list_h);
+        } else {
+            self.table(ui, p, &clips, li, list_h);
+        }
         if !has_sel{
             if ui.ui_contains_pointer() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i|i.modifiers.command && i.key_pressed(Key::A)){
                 self.lists[li].sel=clips.iter().map(|c|c.id.clone()).collect();
@@ -2401,7 +2396,7 @@ impl App {
         let th = PREVIEW_H - 16.0;
         let (tex, aspect) = match self.thumbs.get(&c.id) {
             Some(Thumb::Ready(t)) => (Some(t.id()), (t.size_vec2().x / t.size_vec2().y.max(1.0)).clamp(0.4, 1.9)),
-            _ => (None, 9.0 / 16.0),
+            _ => (None, 16.0 / 9.0),
         };
         let tr = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2((th * aspect).round(), th));
         let resp = ui.interact(tr, Id::unique(("thumb", &c.id)), Sense::click());
@@ -2456,13 +2451,19 @@ impl App {
         if c.is_slice() || c.is_full_recording() {
             return;
         }
-        let grade = if c.grade.is_empty() { crate::score::grade(c.score).to_string() } else { c.grade.clone() };
+        let grade = c.rating_grade().to_string();
         let gc = fade(w::grade_color(p, &grade));
         text_clip.text(pos2(x + 8.0, cy + 24.0), Align2::CENTER_CENTER, w::grade_icon(&grade), w::f(16.0), gc);
-        let g = text_clip.layout_no_wrap(format!("{} {grade}", c.score), w::fb(w::T_TEXT), gc);
+        let g = text_clip.layout_no_wrap(format!("{} {grade}", c.rating()), w::fb(w::T_TEXT), gc);
         let gw = g.size().x;
         text_clip.galley(pos2(x + 22.0, cy + 24.0 - g.size().y / 2.0), g, gc);
-        if !c.why.trim().is_empty() {
+        if let Some(review)=&c.neural_review {
+            let tx=x+22.0+gw+12.0;
+            let info=Rect::from_min_max(pos2(x,cy+10.),r.right_bottom());
+            ui.interact(info,ui.scope_id().with("preview_score"),Sense::hover()).on_hover_text(c.rating_hint());
+            let text=fit_text(&text_clip,&format!("ИИ · {}",review.evidence()),w::f(w::T_HINT),(r.right()-tx-14.).max(0.),false);
+            text_clip.text(pos2(tx,cy+24.),Align2::LEFT_CENTER,text,w::f(w::T_HINT),fade(p.muted));
+        } else if !c.why.trim().is_empty() {
             // у слабого и среднего клипа сначала говорим, чего ему не хватило, потом разбор баллов
             let weak = crate::score::weak_points(&c.why);
             // «не хватило» тёплым цветом, разбор приглушённым; что не влезло до правого края, сворачивается в многоточие
@@ -2521,10 +2522,10 @@ impl App {
         if let Some((col, desc)) = self.lists[mode].sort {
             v.sort_by(|a, b| {
                 let o = match col {
-                    Col::Score => a.score.cmp(&b.score),
+                    Col::Score => a.rating().cmp(&b.rating()),
                     Col::Login => a.login.to_lowercase().cmp(&b.login.to_lowercase()),
-                    Col::Source if mode == VIDEO_LIST => video::Filter::display(a).cmp(video::Filter::display(b)).then(b.score.cmp(&a.score)),
-                    Col::Source => a.source.cmp(&b.source).then(b.score.cmp(&a.score)),
+                    Col::Source if mode == VIDEO_LIST => video::Filter::display(a).cmp(video::Filter::display(b)).then(b.rating().cmp(&a.rating())),
+                    Col::Source => a.source.cmp(&b.source).then(b.rating().cmp(&a.rating())),
                     Col::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
                     Col::Dur => a.duration.total_cmp(&b.duration),
                     Col::Created => a.created.cmp(&b.created),
@@ -2552,11 +2553,12 @@ impl App {
         let tw = (full - fixed - 24.0).max(140.0);
         let width = |c: &(Col, &str, f32)| if c.2 == 0.0 { tw } else { c.2 };
         let (outer, _) = ui.allocate_exact_size(vec2(full, h.max(120.0)), Sense::hover());
-        ui.painter().rect_filled(outer, CornerRadius::same(12), p.field);
+        if !p.glass || p.glass_opaque { ui.painter().rect_filled(outer, CornerRadius::same(12), p.field); }
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(outer.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        if !clips.is_empty(){
         // заголовки
         let (hr, _) = inner.allocate_exact_size(vec2(outer.width() - 12.0, 32.0), Sense::hover());
-        inner.painter().rect_filled(hr, CornerRadius::same(8), p.soft);
+        if p.glass && !p.glass_opaque {w::paint_control_surface(inner.painter(),hr,p,10);}else{inner.painter().rect_filled(hr, CornerRadius::same(8), p.soft);}
         let mut x = hr.left() + 10.0;
         for c in &cols {
             let r = Rect::from_min_size(pos2(x, hr.top()), vec2(width(c), hr.height()));
@@ -2585,6 +2587,7 @@ impl App {
                 inner.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             x += width(c);
+        }
         }
         if clips.is_empty() && li == 0 && self.lists[li].search.trim().is_empty() && matches!(self.lists[li].kind, ORIGINAL | ALL) {
             // Сбор клипов зрителей уже доступен над списком.
@@ -2648,7 +2651,7 @@ impl App {
                     let bar = Rect::from_min_size(pos2(r.left() + 1.0, r.top() + 9.0), vec2(3.0, (r.height() - 18.0) * sel_t));
                     ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
                 }
-                let grade = if c.grade.is_empty() { crate::score::grade(c.score as i32).to_string() } else { c.grade.clone() };
+                let grade = c.rating_grade().to_string();
                 let gc = w::grade_color(p, &grade);
                 let mut x = r.left() + 10.0;
                 for col in &cols {
@@ -2677,20 +2680,18 @@ impl App {
                         if c.is_slice() || c.is_full_recording() {
                             pnt.text(pos2(cell.left() + 13.0, cy), Align2::CENTER_CENTER, "—", w::f(w::T_HINT), p.muted);
                         } else {
-                            let audio_only = (c.score > 0).then(|| crate::score::sound_only_details(&c.why)).flatten();
-                            let score_y = if audio_only.is_some() { cy - 7.0 } else { cy };
+                            let label=if self.eng.reviews.pending(&c.id) {"В очереди ИИ"}
+                            else if c.neural_review.is_some() {"Оценка ИИ"}
+                            else if c.score>0 && crate::score::sound_only_details(&c.why).is_some() {"Только звук"}else{""};
+                            let score_y = if !label.is_empty() { cy - 7.0 } else { cy };
                             pnt.text(pos2(cell.left() + 13.0, score_y), Align2::CENTER_CENTER, w::grade_icon(&grade), w::f(17.0), gc);
-                            pnt.text(pos2(cell.left() + 30.0, score_y), Align2::LEFT_CENTER, c.score.to_string(), w::fb(w::T_TEXT), gc);
+                            pnt.text(pos2(cell.left() + 30.0, score_y), Align2::LEFT_CENTER, c.rating().to_string(), w::fb(w::T_TEXT), gc);
                             if cw >= 130.0 { pnt.text(pos2(cell.left() + 60.0, score_y), Align2::LEFT_CENTER, &grade, w::f(w::T_HINT), gc); }
-                            if audio_only.is_some() {
-                                pnt.text(pos2(cell.left() + 6.0, cy + 10.0), Align2::LEFT_CENTER, "Только звук", w::f(w::T_HINT), p.muted);
+                            if !label.is_empty() {
+                                pnt.text(pos2(cell.left() + 6.0, cy + 10.0), Align2::LEFT_CENTER, label, w::f(w::T_HINT), p.muted);
                             }
-                            if ui.rect_contains_pointer(cell) && !c.why.trim().is_empty() {
-                                let tip = match audio_only {
-                                    Some(details) => format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION),
-                                    None => c.why.trim().to_owned(),
-                                };
-                                resp.clone().on_hover_text(tip);
+                            if ui.rect_contains_pointer(cell) {
+                                resp.clone().on_hover_text(c.rating_hint());
                             }
                         }
                         x += cw;
@@ -2742,6 +2743,38 @@ impl App {
                 }
             }
         });
+        self.select_clips(clips,li,mods,clicked);
+    }
+
+    fn clip_grid(&mut self,ui:&mut Ui,p:&Pal,clips:&[Clip],li:usize,h:f32){
+        let mut clicked=None;
+        cards::grid(ui,Id::unique(("grid",li)),clips.len(),h,|ui,i,rect|{
+            let c=&clips[i];
+            self.want_thumb(c);
+            let title=if c.title.is_empty() {&c.source} else {&c.title};
+            let meta=if c.login.is_empty(){c.source.clone()}else{format!("{}  ·  {}",crate::kick::show(&c.login),c.source)};
+            let grade=c.rating_grade().to_owned();
+            let score=if self.eng.reviews.pending(&c.id){format!("ИИ… {}",c.rating())}
+                else if c.neural_review.is_some(){format!("ИИ · {}",c.rating())}
+                else if c.score>0 && crate::score::sound_only_details(&c.why).is_some(){format!("♪ {}",c.score)}
+                else{format!("{} {}",w::grade_icon(&grade),c.score)};
+            let resp=cards::Card{
+                id:ui.scope_id().with(("clip",li,&c.id)),title,meta:&meta,duration:c.duration,
+                selected:self.lists[li].sel.contains(&c.id),score:Some((score,w::grade_color(p,&grade))),
+                cover:match self.thumbs.get(&c.id){Some(Thumb::Ready(t))=>Some(t),_=>None}
+            }.draw(ui,p,rect);
+            if resp.clicked() || resp.double_clicked(){clicked=Some((i,resp.double_clicked()));}
+            resp.context_menu(|ui|{
+                if ui.fc_button("Открыть в редакторе").clicked(){clicked=Some((i,true));ui.close();}
+                if ui.fc_button("На рабочий стол…").clicked(){self.pin_videos(std::slice::from_ref(c));ui.close();}
+            });
+            if resp.hovered(){resp.on_hover_text(format!("{title}\n{} · {grade}\n{}\n\nДвойной клик открывает редактор",c.created,c.rating_hint()));}
+
+        });
+        self.select_clips(clips,li,ui.input(|i|i.modifiers),clicked);
+    }
+
+    fn select_clips(&mut self,clips:&[Clip],li:usize,mods:egui::Modifiers,clicked:Option<(usize,bool)>){
         if let Some((i, dbl)) = clicked {
             let id = clips[i].id.clone();
             let l = &mut self.lists[li];
@@ -2789,7 +2822,14 @@ impl App {
         }).map(|(i, _)| i).collect();
         if indices.is_empty() {
             if self.history.entries.is_empty() {
-                w::empty(ui, p, '\u{e19a}', "История пока пуста", "Открой клип в редакторе, и здесь появится его карточка.");
+                w::empty(ui, p, '\u{e19a}', "История пока пуста", "Здесь появятся клипы, которые ты открывал в редакторе.");
+                let area=ui.available_rect_before_wrap();
+                if area.height()>190. {
+                    let width=w::button_width(ui,"К списку клипов");
+                    let at=pos2(area.center().x,area.top()+(area.height()*0.42).clamp(60.,400.)+76.);
+                    let mut action=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(at,vec2(width,w::CTL_H))));
+                    if w::button(&mut action,p,"К списку клипов",Kind::Accent).clicked(){self.go_tab(0,now);}
+                }
             } else {
                 w::empty(ui, p, '\u{e30c}', "Ничего не нашлось", "Проверь поиск или выбери «Все».");
             }
@@ -3373,14 +3413,44 @@ impl App {
                     }
                 }
                 ui.add_space(w::GAP_M);
+                ui.separator();
+                ui.horizontal_wrapped(|ui|{
+                    w::title(ui,p,"Нейросети",w::T_HEAD);
+                    if w::button(ui,p,if self.setup_models {"Свернуть"}else{"Управление моделями"},Kind::Soft).clicked(){
+                        self.setup_models=!self.setup_models;
+                        if self.setup_models { self.desk.advanced=false; }
+                    }
+                });
+                if !self.setup_models && self.components.model_progress(ui,p){
+                    w::wrap(ui,p,"Установка в фоне · полный комплект 4,74 ГБ на диске. Монтаж уже доступен.",w::T_HINT,true);
+                }else {
+                    w::wrap(ui,p,"На этом ПК · оценка клипов, субтитры, поиск вебки и размытие. Удалённые модели сами не вернутся.",w::T_HINT,true);
+                }
+                if self.setup_models {
+                    egui::ScrollArea::vertical().id_salt("setup_models").max_height((ui.ctx().content_rect().height()-420.).clamp(112.,400.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.set_width((ui.available_width()-12.).max(260.));
+                        let mut enabled=self.cfg(|c|c.neural_enabled);
+                        ui.horizontal(|ui|{
+                            if w::toggle(ui,p,&mut enabled).changed(){
+                                self.set_cfg(|c|c.neural_enabled=enabled);
+                                store::set_neural(enabled,self.cfg(|c|c.neural_cpu));
+                            }
+                            w::label(ui,p,"Использовать нейросети",w::T_TEXT,false);
+                        });
+                        self.components.model_summary(ui,p);
+                        self.components.models_ui(ui,p);
+                    });
+                }
+                ui.separator();
                 if w::button(ui,p,if self.desk.advanced {"Скрыть параметры"}else{"Тема, качество и стример"},Kind::Soft).clicked(){
+                    self.setup_models=false;
                     self.desk.advanced = !self.desk.advanced;
                 }
                 let mut enter=false;
                 let mut bad_nick=false;
                 if self.desk.advanced || self.test_setup_go {
                 egui::ScrollArea::vertical().id_salt("setup_more")
-                    .max_height((ui.ctx().content_rect().height()-300.).max(130.))
+                    .max_height((ui.ctx().content_rect().height()-420.).max(110.))
                     .auto_shrink([false,true]).show(ui, |ui| {
                 ui.set_width((ui.available_width()-12.).max(260.));
                 w::title(ui, p, "Тема", w::T_TEXT);
@@ -3693,6 +3763,7 @@ impl App {
         }
         self.vods_for = login.clone();
         self.vods_loading = true;
+        self.vod_covers=Default::default();
         self.vods_failed = false;
         self.vods.clear();
         self.vod_sel = None;
@@ -3706,6 +3777,17 @@ impl App {
 
     fn tab_vods(&mut self, ui: &mut Ui, p: &Pal) {
         let logins: Vec<String> = self.cfg(|c| c.streamers.iter().filter(|s| !crate::youtube_live::is(&s.login)).map(|s| s.login.clone()).collect());
+        let gallery=ui.available_width()>=490. && ui.available_height()>=360.;
+        if gallery {
+            ui.horizontal(|ui|{
+                w::title(ui,p,"Записи эфиров",22.);
+                let labels=["Карточки","Список"];
+                ui.add_space((ui.available_width()-w::seg_width(ui,&labels)-14.).max(0.));
+                let mut v=usize::from(self.vod_rows);
+                if w::seg(ui,p,"vod_display",&labels,&mut v){self.vod_rows=v==1;}
+            });
+            ui.add_space(4.);
+        }
         {
             let mut go = false;
             let r = w::input_row(ui, p, &mut self.vod_url, "Ссылка на запись Twitch или Kick", |ui| {
@@ -3737,7 +3819,10 @@ impl App {
         if !self.vod_login.is_empty() && self.vods_for != self.vod_login {
             self.load_vods();
         }
-        let h = ui.available_height() - (w::GAP_S + w::CTL_H + w::GAP_S + 18.0 + 24.);
+        let h=ui.available_height()-w::GAP_S- w::CTL_H-4.;
+        let activated=if gallery && !self.vod_rows && !self.vods.is_empty(){
+            self.recordings_grid(ui,p,h)
+        }else{
         let rows: Vec<Vec<String>> = self.vods.iter().map(|v| vec![v.date.chars().take(10).collect(), v.title.clone(), v.game.clone(), fmt_len(v.length as f64)]).collect();
         let ids: Vec<String> = self.vods.iter().map(|v| v.id.clone()).collect();
         let empty = if self.vod_login.is_empty() {
@@ -3749,17 +3834,17 @@ impl App {
         } else {
             "У этого стримера нет сохранённых записей"
         };
-        simple_table(ui, p, "vods", &[("Дата", 100.0), ("Название", 0.0), ("Игра", 170.0), ("Длина", 80.0)], &rows, &ids, &mut self.vod_sel, h, empty);
-        // кнопка тусклая, пока запись не выбрана; нажатие подсказывает, что сделать
-        let chosen = self.vod_sel.clone().filter(|id| ids.contains(id));
-        if chosen.is_some() && w::button_dim(ui, p, "Разобрать выбранную запись…", Kind::Accent, chosen.is_some(), false).clicked() {
-            match chosen {
-                Some(id) => self.start_vod(id),
-                None => self.say_hint("Сначала выбери запись в списке."),
+        simple_table(ui, p, "vods", &[("Дата", 100.0), ("Название", 0.0), ("Игра", 170.0), ("Длина", 80.0)], &rows, &ids, &mut self.vod_sel, h, empty)
+        };
+        let chosen=self.vod_sel.clone().filter(|id|self.vods.iter().any(|v|v.id==*id));
+        if let Some(id)=chosen {
+            if w::button(ui,p,"Разобрать выбранную запись…",Kind::Accent).clicked() || activated {
+                self.start_vod(id);
             }
+        }else{
+            w::label(ui, p, "Готовые фрагменты появятся на вкладке «Клипы».", w::T_HINT, true);
         }
-        w::label(ui, p, "Готовые фрагменты появятся на вкладке «Клипы».", w::T_HINT, true);
-        if self.vods.is_empty() && !self.busy {w::label(ui, p, "Нет записи? Проверь перезаливы на YouTube.", w::T_HINT, true);}
+        if self.vods.is_empty() && !self.busy && ui.link("Найти запись на YouTube").on_hover_text("Открыть поиск по названию во вкладке «Видео»").clicked(){self.go_tab(VIDEO_TAB,self.now());}
     }
 
     fn start_vod(&mut self, id: String) {
@@ -3860,14 +3945,50 @@ impl App {
     // ---------- настройки ----------
 
     fn tab_settings(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
-        // Внутренний индекс «Программы» остаётся прежним для сохранённых настроек.
+        let bounds=ui.available_rect_before_wrap();
+        let sidebar=bounds.width()>=1000. && bounds.height()>=410.;
         let mut pg=if self.page!=0 {PAGES.len()}else{match self.desk.settings {3=>4,4=>3,i=>i}};
-        if w::seg_fit(ui, p, "pages", PAGES, &mut pg) {
-            self.page_from=self.page;
+        let mut changed=false;
+        if sidebar {
+            let rail=Rect::from_min_max(bounds.min,pos2(bounds.left()+196.,bounds.bottom()));
+            let mut nav=ui.new_child(egui::UiBuilder::new().max_rect(rail).id_salt("settings-nav").layout(egui::Layout::top_down(egui::Align::Min)));
+            nav.add_space(6.);
+            w::title(&mut nav,p,"Настройки",w::T_TITLE);
+            nav.add_space(12.);
+            for (i,&label) in PAGES.iter().enumerate() {
+                let (r,resp)=nav.allocate_exact_size(vec2(rail.width()-14.,40.),Sense::click());
+                let selected=pg==i;
+                let paint=nav.painter();
+                let ink=if selected || resp.hovered(){p.text}else{p.muted};
+                if (selected || resp.hovered()) && !w::light_action(&nav,p,&resp,12.){
+                    let fill=if p.glass {p.text.gamma_multiply(if selected {0.09}else{0.04})}
+                        else if selected {w::lerp(p.card,p.accent,0.13)}else{p.soft};
+                    paint.rect_filled(r,10,fill);
+                }
+                if selected {
+                    paint.rect_filled(Rect::from_center_size(r.left_center()+vec2(if p.glass {6.} else {2.},0.),vec2(3.,18.)),2,if p.glass{ink}else{p.accent});
+                }
+                if let Some(icon)=w::icon_for(label){
+                    w::icon_hover_for(&nav,r.left_center()+vec2(23.,0.),icon,17.,ink,resp.id,resp.hovered());
+                }
+                paint.text(r.left_center()+vec2(42.,0.),Align2::LEFT_CENTER,label,w::fb(w::T_TEXT),ink);
+                if resp.has_focus() && !resp.hovered(){paint.rect_stroke(r,10,Stroke::new(1.5,p.text),StrokeKind::Inside);}
+                resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),selected,label));
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !selected {pg=i;changed=true;}
+            }
+            nav.painter().line_segment([rail.right_top(),rail.right_bottom()],Stroke::new(1.,p.text.gamma_multiply(0.10)));
+        } else {
+            changed=w::seg_fit(ui,p,"pages",PAGES,&mut pg);
+        }
+        if changed {
             self.desk.settings=match pg {3=>4,4=>3,i=>i};
             self.page=0;
             self.page_t0=now;
         }
+        let mut body=ui.available_rect_before_wrap();
+        if sidebar {body.min.x+=216.;}
+        let mut pane=ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("settings-body").layout(egui::Layout::top_down(egui::Align::Min)));
+        let ui=&mut pane;
         if self.page == PAGE_LOG {
             // У журнала отдельная строка действий. В минимальном окне вместе
             // с навигацией эти кнопки занимали больше ширины всей карточки.
@@ -3892,10 +4013,12 @@ impl App {
         ui.add_space(w::GAP_XS);
         let k = ((now - self.page_t0) / TRANS).clamp(0.0, 1.0) as f32;
         let e = w::ease_out(k);
-        let dir = if self.page >= self.page_from { 1.0 } else { -1.0 };
+
         let rect = ui.available_rect_before_wrap();
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.translate(vec2(dir * (1.0 - e) * 36.0, 0.0))).id_salt(("page", self.page)).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.multiply_opacity(e.max(0.02));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("page", self.page)).layout(egui::Layout::top_down(egui::Align::Min)));
+        if !crate::logo::CALM.load(std::sync::atomic::Ordering::Relaxed) {
+            child.multiply_opacity(0.84 + 0.16*e);
+        }
         match self.page {
             0 => self.page_settings(&mut child, p),
             _ => self.page_log(&mut child, p),
@@ -3913,7 +4036,7 @@ impl App {
             area = area.vertical_scroll_offset(y);
         }
         area.show(ui, |ui| {
-            ui.set_width(ui.available_width() - 8.0);
+            ui.set_width((ui.available_width() - 8.0).clamp(280.,1060.));
             let mut cfg = self.cfg(|c| c.clone());
             let before = serde_json::to_string(&cfg).unwrap_or_default();
             let mut disconnect_twitch = false;
@@ -3958,12 +4081,11 @@ impl App {
                     });
             };
             // блоки идут на экран в этом порядке: сначала то, что меняют чаще, оформление и обновления ниже
-            let groups=[["clips","gpu","folder","find"],["live","twitch","",""],["look","fastik","",""],["dependencies","update","",""],["neural","extras","summary",""]];
+            let groups=[["clips","gpu","folder","find"],["live","twitch","",""],["look","font","fastik",""],["dependencies","update","",""],["neural","review","summary","extras"]];
             for sec in groups[self.desk.settings] {
             match sec {
             "look" => section(ui, p, "Оформление", |ui| {
-                ui.horizontal(|ui| {
-                    w::form_label(ui, p, "Тема", 140.0, false);
+                ui.vertical(|ui| {
                     let th = w::themes();
                     let (keys, names): (Vec<&str>, Vec<&str>) = th.iter().cloned().unzip();
                     let mut i = keys.iter().position(|k| *k == w::theme_picker_key(&self.theme)).unwrap_or(1);
@@ -3996,7 +4118,8 @@ impl App {
                     self.pal = w::configured(&self.theme, &cfg);
                     w::apply_style(ui.ctx(), &self.pal);
                 }
-                ui.add_space(w::GAP_S);
+            }),
+            "font" => section(ui,p,"Шрифт",|ui| {
                 w::ui_fonts::settings(ui,p,&mut cfg);
             }),
             "fastik" => section(ui, p, "Фастик", |ui| {
@@ -4010,7 +4133,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     row(ui, "Поведение");
                     w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим")
-                        .on_hover_text("Отключить автоматические сценки, полёты самолётика и реакции значков на наведение");
+                        .on_hover_text("Отключить автоматические сценки, полёты, снег и реакции значков на наведение");
                     ui.add_enabled_ui(!cfg.logo_calm, |ui| {
                         w::check(ui,p,&mut cfg.logo_nudge,"Самолётик двигает курсор")
                             .on_hover_text("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей.");
@@ -4087,7 +4210,7 @@ impl App {
                 });
                 if cfg.neural_enabled {
                     ui.horizontal_wrapped(|ui|{
-                        w::label(ui,p,"Вебка и размытие 18+",w::T_TEXT,false);
+                        w::label(ui,p,"Вебка, размытие и оценка",w::T_TEXT,false);
                         let mut device=usize::from(cfg.neural_cpu);
                         let selector=ui.scope(|ui|w::seg_fit(ui,p,"neural_device",&["GPU","CPU"],&mut device));
                         if selector.inner {cfg.neural_cpu=device==1;}
@@ -4102,10 +4225,13 @@ impl App {
                     });
                 }
                 store::set_neural(cfg.neural_enabled,cfg.neural_cpu);
-                w::wrap(ui,p,"Включение разрешает запуск моделей. Скачивание и удаление выполняются отдельно. Обычный монтаж и экспорт доступны всегда.",w::T_HINT,true);
-                self.components.models_ui(ui,p);
+                w::wrap(ui,p,"При первом включении модели устанавливаются в фоне. Удалённые модели сами не вернутся.",w::T_HINT,true);
             }),
-            "summary" => section(ui,p,"Место на диске",|ui| self.components.model_summary(ui,p)),
+            "review" => section(ui,p,"Оценка клипов",|ui|self.review_settings(ui,p,&mut cfg)),
+            "summary" => {
+                section(ui,p,"Место на диске",|ui| self.components.model_summary(ui,p));
+                section(ui,p,"Модели FastClipper",|ui|self.components.models_ui(ui,p));
+            },
             "extras" => section(ui,p,"Отдельные компоненты",|ui| {
                 w::wrap(ui,p,"SeetaFace v1.0 · 1,2 МБ · поиск вебки на CPU. Встроена в программу. Общие модели Ollama и сторонние инструменты не входят в расчёт и удаление.",w::T_HINT,true);
                 if !cfg.neural_enabled {
@@ -4157,7 +4283,7 @@ impl App {
                     if let Some(size)=bytes {w::label(ui,p,format!("Веса модели · {:.2} МБ",size as f64/1e6),w::T_HINT,true);}
                 }
                 let message=if upscale.offers_install() {
-                    "Нужны Real-ESRGAN и Vulkan. В папке установки файл .exe и папка models должны быть рядом."
+                    "Скачай архив для Windows и распакуй его по пути установки. Файл .exe и папка models должны лежать рядом. Затем нажми «Проверить снова»."
                 } else if let Some(reason)=upscale.state.reason() { reason }
                 else { "Real-ESRGAN и Vulkan готовы." };
                 w::wrap(ui,p,message,w::T_HINT,true);
@@ -4165,7 +4291,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     use crate::upscale::Availability;
                     if upscale.offers_install() {
-                        w::setup_hyperlink(ui,p,"Архив Real-ESRGAN",crate::upscale::SETUP_URL);
+                        w::setup_hyperlink(ui,p,"Скачать Real-ESRGAN для Windows",crate::upscale::SETUP_URL);
                         if w::setup_link(ui,p,"Скопировать путь установки").clicked() {
                             ui.ctx().copy_text(crate::upscale::dir().to_string_lossy().into_owned());
                         }
@@ -4357,7 +4483,7 @@ impl App {
                     w::form_label(ui, p, "Чувствительность поиска", w::FORM_LABEL, false);
                     ui.horizontal(|ui| {
                         w::label(ui, p, "меньше", w::T_HINT, true);
-                        ui.add(egui::Slider::new(&mut cfg.sensitivity, 1..=5).show_value(false)).on_hover_text("Меньше: только самые явные моменты. Больше: ловить и слабые, клипов будет больше");
+                        crate::w::number(ui,egui::Slider::new(&mut cfg.sensitivity, 1..=5).show_value(false)).on_hover_text("Меньше: только самые явные моменты. Больше: ловить и слабые, клипов будет больше");
                         w::label(ui, p, "больше", w::T_HINT, true);
                     });
                     ui.end_row();
@@ -4458,13 +4584,14 @@ impl App {
             ui.add_space(w::GAP_S);
             }
             if open_log {
-                self.page_from = self.page;
                 self.page = PAGE_LOG;
                 self.page_t0 = self.now();
             }
             if serde_json::to_string(&cfg).unwrap_or_default() != before {
                 let mut s = self.store.lock().unwrap();
                 let streamers = s.cfg.streamers.clone();
+                if crate::review::enabled(&s.cfg) && !crate::review::enabled(&cfg) {self.eng.reviews.cancel();}
+                if s.cfg.neural_enabled && !cfg.neural_enabled { self.model_check.cancel(); }
                 s.cfg = cfg;
                 s.cfg.streamers = streamers;
                 s.save();
@@ -4550,8 +4677,8 @@ fn channels_move_to_overlay_before_squeezing_the_tables() {
 
 fn section(ui: &mut Ui, p: &Pal, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(w::GAP_S);
-    ui.label(egui::RichText::new(title).font(w::fb(w::T_TEXT)).color(p.muted));
-    w::section_frame(p).show(ui, |ui| {
+    ui.label(egui::RichText::new(title).font(w::fb(w::T_HEAD)).color(p.text));
+    w::glass_group(ui,p,w::section_frame(p),|ui| {
         ui.set_width(ui.available_width());
         body(ui);
     });
@@ -4566,18 +4693,18 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
     let flex = (full - fixed - 24.0).max(120.0);
     let cw = |c: &(&str, f32)| if c.1 == 0.0 { flex } else { c.1 };
     let (outer, _) = ui.allocate_exact_size(vec2(full, h.max(100.0)), Sense::hover());
-    ui.painter().rect_filled(outer, CornerRadius::same(12), p.field);
+    if !p.glass || p.glass_opaque { ui.painter().rect_filled(outer, CornerRadius::same(12), p.field); }
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(outer.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+    if rows.is_empty() {
+        w::empty(&mut inner,p,if id=="vods" {'\u{e792}'}else{'\u{e2f2}'},empty,"");
+        return false;
+    }
     let (hr, _) = inner.allocate_exact_size(vec2(outer.width() - 12.0, 32.0), Sense::hover());
-    inner.painter().rect_filled(hr, CornerRadius::same(8), p.soft);
+    if p.glass && !p.glass_opaque {w::paint_control_surface(inner.painter(),hr,p,10);}else{inner.painter().rect_filled(hr, CornerRadius::same(8), p.soft);}
     let mut x = hr.left() + 10.0;
     for c in cols {
         inner.painter().text(pos2(x + 4.0, hr.center().y), Align2::LEFT_CENTER, c.0, w::fb(w::T_HINT), p.muted);
         x += cw(c);
-    }
-    if rows.is_empty() {
-        w::empty(&mut inner, p, '\u{e2f2}', empty, "");
-        return false;
     }
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show_rows(&mut inner, 38.0, rows.len(), |ui, range| {
         for i in range {
@@ -5334,7 +5461,6 @@ impl App {
         }
     }
     pub fn test_page(&mut self, i: usize, now: f64) {
-        self.page_from = self.page;
         self.page = i;
         self.page_t0 = now;
     }

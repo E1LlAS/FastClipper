@@ -5,7 +5,7 @@ the FastClipper Source-Available License does not apply to them.
 
 1. Fonts and models
 
-Optional NudeNet 3.4.2 (320n.onnx from PyPI, 640m.onnx from GitHub release v3.4-weights), downloaded on demand.
+Optional NudeNet 3.4.2 (320n.onnx from PyPI, 640m.onnx from GitHub release v3.4-weights), installed when model support is enabled.
 https://github.com/notAI-tech/NudeNet | https://pypi.org/project/nudenet/3.4.2/
 Model metadata: AGPL-3.0 https://www.gnu.org/licenses/agpl-3.0.html
 Local adaptation for Windows ML: ONNX IR header changed from 10 to 9.
@@ -11720,3 +11720,8 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Local clip analysis, downloaded separately when neural features are enabled:
+- Qwen3-VL-2B-Instruct, Apache-2.0. https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct
+- Ollama v0.40.25, MIT. https://github.com/ollama/ollama/tree/v0.40.25
+- whisper.cpp Windows speech utilities (b5907), MIT. https://github.com/ggml-org/whisper.cpp/releases/tag/b5907

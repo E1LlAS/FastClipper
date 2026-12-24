@@ -136,7 +136,10 @@ impl EditorUi {
                     self.clear_frame_drag();
                 }
             } else {
-                w::label(ui, p, if enabled {"Сменить рамки с этого кадра"}else{"Сдвинь курсор на дорожке"}, w::T_HINT, true);
+                let label=if enabled {"С этого кадра"}else{"Сдвинь курсор"};
+                w::label(ui,p,label,w::T_HINT,true).on_hover_text(if enabled {
+                    "Начать новую сцену и изменить рамки с этого кадра."
+                }else{"Поставь курсор на дорожке внутри сцены."});
             }
         });
     }

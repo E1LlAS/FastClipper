@@ -55,7 +55,7 @@ impl Availability {
             Self::Ready => None,
             Self::Checking => Some("Проверяю установку Real-ESRGAN и Vulkan."),
             Self::Unsupported => Some("В этой сборке чёткость доступна только в Windows."),
-            Self::Missing => Some("Нужны Real-ESRGAN для Windows и папка models из архива. Экспорт их не скачивает."),
+            Self::Missing => Some("Установи модель Real-ESRGAN в настройках нейросетей."),
             Self::NoDevice => Some("Vulkan не обнаружил совместимого устройства. Проверь драйвер видеокарты."),
             Self::Unknown => Some("Не удалось проверить доступность. Попробуй ещё раз."),
         }

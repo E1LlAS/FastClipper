@@ -36,7 +36,7 @@ impl Smart {
     } }
     fn group(self, c: &Clip) -> String { match self {
         Self::Streamer => if c.login.is_empty() { "Без стримера".into() } else { crate::kick::slug(&c.login).into() },
-        Self::Score => format!("Оценка: {}", c.score),
+        Self::Score => format!("Оценка: {}", c.rating()),
         Self::Date => {
             let time = c.created.trim();
             time.get(..10).filter(|day| day.as_bytes().iter().enumerate().all(|(i,b)|
@@ -52,7 +52,7 @@ fn smart_clips<'a>(mode: Smart, clips: &'a [Clip], favorites: &HashSet<String>) 
     rows.sort_by(|a,b| {
         let order = match mode {
             Smart::Streamer => mode.group(a).to_lowercase().cmp(&mode.group(b).to_lowercase()),
-            Smart::Score => b.score.cmp(&a.score),
+            Smart::Score => b.rating().cmp(&a.rating()),
             _ => b.created.cmp(&a.created),
         };
         order.then_with(|| b.created.cmp(&a.created)).then_with(|| a.id.cmp(&b.id))
@@ -696,9 +696,10 @@ const DESKTOP_COLORS: [(&str, Color32); 4] = [
     ("Синяя", Color32::from_rgb(104,158,240)),
     ("Жёлтая", Color32::from_rgb(220,179,73)),
 ];
-fn folder_icon(ui: &Ui, r: Rect, filled: bool) {
+fn folder_icon(ui: &Ui, p:&Pal, r: Rect, filled: bool) {
     let paint = ui.painter();
-    let ink = Color32::from_rgb(112, 54, 213);
+    let front=if p.glass {w::lerp(p.bg,p.text,0.57)}else{p.accent};
+    let ink=w::lerp(front,p.bg,0.29);
     paint.rect_filled(
         r.shrink2(vec2(2., 0.)).with_max_x(r.center().x - 4.),
         7,
@@ -709,18 +710,18 @@ fn folder_icon(ui: &Ui, r: Rect, filled: bool) {
         paint.rect_filled(
             r.shrink2(vec2(7., 0.)).with_min_y(r.top() + 12.),
             4,
-            Color32::from_rgb(213, 189, 255),
+            w::lerp(front,p.text,0.70),
         );
     }
     paint.rect_filled(
         r.with_min_y(r.top() + 16.),
         8,
-        Color32::from_rgb(174, 123, 255),
+        w::lerp(front,p.text,0.38),
     );
     paint.rect_filled(
         r.with_min_y(r.top() + 18.),
         8,
-        Color32::from_rgb(143, 76, 250),
+        front,
     );
 }
 /// A tile's resting and hovered folder use the same icon slot; the large illustration
@@ -960,7 +961,15 @@ impl App {
                         ctx.request_repaint();
                         return;
                     }
-                    let result=engine.store.lock().unwrap().import_batch(rows);
+                    let (result,new_ids)={
+                        let mut store=engine.store.lock().unwrap();
+                        let previous=store.clips.len();
+                        let result=store.import_batch(rows);
+                        let added=store.clips.len().saturating_sub(previous);
+                        let ids=store.clips[..added].iter().filter(|c|crate::review::eligible(c)).map(|c|c.id.clone()).collect();
+                        (result,ids)
+                    };
+                    engine.reviews.submit(&engine.store,new_ids);
                     let _ = tx.send((parent, result));
                     ctx.request_repaint();
                 });
@@ -1306,7 +1315,7 @@ impl App {
                 if items.is_empty() {
                     let center = area.center();
                     folder_icon(
-                        ui,
+                        ui,p,
                         Rect::from_center_size(center - vec2(0., 54.), vec2(88., 64.)),
                         false,
                     );
@@ -1316,7 +1325,7 @@ impl App {
                         if smart == Smart::Favorite {
                             "Нет избранных клипов"
                         } else if at == 0 {
-                            "Собери проект"
+                            "Рабочий стол пуст"
                         } else {
                             "Папка пуста"
                         },
@@ -1327,7 +1336,7 @@ impl App {
                         center + vec2(0., 28.),
                         Align2::CENTER_CENTER,
                         if smart == Smart::Favorite { "Добавь клип в избранное через меню ⋯" }
-                        else if smart == Smart::Normal { "Добавь ярлыки или перетащи видео из проводника" }
+                        else if smart == Smart::Normal { "Перетащи видео сюда или нажми «Добавить»" }
                         else { "В библиотеке пока нет клипов" },
                         w::f(w::T_TEXT),
                         p.muted,
@@ -1808,61 +1817,41 @@ impl App {
         }
         let area = ui.available_rect_before_wrap();
         let mid = area.center();
-        let width = (area.width() - 24.).min(704.);
-        let top = mid.y - 130.;
-        ui.painter().text(
-            pos2(mid.x, top + 14.),
-            Align2::CENTER_CENTER,
-            "С чего начнём?",
-            w::fb(26.),
-            p.text,
-        );
+        let width = (area.width() - 24.).min(816.);
+        let top = mid.y - 143.;
+        let left=mid.x-width*0.5;
+        let ink=if p.glass {p.text}else{w::legible_ink(p.accent,p.card)};
+        ui.painter().text(pos2(left+6.,top+12.),Align2::LEFT_CENTER,"Новый клип",w::fb(32.),p.text);
+        ui.painter().text(pos2(left+6.,top+46.),Align2::LEFT_CENTER,"Выбери источник видео",w::f(15.),p.muted);
         let options = [
-            ("Следить за эфиром", "Twitch, Kick, YouTube", "Клипы"),
-            ("Найти моменты", "В записи Twitch или Kick", "Записи"),
+            ("Следить за эфиром", "Twitch, Kick, YouTube", "Эфир"),
+            ("Найти моменты", "Запись Twitch или Kick", "Записи"),
             ("Открыть файл", "Видео с компьютера", "Фильмы"),
         ];
         for (i, (label, sub, icon)) in options.iter().enumerate() {
-            let size = width / 3.;
-            let tile = Rect::from_min_size(
-                pos2(mid.x - width / 2. + size * i as f32 + 5., top + 62.),
-                vec2(size - 10., 136.),
-            );
-            let hit = ui
-                .interact(tile, ui.make_persistent_id(("begin", i)), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let paint = ui.painter();
-            let clear = w::light_action(ui, p, &hit, 16.);
-            let point = tile.center_top() + vec2(0., 38.);
-            if !clear {
-                paint.rect_filled(tile, 16, if hit.hovered() { p.soft_hover } else { p.soft });
-                if hit.hovered() {
-                    paint.rect_stroke(tile, 16, Stroke::new(1.5, p.accent), StrokeKind::Inside);
-                }
-                paint.circle_filled(point, 21., p.accent);
+            let size=width/3.;
+            let tile=Rect::from_min_size(pos2(left+size*i as f32+6.,top+81.),vec2(size-12.,148.));
+            let hit=ui.interact(tile,ui.make_persistent_id(("begin",i)),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            hit.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,hit.enabled(),*label));
+            let hover=ui.ctx().animate_bool_with_time(hit.id.with("edge"),hit.hovered(),0.12);
+            let paint=ui.painter();
+            if !w::light_action(ui,p,&hit,18.) {
+                paint.rect_filled(tile,18,w::lerp(p.soft,p.soft_hover,hover));
             }
-            if let Some(ch) = w::icon_for(if i == 0 {
-                "Эфир"
-            } else {
-                icon
-            }) {
-                let tint = if clear { p.text } else { w::accent_glyph_ink(p, p.on_accent, p.accent, true) };
-                w::icon_hover_for(ui, point, ch, if clear { 28. } else { 22. }, tint, hit.id, hit.enabled() && hit.hovered())
+            let border=if hit.has_focus(){1.}else{0.12+0.52*hover};
+            paint.rect_stroke(tile,18,Stroke::new(if hit.has_focus(){2.}else{1.},ink.gamma_multiply(border)),StrokeKind::Inside);
+            let point=tile.min+vec2(34.,35.);
+            if let Some(ch)=w::icon_for(icon) {
+                w::icon_hover_for(ui,point,ch,28.,ink,hit.id,hit.hovered());
             }
-            paint.text(
-                tile.center_top() + vec2(0., 84.),
-                Align2::CENTER_CENTER,
-                label,
-                w::fb(w::T_HEAD),
-                p.text,
-            );
-            paint.text(
-                tile.center_top() + vec2(0., 108.),
-                Align2::CENTER_CENTER,
-                sub,
-                w::f(w::T_HINT),
-                p.muted,
-            );
+            let arrow=tile.right_top()+vec2(-27.,26.);
+            let pen=Stroke::new(1.5,w::lerp(p.muted,ink,hover));
+            for start in [vec2(-10.,10.),vec2(-10.,0.),vec2(0.,10.)] {
+                paint.line_segment([arrow+start,arrow],pen);
+            }
+            let x=tile.left()+20.;
+            paint.text(pos2(x,tile.bottom()-53.),Align2::LEFT_CENTER,label,w::fb(17.),p.text);
+            paint.text(pos2(x,tile.bottom()-27.),Align2::LEFT_CENTER,sub,w::f(w::T_TEXT),p.muted);
             if hit.clicked() {
                 match i {
                     0 => {
@@ -1877,10 +1866,12 @@ impl App {
                 }
             }
         }
-        let link = Rect::from_center_size(pos2(mid.x, top + 238.), vec2(248., 32.));
+        let link = Rect::from_center_size(pos2(mid.x, top + 271.), vec2(248., 36.));
         let resp = ui
             .interact(link, ui.make_persistent_id("first_link"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,"Добавить клип по ссылке"));
+        if resp.has_focus(){ui.painter().rect_stroke(link.expand(2.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
         if !w::light_action(ui, p, &resp, 16.) {
             ui.painter().rect_filled(link, 8, if resp.hovered() { p.soft_hover } else { p.soft });
         }

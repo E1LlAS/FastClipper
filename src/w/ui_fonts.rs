@@ -252,12 +252,12 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
     } else if active.partial_cyrillic {
         super::wrap(ui,p,"Некоторые русские буквы и цифры показаны стандартным шрифтом.",super::T_HINT,true);
     }
-    super::title(ui,p,"Пример: Сохранить клип",super::T_HEAD);
+
     let sample_id=egui::Id::unique("ui_font_sample_text");
     let mut sample=ui.ctx().data(|d| d.get_temp::<String>(sample_id))
-        .unwrap_or_else(||"Съешь ещё этих мягких французских булок. Ёж, № 24 · 12:45.".into());
+        .unwrap_or_else(||"Прямой эфир · Лучшие моменты · 01:24:05".into());
     let sample_label=ui.label("Текст для проверки шрифта");
-    let specimen=ui.add(egui::TextEdit::multiline(&mut sample).id(sample_id).char_limit(240)
+    let specimen=super::edit_field(ui,p,true,egui::TextEdit::multiline(&mut sample).id(sample_id).char_limit(240)
         .desired_rows(2).desired_width(ui.available_width().min(560.0))
         .hint_text("Введи свой текст для проверки шрифта")).labelled_by(sample_label.id);
     if specimen.changed(){ui.ctx().data_mut(|d|d.insert_temp(sample_id,sample));}

@@ -29,6 +29,7 @@ mod proxy;
 mod paint;
 mod player;
 mod score;
+mod review;
 mod scroll;
 mod selftest;
 mod store;

@@ -36,14 +36,16 @@ fn whisper_dir() -> PathBuf {
 
 fn trusted_cli(name: &str) -> Option<PathBuf> {
     [ff::imported(name), ff::exe_dir().join("speech-tools").join(name), tools_dir().join("manual").join("speech-tools").join(name)]
-        .into_iter().find(|p| p.is_file()).or_else(|| ff::which(name))
+        .into_iter().find(|p| p.is_file()).or_else(|| ff::which(name)).or_else(||crate::review::install::speech_tool(name))
 }
 
 fn ensure_cli(name: &str, _step: &dyn Fn(String)) -> R<PathBuf> {
-    trusted_cli(name).ok_or_else(|| format!(
+    let path=trusted_cli(name).ok_or_else(|| format!(
         "Для распознавания положи проверенный {name} вместе с его DLL в папку speech-tools рядом с программой или в {}.",
         tools_dir().join("manual").join("speech-tools").display()
-    ))
+    ))?;
+    crate::review::install::check_tool(&path)?;
+    Ok(path)
 }
 
 pub fn model_path(quality: &str) -> PathBuf {
@@ -407,7 +409,7 @@ pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurat
     let (quality,_,mb,preset)=MODELS[accurate as usize];
     let binary=if accurate {"whisper-cli.exe"} else {"parakeet-cli.exe"};
     let (cli,model)=if ready(quality) {
-        (trusted_cli(binary).ok_or("не найден модуль распознавания")?,checked_model(&model_path(quality))?)
+        (ensure_cli(binary,&|_|{})?,checked_model(&model_path(quality))?)
     }else{
         let _setup=LOCK.lock().unwrap_or_else(|e|e.into_inner());
         if stop.load(Ordering::Acquire){return Err("остановлено".into())}
