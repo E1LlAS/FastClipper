@@ -25,7 +25,7 @@ impl Native {
 
     fn finish(self, ui: &Ui, resp: &Response, selected: bool) {
         let r = resp.rect;
-        if !ui.is_rect_visible(r) || !resp.enabled() || r.width().min(r.height()) < 12. { return; }
+        if !ui.is_rect_visible(r) || r.width().min(r.height()) < 12. { return; }
         // In egui 0.37 the frame, if present, precedes the atoms. The
         // swatch/label/chevron each have their own smaller content rect.
         let id = ui.layer_id();
@@ -45,10 +45,10 @@ impl Native {
         let hover = ui_icons::Skin::load(ui.ctx()).hover(ui, resp.hovered());
         let h = ui.ctx().animate_bool_with_time(resp.id.with("native_lens"), hover, 0.12);
         lens.fill = lerp(if selected { p.sel } else { p.soft }, p.soft_hover, h * 0.63);
-        lens.tint = if selected { 0.70 } else { 0.44 + 0.14*h };
+        lens.tint = if !resp.enabled(){0.16} else if selected { 0.78 } else { 0.44 + 0.14*h };
         let light = Light::for_response(ui, resp);
         ui.painter().set(self.slot, face_shapes(ui.painter(), p, lens, light));
-        if resp.has_focus() {
+        if resp.has_focus() && !resp.hovered() {
             ui.painter().rect_stroke(r.shrink(1.7), 14, Stroke::new(1.5, p.text), StrokeKind::Inside);
         }
     }
@@ -111,4 +111,63 @@ impl GlassUi for Ui {
         if let Some(slot) = slot { slot.finish(self, &out, selected); }
         out
     }
+}
+
+/// A numeric control owns its rail, thumb, and optional value button.
+/// Bound the adapter to exactly the paint slots created by this widget.
+/// Text, caret, keyboard handling and pointer capture stay with egui.
+pub(crate) fn number(ui:&mut Ui, widget:impl egui::Widget)->Response {
+    let Some(native)=Native::reserve(ui) else {return ui.add(widget)};
+    let resp=ui.add(widget);
+    if !ui.is_rect_visible(resp.rect){return resp;}
+    let id=ui.layer_id();
+    let parts=ui.ctx().graphics_mut(|g|{
+        let Some(list)=g.get_mut(id) else {return Vec::new()};
+        let mut fragments=Vec::new();
+        for i in native.slot.0+1..list.next_idx().0 {
+            let at=egui::layers::ShapeIdx(i);
+            list.mutate_shape(at,|entry|{
+                if let Shape::Rect(frame)=&entry.shape
+                    && frame.brush.is_none() && frame.fill!=Color32::TRANSPARENT
+                    && frame.rect.width()>=12. && resp.rect.expand(3.).contains_rect(frame.rect)
+                {
+                    fragments.push((at,frame.rect));
+                }
+            });
+        }
+        fragments
+    });
+    let p=&native.p;
+    let thumb=parts.iter().find(|(_,r)|r.height()>=12. && r.width()<r.height()*0.91).map(|(_,r)|*r);
+    let mut light=Light::for_response(ui,&resp);
+    light.wave=None;
+    for (idx,r) in parts {
+        if r.height()<12. {
+            if let Some(knob)=thumb {
+                let rail=Rect::from_center_size(r.center(),vec2(r.width(),4.));
+                let mut fill=rail;
+                fill.max.x=knob.center().x.clamp(rail.left(),rail.right());
+                let background=Shape::rect_filled(rail,2,p.text.gamma_multiply(0.16));
+                let progress=Shape::rect_filled(fill,2,p.text.gamma_multiply(0.50));
+                ui.painter().set(idx,Shape::Vec(vec![background,progress]));
+            }
+            continue;
+        }
+        if Some(r)==thumb {
+            let size=r.width().min(r.height()).clamp(12.,20.);
+            let knob=Rect::from_center_size(r.center(),Vec2::splat(size));
+            let lens=Lens{rect:knob,radius:size*0.5,tint:0.94,fill:p.text,ink:p.card};
+            ui.painter().set(idx,face_shapes(ui.painter(),p,lens,light));
+            if resp.has_focus() && !resp.hovered() {
+                ui.painter().circle_stroke(knob.center(),size*0.5+2.,Stroke::new(1.3,p.text));
+            }
+        } else if r.height()>=24. && r.width()>=24. {
+            let lens=Lens::soft(r,p,r.height().min(24.)*0.5);
+            ui.painter().set(idx,face_shapes(ui.painter(),p,lens,light));
+            if resp.has_focus() && !resp.hovered() {
+                ui.painter().rect_stroke(r,12,Stroke::new(1.3,p.text),StrokeKind::Inside);
+            }
+        }
+    }
+    resp
 }

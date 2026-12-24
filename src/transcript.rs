@@ -378,7 +378,7 @@ impl Dialog {
                     if self.cached {
                         w::label(ui, p, "Загружена сохранённая расшифровка", w::T_HINT, true);
                     }
-                    if ui.add_enabled(!working, egui::TextEdit::singleline(&mut self.query).hint_text("Слово или фраза").desired_width(f32::INFINITY)).changed() {
+                    if crate::w::edit_field(ui,p,!working, egui::TextEdit::singleline(&mut self.query).hint_text("Слово или фраза").desired_width(f32::INFINITY)).changed() {
                         self.refresh_query();
                     }
                     let summary = if tokens(&self.query).is_empty() {
@@ -449,9 +449,9 @@ impl Dialog {
                         ui.add_enabled_ui(available, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 w::label(ui, p, "До фразы", w::T_TEXT, false);
-                                ui.add(egui::DragValue::new(&mut self.before).range(0..=120).suffix(" с"));
+                                crate::w::number(ui,egui::DragValue::new(&mut self.before).range(0..=120).suffix(" с"));
                                 w::label(ui, p, "После фразы", w::T_TEXT, false);
-                                ui.add(egui::DragValue::new(&mut self.after).range(0..=120).suffix(" с"));
+                                crate::w::number(ui,egui::DragValue::new(&mut self.after).range(0..=120).suffix(" с"));
                             });
                         });
                         let (a, b) = index.moment(hit);

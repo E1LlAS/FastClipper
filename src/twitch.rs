@@ -275,6 +275,7 @@ fn vod_variants(vod: &str) -> R<Vec<Variant>> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Vod {
+    pub cover: String,
     pub id: String,
     pub title: String,
     pub length: u64,
@@ -290,11 +291,17 @@ pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
         return crate::kick::list_vods(login,count);
     }
     let q = "query($login:String!,$n:Int!){user(login:$login){videos(first:$n,type:ARCHIVE,sort:TIME){edges{node{id title lengthSeconds publishedAt viewCount game{name}}}}}}";
-    let d = gql(q, json!({"login": login, "n": count}))?;
+    let with_cover=q.replace("lengthSeconds publishedAt","lengthSeconds previewThumbnailURL(width:640,height:360) publishedAt");
+    let variables=json!({"login":login,"n":count});
+    let d=match gql_limited(&with_cover,variables.clone(),1,15) {
+        Ok(data) if data["user"]["videos"]["edges"].is_array()=>data,
+        _=>gql(q,variables)?,
+    };
     let mut out = vec![];
     for e in d["user"]["videos"]["edges"].as_array().cloned().unwrap_or_default() {
         let x = &e["node"];
         out.push(Vod {
+            cover:s(x,"previewThumbnailURL"),
             id: s(x, "id"),
             title: s(x, "title"),
             length: n(x, "lengthSeconds"),

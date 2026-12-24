@@ -133,6 +133,9 @@ pub struct Config {
     pub ready_remember: bool,
     pub neural_enabled: bool,
     pub neural_cpu: bool,
+    pub rate_clips: bool,
+    #[serde(default)]
+    pub model_setup_started: bool,
     /// сохранять клипы на видеокарте, если она есть
     pub gpu_encode: bool,
     /// Доверенная сборка FFmpeg для NVENC-экспорта; другие задачи используют основной файл.
@@ -221,6 +224,8 @@ impl Default for Config {
             ready_remember: true,
             neural_enabled: false,
             neural_cpu: false,
+            rate_clips: false,
+            model_setup_started: false,
             gpu_encode: true,
             export_ffmpeg: String::new(),
             speech_title: true,
@@ -393,6 +398,8 @@ pub struct Clip {
     pub duration: f64,
     pub score: i32,
     pub grade: String,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="crate::review::Review::read")]
+    pub(crate) neural_review: Option<crate::review::Review>,
     pub desc: String,
     pub why: String,
     pub created: String,
@@ -978,7 +985,11 @@ impl Store {
         let old_cfg = raw.as_ref().is_some_and(|v| v.get("setup_done").is_none());
         let migrate_live = raw.as_ref().is_some_and(|v| !v.get("live").is_some_and(Value::is_object));
         let config_unread = UNREAD.lock().unwrap_or_else(|e|e.into_inner()).contains(&path);
+        let fresh=raw.is_none()&&!config_unread&&!path.exists();
+        let first_rating=raw.as_ref().is_some_and(|v|v.get("rate_clips").is_none());
         let mut cfg: Config = raw.map(|v| Config::from_disk(v, &path, &credential::System)).unwrap_or_default();
+        if fresh {cfg.neural_enabled=true;}
+        if fresh || first_rating {cfg.rate_clips=cfg.neural_enabled;}
         if config_unread { cfg.twitch_storage = credential::Status::Blocked; }
         if old_cfg {
             cfg.setup_done = true;
@@ -1108,6 +1119,20 @@ impl Store {
         self.ensure_saving()?;
         if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).contains(&app_dir().join("clips.json")) {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(())
+    }
+
+    /// Commit only the optional second pass, rolling back a failed catalog write.
+    pub(crate) fn commit_review(&mut self, pos:usize, result:crate::review::Review)->io::Result<()>{
+        self.ensure_catalog_removal()?;
+        self.commit_review_at(pos,result,&app_dir().join("clips.json"))
+    }
+    fn commit_review_at(&mut self, pos:usize, result:crate::review::Review, path:&Path)->io::Result<()>{
+        let old=self.clips[pos].neural_review.replace(result);
+        if let Err(e)=write_json(path,&self.clips){
+            self.clips[pos].neural_review=old;
+            return Err(e);
         }
         Ok(())
     }

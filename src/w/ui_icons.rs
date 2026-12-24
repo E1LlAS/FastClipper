@@ -3,44 +3,31 @@ use egui::{Color32, Context, Id, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
 // Storage, on-air, appearance, neural networks, application.
 const SETTINGS_BASE: [u16; 5] = [0xe248, 0xe0f2, 0xe6c8, 0xe74e, 0xe5da];
-const SETTINGS_HOVER: [u16; 5] = [0xe24a, 0xebaa, 0xe6f0, 0xe762, 0xe0f4];
+const SETTINGS_HOVER: [u16; 5] = [0xe248, 0xebaa, 0xe6f0, 0xe762, 0xe5da];
 
 // App-owned glyphs used by navigation, editor tools, buttons and cards. Alternates
 // have the same meaning; status, platform, and unsafe action states stay invariant.
 const COMMON: &[(u16, u16)] = &[
-    (0xe3b4, 0xe3b2), // editing
     (0xe792, 0xe8c0), // recordings
     (0xe8c2, 0xe792), // video
     (0xe24a, 0xe25a), // folder
     (0xe256, 0xe260), // open folder
     (0xe19a, 0xe1a0), // history / clock
-    (0xe34e, 0xe34a), // journal / report
-    (0xe626, 0xe3f2), // frame
     (0xe48a, 0xe6ee), // text
     (0xe1a8, 0xe1a4), // captions
-    (0xe622, 0xe2ca), // media layer
-    (0xe5a2, 0xe466), // behind / layered background
     (0xe472, 0xe474), // picture lighting
     (0xe3d4, 0xe3d6), // adding
     (0xe08a, 0xe014), // undo
     (0xe08c, 0xe016), // redo
     (0xe464, 0xe296), // items grid
-    (0xe30c, 0xea42), // search
     (0xe4d6, 0xe68e), // viewers
-    (0xe224, 0xe222), // hiding / not watching
     (0xe182, 0xe184), // labeled apply / check
     (0xe06c, 0xe06a), // go / start
-    (0xe2d6, 0xe2d4), // key
     (0xe5de, 0xe5dc), // external source / link
-    (0xe326, 0xe584), // speech
     (0xe20c, 0xe20a), // download
-    (0xe094, 0xe096), // refresh
     (0xe746, 0xe184), // select all
     (0xe3d0, 0xe3d2), // play when used as a button label
     (0xe0ea, 0xe0e8), // template / bookmark
-    (0xe2e2, 0xe2e8), // link
-    (0xe178, 0xe162), // chat
-    (0xe236, 0xe23a), // document
     (0xe196, 0xe198), // clipboard
     (0xe946, 0xe956), // connection
     (0xe1d6, 0xe47a), // target
@@ -49,7 +36,6 @@ const COMMON: &[(u16, u16)] = &[
     (0xe1ca, 0xe1cc), // copy
     (0xe6ee, 0xe48a), // fonts
     (0xe2ca, 0xe834), // images
-    (0xe058, 0xe02c), // back
     (0xe08e, 0xe030), // move up
     (0xe03e, 0xe028), // move down
     (0xeae2, 0xe1fc), // drag grips
@@ -61,18 +47,13 @@ const COMMON: &[(u16, u16)] = &[
     (0xe2ce, 0xe3e8), // explanatory icon, not status
     (0xe3e8, 0xe3e9), // help
     (0xe4f6, 0xe4f8), // close
-    (0xe4a6, 0xe4a8), // delete (label unchanged)
     (0xe32a, 0xe32c), // minus
     (0xe4c2, 0xe4c4), // profile
-    (0xe1d4, 0xe744), // crop
-    (0xe3ec, 0xe1a4), // subtitles
-    (0xe45e, 0xe3f0), // rectangle / full canvas
-    (0xe872, 0xe6d6), // split layout
 ];
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Skin {
-    calm: bool,
+    pub(super) calm: bool,
     pub(super) route: bool,
 }
 

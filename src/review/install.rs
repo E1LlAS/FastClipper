@@ -1,0 +1,366 @@
+//! Atomic, per-profile installation. The public EXE contains pins and the model
+//! manifests only. No global installation, elevated privileges or shared caches.
+use super::portable;
+use crate::{
+    store,
+    twitch::{self, R},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+pub(crate) const QWEN: &str = "qwen3-vl-2b-instruct";
+pub(crate) const SPEECH: &str = "speech-tools-b5907";
+const SPEECH_PINS: &str = include_str!("speech.pins");
+const MARKER: &str = ".fastclipper-package";
+const HASH_ERROR: &str = "Не совпала контрольная сумма. Повтори загрузку.";
+const FILE_ERROR: &str = "Не удалось записать файлы. Проверь место на диске и права на папку.";
+const STOP: &str = "Загрузка остановлена.";
+const RUNTIME_URL: &str =
+    "https://github.com/ollama/ollama/releases/download/v0.40.25/ollama-windows-amd64.zip";
+const SPEECH_URL: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
+
+pub(crate) fn is_pack(name: &str) -> bool {
+    matches!(name, QWEN | SPEECH)
+}
+pub(crate) fn dir(tools: &Path, name: &str) -> PathBuf {
+    tools.with_file_name("models").join(name)
+}
+pub(super) fn path(name: &str) -> PathBuf {
+    dir(&store::tools_dir(), name)
+}
+fn list(name: &str) -> &'static str {
+    match name {
+        QWEN => portable::PINS,
+        SPEECH => SPEECH_PINS,
+        _ => "",
+    }
+}
+fn pins(name: &str) -> impl Iterator<Item = (&'static str, &'static str, u64)> + use<> {
+    list(name).lines().filter_map(|row| {
+        let (hash, rest) = row.split_once(' ')?;
+        let (size, path) = rest.split_once(' ')?;
+        Some((path, hash, size.parse().ok()?))
+    })
+}
+pub(crate) fn bytes(name: &str) -> u64 {
+    pins(name).map(|(_, _, s)| s).sum()
+}
+fn manifest(name: &str) -> Option<&'static [u8]> {
+    if name.starts_with("models/manifests-v2/") {
+        Some(include_bytes!("qwen-v2.json"))
+    } else if name.starts_with("models/manifests/") {
+        Some(include_bytes!("qwen-v1.json"))
+    } else {
+        None
+    }
+}
+pub(crate) fn installed(tools: &Path, name: &str) -> Option<u64> {
+    let d = dir(tools, name);
+    if !is_pack(name) || !d.join(MARKER).is_file() {
+        return None;
+    }
+    let ready = match name {
+        QWEN => d.join("runtime/ollama.exe").is_file() && d.join(portable::MANIFEST).is_file(),
+        SPEECH => {
+            d.join("runtime/whisper-cli.exe").is_file()
+                && d.join("runtime/parakeet-cli.exe").is_file()
+        }
+        _ => false,
+    };
+    ready.then(|| bytes(name))
+}
+pub(crate) fn speech_tool(name: &str) -> Option<PathBuf> {
+    if !matches!(name, "parakeet-cli.exe" | "whisper-cli.exe") {
+        return None;
+    }
+    let root = path(SPEECH);
+    (root.join(MARKER).is_file() && root.join("runtime").join(name).is_file())
+        .then(|| root.join("runtime").join(name))
+}
+pub(crate) fn check_tool(p: &Path) -> R<()> {
+    let root = path(SPEECH);
+    if p.starts_with(&root) {
+        portable::verify(&root, SPEECH_PINS, &AtomicBool::new(false))
+            .map_err(|_| "Повреждены модули распознавания речи. Переустанови их в «Нейросетях».")?;
+    }
+    Ok(())
+}
+fn check(stop: &AtomicBool) -> R<()> {
+    if stop.load(Ordering::Acquire) {
+        Err(STOP.into())
+    } else {
+        Ok(())
+    }
+}
+fn transfer(
+    mut reader: impl Read,
+    mut file: impl Write,
+    size: u64,
+    digest: &str,
+    stop: &AtomicBool,
+    step: &dyn Fn(u64),
+) -> R<()> {
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
+    let mut prev = 0;
+    loop {
+        check(stop)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| "Соединение прервано. Повтори загрузку.")?;
+        if n == 0 {
+            break;
+        }
+        got += n as u64;
+        if got > size {
+            return Err(HASH_ERROR.into());
+        }
+        sha.update(&buf[..n]);
+        file.write_all(&buf[..n]).map_err(|_| FILE_ERROR)?;
+        if got - prev >= 2_000_000 || got == size {
+            step(got);
+            prev = got;
+        }
+    }
+    if got != size || format!("{:x}", sha.finalize()) != digest {
+        return Err(HASH_ERROR.into());
+    }
+    file.flush().map_err(|_| FILE_ERROR)?;
+    check(stop)
+}
+fn download(
+    url: &str,
+    out: &Path,
+    size: u64,
+    hash: &str,
+    stop: &AtomicBool,
+    step: &dyn Fn(u64),
+) -> R<()> {
+    check(stop)?;
+    let source = if url.contains("github.com/") {
+        "GitHub"
+    } else {
+        "Ollama"
+    };
+    let r = twitch::model_agent()
+        .get(url)
+        .call()
+        .map_err(|_| format!("Нет соединения с {source}."))?;
+    if !r.status().is_success() {
+        return Err(format!("Сервер {source} ответил {}.", r.status().as_u16()));
+    }
+    let file = fs::File::create_new(out).map_err(|_| FILE_ERROR)?;
+    transfer(r.into_body().into_reader(), file, size, hash, stop, step)
+}
+struct Stage(PathBuf);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn unpack(
+    root: &Path,
+    archive: &Path,
+    name: &str,
+    stop: &AtomicBool,
+    step: &dyn Fn(String),
+) -> R<()> {
+    let bad = "Повреждён архив модулей.";
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(archive).map_err(|_| bad)?).map_err(|_| bad)?;
+    let mut extracted = 0;
+    for (p, h, s) in pins(name) {
+        let Some(rel) = p.strip_prefix("runtime/") else {
+            continue;
+        };
+        let member = if name == SPEECH {
+            format!("Release/{rel}")
+        } else {
+            rel.to_owned()
+        };
+        let mut item = zip.by_name(&member).map_err(|_| bad)?;
+        if item.size() != s {
+            return Err(bad.into());
+        }
+        // All output paths originate in the embedded allowlist, never the ZIP index.
+        let out = root.join(p);
+        fs::create_dir_all(out.parent().unwrap()).map_err(|_| FILE_ERROR)?;
+        let file = fs::File::create_new(&out).map_err(|_| FILE_ERROR)?;
+        transfer(&mut item, file, s, h, stop, &|n| {
+            step(format!("Распаковка · {} МБ", (extracted + n) / 1_000_000))
+        })?;
+        extracted += s;
+    }
+    Ok(())
+}
+pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<()> {
+    if !is_pack(name) {
+        return Err("Нет такой модели.".into());
+    }
+    if installed(tools, name).is_some() {
+        return Ok(());
+    }
+    if name == QWEN && super::ollama::external_ready() {
+        step("Модель уже есть в Ollama.".into());
+        return Ok(());
+    }
+    let dst = dir(tools, name);
+    if dst.try_exists().unwrap_or(true) {
+        return Err("Папка компонентов уже занята. Проверь файлы.".into());
+    }
+    let parent = dst.parent().ok_or(FILE_ERROR)?;
+    fs::create_dir_all(parent).map_err(|_| FILE_ERROR)?;
+    if !portable::regular(parent)?.is_dir() {
+        return Err(FILE_ERROR.into());
+    }
+    let need = bytes(name) + 100_000_000;
+    if twitch::download_space::available_on(parent)
+        .map_err(|_| FILE_ERROR)?
+        .is_some_and(|b| b < need)
+    {
+        return Err("Недостаточно места в папке моделей.".into());
+    }
+    let stage = parent.join(format!(".fc-model-{:032x}", rand::random::<u128>()));
+    fs::create_dir(&stage).map_err(|_| FILE_ERROR)?;
+    let _guard = Stage(stage.clone());
+    let archive = stage.join("modules.zip");
+    let (url, len, digest) = if name == SPEECH {
+        (
+            SPEECH_URL,
+            9_168_428,
+            "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
+        )
+    } else {
+        (
+            RUNTIME_URL,
+            1_808_745_969,
+            "200af8fb0c11526e1f35fff6302edd18908e571da77d30a228eeed49a73b0ec1",
+        )
+    };
+    step("Подключаюсь к GitHub…".into());
+    download(url, &archive, len, digest, stop, &|n| {
+        step(format!(
+            "Модули · {} из {} МБ",
+            n / 1_000_000,
+            len / 1_000_000
+        ))
+    })?;
+    unpack(&stage, &archive, name, stop, step)?;
+    fs::remove_file(archive).map_err(|_| FILE_ERROR)?;
+    let mut received = 0u64;
+    for (p, hash, size) in pins(name).filter(|(p, _, _)| p.starts_with("models/")) {
+        check(stop)?;
+        let out = stage.join(p);
+        fs::create_dir_all(out.parent().unwrap()).map_err(|_| FILE_ERROR)?;
+        if let Some(data) = manifest(p) {
+            fs::write(&out, data).map_err(|_| FILE_ERROR)?;
+        } else if p.starts_with("models/blobs/") {
+            let url = format!("https://registry.ollama.ai/v2/library/qwen3-vl/blobs/sha256:{hash}");
+            download(&url, &out, size, hash, stop, &|n| {
+                step(format!(
+                    "Модель · {} из 1931 МБ",
+                    (received + n) / 1_000_000
+                ))
+            })?;
+            received += size;
+        }
+    }
+    step("Проверяю комплект…".into());
+    check(stop)?;
+    fs::write(stage.join(MARKER), name.as_bytes()).map_err(|_| FILE_ERROR)?;
+    if dst.try_exists().unwrap_or(true) {
+        return Err("Папка уже занята.".into());
+    }
+    fs::rename(&stage, &dst).map_err(|_| FILE_ERROR)?;
+    Ok(())
+}
+pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
+    let d = dir(tools, name);
+    if !is_pack(name)
+        || !portable::regular(&d)?.is_dir()
+        || !portable::regular(&d.join(MARKER))?.is_file()
+        || fs::read(d.join(MARKER)).ok().as_deref() != Some(name.as_bytes())
+    {
+        return Err("Не найден установленный FastClipper комплект.".into());
+    }
+    portable::verify(&d, list(name), stop)?;
+    check(stop)?;
+    // Remove only signed-off files from this profile. Shared Ollama or user files are never targets.
+    let mut dirs = std::collections::BTreeSet::new();
+    for (p, _, _) in pins(name) {
+        let f = d.join(p);
+        fs::remove_file(&f).map_err(|_| "Файл занят. Останови обработку и повтори удаление.")?;
+        for parent in f.ancestors().skip(1).take_while(|p| *p != d) {
+            dirs.insert(parent.to_owned());
+        }
+    }
+    fs::remove_file(d.join(MARKER)).map_err(|_| FILE_ERROR)?;
+    for folder in dirs.into_iter().rev() {
+        let _ = fs::remove_dir(folder);
+    }
+    let _ = fs::remove_dir(&d);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn release_sizes_are_the_sum_of_pinned_files() {
+        for (name, size) in [(SPEECH, 18_366_976), (QWEN, 3_356_706_901)] {
+            assert_eq!(size, bytes(name));
+            for (p, h, s) in pins(name) {
+                if p.starts_with("models/manifests") {
+                    let data = manifest(p).unwrap();
+                    assert_eq!(data.len() as u64, s);
+                    assert_eq!(format!("{:x}", Sha256::digest(data)), h);
+                }
+            }
+        }
+        assert_eq!(bytes("unknown"), 0);
+    }
+    #[test]
+    fn bounded_component_copies_reject_cancelled_wrong_truncated_and_oversized_inputs() {
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for (data, stop, ok) in [
+            ("abc", false, true),
+            ("ab", false, false),
+            ("abcd", false, false),
+            ("def", false, false),
+            ("abc", true, false),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(
+                transfer(
+                    data.as_bytes(),
+                    &mut out,
+                    3,
+                    sha,
+                    &AtomicBool::new(stop),
+                    &|_| {}
+                )
+                .is_ok(),
+                ok
+            );
+            assert!(out.len() <= 3);
+        }
+    }
+    #[test]
+    fn unregistered_or_third_party_folders_are_never_removed() {
+        let work = crate::live::SessionDir::new("remove-user-pack").unwrap();
+        let tools = work.0.join("tools");
+        let p = dir(&tools, QWEN);
+        fs::create_dir_all(&p).unwrap();
+        let mine = p.join("keep.txt");
+        fs::write(&mine, "user").unwrap();
+        assert_eq!(installed(&tools, QWEN), None);
+        assert!(remove(&tools, QWEN, &AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read_to_string(mine).unwrap(), "user");
+    }
+}

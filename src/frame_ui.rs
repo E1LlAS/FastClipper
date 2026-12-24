@@ -202,7 +202,7 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
             w::label(ui,p,"Радиус углов",w::T_TEXT,true);
             ui.spacing_mut().slider_width=(ui.available_width()-50.).max(60.);
             let mut radius=pct;
-            if ui.add(egui::Slider::new(&mut radius,1..=50).show_value(false)).changed() {
+            if crate::w::number(ui,egui::Slider::new(&mut radius,1..=50).show_value(false)).changed() {
                 *shape=if radius==18 {FrameShape::Rounded} else {FrameShape::RoundedAt(radius)};
             }
             w::label(ui,p,format!("{radius} %"),w::T_TEXT,false);

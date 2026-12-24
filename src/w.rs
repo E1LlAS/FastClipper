@@ -31,7 +31,7 @@ mod glass;
 mod ui_icons;
 mod icon_transition;
 mod icon_ink;
-pub(crate) use glass::{light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
+pub(crate) use glass::{number, glass_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
 
 #[derive(Clone, Copy)]
 pub struct Pal {
@@ -257,8 +257,61 @@ pub(crate) fn pick_theme<'a>(key:&'a str, previous:&str) -> &'a str {
     if key=="glass_dark" && !palette(previous).dark { "glass_light" } else { key }
 }
 
+/// Miniature workspace previews use the same palettes as the editor.
+/// The selected style keeps its true accent and current light/dark variant.
+fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
+    let themes=themes();
+    let before=*selected;
+    let gap=10.;
+    let width=((ui.available_width()+gap)/names.len() as f32-gap).floor().min(160.);
+    ui.horizontal(|ui|{
+        ui.spacing_mut().item_spacing.x=gap;
+        for (i,(&name,&(key,_))) in names.iter().zip(&themes).enumerate() {
+            let on=i==*selected;
+            let sample=palette(pick_theme(key,if p.dark {"dark"}else{"light"}));
+            let skin=if on {p}else{&sample};
+            let (r,resp)=ui.allocate_exact_size(vec2(width,99.),Sense::click());
+            resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),on,name));
+            let pane=Rect::from_min_size(r.min,r.size()-vec2(0.,26.));
+            let paint=ui.painter();
+            let hover=if ui_icons::Skin::load(ui.ctx()).hover(ui,true) {ui.ctx().animate_bool_with_time(resp.id.with("tile"),resp.hovered(),0.12)}else{if resp.hovered(){1.}else{0.}};
+            let edge=if p.glass {p.text}else{legible_ink(p.accent,p.card)};
+            let ink=if on {p.text}else{p.muted};
+            paint.rect_filled(pane,10,skin.bg);
+            inset(ui,p,pane,9,press_depth(ui,&resp));
+            let canvas=pane.shrink(8.);
+            let tile=|x:f32,y:f32,w:f32,h:f32,c:Color32|{
+                let pt=canvas.min+vec2(canvas.width()*x,canvas.height()*y);
+                paint.rect_filled(Rect::from_min_size(pt,vec2(w*canvas.width(),h*canvas.height())),3,c);
+            };
+            let low=lerp(skin.bg,skin.text,0.12);
+            let mid=lerp(skin.bg,skin.text,0.31);
+            tile(0.,0.,1.,0.13,low);
+            tile(0.33,0.,0.19,0.13,skin.accent);
+            tile(0.,0.21,0.61,0.52,low);
+            tile(0.65,0.21,0.35,0.52,low);
+            tile(0.67,0.26,0.30,0.07,mid);
+            tile(0.67,0.4,0.19,0.07,mid);
+            tile(0.,0.82,0.42,0.15,skin.accent);
+            tile(0.45,0.82,0.55,0.15,mid);
+            if skin.glass {
+                let lens=glass::Lens::soft(pane,skin,10.);
+                glass::paint(ui,skin,lens,Some(&resp));
+            }
+            paint.rect_stroke(pane,10,Stroke::new(if on {1.8}else{1.},if on {edge}else{p.text.gamma_multiply(0.16+0.38*hover)}),StrokeKind::Inside);
+            if resp.has_focus(){paint.rect_stroke(pane.expand(3.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
+            paint.text(r.center_bottom()-vec2(0.,11.),Align2::CENTER_CENTER,name,if on{fb(T_TEXT)}else{f(T_TEXT)},ink);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){*selected=i;}
+        }
+    });
+    before!=*selected
+}
+
 /// Keeps theme choices readable at small window widths and with long theme names.
 pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str], selected: &mut usize) -> bool {
+    if id=="theme" && !names.is_empty() && ui.available_width()>=names.len() as f32*119. {
+        return theme_gallery(ui,p,names,selected);
+    }
     if seg_width(ui,names) <= ui.available_width() {
         return seg(ui,p,id,names,selected);
     }
@@ -672,7 +725,7 @@ fn editor_audio_slider_rail_is_legible_in_shipped_themes() {
     }
 }
 
-fn legible_ink(preferred: Color32, fill: Color32) -> Color32 {
+pub(crate) fn legible_ink(preferred: Color32, fill: Color32) -> Color32 {
     if contrast_ratio(preferred, fill) >= 4.5 { return preferred; }
     if contrast_ratio(Color32::WHITE, fill) > contrast_ratio(Color32::BLACK, fill) {
         Color32::WHITE
@@ -935,7 +988,8 @@ pub fn icon_for(text: &str) -> Option<char> {
         // вкладки и разделы
         "Клипы" => '\u{eae0}',
         "Редактор" => '\u{e3b4}',
-        "Записи" | "Показать записи" => '\u{e792}',
+        "Все" => '\u{e296}',
+        "Записи" | "Из записей" | "Показать записи" => '\u{e792}',
         "YouTube" => '\u{e4fc}',
         "Видео" | "Фильмы" => '\u{e8c2}',
         "Настройки" => '\u{e270}',
@@ -945,24 +999,31 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Нейросети" => '\u{e74e}',
         "Программа" => '\u{e5da}',  // AppWindow
         "Журнал" => '\u{e34e}',
-        "Рамки" => '\u{e626}',
+        "Карточки" => '\u{e296}',
+        "Список" => '\u{e2f0}',
+        "Рамки" => '\u{e1d4}',
         "Надписи" => '\u{e48a}',
-        "Субтитры" => '\u{e1a8}',
+        "Субтитры" => '\u{e1a4}',
         "Вырезать кусок" => '\u{eae0}',
         "Вернуть кусок" => '\u{e08a}',
-        "Баннер" | "Медиа" => '\u{e622}',
+        "Баннер" | "Медиа" => '\u{e2ca}',
         "СДВГ-видео" | "Фоновое видео" | "Фон" => '\u{e5a2}',
-        "Картинка" => '\u{e472}',
+        "Звук" => '\u{e44a}',
+        "Режиссёр" => '\u{e6b6}',
+        "Развернуть дорожки" => '\u{e466}',
+        "Обычный вид" => '\u{e462}',
+        "Картинка" => '\u{e432}',
         "Размытие" => '\u{e210}',
         "Новая" | "Добавить область" => '\u{e3d4}',
         "Отменить" => '\u{e08a}',
         "Вернуть" => '\u{e08c}',
-        "К списку клипов" => '\u{eae0}',
+        "К списку клипов" => '\u{e058}',
         "Исходные" | "Обычные" => '\u{e792}',
         "В работе" => '\u{e19a}',
         "История" => '\u{e19a}',
-        "Готовые" | "Отредактированные" | "Продолжить" => '\u{e3b4}',
-        "Все вместе" => '\u{e464}',
+        "Продолжить" => '\u{e3d0}',
+        "Готовые" | "Отредактированные" => '\u{e182}',
+        "Все вместе" => '\u{e296}',
         "Найти ролик" | "Найти на YouTube" => '\u{e30c}',
         "Клипы зрителей" => '\u{e4d6}',
         // действия
@@ -978,7 +1039,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Вернуть родные цвета" | "Сбросить" => '\u{e038}',
         "Палитра" => '\u{e6c8}',
         "Где взять токен" => '\u{e2d6}',
-        "Свой ключ на dev.twitch.tv" => '\u{e5de}',
+        "Свой ключ на dev.twitch.tv" => '\u{e2d6}',
         "Распознать речь" => '\u{e326}',
         "Скачать сток" | "Скачать видео" | "Скачать набор" => '\u{e20c}',
         "Перезапустить" => '\u{e094}',
@@ -990,9 +1051,9 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Добавить стримеров в онлайне" => '\u{e0f2}',
         "Пауза" => '\u{e39e}',
         "В проводнике" | "В папке" | "Открыть папку" => '\u{e256}',
-        "Рабочий стол" | "На стол" | "Новая папка" | "Папка" | "Папка шрифтов" => '\u{e24a}',
+        "Рабочий стол" | "На стол" | "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
-        "Описание" => '\u{e1ca}',
+        "Описание" => '\u{e23a}',
         "Удалить" | "Убрать рамку" | "Удалить выбранное" | "Удалить FastClipper" => '\u{e4a6}',
         "Отмена" => '\u{e4f6}',
         "Сохранить" => '\u{e248}',
@@ -1002,7 +1063,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Разобрать по ссылке" => '\u{e2e2}',
         "Найти" => '\u{e30c}',
         "Показать, где чат" => '\u{e178}',
-        "Выбрать файл" | "Файл" | "Свой файл" => '\u{e236}',
+        "Выбрать файл" | "Файл" | "Свой файл" => '\u{e23a}',
         "Найти моменты" => '\u{e6a2}',
         "Вставить" => '\u{e196}',
         "Подключить" => '\u{e946}',
@@ -1011,7 +1072,12 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Начало здесь" => '\u{e062}',
         "Конец здесь" => '\u{e064}',
         "Сбросить рамки" => '\u{e038}',
-        "Добавить рамку" => '\u{e626}',
+        "Новая папка" => '\u{e25e}',
+        "Вставить видео" | "Добавить видео" => '\u{e3d4}',
+        "Разделить" => '\u{eae0}',
+        "Дублировать" => '\u{e1ca}',
+        "Монтаж" => '\u{e792}',
+        "Добавить рамку" => '\u{e3d4}',
         "По центру" => '\u{e50a}',
         "Здесь" | "Там, где сейчас кадр" => '\u{e1d6}',
         "Показать" => '\u{e220}',
@@ -1085,7 +1151,12 @@ fn paint_content_with_glyph(
         x += ICON + ICON_GAP;
     }
     if !label.is_empty() {
-        ui.painter().text(pos2(x, center.y), Align2::LEFT_CENTER, label, font, col);
+        let g=ui.painter().layout_no_wrap(label.to_string(),font,col);
+        let bounds=g.mesh_bounds;
+        if bounds.is_finite() && bounds.is_positive() {
+            let tx=if ic.is_none() && glyph.is_none() && text!="Ещё" {center.x-bounds.center().x} else {x};
+            ui.painter().galley(pos2(tx,center.y-bounds.center().y),g,col);
+        }
     }
 }
 
@@ -1521,6 +1592,87 @@ pub(crate) fn paint_named_button_frame(ui: &Ui, p: &Pal, rect: Rect, resp: &Resp
     paint_button_glyph(ui, p, rect, resp, ("", label), kind, enabled, None);
 }
 
+// A complete click may arrive between two paints. Keep its release visible
+// without moving the label, the pointer target or the surrounding layout.
+pub(crate) fn motion(ui:&Ui)->bool {
+    !crate::logo::CALM.load(std::sync::atomic::Ordering::Relaxed)
+        && ui.style().animation_time>0. && ui.input(|i|i.focused)
+}
+
+// Track the current destination, so rapid changes resume from the displayed position.
+pub(crate) fn glide(ui:&Ui,id:Id,goal:f32,duration:f32)->f32{
+    let now=ui.input(|i|i.time);
+    let enabled=motion(ui) && duration>0.;
+    let value=ui.ctx().data_mut(|d|{
+        let state=d.get_temp_mut_or_insert_with::<(f32,f32,f64)>(id,||(goal,goal,now));
+        if !enabled || now<state.2 {
+            *state=(goal,goal,now);
+            return goal;
+        }
+        let t=((now-state.2) as f32/duration).clamp(0.,1.);
+        let at=if t>=1. {state.1} else {state.0+(state.1-state.0)*ease_out(t)};
+        if goal!=state.1 {*state=(at,goal,now);}
+        at
+    });
+    if value!=goal {ui.ctx().request_repaint();}
+    value
+}
+
+#[test]
+fn glide_retargets_without_jumps_and_obeys_reduced_motion(){
+    let ctx=egui::Context::default();
+    let sample=|time:f64,goal:f32,enabled:bool|{
+        let mut v=-1.;
+        let _=ctx.run_ui(egui::RawInput{time:Some(time),focused:true,..Default::default()},|ui|{
+            ui.style_mut().animation_time=if enabled {0.2}else{0.};
+            v=glide(ui,Id::unique("rail_test"),goal,0.2);
+        }).textures_delta.clear();
+        v
+    };
+    assert_eq!(sample(0.,0.,true),0.);
+    assert_eq!(sample(0.01,6.,true),0.);
+    let mid=sample(0.06,6.,true);
+    assert!(mid>0. && mid<6.);
+    assert_eq!(sample(0.06,1.,true),mid);
+    let back=sample(0.08,1.,true);
+    assert!(back<mid && back>1.);
+    assert_eq!(sample(0.4,1.,true),1.);
+    assert_eq!(sample(0.41,5.,false),5.);
+    assert_eq!(sample(0.42,5.,true),5.);
+}
+
+pub(crate) fn press_depth(ui: &Ui, resp: &Response) -> f32 {
+    if !resp.enabled() { return 0.; }
+    let pressed = resp.is_pointer_button_down_on() || resp.clicked();
+    let key = resp.id.with("press_release");
+    let now = ui.input(|i| i.time);
+    let at = ui.ctx().data(|d| d.get_temp::<f64>(key));
+    if !ui_icons::Skin::load(ui.ctx()).hover(ui, true) {
+        if at.is_some() { ui.ctx().data_mut(|d| d.remove::<f64>(key)); }
+        return f32::from(pressed);
+    }
+    if pressed {
+        ui.ctx().data_mut(|d| d.insert_temp(key, now));
+        if resp.clicked() { ui.ctx().request_repaint(); }
+        return 1.;
+    }
+    let Some(at) = at else { return 0.; };
+    let t = (now - at) / 0.145;
+    if !(0.0..1.0).contains(&t) {
+        ui.ctx().data_mut(|d| d.remove::<f64>(key));
+        return 0.;
+    }
+    ui.ctx().request_repaint();
+    (1. - t as f32).powi(2)
+}
+
+fn inset(ui: &Ui, p: &Pal, rect: Rect, radius: u8, depth: f32) {
+    if depth <= 0. || glass::active(p) { return; }
+    let face = rect.shrink(1.);
+    let shade=if p.dark {32.} else {22.};
+    ui.painter().rect_filled(face,radius,Color32::from_black_alpha((shade*depth) as u8));
+}
+
 fn paint_button_glyph(
     ui: &Ui, p: &Pal, rect: Rect, resp: &Response, (text, label): (&str, &str), kind: Kind,
     enabled: bool, glyph_override: Option<char>,
@@ -1531,14 +1683,14 @@ fn paint_button_glyph(
         return;
     }
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && enabled, 0.12);
-    let down = ui.ctx().animate_bool_with_time(resp.id.with("d"), resp.is_pointer_button_down_on(), 0.08);
+    let down = if enabled { press_depth(ui,resp) } else { 0. };
     let (bg, bg_h, fg) = match kind {
         Kind::Accent => (p.accent, p.accent_hover, p.on_accent),
         Kind::Soft => (p.soft, p.soft_hover, p.text),
         Kind::Danger => (p.danger_soft, lerp(p.danger_soft, p.danger, 0.25), p.danger),
         Kind::Ghost => (Color32::TRANSPARENT, p.danger_soft, p.danger),
     };
-    let r = if p.glass || ui_icons::Skin::load(ui.ctx()).route { rect } else { rect.shrink(down * 1.2) };
+    let r = rect;
     let fill = lerp(bg, bg_h, h);
     let backdrop = if bg == Color32::TRANSPARENT { lerp(p.card, bg_h, h) } else { fill };
     let fg = if enabled { legible_ink(fg, backdrop) } else { fg };
@@ -1546,15 +1698,22 @@ fn paint_button_glyph(
         rect: r, fill: backdrop, ink: fg, radius: r.height()*0.5,
         tint: match kind { Kind::Accent => 0.94 + h * 0.05, Kind::Soft => 0.47 + h * 0.15, _ => 0.76 },
     };
-    if !enabled || !glass::paint(ui, p, lens, Some(resp)) {
+    // Destructive inline controls stay unframed. All rectangular actions share the same optics.
+    if kind == Kind::Ghost || text == "×" || text == "✕" {
+        if enabled && h>0. {
+            ui.painter().rect_filled(r.shrink(2.),8,bg_h.gamma_multiply(h*0.68));
+        }
+    } else if !glass::paint(ui, p, glass::Lens { tint:if enabled {lens.tint} else {0.15}, ..lens }, enabled.then_some(resp)) {
         ui.painter().rect_filled(r, CornerRadius::same(if p.glass {16} else {9}), if enabled { fill } else { fill.gamma_multiply(0.5) });
     }
-    if enabled && resp.has_focus() {
+    inset(ui,p,r,if p.glass {15} else {8},down);
+
+    if enabled && resp.has_focus() && !resp.hovered() {
         ui.painter().rect_stroke(r.shrink(2.0), CornerRadius::same(if p.glass {14} else {7}), Stroke::new(1.5, fg), egui::StrokeKind::Inside);
     }
-    let fg = if enabled { fg } else { fg.gamma_multiply(0.5) };
-    let glyph = if text == "✕" {
-        icon_parts(text).0
+    let fg = if enabled { fg } else { lerp(p.card,p.text,0.61) };
+    let glyph = if matches!(text,"✕"|"×") {
+        icon_parts("✕").0
     } else {
         text.chars().next().filter(|c| text.len() == c.len_utf8() && ('\u{e000}'..='\u{f8ff}').contains(c))
     };
@@ -1650,8 +1809,7 @@ pub fn seg_fit(
     }
 }
 
-/// Keep each segment's background and icon in its own exact slot. Separate
-/// active tint from hover shape, with no travelling/stretching selection pill.
+/// Keep the icons and hit targets stationary while the selection moves.
 pub(crate) fn seg_stationary(
     ui:&mut Ui,p:&Pal,id:impl std::hash::Hash + std::fmt::Debug,items:&[&str],cur:&mut usize,
     padding:f32,
@@ -1700,94 +1858,66 @@ fn seg_row(
         boxes.push((r, resp));
         x += w;
     }
+    // One rigid, eased indicator. Keep its trajectory in local coordinates.
+    // If this row has no active item (e.g. Settings), leave it where it was.
+    let none=*cur>=items.len();
+    let c=(*cur).min(items.len()-1);
+    let anchor=id.with(("choice",items.len(),rect.width().to_bits()));
+    let hit=boxes[c].0;
+    let (center,width)=(hit.center().x-rect.left(),hit.width());
+    let last=anchor.with("last");
+    let (x,w)=if none {
+        ui.ctx().data(|d|d.get_temp::<(f32,f32)>(last)).unwrap_or((center,width))
+    }else{
+        ui.ctx().data_mut(|d|d.insert_temp(last,(center,width)));
+        (center,width)
+    };
+    let duration=if stationary {0.165}else{0.14};
+    let x=glide(ui,anchor.with("x"),x,duration);
+    let w=glide(ui,anchor.with("w"),w,duration);
+    let pill=Rect::from_center_size(pos2(rect.left()+x,hit.center().y),vec2(w,hit.height()));
+    let show=glide(ui,anchor.with("show"),f32::from(!none),0.105);
     if p.glass {
-        // One optical rail and a single travelling selection. Each item
-        // retains its own keyboard, hover and accessibility response.
         let painter=ui.painter();
         let hover=boxes.iter().find(|(_,r)|r.hovered()).map_or(&boxes[0].1,|(_,r)|r);
         let rail=glass::Lens {rect,fill:p.soft,ink:p.text,radius:rect.height()*0.5,tint:0.39};
         glass::rail(ui,p,rail,id,hover);
         let selected_ink=p.text;
-        if let Some((hit,resp))=boxes.get(*cur) {
-            let duration=if !p.glass_opaque && ui_icons::Skin::load(ui.ctx()).hover(ui,true) {0.19} else {0.};
-            let anim=id.with(("glass_choice",items.len(),rect.width().to_bits()));
-            let target=hit.center().x-rect.left();
-            let offset=if duration>0. {ui.ctx().animate_value_with_time(anim.with("center"),target,duration)} else {target};
-            let width=if duration>0. {ui.ctx().animate_value_with_time(anim.with("width"),hit.width(),duration)} else {hit.width()};
-            let pill=Rect::from_center_size(pos2(rect.left()+offset,hit.center().y),vec2(width,hit.height()));
+        if let Some((_,resp))=boxes.get(*cur) {
             let lens=glass::Lens{rect:pill,fill:p.sel,ink:selected_ink,radius:pill.height()*0.5,tint:0.87};
             if !glass::paint(ui,p,lens,Some(resp)){
                 painter.rect_filled(pill,13,p.sel);
             }
+
         }
         for (i,(hit,resp)) in boxes.iter().enumerate() {
             let selected=i==*cur;
-            let ink=if !resp.enabled(){p.muted} else if selected {selected_ink} else if !p.dark && !resp.hovered() {p.muted} else {p.text};
+            let ink=if !resp.enabled(){p.muted} else if selected {selected_ink} else if !resp.hovered() {p.muted} else {p.text};
             resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),selected,items[i]));
+            inset(ui,p,*hit,12,press_depth(ui,resp));
             paint_content_with_icon(ui,hit.center(),items[i],font.clone(),ink,ink,Some((resp.id,resp.hovered())));
-            if resp.has_focus() {
+            if resp.has_focus() && !resp.hovered() {
                 painter.rect_stroke(hit.shrink(1.),12,Stroke::new(1.5,ink),StrokeKind::Inside);
             }
         }
         return changed;
     }
-    if stationary {
-        let pnt=ui.painter();
-        pnt.rect_filled(rect,CornerRadius::same(10),p.soft);
-        for (i,(hit,response)) in boxes.iter().enumerate() {
-            let on=i==*cur;
-            let attention=ui.ctx().animate_bool_with_time(response.id.with("fixed_h"),response.hovered(),0.12);
-            let fill=if on {p.accent} else {lerp(p.soft,p.soft_hover,attention)};
-            let col=legible_ink(if on {p.on_accent} else {p.text},fill);
-            pnt.rect_filled(*hit,CornerRadius::same(7),fill);
-            let icon_ink=if on {accent_glyph_ink(p,col,fill,false)}
-                else {accent_glyph_between(p,col,p.soft,p.soft_hover,fill,false)};
-            paint_content_with_icon(ui,hit.center(),items[i],font.clone(),col,icon_ink,Some((response.id,response.hovered())));
-            response.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,response.enabled(),on,items[i]));
-            if response.has_focus() {
-                pnt.rect_stroke(hit.shrink(1.),5.,Stroke::new(1.5,col),egui::StrokeKind::Inside);
-            }
-        }
-        return changed;
-    }
-    // выбранного может не быть (открыты настройки, они вынесены из ряда): тогда плашки нет
-    let none = *cur >= items.len();
-    let c = (*cur).min(items.len().saturating_sub(1));
-    // Плашка тянется: ближний к цели край едет быстро, дальний догоняет. Ширина не «надувается».
-    let ctx = ui.ctx().clone();
-    // положение считается от левого края самого переключателя: когда он сам едет по экрану
-    // (прячется боковая панель, вкладка въезжает сбоку), плашка не отстаёт и не уезжает от подписи
-    let x0 = rect.left();
-    let (tl, tr) = (boxes[c].0.left() - x0, boxes[c].0.right() - x0);
-    let prev_l = ctx.data(|d| d.get_temp::<f32>(id.with("tl"))).unwrap_or(tl);
-    // направление запоминается при смене цели и держится, пока плашка едет
-    let mut right = ctx.data(|d| d.get_temp::<bool>(id.with("dir"))).unwrap_or(true);
-    if (tl - prev_l).abs() > 0.5 {
-        right = tl > prev_l;
-        ctx.data_mut(|d| d.insert_temp(id.with("dir"), right));
-    }
-    let (fast, slow) = (0.16, 0.30);
-    let l = ctx.animate_value_with_time(id.with("l"), tl, if right { slow } else { fast });
-    let r_ = ctx.animate_value_with_time(id.with("r"), tr, if right { fast } else { slow });
-    ctx.data_mut(|d| d.insert_temp(id.with("tl"), tl));
-    let (l, r_) = (l + x0, r_ + x0);
     let pnt = ui.painter();
     pnt.rect_filled(rect, CornerRadius::same(10), p.soft);
-    let pill = Rect::from_min_max(pos2(l.min(r_ - 8.0), rect.top() + 3.0), pos2(r_.max(l + 8.0), rect.bottom() - 3.0));
-    let show = ctx.animate_bool_with_time(id.with("show"), !none, 0.15);
     pnt.rect_filled(pill, CornerRadius::same(7), p.accent.gamma_multiply(show));
     let idle_icon = accent_glyph_between(p, p.text, p.soft, p.soft_hover, p.soft, false);
     // A selected navigation tab still has its unchanged high-contrast label.
     // Its accompanying icon can retain more color than an icon-only action.
     let selected_icon = accent_glyph_ink(p, p.on_accent, p.accent, false);
     for (i, (r, resp)) in boxes.iter().enumerate() {
-        let hv = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered() && (i != c || none), 0.12);
+        let hv = glide(ui,resp.id.with("hv"),f32::from(resp.hovered() && (i != c || none) && !pill.contains(r.center())),0.1);
         if hv > 0.0 {
             pnt.rect_filled(*r, CornerRadius::same(7), p.soft_hover.gamma_multiply(hv * 0.7));
         }
         resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),i==c&&!none,items[i]));
-        let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), i == c && !none, 0.2);
-        let col = lerp(p.text, p.on_accent, on);
+        inset(ui,p,*r,6,press_depth(ui,resp));
+        let under=pill.contains(r.center()) && show>0.5;
+        let col=if under {p.on_accent}else{p.text};
         // The travelling selection pill is not always under its target label.
         // Contrast follows the painted surface at the icon, not the selection index.
         let icon_col = if !resp.enabled() { col }
@@ -1802,7 +1932,7 @@ fn seg_row(
                 } else { idle_icon }
             } else { col };
         paint_content_with_icon(ui, r.center(), items[i], font.clone(), col, icon_col, Some((resp.id, resp.hovered())));
-        if resp.has_focus(){
+        if resp.has_focus() && !resp.hovered(){
             ui.painter().rect_stroke(r.shrink(1.0),CornerRadius::same(5),
                 Stroke::new(1.5,if i==c&&!none {p.on_accent}else{p.text}),StrokeKind::Inside);
         }
@@ -1822,16 +1952,22 @@ pub fn toggle(ui: &mut Ui, p: &Pal, on: &mut bool) -> Response {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.18);
+    let t = glide(ui,resp.id.with("toggle"),f32::from(*on),0.17);
     let pnt = ui.painter();
-    let fill = lerp(if p.dark { p.soft_hover } else { p.idle }, p.accent, t);
-    let lens = glass::Lens { rect, fill, ink: p.on_accent, radius: 11., tint: 0.88 };
+    let fill=if p.glass {lerp(p.card,p.text,0.16+0.74*t)}else{lerp(if p.dark { p.soft_hover } else { p.idle }, p.accent, t)};
+    let lens = glass::Lens { rect, fill:Color32::TRANSPARENT, ink:p.text, radius: 11., tint:0.42+0.54*t };
     if !glass::paint(ui, p, lens, Some(&resp)) {
         pnt.rect_filled(rect, CornerRadius::same(11), fill);
     }
+    inset(ui,p,rect,10,press_depth(ui,&resp));
     let cx = rect.left() + 11.0 + t * (rect.width() - 22.0);
-    pnt.circle_filled(pos2(cx, rect.center().y), 8.0, Color32::WHITE);
-    if ui.memory(|m| m.has_focus(resp.id)) {
+    let knob=if glass::active(p) {lerp(p.muted,p.text,t)} else if p.glass {lerp(p.text,p.card,t)} else {Color32::WHITE};
+    pnt.circle_filled(pos2(cx, rect.center().y), 8.0,knob);
+    if glass::active(p) && t>0.1 {
+        let left=rect.left_center()+vec2(11.,0.);
+        pnt.line_segment([left-vec2(0.,3.4*t),left+vec2(0.,3.4*t)],Stroke::new(1.7,p.text.gamma_multiply(t)));
+    }
+    if resp.has_focus() && !resp.hovered() {
         pnt.rect_stroke(rect.expand(2.0),CornerRadius::same(13),egui::Stroke::new(1.5,p.text),egui::StrokeKind::Outside);
     }
     if resp.hovered() {
@@ -1842,34 +1978,43 @@ pub fn toggle(ui: &mut Ui, p: &Pal, on: &mut bool) -> Response {
 
 /// Галочка с подписью.
 pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), f(T_TEXT), p.text);
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(26.0 + galley.size().x, CTL_H), Sense::click());
+    let available=ui.available_width();
+    let galley=if ui.layout().main_dir().is_vertical() {
+        ui.painter().layout(text.to_string(),f(T_TEXT),p.text,(available-26.).max(60.))
+    } else {
+        ui.painter().layout_no_wrap(text.to_string(),f(T_TEXT),p.text)
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(26.0 + galley.size().x, CTL_H.max(galley.size().y+6.)), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
+    let t = if ui_icons::Skin::load(ui.ctx()).hover(ui,true) {ui.ctx().animate_bool_with_time(resp.id, *on, 0.14)} else {if *on {1.}else{0.}};
     let b = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(18.0));
     let pnt = ui.painter();
-    let lens = glass::Lens { rect: b, fill: lerp(p.soft_hover, p.accent, t), ink: p.on_accent, radius: 5., tint: 0.88 };
+    let fill=if p.glass {lerp(p.card,p.text,0.04+0.94*t)}else{lerp(p.soft_hover,p.accent,t)};
+    let lens = glass::Lens { rect: b, fill:Color32::TRANSPARENT, ink:p.text, radius: 5.2, tint: 0.62+0.34*t };
     if !glass::paint(ui, p, lens, Some(&resp)) {
-        pnt.rect_filled(b, CornerRadius::same(5), lens.fill);
+        pnt.rect_filled(b, CornerRadius::same(5), fill);
     }
+    inset(ui,p,b,4,press_depth(ui,&resp));
     // пустая галочка обведена: на чёрном фоне OLED и в светлой теме заливки одной мало
-    if t < 0.95 {
+    if t < 0.95 && !glass::active(p) {
         pnt.rect_stroke(b, CornerRadius::same(5), Stroke::new(1.0, p.muted.gamma_multiply(0.6 * (1.0 - t))), StrokeKind::Inside);
     }
     if t > 0.05 {
-        let s = Stroke::new(2.2, p.on_accent.gamma_multiply(t));
+        let s = Stroke::new(2.1, (if glass::active(p){p.text} else if p.glass {p.card} else {p.on_accent}).gamma_multiply(t));
         let (a, m, z) = (pos2(b.left() + 4.5, b.center().y), pos2(b.left() + 7.8, b.bottom() - 5.0), pos2(b.right() - 4.0, b.top() + 5.0));
-        pnt.line_segment([a, m], s);
-        pnt.line_segment([m, z], s);
+        let draw=ease_out(t);
+        pnt.line_segment([a, a+(m-a)*(draw/0.36).min(1.)], s);
+        if draw>0.36 {pnt.line_segment([m, m+(z-m)*((draw-0.36)/0.64)], s);}
     }
     resp.widget_info(||egui::WidgetInfo::selected(egui::Role::CheckBox,resp.enabled(),*on,text));
-    if p.glass && resp.has_focus() {
+    if resp.has_focus() && !resp.hovered() {
         pnt.rect_stroke(b.expand(2.), 7, Stroke::new(1.5, p.text), StrokeKind::Outside);
     }
-    pnt.galley(pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    let y=if galley.mesh_bounds.is_finite(){galley.mesh_bounds.center().y}else{galley.size().y/2.};
+    pnt.galley(pos2(rect.left()+26.,rect.center().y-y),galley,p.text);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1932,18 +2077,24 @@ pub fn input(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32) ->
 }
 
 pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32, password: bool, enabled: bool) -> Response {
-    ui.add_enabled(
-        enabled,
-        egui::TextEdit::singleline(text)
+    let input=egui::TextEdit::singleline(text)
             .hint_text(egui::RichText::new(hint).font(f(T_TEXT)).color(p.muted))
             .password(password)
             .desired_width(width.max(40.0))
             .min_size(vec2(0.0, CTL_H))
             .vertical_align(egui::Align::Center)
             .margin(vec2(10.0, 6.0))
-            .font(f(T_TEXT))
-            .background_color(p.field),
-    )
+            .font(f(T_TEXT));
+    edit_field(ui,p,enabled,input.background_color(p.field))
+}
+
+pub(crate) fn edit_field(ui:&mut Ui,p:&Pal,enabled:bool,input:egui::TextEdit<'_>)->Response {
+    let slot=glass::active(p).then(||ui.painter().add(egui::Shape::Noop));
+    let field=ui.add_enabled(enabled, if slot.is_some() {
+        input.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10,6)))
+    }else{input});
+    if let Some(slot)=slot {glass::behind_input(ui,p,&field,slot);}
+    field
 }
 
 /// Ряд «поле и кнопки»: кнопки встают справа, поле занимает всё остальное место. Ряд не вылезает за край.
@@ -2085,7 +2236,7 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
         let hid = id.with("hex");
         let focused = ui.memory(|m| m.has_focus(hid));
         let mut txt = if focused { ui.data(|d| d.get_temp::<String>(hid)).unwrap_or_default() } else { format!("#{}", to_hex(*col)) };
-        let r = ui.add(egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).vertical_align(egui::Align::Center).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
+        let r = edit_field(ui,p,true,egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).vertical_align(egui::Align::Center).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
         if r.changed() {
             if let Some(c) = parse_hex(&txt) {
                 *col = c;
@@ -2120,7 +2271,7 @@ pub fn panel(p: &Pal) -> egui::Frame {
 }
 
 pub fn slider_u32(ui: &mut Ui, v: &mut u32, lo: u32, hi: u32, suffix: &str) -> bool {
-    ui.add(egui::Slider::new(v, lo..=hi).suffix(suffix)).changed()
+    number(ui,egui::Slider::new(v, lo..=hi).suffix(suffix)).changed()
 }
 
 /// Короткие интервалы оставляем в секундах. Сначала округляем всё значение,
@@ -2211,7 +2362,7 @@ pub fn stepper(ui: &mut Ui, p: &Pal, v: &mut f64, step: f64, lo: f64, hi: f64, d
     } else {
         egui::DragValue::new(v).fixed_decimals(dec).suffix(unit)
     };
-    let r = ui.add(field.range(lo..=hi).speed(step / 4.0));
+    let r = number(ui,field.range(lo..=hi).speed(step / 4.0));
     changed |= r.changed();
     if button_sized(ui, p, "+", Kind::Soft, CTL_H).clicked() {
         *v = (*v + step).clamp(lo, hi);
@@ -2359,7 +2510,8 @@ fn only_scoped_active_editor_tools_and_global_routes_have_semantic_hover() {
             editor_tools_hover(ui,|ui|{
                 for label in ["Рамки","Надписи","Субтитры","Медиа","Фоновое видео","Фон","Картинка"] {
                     let base=icon_for(label).unwrap();
-                    assert_ne!(resolve_icon(ui,base,true),base,"{label}");
+                    // Tools without an equivalent alternate keep their semantic glyph.
+                    assert_eq!(resolve_icon(ui,base,true)!=base,matches!(label,"Надписи"|"Медиа"),"{label}");
                 }
             });
             assert_eq!(resolve_icon(ui,'\u{e3d0}',true),'\u{e3d0}');
@@ -2444,6 +2596,70 @@ pub fn toast(ctx: &egui::Context, p: &Pal, anchor: egui::Pos2, max_w: f32, text:
         }
     });
     (act, close)
+}
+
+
+#[test]
+fn short_click_releases_without_layout_shift() {
+    use egui::{Event,PointerButton};
+    let ctx = egui::Context::default();
+    let frame = |time, events| {
+        let mut sample = (Rect::NOTHING,0.);
+        let mut output = ctx.run_ui(egui::RawInput{focused:true,time:Some(time),events,..Default::default()},|ui|{
+            let (r,resp) = ui.allocate_exact_size(vec2(120.,32.),Sense::click());
+            sample = (r,press_depth(ui,&resp));
+        });
+        output.textures_delta.clear();
+        sample
+    };
+    let (r,_) = frame(0.,vec![]);
+    let pos = r.center();
+    let button = |pressed| Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Default::default()};
+    frame(0.1,vec![Event::PointerMoved(pos)]);
+    assert_eq!(frame(0.2,vec![button(true),button(false)]),(r,1.));
+    let (rect,mid) = frame(0.26,vec![]);
+    assert_eq!(rect,r);
+    assert!(mid > 0. && mid < 1.);
+    assert_eq!(frame(0.4,vec![]),(r,0.));
+}
+
+#[test]
+fn settings_hover_rotates_only_the_dial_in_focused_window() {
+    use egui::Pos2;
+    for name in ["glass_dark","glass_light","dark","light","oled"] {
+        let ctx=egui::Context::default();
+        setup_fonts(&ctx);
+        let p=palette(name);
+        apply_style(&ctx,&p);
+        let frame=|time:f64, point:Pos2| {
+            let input=egui::RawInput{
+                time:Some(time),focused:true,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(460.,120.))),
+                events:vec![egui::Event::PointerMoved(point)],..Default::default()
+            };
+            let mut r=Rect::NOTHING;
+            let mut out=ctx.run_ui(input,|ui|{
+                r=button(ui,&p,"Настройки",Kind::Soft).rect;
+            });
+            let gear=out.shapes.iter().find_map(|s|match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id!=egui::TextureId::default()=>Some((m.calc_bounds().center(),m.vertices[0].pos)),
+                _=>None,
+            }).unwrap();
+            out.textures_delta.clear();
+            (r,gear.0,gear.1)
+        };
+        let outside=pos2(390.,80.);
+        let (r,center,corner)=frame(1.,outside);
+        frame(1.02,r.center());
+        let mut moved=false;
+        for i in 1..=35 {
+            let (btn,axis,vertex)=frame(1.02+i as f64/60.,if i<17 {r.center()}else{outside});
+            assert_eq!(r,btn);
+            assert!(axis.distance(center)<0.01);
+            moved|=vertex.distance(corner)>0.25;
+        }
+        assert!(moved,"{name}");
+        assert!(frame(3.,outside).2.distance(corner)<0.01);
+    }
 }
 
 #[test]

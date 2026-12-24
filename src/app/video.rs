@@ -288,8 +288,8 @@ impl App {
             "Ссылка на видео, название или путь к файлу"
         };
         let r = w::input_row(ui, p, &mut self.video.input, hint, |ui| {
-            go = w::button_dim(ui, p, action, Kind::Accent, enabled, false).clicked() && enabled;
-            file = w::button(ui, p, "Выбрать файл", Kind::Soft)
+            if text {go = w::button_dim(ui, p, action, Kind::Accent, enabled, false).clicked() && enabled;}
+            file = w::button(ui, p, "Выбрать файл", if text {Kind::Soft}else{Kind::Accent})
                 .on_hover_text("Открыть видео с компьютера")
                 .clicked();
             if text {
@@ -383,7 +383,20 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(44., 44.), Sense::hover());
                 ui.painter().circle_filled(r.center(), 22., p.accent);
                 let tint = w::accent_glyph_ink(p, p.on_accent, p.accent, true);
-                w::icon(ui, r.center(), '\u{e8c2}', 24., tint);
+                // Draw the visible silhouette around the same center as the disk.
+                let c=r.center();
+                let paint=ui.painter();
+                let stroke=egui::Stroke::new(1.7,tint);
+                let body=Rect::from_center_size(c+vec2(0.,3.5),vec2(18.,11.));
+                paint.rect_stroke(body,2,stroke,egui::StrokeKind::Middle);
+                let a=c+vec2(-9.,-5.);
+                let b=c+vec2(8.,-9.);
+                let offset=vec2(0.7,3.3);
+                paint.add(egui::Shape::closed_line(vec![a,b,b+offset,a+offset],stroke));
+                for x in [0.2,0.5,0.8] {
+                    let top=a+(b-a)*x;
+                    paint.line_segment([top,top+offset+vec2(2.,-0.45)],stroke);
+                }
                 w::title(ui, p, "Из какого видео сделать клип?", w::T_TITLE);
             });
             input.add_space(w::GAP_S);

@@ -82,7 +82,7 @@ pub fn controls(ui:&mut egui::Ui,p:&Pal) {
                 }
             });
             w::wrap(ui,p,"Через запятую или с новой строки. Например, спойлер* скроет «спойлер» и «спойлеры».",w::T_HINT,true);
-            if ui.add(egui::TextEdit::multiline(&mut form.draft).desired_rows(3).desired_width(ui.available_width())
+            if crate::w::edit_field(ui,p,true,egui::TextEdit::multiline(&mut form.draft).desired_rows(3).desired_width(ui.available_width())
                 .hint_text("Слово или начало слова со *")).changed() {form.error.clear();}
             let dirty=form.saved!=form.draft;
             ui.horizontal_wrapped(|ui|{

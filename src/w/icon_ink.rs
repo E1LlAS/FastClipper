@@ -170,7 +170,9 @@ mod tests {
         assert_eq!(ink("Найти ролик"), p.text);
         assert!(contrast_ratio(own, p.soft) >= NORMAL);
         assert_eq!(ink("\u{e8c2}"), ink("Видео"));
-        assert_eq!(ink("Видео"), p.text.gamma_multiply(0.5));
+        let disabled=ink("Видео");
+        assert_eq!(disabled, w::lerp(p.card,p.text,0.61));
+        assert!(contrast_ratio(disabled,p.card)>=3.0);
         assert_eq!(ink("\u{e4a6}"), ink("Удалить"));
         assert_eq!(ink("\u{e4fc}"), ink("YouTube"));
         out.textures_delta.clear();

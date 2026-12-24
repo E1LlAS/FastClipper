@@ -105,8 +105,7 @@ pub(super) fn scrub(ui: &mut Ui, p: &Pal, times: &mut (f64, f64), total: f64) {
         let slider = egui::Slider::new(&mut start, 0.0..=(total - length).max(0.0))
             .show_value(false)
             .step_by(0.1);
-        if ui
-            .add(slider)
+        if crate::w::number(ui,slider)
             .on_hover_text("Сдвинуть отрывок, сохранив его длину")
             .changed()
         {
@@ -194,15 +193,13 @@ impl Sample {
                 self.start(ui.ctx(), eng, offer, selection.voice);
             }
             ui.label("С");
-            if ui
-                .add(w::time_field(&mut self.at, 1).range(0.0..=max))
+            if crate::w::number(ui,w::time_field(&mut self.at, 1).range(0.0..=max))
                 .changed()
             {
                 self.clear();
             }
             ui.spacing_mut().slider_width = ui.available_width().clamp(95., 320.);
-            if ui
-                .add(
+            if crate::w::number(ui,
                     egui::Slider::new(&mut self.at, 0.0..=max)
                         .step_by(0.1)
                         .show_value(false),

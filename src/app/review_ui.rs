@@ -1,0 +1,249 @@
+use super::*;
+use crate::review::{self, Availability, Snapshot};
+
+fn status(s: &Snapshot) -> String {
+    let processed = s.done + s.skipped;
+    if s.running {
+        if s.message.starts_with("Останавливаю") {
+            return s.message.clone();
+        }
+        format!("{} · обработано {processed} из {}", s.phase, s.total)
+    } else if s.skipped > 0 {
+        format!(
+            "Оценено {} из {} · без изменений {}. {}",
+            s.done, s.total, s.skipped, s.message
+        )
+    } else {
+        format!("Оценено клипов — {}", s.done)
+    }
+}
+impl App {
+    pub(super) fn model_tick(&mut self, ui: &mut Ui) {
+        let enabled = self.cfg(|c| c.neural_enabled);
+        if self.components.managed_delete_started() {
+            self.eng.reviews.cancel();
+        }
+        let stopped = self.components.stopping();
+        let finished = self.components.model_poll();
+        if finished {
+            self.model_check.cancel();
+        }
+        // On normal close while downloading, resume only missing items at next launch.
+        // Explicit Stop, completion or a deletion permanently finish the first-run pass.
+        if (stopped || finished) && !self.cfg(|c| c.model_setup_started) {
+            self.set_cfg(|c| c.model_setup_started = true);
+        }
+        if !enabled {
+            self.components.stop_download();
+            self.eng.reviews.cancel();
+            return;
+        }
+        if self.model_check.state == Availability::Unknown {
+            self.model_check.start();
+        }
+        self.model_check.poll(ui.ctx());
+        self.components
+            .external_rating(self.model_check.state == Availability::Ready);
+        if !self.cfg(|c| c.model_setup_started)
+            && std::env::var_os("FC_TEST").is_none()
+            && self.components.model_install(ui, None)
+        {
+            if !self.components.model_active() {
+                self.set_cfg(|c| c.model_setup_started = true);
+            }
+        }
+    }
+
+    pub(super) fn review_settings(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut store::Config) {
+        use review::install::{self, QWEN};
+        if self.settings_anchor == Some(SettingsAnchor::Review) {
+            self.settings_anchor = None;
+            ui.scroll_to_cursor(Some(egui::Align::Center));
+        }
+        let current = self.eng.reviews.snapshot();
+        let bundled = install::installed(&store::tools_dir(), QWEN).is_some();
+        let external = self.model_check.state == Availability::Ready;
+        let active = bundled || external;
+        let busy = self.components.model_active();
+        let rating_on = review::enabled(cfg);
+        ui.horizontal_wrapped(|ui| {
+            if cfg.neural_enabled
+                && w::toggle(ui, p, &mut cfg.rate_clips).changed()
+                && !cfg.rate_clips
+            {
+                self.eng.reviews.cancel();
+            }
+            w::title(ui, p, "Оценивать новые клипы", w::T_TEXT);
+            w::help(ui, p, review::RULES);
+            if active
+                && rating_on
+                && cfg.rate_clips
+                && !current.running
+                && w::button(ui, p, "Оценить сохранённые", Kind::Soft)
+                    .on_hover_text("Пропустит полные записи и клипы, у которых уже есть оценка ИИ.")
+                    .clicked()
+            {
+                let ids = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .clips
+                    .iter()
+                    .filter(|c| review::eligible(c) && c.neural_review.is_none())
+                    .map(|c| c.id.clone())
+                    .collect::<Vec<_>>();
+                self.start_rating(ids);
+            }
+        });
+        let state = if !cfg.neural_enabled {
+            "Включи нейросети выше"
+        } else if bundled {
+            "На диске"
+        } else if external {
+            "Через Ollama"
+        } else if busy {
+            "Идёт установка моделей"
+        } else if self.model_check.state == Availability::Checking {
+            "Проверяю Ollama…"
+        } else {
+            "Не установлена"
+        };
+        w::wrap(
+            ui,
+            p,
+            format!("{} · 1,93 ГБ · {state}", review::NAME),
+            w::T_HINT,
+            true,
+        );
+        if cfg.neural_enabled && !active && !busy && self.model_check.state == Availability::Offline
+        {
+            ui.horizontal_wrapped(|ui| {
+                if w::button(ui, p, "Установить для оценки", Kind::Accent)
+                    .on_hover_text("1,93 ГБ модель и 1,43 ГБ локальная Ollama.")
+                    .clicked()
+                {
+                    self.components.model_install(ui, Some(QWEN));
+                }
+                if w::button(ui, p, "Проверить Ollama", Kind::Soft).clicked() {
+                    self.model_check.start();
+                }
+            });
+        }
+        if cfg.neural_enabled {
+            let info = if !active {
+                "После сохранения клипа до 3 минут. Видео остаётся на компьютере."
+            } else if crate::subs::ready("Быстро") || crate::subs::ready("Точнее") {
+                "Кадры и речь · после сохранения клипа до 3 минут · на этом ПК"
+            } else {
+                "Пока только кадры. Для диалогов нужны модули речи и Whisper или Parakeet."
+            };
+            w::wrap(ui, p, info, w::T_HINT, true);
+        }
+        if current.total > 0 {
+            ui.horizontal_wrapped(|ui| {
+                if current.running && w::button(ui, p, "Остановить оценку", Kind::Soft).clicked()
+                {
+                    self.eng.reviews.cancel();
+                }
+                w::wrap(ui, p, status(&current), w::T_HINT, true);
+            });
+        }
+    }
+
+    fn start_rating(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            self.say("Нет доступных клипов для оценки.");
+            return;
+        }
+        let n = self.eng.reviews.submit(&self.store, ids);
+        if n > 0 {
+            self.say(format!("Клипов в очереди на оценку — {n}."));
+        } else {
+            self.say("Оценка этих клипов уже запущена.");
+        }
+    }
+
+    pub(super) fn review_menu(&mut self, ui: &mut Ui, p: &Pal, li: usize) {
+        let s = self.eng.reviews.snapshot();
+        let active = self.cfg(review::enabled)
+            && (self.model_check.state == Availability::Ready
+                || review::install::installed(&store::tools_dir(), review::install::QWEN)
+                    .is_some());
+        let text = if s.running {
+            format!("ИИ · {}/{}", s.done + s.skipped, s.total)
+        } else {
+            "Оценка ИИ".into()
+        };
+        let resp = w::button(ui, p, &text, Kind::Soft);
+        if !active {
+            if resp
+                .on_hover_text("Настроить оценку клипов по кадрам и речи")
+                .clicked()
+            {
+                request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
+            }
+            return;
+        }
+        egui::Popup::menu(&resp)
+            .align(egui::RectAlign::BOTTOM_END)
+            .show(|ui| {
+                ui.set_width(245.);
+                if s.total > 0 {
+                    w::wrap(ui, p, status(&s), w::T_HINT, true);
+                    ui.separator();
+                }
+                let clips = self.visible(li);
+                let sel = clips
+                    .iter()
+                    .filter(|c| self.lists[li].sel.contains(&c.id) && review::eligible(c))
+                    .map(|c| c.id.clone())
+                    .collect::<Vec<_>>();
+                let fresh = clips
+                    .iter()
+                    .filter(|c| c.neural_review.is_none() && review::eligible(c))
+                    .map(|c| c.id.clone())
+                    .collect::<Vec<_>>();
+                if !sel.is_empty()
+                    && ui
+                        .fc_button(format!("Оценить выбранные ({})", sel.len()))
+                        .clicked()
+                {
+                    self.start_rating(sel);
+                    ui.close();
+                }
+                if !fresh.is_empty()
+                    && ui
+                        .fc_button(format!("Оценить в этом списке ({})", fresh.len()))
+                        .on_hover_text("Только клипы без оценки ИИ")
+                        .clicked()
+                {
+                    self.start_rating(fresh);
+                    ui.close();
+                }
+                if s.running && ui.fc_button("Остановить оценку").clicked() {
+                    self.eng.reviews.cancel();
+                    ui.close();
+                }
+                if ui.fc_button("Настройки оценки").clicked() {
+                    self.model_check.start();
+                    request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
+                    ui.close();
+                }
+            });
+    }
+
+    pub(super) fn score_order(&mut self, ui: &mut Ui, p: &Pal, li: usize) {
+        let top = self.lists[li].sort == Some((Col::Score, true));
+        let resp = w::button(ui, p, "Лучшие", if top { Kind::Accent } else { Kind::Soft });
+        if resp
+            .on_hover_text(if top {
+                "Вернуть порядок добавления"
+            } else {
+                "Показать лучшие оценки первыми"
+            })
+            .clicked()
+        {
+            self.lists[li].sort = (!top).then_some((Col::Score, true));
+        }
+    }
+}

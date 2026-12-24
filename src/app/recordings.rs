@@ -1,0 +1,250 @@
+//! Public cover images only. No stream playback or account credentials.
+use super::{App, cards};
+use crate::{twitch, w::Pal};
+use egui::{Id, Ui};
+use std::collections::HashMap;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Covers {
+    // At most the current channel's 15 entries; dropping the receiver cancels
+    // pending processing. A late reply cannot mutate a new channel's cards.
+    entries: HashMap<String, Entry>,
+}
+enum Entry {
+    Pending(crossbeam_channel::Receiver<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle),
+    Missing,
+}
+
+fn public_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    u.scheme() == "https"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.port().is_none()
+        && u.host_str().is_some_and(|host| {
+            [
+                "jtvnw.net",
+                "twitchcdn.net",
+                "ttvnw.net",
+                "kick.com",
+                "kickcdn.com",
+                "kickcdn.net",
+                "cloudfront.net",
+            ]
+            .iter()
+            .any(|base| {
+                host == *base
+                    || host
+                        .strip_suffix(base)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        })
+}
+
+fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let im = reader.decode().ok()?;
+    if im.width() < 32 || im.height() < 18 {
+        return None;
+    }
+    let rgb = im
+        .resize_to_fill(480, 270, image::imageops::FilterType::Triangle)
+        .into_rgb8();
+    Some(egui::ColorImage::from_rgb([480, 270], rgb.as_raw()))
+}
+
+fn download(url: &str) -> Option<egui::ColorImage> {
+    if !public_url(url) {
+        return None;
+    }
+    // Use the same HTTPS transport as Kick's recording index. Only the
+    // URL built from a validated, public VOD identifier takes this path.
+    if url.starts_with("https://web.kick.com/api/v1/videos/") {
+        let mut command = std::process::Command::new(crate::kick::curl_exe());
+        crate::ff::hide(&mut command);
+        let output = command
+            .args([
+                "--disable",
+                "--globoff",
+                "--silent",
+                "--fail",
+                "--max-time",
+                "8",
+                "--max-filesize",
+                "4194304",
+                "--proto",
+                "=https",
+                "--url",
+                url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() || output.stdout.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        return decode(&output.stdout);
+    }
+    let mut response = twitch::agent()
+        .get(url)
+        .config()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .call()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
+        .read_to_vec()
+        .ok()?;
+    decode(&bytes)
+}
+
+impl Covers {
+    fn poll(&mut self, ctx: &egui::Context) {
+        for (id, entry) in &mut self.entries {
+            if let Entry::Pending(rx) = entry {
+                match rx.try_recv() {
+                    Ok(Some(pic)) => {
+                        *entry = Entry::Ready(ctx.load_texture(
+                            format!("recording-{id}"),
+                            pic,
+                            egui::TextureOptions::LINEAR,
+                        ))
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => continue,
+                    _ => *entry = Entry::Missing,
+                }
+            }
+        }
+    }
+    fn get(&mut self, ctx: &egui::Context, v: &twitch::Vod) -> Option<&egui::TextureHandle> {
+        if !self.entries.contains_key(&v.id)
+            && !v.cover.is_empty()
+            && self
+                .entries
+                .values()
+                .filter(|e| matches!(e, Entry::Pending(_)))
+                .count()
+                < 4
+        {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let ctx = ctx.clone();
+            let url = v.cover.clone();
+            self.entries.insert(v.id.clone(), Entry::Pending(rx));
+            std::thread::spawn(move || {
+                let _ = tx.send(download(&url));
+                ctx.request_repaint();
+            });
+        }
+        match self.entries.get(&v.id) {
+            Some(Entry::Ready(tex)) => Some(tex),
+            _ => None,
+        }
+    }
+}
+impl App {
+    pub(super) fn recordings_grid(&mut self, ui: &mut Ui, p: &Pal, h: f32) -> bool {
+        self.vod_covers.poll(ui.ctx());
+        let mut open = false;
+        cards::grid(
+            ui,
+            Id::unique(("vods-grid", &self.vod_login)),
+            self.vods.len(),
+            h,
+            |ui, i, rect| {
+                let v = &self.vods[i];
+                let date = v.date.chars().take(10).collect::<String>();
+                let meta = if v.game.is_empty() {
+                    date
+                } else {
+                    format!("{date}  ·  {}", v.game)
+                };
+                let title = if v.title.is_empty() {
+                    "Запись эфира"
+                } else {
+                    &v.title
+                };
+                let resp = cards::Card {
+                    id: ui.scope_id().with(("recording", &v.id)),
+                    title,
+                    meta: &meta,
+                    score: None,
+                    duration: v.length as f64,
+                    selected: self.vod_sel.as_ref() == Some(&v.id),
+                    cover: self.vod_covers.get(ui.ctx(), v),
+                }
+                .draw(ui, p, rect);
+                if resp.clicked() || resp.double_clicked() {
+                    self.vod_sel = Some(v.id.clone());
+                    open = resp.double_clicked();
+                }
+                resp.on_hover_text(format!(
+                    "{title}\n{meta}\nДвойной клик открывает разбор записи"
+                ));
+            },
+        );
+        open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn supported_cover_hosts_and_sizes() {
+        assert!(public_url(
+            "https://static-cdn.jtvnw.net/cf_vods/v/test.jpg"
+        ));
+        assert!(public_url(
+            "https://images.kick.com/video_thumbnails/123.webp"
+        ));
+        assert!(!public_url("http://images.kick.com/test.png"));
+        assert!(!public_url("https://example.com/image.jpg"));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(256, 144)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(decode(buf.get_ref()).unwrap().size, [480, 270]);
+    }
+    #[test]
+    #[ignore = "Uses public Twitch and Kick metadata and a public cover"]
+    fn public_channel_covers() {
+        let channel = std::env::var("FC_SAMPLE_CHANNEL").unwrap();
+        let vods = twitch::list_vods(&channel, 3).unwrap();
+        assert!(!vods.is_empty());
+        for v in &vods {
+            println!(
+                "cover host {:?}",
+                url::Url::parse(&v.cover)
+                    .ok()
+                    .and_then(|u| u.host_str().map(String::from))
+            );
+        }
+        let mut images = 0;
+        for v in &vods {
+            if let Some(im) = download(&v.cover) {
+                assert_eq!(im.size, [480, 270]);
+                images += 1;
+            }
+        }
+        println!("{} of {} individual covers decoded", images, vods.len());
+        assert!(images > 0);
+    }
+}

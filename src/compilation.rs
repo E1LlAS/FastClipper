@@ -116,7 +116,7 @@ impl Dialog {
                 let mut move_item = None;
                 let mut row_rects = Vec::new();
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.title).hint_text("Название подборки").desired_width(f32::INFINITY));
+                    crate::w::edit_field(ui,p,true,egui::TextEdit::singleline(&mut self.title).hint_text("Название подборки").desired_width(f32::INFINITY));
                     ui.add_space(w::GAP_XS);
                     let total_duration = self.clips.iter().map(|clip| clip.duration.max(0.0)).sum();
                     ui.horizontal_wrapped(|ui| {
@@ -239,6 +239,7 @@ impl Dialog {
                     let saved = e.store.lock().unwrap().add_clip_checked(clip)
                         .map_err(|err| format!("Файлы остались в папке «Подборки», но запись не добавилась в список. {}", store::disk_hint(&err)))?;
                     e.emit(Event::ClipAdded);
+                    e.review_new(&saved);
                     Ok(saved)
                 });
                 match &result {
@@ -267,6 +268,7 @@ struct Input {
     path: String,
     dimensions: (u32, u32),
     frames: u64,
+    start: f64,
     // Ordinal among audio streams, matching ffmpeg's 0:a:N.
     audio_track: Option<usize>,
 }
@@ -307,7 +309,7 @@ fn clip_inputs(clip: &Clip) -> Vec<Input> {
         (duration.is_finite() && duration > 0.0 && dimensions.0 > 0 && dimensions.1 > 0).then(|| Input {
             path: path.clone(),
             dimensions,
-            frames: frames(duration),
+            frames: frames(duration), start: 0.,
             audio_track: default_audio(&voices),
         })
     }).collect()
@@ -331,7 +333,11 @@ fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool
     let video = format!("fps={FPS}:start_time=0,scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=PTS-STARTPTS");
     let audio = format!("aformat=channel_layouts=stereo,aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB");
 
-    let mut args = vec!["-i".into(), input.path.clone()];
+    let mut args = Vec::<String>::new();
+    if input.start > 0. {
+        args.extend(["-ss".into(), format!("{:.9}",input.start)]);
+    }
+    args.extend(["-t".into(),format!("{:.9}",seconds(frames)+0.1),"-i".into(),input.path.clone()]);
     if input.audio_track.is_none() {
         args.extend(["-f", "lavfi", "-i", &format!("anullsrc=r=48000:cl=stereo:d={:.6}", seconds(frames) + 0.1)].map(String::from));
     }
@@ -368,6 +374,24 @@ fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, 
     } else {
         Err(crate::ff::err_text(&res))
     }
+}
+
+pub(crate) fn assemble(parts:&[crate::editor_ui::sequence::Part], size:(u32,u32), out:&Path, stop:&AtomicBool, mut progress:impl FnMut(f64)) -> Result<(),String>{
+    let work=Workspace::new(out.parent().ok_or("Недоступен каталог монтажа")?)?;
+    let inputs:Vec<_>=parts.iter().map(|p| Input{path:p.path.clone(),dimensions:size,frames:p.len,start:seconds(p.start),audio_track:p.audio}).collect();
+    let total=inputs.iter().map(|p|p.frames).sum::<u64>().max(1) as f64;
+    let mut done=0.;
+    for (i,input) in inputs.iter().enumerate(){
+        if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
+        let part=work.0.join(format!("part_{i:06}.nut"));
+        encode_segment(input,size,&part,stop,&mut |t|progress(0.9*(done+t*input.frames as f64)/total))?;
+        done+=input.frames as f64;
+    }
+    if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
+    let joined=work.0.join("joined.mp4");
+    join_segments(&work.0,&inputs.iter().collect::<Vec<_>>(),&joined,stop,&mut |t|progress(0.9+0.1*t))?;
+    if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
+    std::fs::rename(joined,out).map_err(|e|e.to_string())
 }
 
 fn publish_outputs(clip: &mut Clip, complete: &[(PathBuf, PathBuf, f64)]) -> Result<(), String> {
