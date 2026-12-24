@@ -14,6 +14,22 @@ use std::sync::Mutex;
 pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-parakeet-tdt-0.6b-v3-q8_0.bin", 670, "parakeet"), ("Точнее", "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo")];
 pub const LANGS: &[(&str, &str)] = &[("Русский", "ru"), ("English", "en"), ("Сам определи", "auto")];
 
+fn speech_language(lang: &str) -> &'static str {
+    LANGS.iter()
+        .find(|&&(label, code)| lang == label || lang == code)
+        .map(|&(_, code)| code)
+        .unwrap_or("ru")
+}
+
+#[test]
+fn accepts_both_internal_codes_and_menu_labels() {
+    for &(label, code) in LANGS {
+        assert_eq!(speech_language(label), code);
+        assert_eq!(speech_language(code), code);
+    }
+    assert_eq!(speech_language("unknown"), "ru");
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub t0: f64,
@@ -272,7 +288,7 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         return Err("в этом клипе нет звука".into());
     }
     step("Слушаю речь…".into());
-    let code = LANGS.iter().find(|l| l.0 == lang).map(|l| l.1).unwrap_or("ru");
+    let code = speech_language(lang);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
     let out = work.join("out");
     if preset == "parakeet" {

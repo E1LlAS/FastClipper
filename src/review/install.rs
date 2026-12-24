@@ -199,6 +199,52 @@ fn unpack(
     }
     Ok(())
 }
+// Ollama writes these two derived files on the first inference. The package
+// manifest covers the downloaded files only. Older installations can leave
+// both entries behind even after the package marker has been removed.
+const QWEN_CACHE: &[(&str, u64, &str)] = &[
+    (
+        "sha256-4dc7bc5863d7fc3ad784acf677f72f009ab5fd3758855f1996b678b621817190.json",
+        767,
+        "bec4ccd4c6c6cd5f236f20a8b856701ad79e0562c18b25f438e51a58c1d9f6ec",
+    ),
+    (
+        "sha256-bd2179e37645d5435e0214e5399e5997408a7e9685ba527cbb60726e6a32fd99.json",
+        6798,
+        "92cc422be1f2b3a5fcfb0820a55d57506cb3e4ce958ddc51599b14def435a3af",
+    ),
+];
+
+fn clear_qwen_cache(root: &Path, entries: &[(&str, u64, &str)]) {
+    let models = root.join("models");
+    let cache = models.join("metadata");
+    if ![root, &models, &cache]
+        .iter()
+        .all(|p| portable::regular(p).is_ok_and(|m| m.is_dir()))
+        || root.join(MARKER).try_exists().unwrap_or(true)
+    {
+        return;
+    }
+    for &(name, size, hash) in entries {
+        let file = cache.join(name);
+        if !portable::regular(&file).is_ok_and(|m| m.is_file() && m.len() == size) {
+            continue;
+        }
+        let Ok(owner) = store::OwnedMedia::inspect(&file) else {
+            continue;
+        };
+        if fs::read(&file).is_ok_and(|data| format!("{:x}", Sha256::digest(data)) == hash)
+            && owner.still_owned().unwrap_or(false)
+        {
+            let _ = fs::remove_file(&owner.path);
+        }
+    }
+    // Never recurse into an unknown folder or delete user-added files.
+    for folder in [&cache, &models, root] {
+        let _ = fs::remove_dir(folder);
+    }
+}
+
 pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<()> {
     if !is_pack(name) {
         return Err("Нет такой модели.".into());
@@ -211,13 +257,17 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
         return Ok(());
     }
     let dst = dir(tools, name);
-    if dst.try_exists().unwrap_or(true) {
-        return Err("Папка компонентов уже занята. Проверь файлы.".into());
-    }
     let parent = dst.parent().ok_or(FILE_ERROR)?;
     fs::create_dir_all(parent).map_err(|_| FILE_ERROR)?;
     if !portable::regular(parent)?.is_dir() {
         return Err(FILE_ERROR.into());
+    }
+    check(stop)?;
+    if name == QWEN {
+        clear_qwen_cache(&dst, QWEN_CACHE);
+    }
+    if dst.try_exists().unwrap_or(true) {
+        return Err("Папка компонентов уже занята. Проверь файлы.".into());
     }
     let need = bytes(name) + 100_000_000;
     if twitch::download_space::available_on(parent)
@@ -283,6 +333,7 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
 pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     let d = dir(tools, name);
     if !is_pack(name)
+        || !portable::regular(d.parent().ok_or(FILE_ERROR)?)?.is_dir()
         || !portable::regular(&d)?.is_dir()
         || !portable::regular(&d.join(MARKER))?.is_file()
         || fs::read(d.join(MARKER)).ok().as_deref() != Some(name.as_bytes())
@@ -303,6 +354,9 @@ pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     fs::remove_file(d.join(MARKER)).map_err(|_| FILE_ERROR)?;
     for folder in dirs.into_iter().rev() {
         let _ = fs::remove_dir(folder);
+    }
+    if name == QWEN {
+        clear_qwen_cache(&d, QWEN_CACHE);
     }
     let _ = fs::remove_dir(&d);
     Ok(())
@@ -350,6 +404,36 @@ mod tests {
             );
             assert!(out.len() <= 3);
         }
+    }
+    #[test]
+    fn qwen_reinstall_recovers_old_cache_and_preserves_unknown_files() {
+        let work = crate::live::SessionDir::new("qwen-cache").unwrap();
+        let root = dir(&work.0.join("tools"), QWEN);
+        let cache = root.join("models/metadata");
+        fs::create_dir_all(&cache).unwrap();
+        let expected = [(
+            "derived.json",
+            3,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )];
+        let path = cache.join(expected[0].0);
+        let extra = cache.join("other.json");
+        fs::write(&path, "abc").unwrap();
+        fs::write(root.join(MARKER), QWEN).unwrap();
+        clear_qwen_cache(&root, &expected);
+        assert!(path.exists());
+        fs::remove_file(root.join(MARKER)).unwrap();
+        fs::write(&path, "def").unwrap();
+        fs::write(&extra, "abc").unwrap();
+        clear_qwen_cache(&root, &expected);
+        assert_eq!(fs::read(&path).unwrap(), b"def");
+        fs::write(&path, "abc").unwrap();
+        clear_qwen_cache(&root, &expected);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&extra).unwrap(), b"abc");
+        fs::remove_file(extra).unwrap();
+        clear_qwen_cache(&root, &expected);
+        assert!(!root.exists());
     }
     #[test]
     fn unregistered_or_third_party_folders_are_never_removed() {
