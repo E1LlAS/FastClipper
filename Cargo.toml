@@ -1,6 +1,6 @@
 [package]
 name = "fastclipper"
-version = "1.0.2"
+version = "1.0.2+1"
 description = "FastClipper: клипы со стримов, роликов и фильмов в пару кликов"
 authors = ["Elias (E1LlAS)", "modafinil7"]
 license-file = "LICENSE"

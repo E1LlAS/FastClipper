@@ -1891,6 +1891,36 @@ fn live_spikes_need_adjacent_seconds() {
     assert_eq!(audio_over(&audio,50.),21.);
 }
 
+// Slow transcription can still name the local file, but must not shift the Twitch capture window.
+fn live_title<T>(budget: Duration, recognize: impl FnOnce() -> Option<String> + Send,
+    publish: impl FnOnce(Option<&str>) -> T) -> (Option<String>, T) {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = scope.spawn(move || {
+            let title = recognize();
+            let _ = tx.send(title.clone());
+            title
+        });
+        let early = rx.recv_timeout(budget).ok().flatten();
+        let result = publish(early.as_deref());
+        (worker.join().unwrap_or(None), result)
+    })
+}
+
+#[test]
+fn live_title_sends_once_even_when_speech_is_late() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (title, sent) = live_title(Duration::ZERO, move || {
+        rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        Some("late".into())
+    }, |t| { tx.send(()).unwrap(); t.map(str::to_owned) });
+    assert_eq!(sent, None);
+    assert_eq!(title.as_deref(), Some("late"));
+    let (title, sent) = live_title(Duration::from_secs(2), || Some("fast".into()), |t| t.map(str::to_owned));
+    assert_eq!(sent.as_deref(), Some("fast"));
+    assert_eq!(title, sent);
+}
+
 fn permits_live_clip(previous: &store::Config, current: &store::Config, login: &str) -> bool {
     current.twitch_clips && !current.token.is_empty()
         && current.token == previous.token && current.token_client == previous.token_client
@@ -1914,6 +1944,12 @@ fn queued_publication_obeys_current_local_authorization() {
 
 fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&UserInfo,
     work:&live::SessionDir, window:live::Window, broadcast_start:Option<u64>, ended:bool, stop_session:&AtomicBool) -> Result<(),String> {
+    finish_with_client(e,m,snap,audio,info,work,window,broadcast_start,ended,stop_session,None)
+}
+
+fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&UserInfo,
+    work:&live::SessionDir, window:live::Window, broadcast_start:Option<u64>, ended:bool, stop_session:&AtomicBool,
+    test_client:Option<twitch::ClipClient>) -> Result<(),String> {
     let cfg=e.cfg();
     let login=&info.login;
     let opts=cfg.live_for(login);
@@ -1941,26 +1977,69 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
         }
         m.by.to_owned()
     };
-    let tmp=window.materialize(work)?;
-    let voice_delay=if m.word.is_some(){(now()-m.due-6.0).max(0.0)}else{0.0};
-    let want_tw=!ended && (m.word.is_none() || now()-m.event<57.0) && !cfg.token.is_empty() && cfg.twitch_clips && !crate::kick::is(login) && !yt;
-    let t_speech=Instant::now();
-    let speech=if want_tw && cfg.speech_title && crate::subs::ready("Быстро") {
+    let age = now()-m.event;
+    let want_tw = if !cfg.twitch_clips || crate::kick::is(login) || yt {
+        false
+    } else if ended {
+        e.log(format!("{login}: отслеживание эфира завершено, запрос на Twitch не отправлен"));
+        false
+    } else if cfg.token.is_empty() || cfg.token_client.is_empty() {
+        e.log(format!("{login}: для создания клипов подключи аккаунт Twitch в настройках эфира"));
+        false
+    } else if m.word.is_some() && age >= 57.0 {
+        e.log(format!("{login}: голосовая команда обработана слишком поздно ({age:.0} с), клип только на ПК"));
+        false
+    } else { true };
+    // Prepare the local video concurrently; slow disk/FFmpeg and recognition cannot
+    // consume the live capture window. Local save does not rely on Twitch's reply.
+    let materialized=std::sync::OnceLock::new();
+    let allowed=|| {
+        !stop_session.load(Ordering::Acquire) && !e.shutdown.load(Ordering::Acquire)
+            && permits_live_clip(&cfg, &e.cfg(), login)
+    };
+    let publish = |speech: Option<&str>| {
+        if !allowed() {
+            e.log(format!("{login}: отслеживание остановлено или изменились настройки Twitch, запрос отменён"));
+            return None;
+        }
+        let duration=(m.pre+m.post).min(60);
+        let extra=(now()-m.due-6.0).max(0.0);
+        let api=test_client.unwrap_or_else(twitch::ClipClient::new);
+        match api.create(&cfg.token,&cfg.token_client,&info.id,Some(duration),speech,extra,allowed) {
+            Ok(c)=>{
+                e.log(format!("{login}: Twitch принял запрос, ожидаю подтверждения"));
+                // Start GET polling immediately, not after transcription or encoding.
+                let (engine,token,client,login)=(e.clone(),cfg.token.clone(),cfg.token_client.clone(),login.clone());
+                Some(std::thread::spawn(move || {
+                    match api.confirm(&token,&client,&c, || {
+                        if engine.shutdown.load(Ordering::Acquire) { return false; }
+                        let current=engine.cfg();
+                        current.token==token && current.token_client==client
+                    }) {
+                        Ok(true)=>{engine.log(format!("{login}: клип подтверждён Twitch: {}",c.url));Some(c)}
+                        Ok(false)=>{engine.log(format!("{login}: Twitch не подтвердил клип за 60 с; ссылка не добавлена."));None}
+                        Err(reason)=>{engine.log(format!("{login}: не удалось подтвердить клип Twitch ({reason}); ссылка не добавлена."));None}
+                    }
+                }))
+            }
+            Err(x)=>{e.log(format!("{login}: ошибка запроса клипа Twitch ({x}). Сохраняю на компьютере."));None}
+        }
+    };
+    let prepare=|| {
+        let tmp=materialized.get_or_init(||window.materialize(work)).as_ref().ok()?;
+        if !cfg.speech_title || !want_tw || !crate::subs::ready("Быстро") { return None; }
         let at=(m.event-window.start-12.0).clamp(0.0,window.len);
         crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&e.shutdown).ok().and_then(|w|crate::subs::title_from(&w))
-    } else {None};
-    let mut tw=None;
-    // Speech recognition may take a long time. Check current consent just
-    // before contacting Twitch; the local clip does not depend on consent.
-    let current = e.cfg();
-    if want_tw && !stop_session.load(Ordering::Acquire) && !e.shutdown.load(Ordering::Acquire)
-        && permits_live_clip(&cfg, &current, login) {
-        let duration=(m.pre+m.post).min(60);
-        match twitch::create_clip(&current.token,&current.token_client,&info.id,Some(duration),speech.as_deref(),voice_delay+t_speech.elapsed().as_secs_f64()) {
-            Ok(c)=>{e.log(format!("{login}: клип создан на Twitch"));tw=Some(c);}
-            Err(x)=>e.log(format!("{login}: Twitch не создал клип ({x}). Сохраняю на компьютере.")),
-        }
-    }
+    };
+    let (speech,tw) = if !want_tw { (prepare(),None) }
+    else {
+        let budget=if cfg.speech_title { (54.0-age).clamp(0.0,2.0) } else {0.0};
+        live_title(Duration::from_secs_f64(budget),prepare,publish)
+    };
+    // Always retain the confirmation job even if the local encoder fails; the
+    // remote clip may legitimately succeed independently of the local copy.
+    let local=(|| -> Result<String,String> {
+    let tmp=materialized.into_inner().ok_or_else(||"подготовка видео не завершилась".to_string())??;
     let when=chrono::DateTime::from_timestamp(m.event as i64,0).map(|d|d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
     let tag=format!("{}_{sc}_{:08x}",when.format("%Y%m%d_%H%M%S"),rand::random::<u32>());
     let base=e.out_base("Записи",login,&tag);
@@ -1991,7 +2070,7 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
     rest.insert("moment_trigger".into(),signal.into());
     if let Some(word)=m.word {rest.insert("voice_command".into(),word.into());}
     if speech.is_some(){rest.insert("speech_fast".into(),true.into());}
-    let mut url=tw.as_ref().map(|t|t.url.clone()).unwrap_or_default();
+    let mut url=String::new();
     if yt {
         url=crate::youtube_live::channel_url(&format!("yt:{}",info.id));
     }
@@ -2001,16 +2080,49 @@ fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&Us
         rest.insert("moment_offset".into(),(m.event as u64-zero).into());
     }
     let title=speech.unwrap_or_else(|| format!("{} · {}",info.title.chars().take(60).collect::<String>(),when.format("%H:%M")));
-    e.add_owned_clip(Clip{ files,src,desc,login:login.clone(),source:"Эфир".into(),title,rest,duration:dur,score:sc,why,url,
-        slug:tw.as_ref().map(|t|t.id.clone()).unwrap_or_default(),
-        edit_url:tw.as_ref().map(|t|t.edit_url.clone()).unwrap_or_default(),..Default::default() });
+    let id=format!("{:010x}",rand::random::<u64>() & 0xff_ffff_ffff);
+    e.add_owned_clip(Clip{ id:id.clone(),files,src,desc,login:login.clone(),source:"Эфир".into(),title,rest,duration:dur,score:sc,why,url,
+        ..Default::default() });
     e.log(format!("{login}: момент сохранён, {dur:.1} с · {sc} баллов"));
-    if let Some(t)=tw {
-        std::thread::sleep(Duration::from_secs_f64((20.0-(now()-m.due)).max(0.0)));
-        if !twitch::clip_exists(&cfg.token,&cfg.token_client,&t.id) {e.log(format!("{login}: Twitch не сохранил клип, локальный файл доступен"));}
+    Ok(id)
+    })();
+    // A provisional slug is not a published clip; only expose a link after
+    // matching Get Clips confirmation, and never resurrect a deleted local row.
+    if let Some(job)=tw {
+        if let Ok(Some(t))=job.join() {
+            if let Ok(id)=&local {
+                let mut s=e.store.lock().unwrap();
+                if attach_confirmed_clip(&mut s.clips,id,&t.id,&t.url,&t.edit_url) {
+                    s.save();
+                    drop(s);
+                    e.emit(Event::Clips);
+                }
+            }
+        }
     }
-    Ok(())
+    local.map(|_|())
 }
+
+fn attach_confirmed_clip(clips:&mut [Clip], id:&str, slug:&str, url:&str, edit_url:&str)->bool {
+    let Some(c)=clips.iter_mut().find(|c|c.id==id && c.source=="Эфир" && c.url.is_empty() && c.slug.is_empty()) else {return false;};
+    c.slug=slug.into();
+    c.url=url.into();
+    c.edit_url=edit_url.into();
+    true
+}
+
+#[test]
+fn confirmed_link_updates_only_the_existing_unlinked_live_row() {
+    let mut clips=vec![Clip{id:"other".into(),source:"Эфир".into(),..Default::default()},
+        Clip{id:"wanted".into(),source:"Эфир".into(),title:"edited locally".into(),..Default::default()}];
+    assert!(!attach_confirmed_clip(&mut clips,"deleted","slug","url","edit"));
+    assert!(attach_confirmed_clip(&mut clips,"wanted","slug","url","edit"));
+    assert_eq!(clips[1].slug,"slug");
+    assert_eq!(clips[1].title,"edited locally");
+    assert!(clips[0].url.is_empty());
+    assert!(!attach_confirmed_clip(&mut clips,"wanted","wrong","bad","bad"));
+}
+
 
 #[cfg(test)]
 mod live_tests {
@@ -2078,6 +2190,57 @@ mod live_tests {
         if let Ok(path) = std::env::var("FC_REPLAY_OUT") {
             assert!(!std::path::Path::new(&path).exists());
             std::fs::copy(&c.src,path).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore="Isolated FFmpeg and loopback HTTP integration"]
+    fn live_finish_http_and_local_file() {
+        store::NO_SAVE.store(true,Ordering::Relaxed);
+        let fixture=live::SessionDir::new("twitch_finish_fixture").unwrap();
+        let buf=&fixture.0;
+        let mut args=["-f","lavfi","-i","testsrc2=s=320x180:r=30:d=12","-f","lavfi","-i",
+            "anullsrc=r=48000:cl=stereo","-t","12","-c:v","libx264","-g","60","-bf","0","-c:a","aac"].map(String::from).to_vec();
+        let seg_args=segment_args(buf);
+        args.extend_from_slice(&seg_args[2..]);
+        let result=ff::run(&args);
+        assert!(ff::ok(&result),"{}",ff::err_text(&result));
+        let mut segs=live::Segments::default();
+        let end=now();
+        assert_eq!(segs.update(buf,end,true).len(),3);
+        let settings=live::Settings{pre:3,post:3,min_score:0,command_pre:3,command_post:3,..Default::default()};
+        let cfg=store::Config{out_dir:buf.join("out").to_string_lossy().into(),speech_title:false,
+            format:"horizontal".into(),gpu_encode:false,twitch_clips:true,token:"synthetic".into(),token_client:"fixture-client".into(),
+            live:settings.clone(),streamers:vec![Streamer{login:"fixture".into(),watch:true,..Default::default()}],..Default::default()};
+        let shared=Arc::new(Mutex::new(store::Store{cfg,clips:vec![]}));
+        let engine=Engine::new(shared.clone(),crossbeam_channel::unbounded().0);
+        let info=UserInfo{id:"123".into(),login:"fixture".into(),title:"Fixture".into(),..Default::default()};
+        let accepted=r#"{"data":[{"id":"fixture-ok","edit_url":"https://clips.twitch.tv/fixture-ok/edit"}]}"#;
+        for (i,word,stop,responses,has_link) in [
+            (0,None,false,vec![(202,accepted),(200,r#"{"data":[]}"#),(200,r#"{"data":[{"id":"fixture-ok","duration":20}]}"#)],true),
+            (1,Some("клип".to_string()),false,vec![(202,accepted),(401,"{}")],false),
+            (2,None,true,vec![],false),
+            (3,None,false,vec![(403,"{}")],false),
+        ] {
+            let (endpoint,server)=twitch::tests::clip_http_fixture(responses);
+            let expected=match i {0=>3,1=>2,2=>0,_=>1};
+            let m=Pending::new(end-6.,if word.is_some(){"по голосу"}else{"звук"},word,&settings);
+            let win=segs.window(&m).unwrap();
+            let work=win.pin(buf).unwrap();
+            finish_with_client(&engine,m,&[],&[],&info,&work,win,None,false,&AtomicBool::new(stop),Some(twitch::ClipClient::fixture(endpoint))).unwrap();
+            let requests=server.join().unwrap();
+            assert_eq!(requests.len(),expected);
+            if expected>0 {assert!(requests[0].starts_with("POST "));assert!(requests[1..].iter().all(|r|r.starts_with("GET ")));}
+            let guard=shared.lock().unwrap();
+            assert_eq!(guard.clips.len(),i+1);
+            let c=&guard.clips[0];
+            assert_eq!(!c.url.is_empty(),has_link);
+            assert_eq!(!c.slug.is_empty(),has_link);
+            assert_eq!(!c.edit_url.is_empty(),has_link);
+            assert!(Path::new(&c.src).is_file());
+            assert!(ff::probe(&c.src).2);
+            assert!((c.duration-6.).abs()<0.12,"duration {}",c.duration);
+            println!("live case {i}: local {:.2}s, HTTP requests {expected}, verified link {has_link}",c.duration);
         }
     }
 

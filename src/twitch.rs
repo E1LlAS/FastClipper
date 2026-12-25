@@ -934,6 +934,8 @@ pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
 }
 
 pub struct TwClip {
+    accepted: Instant,
+    asked: Option<f64>,
     pub id: String,
     pub edit_url: String,
     pub url: String,
@@ -944,103 +946,289 @@ pub struct TwClip {
 /// подстраивается по реальной длине каждого созданного клипа.
 static CLIP_SHORT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(90);
 
-/// Реальная длина клипа на Twitch в секундах. Сразу после создания клипа ещё нет: спрашивать секунд через 15.
-pub fn clip_duration(token: &str, client: &str, id: &str) -> Option<f64> {
-    let mut r = agent().get(&format!("https://api.twitch.tv/helix/clips?id={id}"))
-        .config().max_redirects(0).build()
-        .header("Authorization", twitch_auth_header("Bearer", token).ok()?).header("Client-Id", client).call().ok()?;
-    if r.status().as_u16() != 200 {
-        return None;
-    }
-    r.body_mut().read_json::<Value>().ok()?["data"][0]["duration"].as_f64().filter(|d| *d > 0.0)
-}
-
 /// Создаёт клип на Twitch от имени владельца токена.
 /// `title` – название клипа на Twitch (только при создании: переименовать клип потом Twitch не даёт),
 /// `extra` – сколько секунд прошло на распознавание речи: Twitch берёт последние секунды, клип просим длиннее.
-pub fn create_clip(token: &str, client: &str, broadcaster: &str, duration: Option<u32>, title: Option<&str>, extra: f64) -> R<TwClip> {
+#[derive(Clone)]
+pub(crate) struct ClipClient {
+    http: ureq::Agent,
+    endpoint: String,
+    #[cfg(test)]
+    simulated_clock: bool,
+}
+
+impl ClipClient {
+    pub(crate) fn new() -> Self {
+        Self {http:agent(),endpoint:"https://api.twitch.tv/helix/clips".into(),#[cfg(test)] simulated_clock:false}
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(endpoint:String)->Self {
+        Self {http:tests::fixture_agent(),endpoint,simulated_clock:true}
+    }
+    pub(crate) fn create(&self, token:&str, client:&str, broadcaster:&str, duration:Option<u32>, title:Option<&str>, extra:f64, allowed:impl Fn()->bool)->R<TwClip> {
+        create_clip_at(&self.http,&self.endpoint,token,client,broadcaster,duration,title,extra,allowed)
+    }
+    pub(crate) fn confirm(&self, token:&str, client:&str, clip:&TwClip, allowed:impl Fn()->bool)->Result<bool,&'static str> {
+        #[cfg(test)]
+        if self.simulated_clock {
+            return confirm_clip_at(&self.http,&self.endpoint,token,client,clip,allowed,||Duration::ZERO,|_|{});
+        }
+        confirm_clip_at(&self.http,&self.endpoint,token,client,clip,allowed,||clip.accepted.elapsed(),std::thread::sleep)
+    }
+}
+
+fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str, broadcaster: &str,
+    duration: Option<u32>, title: Option<&str>, extra: f64, allowed: impl Fn() -> bool) -> R<TwClip> {
     // просим с запасом на то, что Twitch срежет; длиннее 60 с он клипы не делает
     let short = CLIP_SHORT.load(Ordering::Relaxed) as f64 / 10.0;
     // Twitch берёт последние секунды перед запросом, а запрос уходит через LATE секунд после конца момента:
     // без этой добавки у клипа на Twitch срезалось начало момента
     const LATE: f64 = 6.0;
     let asked = duration.map(|d| (d as f64 + LATE + short + extra.max(0.0)).clamp(5.0, 60.0));
+    if broadcaster.is_empty() || client.is_empty() { return Err("нет идентификатора канала или приложения Twitch".into()); }
     let authorization = twitch_auth_header("Bearer", token)?;
-    let network_error = |_| "Не удалось связаться с Twitch.".to_string();
-    let call = |with_dur: bool, with_title: bool| {
-        let mut url = format!("https://api.twitch.tv/helix/clips?broadcaster_id={broadcaster}");
+    let call = |with_dur: bool, with_title: bool| -> R<_> {
+        if !allowed() { return Err("публикация отменена: изменились настройки или остановлено слежение".into()); }
+        let mut url = format!("{endpoint}?{}", query(&[("broadcaster_id",broadcaster)]));
         if let (true, Some(d)) = (with_dur, asked) {
             url += &format!("&duration={d:.1}");
         }
         if let (true, Some(t)) = (with_title, title.filter(|t| !t.trim().is_empty())) {
             url += &format!("&{}", query(&[("title", t)]));
         }
-        agent().post(&url).config().max_redirects(0).build()
+        http.post(&url).config().max_redirects(0).timeout_global(Some(Duration::from_secs(10))).build()
             .header("Authorization", authorization.clone()).header("Client-Id", client).send_empty()
+            .map_err(|_| "Не удалось получить ответ Twitch; повторная публикация не выполняется во избежание дубля.".to_string())
     };
-    let mut r = call(true, true).map_err(network_error)?;
+    let mut r = call(true, true)?;
     // Twitch не принял название (например, запрещённые слова): клип важнее, создаём без него
     if r.status().as_u16() == 400 && title.is_some() {
-        r = call(true, false).map_err(network_error)?;
+        r = call(true, false)?;
     }
     // Twitch не принял длину: клип выйдет своей длины по умолчанию, по нему запас подстраивать нельзя
     let mut asked = asked;
     if r.status().as_u16() == 400 && duration.is_some() {
-        r = call(false, false).map_err(network_error)?;
+        r = call(false, false)?;
         asked = None;
     }
     let code = r.status().as_u16();
     let d: Value = r.body_mut().read_json().unwrap_or(Value::Null);
     match code {
-        401 => return Err("токен не подошёл или истёк, подключи аккаунт заново".into()),
-        403 => return Err("стример запретил создавать клипы этому аккаунту".into()),
+        400 => return Err("Twitch отклонил параметры или клипы недоступны для этой категории".into()),
+        401 => return Err("токен истёк, не подходит клиент или нет права clips:edit; подключи аккаунт заново".into()),
+        403 => return Err("нет доступа, проверь ограничения клипов на канале".into()),
         404 => return Err("стример не в эфире".into()),
+        429 => return Err("превышен лимит запросов Twitch".into()),
         200 | 202 => {}
         c => return Err(format!("Twitch отказал ({c}).")),
     }
     let x = &d["data"][0];
     let id = s(x, "id");
-    if id.is_empty() {
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'-' || c==b'_') {
         return Err("Twitch не вернул клип".into());
     }
-    // через четверть минуты узнаём, какой длины клип вышел на самом деле, и поправляем запас на будущее
-    if let Some(asked) = asked {
-        let (token, client, id2) = (token.to_string(), client.to_string(), id.clone());
-        std::thread::spawn(move || {
-            for wait in [15, 15, 20] {
-                std::thread::sleep(Duration::from_secs(wait));
-                if let Some(real) = clip_duration(&token, &client, &id2) {
-                    // недобор считаем от того, что просили у Twitch; сглаживаем, чтобы один странный клип не сбил запас
-                    let miss = ((asked - real) * 10.0).max(0.0) as i64;
-                    // недобор больше 15 с — не обычная срезка, а особый случай (эфир только начался): не учим на нём
-                    if miss <= 150 {
-                        let old = CLIP_SHORT.load(Ordering::Relaxed);
-                        CLIP_SHORT.store((old * 3 + miss) / 4, Ordering::Relaxed);
-                    }
-                    break;
-                }
-            }
-        });
-    }
-    Ok(TwClip { edit_url: s(x, "edit_url"), url: format!("https://clips.twitch.tv/{id}"), id })
+    Ok(TwClip { accepted: Instant::now(), asked, edit_url: s(x, "edit_url"), url: format!("https://clips.twitch.tv/{id}"), id })
 }
 
-pub fn clip_exists(token: &str, client: &str, id: &str) -> bool {
-    let Ok(header) = twitch_auth_header("Bearer", token) else { return false; };
-    agent()
-        .get(&format!("https://api.twitch.tv/helix/clips?id={id}"))
-        .config().max_redirects(0).build()
-        .header("Authorization", header)
-        .header("Client-Id", client)
-        .call()
-        .ok()
-        .and_then(|mut r| (r.status().as_u16() == 200).then(|| r.body_mut().read_json::<Value>().ok()).flatten())
-        .is_some_and(|d| d["data"].as_array().is_some_and(|a| !a.is_empty()))
+#[derive(Debug,PartialEq)]
+enum Check {
+    Found(Option<f64>),
+    Pending,
+    Retry,
+    Stop(&'static str),
+}
+
+fn clip_response(code: u16, body: &Value, id: &str) -> Check {
+    match code {
+        401 => Check::Stop("подключи аккаунт Twitch заново"),
+        403 => Check::Stop("нет доступа к проверке"),
+        429 => Check::Stop("превышен лимит запросов Twitch"),
+        200 => match body["data"].as_array() {
+            Some(rows) if rows.is_empty() => Check::Pending,
+            Some(rows) => rows.iter().find(|row| row["id"].as_str()==Some(id))
+                .map(|row| Check::Found(row["duration"].as_f64().filter(|v| *v>0.0)))
+                .unwrap_or(Check::Retry),
+            None => Check::Retry,
+        },
+        _ => Check::Retry,
+    }
+}
+
+// The current Helix reference allows 60s for asynchronous publication. The older
+// clips guide says 15s; slow responses must not discard a real clip.
+// Repeat only GET, never an accepted or ambiguous POST.
+const CLIP_CHECKS: [u64; 8] = [2,5,10,15,25,40,50,60];
+fn poll_clip(mut elapsed: impl FnMut()->Duration, mut check: impl FnMut(Duration)->Check)
+    -> Result<Option<Option<f64>>, &'static str> {
+    for second in CLIP_CHECKS {
+        let age=elapsed();
+        if second<60 && age>=Duration::from_secs(second) { continue; }
+        match check(Duration::from_secs(second).saturating_sub(age)) {
+            Check::Found(length)=>return Ok(Some(length)),
+            Check::Stop(reason)=>return Err(reason),
+            Check::Pending if second==60=>return Ok(None),
+            Check::Pending | Check::Retry=>{}
+        }
+    }
+    Err("ошибка сети или ответа Twitch")
+}
+
+
+fn confirm_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str, clip: &TwClip,
+    allowed: impl Fn()->bool, elapsed: impl FnMut()->Duration, mut sleep: impl FnMut(Duration))
+    -> Result<bool, &'static str> {
+    let header=twitch_auth_header("Bearer",token).map_err(|_|"подключи Twitch заново")?;
+    let url=format!("{endpoint}?{}",query(&[("id",&clip.id)]));
+    let found=poll_clip(elapsed, |wait| {
+        // Check cancellation even while waiting to avoid a long blocked shutdown.
+        let mut remaining=wait;
+        while !remaining.is_zero() {
+            if !allowed() { return Check::Stop("проверка отменена"); }
+            let step=remaining.min(Duration::from_millis(250));
+            sleep(step);
+            remaining=remaining.saturating_sub(step);
+        }
+        if !allowed() { return Check::Stop("проверка отменена"); }
+        let Ok(mut r)=http.get(&url).config().max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(4))).build()
+            .header("Authorization",header.clone()).header("Client-Id",client).call()
+            else { return Check::Retry; };
+        let code=r.status().as_u16();
+        let body=if code==200 {r.body_mut().read_json().unwrap_or(Value::Null)} else {Value::Null};
+        clip_response(code,&body,&clip.id)
+    })?;
+    if let (Some(asked),Some(Some(real)))=(clip.asked,found) {
+        let miss=((asked-real)*10.0).max(0.0) as i64;
+        if miss<=150 {
+            let old=CLIP_SHORT.load(Ordering::Relaxed);
+            CLIP_SHORT.store((old*3+miss)/4,Ordering::Relaxed);
+        }
+    }
+    Ok(found.is_some())
+}
+
+#[test]
+fn clip_confirmation_requires_matching_id() {
+    let data=json!({"data":[{"id":"abc","duration":12.5}]});
+    assert_eq!(clip_response(200,&data,"abc"),Check::Found(Some(12.5)));
+    assert_eq!(clip_response(200,&data,"other"),Check::Retry);
+    assert_eq!(clip_response(200,&json!({"data":[]}),"abc"),Check::Pending);
+    assert!(matches!(clip_response(401,&data,"abc"),Check::Stop(_)));
+    assert!(matches!(clip_response(429,&data,"abc"),Check::Stop(_)));
+}
+
+#[test]
+fn clip_confirmation_handles_delays_and_network_failures() {
+    let mut replies=[Check::Pending,Check::Retry,Check::Found(None)].into_iter();
+    assert_eq!(poll_clip(||Duration::ZERO, |_|replies.next().unwrap()),Ok(Some(None)));
+    assert_eq!(poll_clip(||Duration::ZERO, |_|Check::Pending),Ok(None));
+    assert!(poll_clip(||Duration::ZERO, |_|Check::Retry).is_err());
+    let mut waits=vec![];
+    assert_eq!(poll_clip(||Duration::from_secs(61), |wait|{waits.push(wait);Check::Pending}),Ok(None));
+    assert_eq!(waits,[Duration::ZERO]);
+    let mut checks=0;
+    assert_eq!(poll_clip(||Duration::ZERO, |_|{ checks+=1; if checks==7 {Check::Found(None)} else {Check::Pending} }),Ok(Some(None)));
+    assert_eq!(checks,7);
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Exercise the real HTTP client, request construction, rejection fallbacks,
+    // and Get Clips confirmation without creating public clips or using a real token.
+    pub(crate) fn clip_http_fixture(responses: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let server=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint=format!("http://{}/helix/clips",server.local_addr().unwrap());
+        server.set_nonblocking(true).unwrap();
+        let j=std::thread::spawn(move || {
+            let mut requests=vec![];
+            for (status,body) in responses {
+                let until=Instant::now()+Duration::from_secs(8);
+                let mut stream=loop {match server.accept() {
+                    Ok((socket,_))=>break socket,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<until=>std::thread::sleep(Duration::from_millis(5)),
+                    Err(e)=>panic!("fixture accept: {e}"),
+                }};
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut line=String::new();
+                let mut reader=BufReader::new(&stream);
+                loop {
+                    let mut part=String::new();
+                    let n=reader.read_line(&mut part).unwrap();
+                    if n==0 || part=="\r\n" { break; }
+                    line.push_str(&part);
+                }
+                drop(reader);
+                requests.push(line);
+                if status!=0 {
+                    write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                }
+            }
+            requests
+        });
+        (endpoint,j)
+    }
+
+    pub(crate) fn fixture_agent()->ureq::Agent {
+        ureq::Agent::config_builder().proxy(None).http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(4))).build().into()
+    }
+
+    #[test]
+    fn live_clip_http_posts_once_and_confirms_matching_id_after_delays() {
+        let (endpoint,server)=clip_http_fixture(vec![
+            (202,r#"{"data":[{"id":"Fixture-Clip","edit_url":"https://clips.twitch.tv/Fixture-Clip/edit"}]}"#),
+            (200,r#"{"data":[]}"#), (503,"{}"), (200,r#"{"data":[{"id":"another"}]}"#),
+            (200,r#"{"data":[{"id":"Fixture-Clip","duration":30.5}]}"#),
+        ]);
+        let http=fixture_agent();
+        let c=create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),Some("Тест & title"),0.,||true).unwrap();
+        assert_eq!(c.id,"Fixture-Clip");
+        assert!(confirm_clip_at(&http,&endpoint,"synthetic","fixture-client",&c,||true,||Duration::ZERO,|_|{}).unwrap());
+        let requests=server.join().unwrap();
+        assert_eq!(requests.len(),5);
+        assert!(requests[0].starts_with("POST /helix/clips?broadcaster_id=123&duration="));
+        assert!(requests[0].contains("&title=") && requests[0].contains("%26"));
+        assert!(requests[0].to_ascii_lowercase().contains("authorization: bearer synthetic"));
+        assert!(requests[0].to_ascii_lowercase().contains("client-id: fixture-client"));
+        assert!(requests[1..].iter().all(|r|r.starts_with("GET /helix/clips?id=Fixture-Clip ")));
+    }
+
+    #[test]
+    fn live_clip_http_fallback_only_for_definitive_rejection_and_respects_cancellation() {
+        let accepted=r#"{"data":[{"id":"ok"}]}"#;
+        let (endpoint,server)=clip_http_fixture(vec![(400,"{}"),(400,"{}"),(202,accepted)]);
+        let http=fixture_agent();
+        assert!(create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),Some("title"),0.,||true).is_ok());
+        let requests=server.join().unwrap();
+        assert!(requests[0].contains("&title=") && requests[0].contains("&duration="));
+        assert!(!requests[1].contains("&title=") && requests[1].contains("&duration="));
+        assert!(!requests[2].contains("&title=") && !requests[2].contains("&duration="));
+        let (endpoint,server)=clip_http_fixture(vec![(400,"{}")]);
+        let checks=std::cell::Cell::new(0);
+        let result=create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),Some("title"),0.,||{checks.set(checks.get()+1); checks.get()==1});
+        assert!(result.err().unwrap().contains("отменена"));
+        assert_eq!(server.join().unwrap().len(),1);
+        for (code,text) in [(401,"clips:edit"),(403,"нет доступа"),(404,"не в эфире"),(429,"лимит"),(503,"503"),(0,"повторная публикация не выполняется")] {
+            let (endpoint,server)=clip_http_fixture(vec![(code,"{}")]);
+            let result=create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),Some("title"),0.,||true);
+            assert!(result.err().unwrap().contains(text),"status {code}");
+            assert_eq!(server.join().unwrap().len(),1);
+        }
+    }
+
+    #[test]
+    fn live_clip_http_timeout_and_invalid_success_do_not_create_links() {
+        let http=fixture_agent();
+        let (endpoint,server)=clip_http_fixture(vec![(202,r#"{"data":[{"id":"ok"}]}"#),(200,r#"{"data":[]}"#)]);
+        let c=create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),None,0.,||true).unwrap();
+        assert!(!confirm_clip_at(&http,&endpoint,"synthetic","fixture-client",&c,||true,||Duration::from_secs(60),|_|{}).unwrap());
+        assert_eq!(server.join().unwrap().len(),2);
+        let (endpoint,server)=clip_http_fixture(vec![(202,r#"{"data":[{}]}"#)]);
+        assert!(create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),None,0.,||true).is_err());
+        assert_eq!(server.join().unwrap().len(),1);
+    }
 
     #[test]
     fn auth_header_is_sensitive_and_invalid_header_error_contains_no_token() {
