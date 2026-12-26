@@ -7,6 +7,7 @@
 //! Занятия в паузах и реакции на обработку остаются в пределах значка.
 mod activities;
 pub(crate) mod job_scenes;
+pub(crate) mod milestones;
 use crate::w::Pal;
 use egui::{pos2, vec2, Color32, CornerRadius, LayerId, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -201,6 +202,7 @@ impl Default for Pose {
 #[derive(Clone, Copy, Default)]
 struct State {
     activity: activities::Routine,
+    reaction: milestones::Reaction,
     job_active: bool,
     init: bool,
     rng: u32,
@@ -368,7 +370,7 @@ pub fn active_logo(ui: &mut Ui, p: &Pal, size: f32, now: f64, busy: bool, clip: 
 fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64>)>) {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     // Компактная шапка и боковая панель показывают одного и того же Фастика.
-    let id = if job.is_some() { egui::Id::new("fastik_main_state") } else { resp.id };
+    let id = if job.is_some() { egui::Id::unique("fastik_main_state") } else { resp.id };
     let frame = ui.ctx().cumulative_frame_nr();
     let mut s = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_default();
     let cue = job.and_then(|_| job_scenes::prepare(ui, p, now));
@@ -405,7 +407,14 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
             let job_scene = s.job_active;
             let show_work = busy && inp.focused;
             s.activity.step(now, show_work, clip, free && !job_scene, !inp.busy, s.still_t, inp.seed, s.mode == Mode::Asleep, !inp.hovered);
-            if s.activity.playing() { s.wake = s.wake.min(FRAME); }
+            let visible = crate::w::motion(ui) && !demo_on() && ui.input(|i| {
+                i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true)
+            });
+            let occupied = job_scene || s.pl || s.dn || s.ht || s.wk || s.burst || s.rage > 0
+                || s.hands > 0.01 || matches!(s.mode, Mode::Asleep | Mode::Drowsy);
+            let expressive = free && !s.activity.playing();
+            let reacting = s.reaction.step(now, visible, occupied, expressive);
+            if s.activity.playing() || reacting { s.wake = s.wake.min(FRAME); }
         }
     }
     // ui.painter() сам умножает цвета на прозрачность ui, поэтому затухание работает.
@@ -413,6 +422,8 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     let body = s.paint_acting(ui.painter(), r, size, p, p.festive, acting);
     if let (Some(cue), Some(body)) = (cue.as_ref(), body) && !s.burst {
         job_scenes::paint(ui, r, body, p, cue);
+    } else if job.is_some() && !s.burst {
+        s.reaction.paint(ui.painter(), r, p);
     }
     if s.pl && s.pl_t >= T_THROW || s.dn || s.mode == Mode::Asleep {
         // самолётик, ноты и «z z z» летят поверх всего интерфейса; слой только рисует и ввод не перехватывает
@@ -423,21 +434,32 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
         s.paint_air(&fx, r, size, p);
     }
     // гирлянда мерцает медленно: ей хватает кадра раз в 120 мс; во сне огоньки замирают
-    let wake = if p.festive && s.mode != Mode::Asleep { s.wake.min(0.12) } else { s.wake };
+    let wake = if p.festive && size>=44. && s.mode != Mode::Asleep { s.wake.min(0.12) } else { s.wake };
     let asleep = s.mode == Mode::Asleep;
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
     if asleep {
         sleep_repaint(ui);
     } else if wake.is_finite() {
-        ui.ctx().request_repaint_after(Duration::from_secs_f32(wake.clamp(FRAME, 3600.0)));
+        request_motion_frame(ui,wake.clamp(FRAME, 3600.0));
     }
 }
 
+fn request_motion_frame(ui:&Ui, seconds:f32) {
+    // Limit only the mascot's wakeups. User input and video playback still
+    // have independent clocks. Do not disturb ongoing scenes when refocusing.
+    let (visible,focused)=ui.input(|i| (
+        i.viewport().minimized!=Some(true) && i.viewport().occluded!=Some(true),
+        i.focused,
+    ));
+    if !visible { return; }
+    let game=crate::performance::gaming();
+    let delay=if game { seconds.max(if focused {1./24.} else {1./10.}) }
+        else if CALM.load(Ordering::Relaxed) { seconds.max(1./20.) } else {seconds};
+    ui.ctx().request_repaint_after(Duration::from_secs_f32(delay));
+}
+
 fn sleep_repaint(ui: &Ui) {
-    // При переключении в другое окно видимая часть приложения продолжает двигаться.
-    if ui.input(|i| i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true)) {
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(1. / 60.));
-    }
+    request_motion_frame(ui,1./60.);
 }
 
 /// По клику переключаем сценки независимо от поведения в боковой панели.
@@ -464,18 +486,23 @@ impl HelperStyle {
     }
 }
 
-pub fn helper_preview(ui: &mut Ui, style: HelperStyle, size: f32) {
+pub fn helper_preview(ui: &mut Ui, pal: &Pal, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    activities::helper(ui.painter(), r.center(), size, -0.5, 0., style);
+    activities::helper(ui.painter(), r.center(), size, -0.5, 0., pal);
 }
+
+// Props such as the tilted phone extend beyond the mascot's idle silhouette.
+const PREVIEW_SIZE: f32 = 51.;
+const PREVIEW_CLEARANCE: f32 = 24.;
 
 pub fn preview(ui: &mut Ui, p: &Pal) {
     let row = ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(51.,64.), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(PREVIEW_SIZE,64.), Sense::hover());
+        ui.add_space((PREVIEW_CLEARANCE - ui.spacing().item_spacing.x).max(0.));
         if p.scenes.helper {
-            helper_preview(ui, p.helper, 26.);
+            helper_preview(ui, p, 26.);
+            ui.add_space(6.);
         }
-        ui.add_space(6.);
         ui.add(egui::Label::new(egui::RichText::new("Нажми на Фастика, чтобы посмотреть следующую сценку.")
             .font(crate::w::f(crate::w::T_TEXT)).color(p.text)).selectable(false).wrap());
         r
@@ -496,9 +523,8 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
     });
     response.on_hover_text("Нажми, чтобы посмотреть следующую сценку");
     if st.activity.sleeping() { st.pose.shut = 1.; sleep_repaint(ui); }
-    else if st.activity.playing() { ui.ctx().request_repaint_after(Duration::from_secs_f32(FRAME)); }
-    let size = 51.;
-    st.paint(ui.painter(), r, size, p, p.festive);
+    else if st.activity.playing() { request_motion_frame(ui,FRAME); }
+    st.paint(ui.painter(), r, PREVIEW_SIZE, p, p.festive);
 }
 
 impl State {
@@ -543,7 +569,8 @@ impl State {
             // При возврате на вкладку сохраняем часы занятия, но не старые жесты мыши.
             let activity = if inp.now >= self.last_now { self.activity } else { Default::default() };
             let job_active = self.job_active;
-            *self = State { init: true, rng: seed, last_now: inp.now, activity, job_active, ..Default::default() };
+            let reaction = if inp.now >= self.last_now { self.reaction } else { Default::default() };
+            *self = State { init: true, rng: seed, last_now: inp.now, activity, reaction, job_active, ..Default::default() };
             self.blink_in = 1.2 + self.rnd() * 2.5;
             self.glance_in = 1.0 + self.rnd();
             self.away_at = AWAY_MIN + self.rnd() * AWAY_RND;
@@ -1045,7 +1072,8 @@ impl State {
         }
         let active = moved || left || i.clicked || i.down;
         let touch = i.clicked || i.down;
-        let scripted = self.job_active || self.activity.playing() || (self.mode == Mode::Asleep && i.hovered && !touch);
+        let scripted = self.job_active || self.activity.playing()
+            || !touch && (self.reaction.animating_face() || (self.mode == Mode::Asleep && i.hovered));
         let blanket_motion = self.activity.sleeping() && self.activity.playing() && !i.clicked && !i.down;
 
         // --- что-то произошло: «поймали» на том, что отвернулся, или разбудили ---
@@ -2182,7 +2210,7 @@ impl State {
 
     fn paint_acting(&self, pnt: &Painter, r: Rect, size: f32, pal: &Pal, hat: bool,
         acting: Option<job_scenes::Acting>) -> Option<Silhouette> {
-        let (bg, eye_ink, style) = (pal.logo, pal.logo_eyes, pal.helper);
+        let (bg, eye_ink) = (pal.logo, pal.logo_eyes);
         let mut pose = if acting.is_some() {NEUTRAL} else {self.pose};
         if let Some(a) = acting {
             pose.shut = a.shut;
@@ -2192,14 +2220,17 @@ impl State {
             pose.low = 0.;
             pose.happy = a.smile;
         }
+        let action = acting.unwrap_or_else(|| self.reaction.expression());
+        pose.happy = pose.happy.max(action.smile);
         let p = &pose;
-        let action = acting.unwrap_or_default();
         let show_other_props = acting.is_none();
         // ярость: краснеет и раздувается, как шарик перед тем как лопнуть. Цвет идёт впереди размера:
         // уже на второй ступени тело почти красное
         let (base, size0) = (bg, size);
         let sw = self.swell.clamp(0.0, 1.0);
-        let mut bg = mix(bg, HOT, 1.0 - (1.0 - sw) * (1.0 - sw));
+        let heat = 1.0 - (1.0 - sw) * (1.0 - sw);
+        let mut flash = 0.;
+        let mut bg = mix(bg, HOT, heat);
         let pump = if self.burst { 0.0 } else { 0.08 * (self.pump_t * 40.0).min(1.0) * (-9.0 * self.pump_t).exp() };
         let mut size = size * (1.0 + 0.18 * sw + pump);
         // мелкая дрожь от злости: при 30 кадрах/с фаза скачет, получается неровно, как надо
@@ -2217,7 +2248,8 @@ impl State {
                     0.90 + 0.34 * q * q
                 };
                 size *= sc;
-                bg = mix(bg, WHITE_HOT, 0.8 * u * u);
+                flash = 0.8 * u * u;
+                bg = mix(bg, WHITE_HOT, flash);
                 tremble *= 1.6;
             } else if t < T_GONE {
                 self.paint_shards(pnt, r.center(), size * 1.2, bg, hat);
@@ -2288,12 +2320,24 @@ impl State {
                 paint_heart_paper(pnt, body.center() + c * size, size, stage, sc, sq);
             }
         }
-        if show_other_props { self.activity.paint_layer(pnt, r, size, base, None, style); }
-        pnt.rect_filled(body, CornerRadius::same(silhouette.1), bg);
-        if show_other_props { self.activity.screen_light(pnt,body,bg); }
+        if show_other_props { self.activity.paint_layer(pnt, r, size, base, None, pal); }
+        // Use the animated silhouette itself, including turns, squashes and jumps.
+        let radius = silhouette.1;
+        let glass = pal.glass && crate::w::paint_glass_mascot(pnt, pal, body, radius as f32);
+        if glass {
+            if heat > 0. { moving_rect(pnt, body, radius, HOT.gamma_multiply(0.65 * heat)); }
+            if flash > 0. { moving_rect(pnt, body, radius, WHITE_HOT.gamma_multiply(flash)); }
+        } else {
+            moving_rect(pnt, body, radius, bg);
+        }
+        if show_other_props { self.activity.screen_light(pnt, body, (!glass).then_some(bg)); }
         if hat {
             // новогодняя тема: гирлянда обвивает тело, сверху колпак, всё двигается вместе с лого
-            paint_garland(pnt, body, size, self.last_now, sw, if self.dn { self.dn_t } else { -1.0 });
+            // The navigation mascot is only 32 pt. Keep its silhouette and
+            // eyes clear even when it also carries a prop.
+            if size0>=44. {
+                paint_garland(pnt, body, size, self.last_now, sw, if self.dn { self.dn_t } else { -1.0 });
+            }
             // грустит или спит – кончик поникает, радуется – задирается
             let tip = self.hat_lag * 1.3 + if self.hat_m > 0.0 { vec2(0.03, 0.05) } else { vec2(-0.03, 0.09) } * self.hat_m;
             // от злости колпак растягивается вширь вместе с телом, но выше не становится: над лого всего 10 px
@@ -2361,14 +2405,14 @@ impl State {
                 let fk = self.fx_k;
                 if fk < 0.98 {
                     let e2 = Rect::from_center_size(c, vec2(w, h) * (1.0 - fk));
-                    pnt.rect_filled(e2, CornerRadius::same((e2.width() * 0.5).ceil() as u8), eye_ink);
+                    moving_rect(pnt, e2, CornerRadius::same((e2.width() * 0.5).ceil() as u8), eye_ink);
                 }
                 let ph = (self.fx_t * 1.25).fract();
                 let beat = (-ph * 9.0).exp() * (ph * 40.0).min(1.0) + 0.6 * (-(ph - 0.22).max(0.0) * 9.0).exp() * if ph > 0.22 { 1.0 } else { 0.0 };
                 paint_heart(pnt, c + vec2(0.0, -0.01 * size), size * 0.135 * fk * (1.0 + 0.2 * beat));
                 continue;
             }
-            if acting.is_some() && ha > 0.19 {
+            if (acting.is_some() || glass) && ha > 0.19 {
                 // In the work scenes the relieved eyelid eases to a real arc.
                 // Don't punch the old expression's circular notch into a tall pill.
                 let arc = smooth((ha-0.19)/0.28);
@@ -2378,14 +2422,17 @@ impl State {
                     let u = i as f32/4. - 1.;
                     pos2(c.x+u*half,c.y+lift*(1.55*u*u-0.62))
                 }).collect();
-                pnt.rect_filled(eye.shrink2(vec2(w*0.22,h*0.27)*arc),
+                moving_rect(pnt, eye.shrink2(vec2(w*0.22,h*0.27)*arc),
                     CornerRadius::same((w*0.48).ceil() as u8),eye_ink.gamma_multiply(1.-arc));
                 pnt.add(Shape::line(path,Stroke::new((size*0.059).max(1.25),eye_ink.gamma_multiply(arc))));
                 continue;
             }
-            pnt.rect_filled(eye, CornerRadius::same(lerp(w.min(h) * 0.5, 0.8, p.squint).ceil() as u8), eye_ink);
+            let radius = lerp(w.min(h) * 0.5, 0.8, p.squint).ceil() as u8;
+            if !glass || p.brow.abs() <= 0.03 {
+                moving_rect(pnt, eye, radius, eye_ink);
+            }
             // радость: вырезаем низ кругом цвета лого – остаётся дужка «∩» толщиной около 2 px
-            if ha > 0.05 {
+            if !glass && ha > 0.05 {
                 pnt.circle_filled(pos2(c.x, eye.bottom() - size * 0.03), size * 0.066 * ha, bg);
             }
             // сердится: веко срезает глаз наискось, ниже у переносицы
@@ -2393,6 +2440,10 @@ impl State {
             if p.brow.abs() > 0.03 {
                 let depth = p.brow.abs() * h * 0.6;
                 let (cl, cr) = if (side < 0.0) == (p.brow > 0.0) { (0.0, depth) } else { (depth, 0.0) };
+                if glass {
+                    glass_eyelid(pnt, eye, radius, cl, cr, eye_ink);
+                    continue;
+                }
                 let (xl, xr, top) = (eye.left() - 1.0, eye.right() + 1.0, eye.top());
                 pnt.add(Shape::convex_polygon(
                     vec![pos2(xl, top - 1.0), pos2(xr, top - 1.0), pos2(xr, top + cr), pos2(xl, top + cl)],
@@ -2491,7 +2542,7 @@ impl State {
                 }
             }
         }
-        if show_other_props { self.activity.paint_layer(pnt, r, size0, base, Some(silhouette), style); }
+        if show_other_props { self.activity.paint_layer(pnt, r, size0, base, Some(silhouette), pal); }
         Some(silhouette)
     }
 
@@ -2845,6 +2896,12 @@ fn fracture(c0: Pos2, s0: f32, hit: Vec2, seed: u32) -> Fracture {
     Fracture { p, a, hits, outer, inner }
 }
 
+// The header face moves fractions of a pixel per frame. Rounding each edge
+// independently freezes the gaze and changes eye width as the pointer moves.
+fn moving_rect(p: &Painter, rect: Rect, radius: impl Into<CornerRadius>, fill: Color32) {
+    p.add(egui::epaint::RectShape::filled(rect, radius, fill).with_round_to_pixels(false));
+}
+
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -2887,6 +2944,27 @@ fn rounded_span((rect, radius): Silhouette, y: f32) -> (f32, f32) {
     let dy = (r - (y - rect.top()).min(rect.bottom() - y)).max(0.);
     let inset = r - (r*r - dy*dy).max(0.).sqrt();
     (rect.left() + inset, rect.right() - inset)
+}
+
+// Draw only the visible part of the eye. An opaque triangular mask in the
+// flat logo colour would cover the wallpaper above a tilted eyelid.
+fn glass_eyelid(pnt: &Painter, eye: Rect, radius: u8, left: f32, right: f32, ink: Color32) {
+    const STEPS: usize = 16;
+    let vertical = Rect::from_min_max(pos2(eye.top(), eye.left()), pos2(eye.bottom(), eye.right()));
+    let mut contour = Vec::with_capacity(2 * (STEPS + 1));
+    for i in 0..=2 * STEPS + 1 {
+        let fraction = i.min(2 * STEPS + 1 - i) as f32 / STEPS as f32;
+        let x = lerp(eye.left(), eye.right(), fraction);
+        let (top, bottom) = rounded_span((vertical, radius), x);
+        let fraction = (x - eye.left() + 1.) / (eye.width() + 2.);
+        let top = top.max(eye.top() + lerp(left, right, fraction));
+        if top <= bottom && (i <= STEPS || top < bottom) {
+            contour.push(pos2(x, if i <= STEPS { top } else { bottom }));
+        }
+    }
+    if contour.len() >= 3 {
+        pnt.add(Shape::convex_polygon(contour, ink, Stroke::NONE));
+    }
 }
 
 // Кайма остаётся внутри фактического силуэта даже в прыжке и у скруглённых углов.
@@ -3598,6 +3676,96 @@ mod helper_tests {
     use super::*;
 
     #[test]
+    fn settings_phone_never_obscures_the_helper_or_caption() {
+        let ctx = egui::Context::default();
+        let p = crate::w::configured("dark", &crate::store::Config::default());
+        let r = Rect::from_center_size(pos2(80., 80.), vec2(PREVIEW_SIZE, 64.));
+        let mut st = State::default();
+        st.activity.configure(p.scenes);
+        st.activity.preview(0., true);
+        assert!(st.activity.playing());
+        let mut max_right = r.right();
+        // Inspect both the outward swing and its mirrored return.
+        for i in 0..=96 {
+            for t in [i as f64 / 120., 17.8 - i as f64 / 120.] {
+                st.activity.preview(t.min(17.799), false);
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    st.paint(ui.painter(), r, PREVIEW_SIZE, &p, false);
+                });
+                out.textures_delta.clear();
+                for shape in out.shapes {
+                    max_right = max_right.max(shape.shape.visual_bounding_rect().right());
+                }
+            }
+        }
+        assert!(max_right > r.right() + 8., "check the swing, not just the resting body");
+        assert!(max_right + 2. <= r.right() + PREVIEW_CLEARANCE, "right edge {max_right}");
+    }
+
+    #[test]
+    fn glass_covers_both_mascots_and_keeps_scene_poses_and_eye_geometry() {
+        let ctx = egui::Context::default();
+        let mut cfg = crate::store::Config::default();
+        cfg.glass_wallpaper = "black".into();
+        let mut poses = None;
+        for theme in ["dark", "glass_dark", "glass_light"] {
+            let p = crate::w::configured(theme, &cfg);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                let state = State::default();
+                let header = Rect::from_center_size(pos2(48., 48.), Vec2::splat(32.));
+                let scene = Rect::from_center_size(pos2(128., 48.), Vec2::splat(40.));
+                let acting = job_scenes::Acting { squash: 0.6, lean: vec2(-0.1, 0.14), brow: 0.5,
+                    ..Default::default() };
+                let bodies = [
+                    state.paint(painter, header, 32., &p, false).unwrap(),
+                    state.paint_acting(painter, scene, 40., &p, false, Some(acting)).unwrap(),
+                ];
+                assert_eq!(poses.get_or_insert(bodies), &bodies);
+                activities::helper(painter, pos2(185., 48.), 18., 0., 0., &p);
+            });
+            out.textures_delta.clear();
+            let mut glass = 0;
+            let mut solid = 0;
+            let mut eyes = 0;
+            let mut helper = 0;
+            let mut helper_eyes = 0;
+            for shape in &out.shapes {
+                match &shape.shape {
+                    Shape::Callback(_) => glass += 1,
+                    Shape::Rect(r) if r.rect.center().x > 170. && r.fill == p.helper.eyes => {
+                        assert!((r.rect.height() - 0.36 * 18.).abs() < 0.01);
+                        helper_eyes += 1;
+                    }
+                    Shape::Rect(r) if r.rect.center().x > 170. && r.fill == p.helper.body => helper += 1,
+                    Shape::Rect(r) if r.fill == p.logo => solid += 1,
+                    Shape::Rect(r) if r.fill == p.logo_eyes && r.rect.center().x < 80. => eyes += 1,
+                    Shape::Path(path) if p.glass => assert_ne!(path.fill, p.logo),
+                    _ => {}
+                }
+            }
+            assert_eq!((glass, solid), if p.glass { (3, 0) } else { (0, 2) }, "{theme}");
+            assert_eq!((eyes, helper_eyes), (2, 2), "{theme}");
+            assert_eq!(helper, usize::from(!p.glass), "{theme}");
+        }
+    }
+
+    #[test]
+    fn glass_helper_uses_wall_ink_unless_overridden_and_restores_solid_color() {
+        let mut cfg = crate::store::Config::default();
+        cfg.set_color(2, "c088ee".into());
+        for theme in ["glass_dark", "glass_light"] {
+            for mode in [0, 1, 2] {
+                cfg.helper_eyes = mode;
+                let p = crate::w::configured(theme, &cfg);
+                assert_eq!(p.helper.eyes, [p.logo_eyes, Color32::BLACK, Color32::WHITE][mode]);
+                assert_ne!(p.helper.body, HELPER_YELLOW);
+                assert_eq!(crate::w::configured("dark", &cfg).helper.body, Color32::from_rgb(192, 136, 238));
+            }
+        }
+    }
+
+    #[test]
     fn old_settings_keep_yellow_helper_and_auto_contrast() {
         let cfg: crate::store::Config = serde_json::from_str("{}").unwrap();
         let style = crate::w::configured("OLED", &cfg).helper;
@@ -3727,7 +3895,7 @@ mod continuity_tests {
         s.still_t = ASLEEP_AT + 1.;
         s.mode = Mode::Asleep;
         s.prev_ptr = None;
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("fastik_main_state"),s));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("fastik_main_state"),s));
         let mut heights = Vec::new();
         for n in 0..510 {
             let time = 1. + n as f64 / 60.;
@@ -3735,7 +3903,7 @@ mod continuity_tests {
             let mut out = ctx.run_ui(input,|ui| active_logo(ui,&p,32.,time,(200..450).contains(&n),None));
             out.textures_delta.clear();
             if n<190 {continue;}
-            let state=ctx.data_mut(|d| d.get_temp::<State>(egui::Id::new("fastik_main_state"))).unwrap();
+            let state=ctx.data_mut(|d| d.get_temp::<State>(egui::Id::unique("fastik_main_state"))).unwrap();
             assert!(state.mode==Mode::Asleep && state.activity.sleeping() && state.pose.shut>0.95,"sleep lost on frame {n}");
             assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay<=Duration::from_millis(17));
             let y = out.shapes.iter().find_map(|s| match &s.shape {

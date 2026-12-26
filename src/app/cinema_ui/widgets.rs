@@ -47,7 +47,7 @@ impl Covers {
             return false;
         }
         let poster = Rect::from_min_size(r.min, vec2(width, h));
-        self.show(ui, p, t, poster);
+        self.show(ui, p, t, poster, &response);
         let painter = ui.painter();
         if response.hovered() || response.has_focus() {
             painter.rect_stroke(poster, 10, Stroke::new(2., p.accent), StrokeKind::Inside);
@@ -106,8 +106,8 @@ impl Covers {
     pub(super) fn info(&mut self, ui: &mut Ui, p: &Pal, t: &Title) {
         ui.horizontal_top(|ui| {
             if !t.poster.is_empty() {
-                let (r, _) = ui.allocate_exact_size(vec2(102., 153.), Sense::hover());
-                self.show(ui, p, t, r);
+                let (r, owner) = ui.allocate_exact_size(vec2(102., 153.), Sense::hover());
+                self.show(ui, p, t, r, &owner);
                 ui.add_space(w::GAP_S);
             }
             ui.vertical(|ui| {

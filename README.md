@@ -4,6 +4,8 @@
   <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe"><img src="docs/img/windows.svg" width="176" height="40" align="absmiddle" alt="Скачать для Windows"></a>&nbsp;&nbsp;<a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.zip">ZIP</a>&nbsp;·&nbsp;<a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
 
+<p align="center"><sub>Windows x64 · <a href="https://learn.microsoft.com/ru-ru/cpp/windows/latest-supported-vc-redist?view=msvc-170">Microsoft Visual C++ v14</a> · <a href="docs/guide.md">Настройка FFmpeg и FFprobe</a></sub></p>
+
 <p align="center"><a href="docs/img/fastclipper-hero.gif"><img src="docs/img/fastclipper-hero.gif" width="704" alt="Фастик находит фразу в записи и собирает вертикальный клип с вебкой и игрой"></a></p>
 
 <h3 align="center">Монтаж клипа 9:16</h3>

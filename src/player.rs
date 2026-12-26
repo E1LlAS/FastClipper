@@ -5,7 +5,7 @@ use crate::ff;
 use crossbeam_channel::{bounded, Receiver};
 use std::io::Read;
 use std::process::Child;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -41,6 +41,7 @@ pub struct Player {
     pub pos: f64,
     speed: f64,
     pub audio_track: Option<usize>,
+    pub(crate) studio_mix: Option<crate::edit::studio::stems::Mix>,
     sound_edits: Vec<crate::edit::Range>,
     range_start: f64,
     generation: Arc<AtomicU64>,
@@ -66,17 +67,61 @@ struct StillRequest {
     reply: crossbeam_channel::Sender<Option<Frame>>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SeekMode { Exact, Tail, LastKeyframe }
+
+enum StillResult {
+    Pixels(Vec<u8>),
+    Empty,
+    TimedOut,
+    Failed,
+}
+
+// Only a clean end of stream may advance to an earlier seek point. A slow
+// launch must retry the same timestamp, never substitute the end of the clip.
+fn seek_still(pos: f64, current: impl Fn() -> bool,
+    mut decode: impl FnMut(SeekMode, std::time::Duration) -> StillResult) -> Option<Vec<u8>> {
+    for mode in [SeekMode::Exact, SeekMode::Tail, SeekMode::LastKeyframe] {
+        if !current() || (mode != SeekMode::Exact && pos <= 0.) { return None; }
+        let mut result = decode(mode, std::time::Duration::from_secs(3));
+        if matches!(result, StillResult::TimedOut) && current() {
+            // A busy system can delay process startup. A new seek still
+            // cancels this attempt via generation on the next polling tick.
+            result = decode(mode, std::time::Duration::from_secs(20));
+        }
+        match result {
+            StillResult::Pixels(rgb) => return current().then_some(rgb),
+            StillResult::Empty => continue,
+            StillResult::Failed | StillResult::TimedOut => return None,
+        }
+    }
+    None
+}
+
+// A short RGB frame is a decoder/pipe failure, not a clean empty seek.
+fn read_still(mut input: impl Read, bytes: usize, tail: bool) -> std::io::Result<Option<Vec<u8>>> {
+    let mut frame = vec![0; bytes];
+    let mut complete = false;
+    while input.read(&mut frame[..1])? != 0 {
+        input.read_exact(&mut frame[1..])?;
+        complete = true;
+        if !tail { break; }
+    }
+    Ok(complete.then_some(frame))
+}
 
 /// В конце файла -ss может оказаться за последним кадром. Читаем хвост,
 /// а если частота кадров очень низкая — от предыдущего ключевого кадра.
-fn decode_still(req: &StillRequest, generation: &AtomicU64, mode: SeekMode, started: Instant) -> Option<Vec<u8>> {
+fn decode_still(req: &StillRequest, generation: &AtomicU64, mode: SeekMode, limit: std::time::Duration) -> StillResult {
     let (w,h) = req.size;
     let tail = mode != SeekMode::Exact;
     let at = if tail { (req.pos - 0.5).max(0.0) } else { req.pos };
     let time = format!("{at:.6}");
-    let scale = format!("scale={w}:{h}");
+    // Keep preroll with negative PTS for sparse/VFR input (-noaccurate_seek).
+    // A duration cap on the output instead starts counting at the keyframe.
+    let scale = if tail {
+        format!("settb=AVTB,trim=end={:.6},scale={w}:{h}", req.pos-at+0.000001)
+    } else { format!("scale={w}:{h}") };
     let mut args = vec!["-ss", time.as_str(), "-threads", "2"];
     if mode == SeekMode::LastKeyframe { args.push("-noaccurate_seek"); }
     args.extend(["-i", req.path.as_str(), "-an", "-vf", scale.as_str()]);
@@ -86,30 +131,122 @@ fn decode_still(req: &StillRequest, generation: &AtomicU64, mode: SeekMode, star
         args.extend(["-frames:v", "1"]);
     }
     args.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
-    let mut child = ff::spawn(&args, true).ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut frame = vec![0; w*h*3];
-        stdout.read_exact(&mut frame).ok()?;
-        if tail {
-            let mut next = vec![0; frame.len()];
-            while stdout.read_exact(&mut next).is_ok() { std::mem::swap(&mut frame,&mut next); }
-        }
-        Some(frame)
-    });
+    let Ok(mut child) = ff::spawn(&args, true) else { return StillResult::Failed; };
+    let started = Instant::now();
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return StillResult::Failed;
+    };
+    let reader = std::thread::spawn(move || read_still(stdout, w*h*3, tail));
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok().flatten(),
-            Ok(None) if generation.load(Ordering::Acquire) == req.generation
-                && started.elapsed().as_secs_f32() < 3.0 => {
+            Ok(Some(status)) => {
+                let pixels = reader.join();
+                if !status.success() || generation.load(Ordering::Acquire) != req.generation {
+                    return StillResult::Failed;
+                }
+                return match pixels {
+                    Ok(Ok(Some(rgb))) => StillResult::Pixels(rgb),
+                    Ok(Ok(None)) => StillResult::Empty,
+                    _ => StillResult::Failed,
+                };
+            }
+            Ok(None) if generation.load(Ordering::Acquire) == req.generation && started.elapsed() < limit => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            _ => {
+            state => {
+                let timeout = matches!(state, Ok(None)) && generation.load(Ordering::Acquire) == req.generation;
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return None;
+                return if timeout { StillResult::TimedOut } else { StillResult::Failed };
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod still_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_retries_exact_position_and_never_uses_an_unrelated_tail() {
+        let mut calls = vec![];
+        let frame = seek_still(1.5, || true, |mode, limit| {
+            calls.push((mode, limit.as_secs()));
+            if calls.len() == 1 { StillResult::TimedOut } else { StillResult::Pixels(vec![42]) }
+        });
+        assert_eq!(frame, Some(vec![42]));
+        assert_eq!(calls, [(SeekMode::Exact,3), (SeekMode::Exact,20)]);
+        for fail in [true, false] {
+            let mut attempts = 0;
+            assert!(seek_still(7., || true, |mode, _| {
+                assert_eq!(mode, SeekMode::Exact);
+                attempts += 1;
+                if fail { StillResult::Failed } else { StillResult::TimedOut }
+            }).is_none());
+            assert_eq!(attempts, if fail {1} else {2});
+        }
+    }
+
+    #[test]
+    fn cancelled_still_drops_pixels_and_stops_before_retry() {
+        for delayed in [true,false] {
+            let current = std::cell::Cell::new(true);
+            assert!(seek_still(1.5, || current.get(), |_,_| {
+                assert!(current.replace(false));
+                if delayed { StillResult::TimedOut } else { StillResult::Pixels(vec![1]) }
+            }).is_none());
+        }
+        assert!(seek_still(0., || false, |_,_| panic!("cancelled before launch")).is_none());
+    }
+
+    #[test]
+    fn empty_seek_can_read_last_keyframe_but_partial_rgb_is_not_empty() {
+        assert!(read_still(&b""[..],3,true).unwrap().is_none());
+        assert_eq!(read_still(&b"abcdef"[..],3,true).unwrap(),Some(b"def".to_vec()));
+        for partial in [&b"ab"[..], &b"abcde"[..]] {
+            assert!(read_still(partial,3,true).is_err());
+        }
+        let mut calls = vec![];
+        let frame = seek_still(3., || true, |mode, _| {
+            calls.push(mode);
+            if mode == SeekMode::LastKeyframe { StillResult::Pixels(vec![2]) } else { StillResult::Empty }
+        });
+        assert_eq!(frame, Some(vec![2]));
+        assert_eq!(calls,[SeekMode::Exact,SeekMode::Tail,SeekMode::LastKeyframe]);
+    }
+
+    #[test]
+    #[ignore="requires local FFmpeg and isolated temporary directory"]
+    fn last_frame_uses_source_timestamps_for_sparse_and_variable_rate_video() {
+        let dir = crate::live::SessionDir::new("still-vfr").unwrap();
+        for (name,graph,pos,last) in [
+            ("slow.mp4","testsrc2=s=160x90:r=1:d=3",3.,2),
+            ("sparse.mkv","testsrc2=s=160x90:r=10:d=6,select='eq(n,0)+eq(n,10)+eq(n,31)'",3.8,2),
+            ("dense.mp4","testsrc2=s=160x90:r=30:d=3",3.,89),
+        ] {
+            let path=dir.0.join(name);
+            let file=path.to_str().unwrap();
+            let made=ff::run(&["-f","lavfi","-i",graph,"-c:v","libx264","-threads:v","1","-fps_mode","vfr",file]);
+            assert!(ff::ok(&made),"{}",ff::err_text(&made));
+            let picked=format!("select=eq(n\\,{last})");
+            let reference=ff::run(&["-i",file,"-vf",&picked,"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","-"]);
+            assert_eq!(reference.stdout.len(),160*90*3);
+            let mut player=Player::default();
+            player.open(file,(160,90));
+            player.seek(pos);
+            let started=Instant::now();
+            let image=loop {
+                if let Some(frame)=player.poll() {break frame;}
+                assert!(player.pending_frame() && started.elapsed().as_secs()<75,"{name}: missing frame");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(image.pos,pos);
+            assert!(image.rgb==reference.stdout,"{name}: wrong last frame");
+            println!("{name}: frame {last} at {pos}s matched");
+            player.stop();
         }
     }
 }
@@ -123,12 +260,7 @@ fn still_worker(generation: Arc<AtomicU64>) -> crossbeam_channel::Sender<StillRe
             let (w,h) = req.size;
             let current = || generation.load(Ordering::Acquire) == req.generation;
             if !current() { continue; }
-            // У правой границы точный запрос может не вернуть кадр. Под нагрузкой
-            // он не должен расходовать время резервного чтения конца записи.
-            // Смена позиции прерывает любую попытку по generation.
-            let rgb = [SeekMode::Exact, SeekMode::Tail, SeekMode::LastKeyframe].into_iter()
-                .take_while(|mode| current() && (*mode == SeekMode::Exact || req.pos > 0.0))
-                .find_map(|mode| decode_still(&req, &generation, mode, Instant::now()));
+            let rgb = seek_still(req.pos, current, |mode, limit| decode_still(&req, &generation, mode, limit));
             if let Some(rgb) = rgb.filter(|_| current()) {
                 let _ = req.reply.send(Some(Frame { generation: req.generation, pos: req.pos, w, h, rgb }));
             }
@@ -146,6 +278,7 @@ impl Default for Player {
             pos: 0.0,
             speed: 1.0,
             audio_track: None,
+            studio_mix: None,
             sound_edits: vec![],
             range_start: 0.0,
             generation: Arc::new(AtomicU64::new(0)),
@@ -294,7 +427,16 @@ impl Player {
         self.start = from;
         self.end = to;
         // звук готовится сразу, но пойдёт только вместе с первым кадром картинки
-        let filter = crate::censor::filter(&self.sound_edits, from - self.range_start, to - from);
+        let mut filters=Vec::new();
+        if let Some(mix)=&self.studio_mix{
+            match mix.filter(from,to){
+                Ok(Some(filter))=>filters.push(filter),
+                Ok(None)=>{},
+                Err(reason)=>{self.play_error=Some(reason);self.stop();return}
+            }
+        }
+        filters.extend(crate::censor::filter(&self.sound_edits,from-self.range_start,to-from));
+        let filter=(!filters.is_empty()).then(||filters.join(","));
         self.audio = Some(Audio::edited(&self.path, from, (to - from).max(0.1), self.volume.clone(), self.speed, filter, self.audio_track));
         self.clock = Clock::Pending(Instant::now());
     }
@@ -308,7 +450,11 @@ impl Player {
         if let Some(n) = self.audio_track { c.args(["-ast", &format!("a:{n}")]); }
         c.args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", &format!("{vol:.0}"), "-ss", &format!("{:.6}", self.start), "-t", &format!("{:.6}", (self.end - self.start).max(0.1))]);
         let mut af: Vec<_> = crate::censor::filter(&self.sound_edits, 0.0, self.end - self.range_start).into_iter().collect();
-        if !af.is_empty() { af.insert(0, format!("asetpts=PTS-{:.6}/TB", self.range_start)); }
+        if let Some(mix)=&self.studio_mix{
+            af.clear();
+            if let Ok(Some(graph))=mix.filter(self.start,self.end){af.push(graph);}
+            af.extend(crate::censor::filter(&self.sound_edits,self.start-self.range_start,self.end-self.start));
+        }else if !af.is_empty() { af.insert(0, format!("asetpts=PTS-{:.6}/TB", self.range_start)); }
         if (self.speed - 1.0).abs() > 0.001 { af.push(ff::tempo_filter(self.speed)); }
         let filter = if af.is_empty() {
             None
@@ -459,12 +605,62 @@ pub struct MediaFrame {
     time: f64,
 }
 
+/// Background loops and transparent overlays share the same lifetime rules.
+/// The UI only drops the receiver and sets a flag. The worker owns spawning,
+/// monitoring, killing and reaping FFmpeg, even while a pipe read is stuck.
+struct PreviewStream(Arc<AtomicBool>);
+
+impl Drop for PreviewStream {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn preview_stream<T: Send + 'static>(
+    depth: usize,
+    args: impl FnOnce() -> Vec<String> + Send + 'static,
+    mut next: impl FnMut(&mut std::process::ChildStdout) -> Option<T> + Send + 'static,
+) -> (PreviewStream, Receiver<T>) {
+    let (tx, rx) = bounded(depth);
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let _ = std::thread::Builder::new().spawn(move || {
+        if flag.load(Ordering::Acquire) { return; }
+        let args = args();
+        if flag.load(Ordering::Acquire) { return; }
+        let Ok(mut child) = ff::spawn(&args, true) else { return };
+        let start = Instant::now();
+        let last = Arc::new(AtomicU64::new(0));
+        let progress = last.clone();
+        let reader = child.stdout.take().and_then(|mut stdout| {
+            std::thread::Builder::new().spawn(move || {
+                while let Some(frame) = next(&mut stdout) {
+                    progress.store(start.elapsed().as_millis() as u64, Ordering::Release);
+                    if tx.send(frame).is_err() { break; }
+                }
+            }).ok()
+        });
+        while reader.is_some() && !flag.load(Ordering::Acquire)
+            && (start.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::Acquire)) < 10_000 {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+    (PreviewStream(stop), rx)
+}
+
 /// Кадры медиа идут по часам редактора. Прозрачность нужна для видео-баннеров.
 #[derive(Default)]
 pub struct MediaPlayback {
     path: String,
-    decoder: Option<&'static str>,
-    child: Option<Child>,
+    // Outer None requests detection for callers without a prepared preview.
+    decoder: Option<Option<&'static str>>,
+    stream: Option<PreviewStream>,
     rx: Option<Receiver<MediaFrame>>,
     pending: Option<MediaFrame>,
     last_request: Option<f64>,
@@ -475,14 +671,16 @@ pub struct MediaPlayback {
 }
 
 impl MediaPlayback {
+    pub(crate) fn prepared(&mut self, path: &str, decoder: Option<&'static str>) {
+        self.path = path.into();
+        self.decoder = Some(decoder);
+    }
+
     fn stop(&mut self) {
         self.pending = None;
         self.rx = None;
         self.ready = false;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stream = None;
     }
 
     fn start(&mut self, aspect: f64, from: f64, playing: bool) {
@@ -492,37 +690,32 @@ impl MediaPlayback {
         let h = (480.0 / aspect.max(1.0)).round() as usize;
         self.base = from;
         self.streaming = playing;
-        let mut args = vec!["-filter_threads".into(), "1".into(), "-ss".into(), format!("{from:.3}"), "-threads".into(), "2".into()];
-        if let Some(decoder) = self.decoder {
-            args.extend(["-c:v".into(), decoder.into()]);
-        }
-        args.extend(["-i".into(), self.path.clone()]);
+        let path = self.path.clone();
+        let decoder = self.decoder;
         let scale = format!("scale={w}:{h}");
         let fps = self.fps;
         let filter = if playing { format!("fps={fps}:round=up,{scale}") } else { scale };
-        if !playing {
-            args.extend(["-frames:v".into(), "1".into()]);
-        }
-        args.extend(["-an".into(), "-vf".into(), filter, "-threads".into(), "1".into(), "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(), "-".into()]);
-        let Ok(mut child) = ff::spawn(&args, true) else { return };
-        let Some(mut stdout) = child.stdout.take() else { return };
-        self.child = Some(child);
-        let (tx, rx) = bounded(4);
-        self.rx = Some(rx);
-        std::thread::spawn(move || {
-            let mut index = 0u64;
-            loop {
-                let mut rgba = vec![0; w * h * 4];
-                if stdout.read_exact(&mut rgba).is_err() {
-                    break;
-                }
-                let frame = MediaFrame { size: [w, h], rgba, time: from + index as f64 / fps };
-                if tx.send(frame).is_err() {
-                    break;
-                }
-                index += 1;
+        let mut index = 0u64;
+        let (stream, rx) = preview_stream(4, move || {
+            let mut args = vec!["-nostdin".into(), "-filter_threads".into(), "1".into(), "-ss".into(), format!("{from:.3}"), "-threads".into(), "2".into()];
+            if let Some(codec) = decoder.unwrap_or_else(|| ff::webm_decoder(&path)) {
+                args.extend(["-c:v".into(), codec.into()]);
             }
+            args.extend(["-protocol_whitelist".into(), "file,pipe".into(), "-i".into(), path, "-map".into(), "0:V:0".into()]);
+            if !playing {
+                args.extend(["-frames:v".into(), "1".into()]);
+            }
+            args.extend(["-an".into(), "-vf".into(), filter, "-threads".into(), "1".into(), "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(), "pipe:1".into()]);
+            args
+        }, move |stdout| {
+            let mut rgba = vec![0; w * h * 4];
+            stdout.read_exact(&mut rgba).ok()?;
+            let frame = MediaFrame { size: [w, h], rgba, time: from + index as f64 / fps };
+            index += 1;
+            Some(frame)
         });
+        self.stream = Some(stream);
+        self.rx = Some(rx);
     }
 
     /// Первый результат сообщает о запуске или перемотке и позволяет перезапустить звук.
@@ -530,7 +723,7 @@ impl MediaPlayback {
         let changed = self.path != path;
         if changed {
             self.path = path.into();
-            self.decoder = ff::webm_decoder(path);
+            self.decoder = None;
         }
         let fps = MEDIA_FPS / speed.max(1.0);
         let jumped = self.last_request.is_none_or(|last| at < last - 0.08 || at > last + 0.35 * speed.max(1.0));
@@ -584,10 +777,10 @@ pub const STOCK_W: u32 = 480;
 pub struct StockLoop {
     path: String,
     dur: f64,
-    h: usize,
+    size: (u32, u32),
     generation: Arc<AtomicU64>,
     rx: Option<Receiver<Option<Frame>>>,
-    proc: Arc<Mutex<Option<Child>>>,
+    stream: Option<PreviewStream>,
     /// Время (от начала отрезка), с которого идёт текущий поток кадров, и идёт ли он в режиме игры.
     base: f64,
     streaming: bool,
@@ -604,10 +797,7 @@ impl StockLoop {
 
     fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(mut c) = self.proc.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.stream = None;
         self.rx = None;
         self.pending = None;
         self.streaming = false;
@@ -616,47 +806,39 @@ impl StockLoop {
     fn spawn(&mut self, t: f64, single: bool, remaining: f64) {
         self.stop();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let off = if self.dur > 0.5 { t.rem_euclid(self.dur) } else { 0.0 };
-        let (fw, fh) = (STOCK_W as usize, self.h);
-        let mut args: Vec<String> = vec!["-stream_loop".into(), "-1".into(), "-ss".into(), format!("{off:.3}"), "-t".into(), format!("{:.3}", remaining.max(0.1) + 0.1), "-i".into(), self.path.clone()];
+        let off = if self.dur > 0.0 { t.rem_euclid(self.dur) } else { 0.0 };
+        let (fw, fh) = (self.size.0 as usize, self.size.1 as usize);
+        let mut args: Vec<String> = vec!["-nostdin".into(), "-filter_threads".into(), "1".into(), "-threads".into(), "2".into(),
+            "-stream_loop".into(), "-1".into(), "-ss".into(), format!("{off:.3}"), "-protocol_whitelist".into(), "file,pipe".into(),
+            "-i".into(), self.path.clone(), "-map".into(), "0:V:0".into(), "-t".into(), format!("{:.3}", remaining.max(0.1) + 0.1)];
         if single {
             args.extend(["-frames:v".into(), "1".into()]);
         }
         args.extend(["-an", "-vf"].map(String::from));
         let fps = if single { FPS } else { self.fps };
         args.push(format!("fps={fps}:round=up,scale={fw}:{fh}"));
-        args.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"].map(String::from));
-        let Ok(mut child) = ff::spawn(&args, true) else { return };
-        let so = child.stdout.take();
-        *self.proc.lock().unwrap() = Some(child);
-        let (tx, rx) = bounded::<Option<Frame>>(6);
+        args.extend(["-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"].map(String::from));
+        let mut n = 0u64;
+        let (stream, rx) = preview_stream(6, move || args, move |so| {
+            let mut rgb = vec![0u8; fw * fh * 3];
+            so.read_exact(&mut rgb).ok()?;
+            let frame = Frame { generation, pos: t + n as f64 / fps, w: fw, h: fh, rgb };
+            n += 1;
+            Some(Some(frame))
+        });
+        self.stream = Some(stream);
         self.rx = Some(rx);
         self.base = t;
         self.streaming = !single;
-        let generations = self.generation.clone();
-        std::thread::spawn(move || {
-            let Some(mut so) = so else { return };
-            let mut n = 0u64;
-            loop {
-                let mut buf = vec![0u8; fw * fh * 3];
-                if so.read_exact(&mut buf).is_err() || generations.load(Ordering::SeqCst) != generation {
-                    break;
-                }
-                if tx.send(Some(Frame { generation, pos: t + n as f64 / fps, w: fw, h: fh, rgb: buf })).is_err() {
-                    return;
-                }
-                n += 1;
-            }
-        });
     }
 
-    /// Кадр футажа для момента t (секунды от начала отрезка), если он сменился. stock_h — высота кадра при ширине 480.
-    pub fn update(&mut self, path: &str, stock_h: u32, t: f64, remaining: f64, playing: bool, speed: f64) -> Option<Frame> {
-        if path != self.path {
+    /// Кадр футажа для момента t. Размер и длительность уже получены в фоне.
+    pub fn update(&mut self, path: &str, size: (u32, u32), duration: f64, t: f64, remaining: f64, playing: bool, speed: f64) -> Option<Frame> {
+        if path != self.path || self.size != size || self.dur != duration {
             self.stop();
             self.path = path.to_string();
-            self.dur = ff::media_duration(path);
-            self.h = ((stock_h.max(2) / 2) * 2) as usize;
+            self.dur = duration;
+            self.size = size;
             self.shown = -1.0;
         }
         if !playing && self.streaming { self.stop(); }

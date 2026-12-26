@@ -69,7 +69,7 @@ pub(crate) fn expand(words: &[Word], a: f64, b: f64, duration: f64) -> Option<(f
 mod tests {
     use super::*;
     fn words(rows: &[(f64, f64, &str)]) -> Vec<Word> {
-        rows.iter().map(|&(t0,t1,text)| Word {t0,t1,text:text.into()}).collect()
+        rows.iter().map(|&(t0,t1,text)| Word {alignment: None, t0,t1,text:text.into()}).collect()
     }
     #[test]
     fn context_is_bounded_and_merges_overlaps() {

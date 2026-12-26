@@ -2,6 +2,7 @@
 //! выбранные фрагменты уже декодированных кадров, без чтения пикселей с экрана.
 use crate::edit::{Edit, FrameShape, Src};
 use crate::frame_ui;
+use crate::edit::studio::privacy::Style as PrivacyStyle;
 use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2, vec2};
 use std::sync::Arc;
 
@@ -13,6 +14,8 @@ type Pixel = [u8; 3];
 pub enum Op {
     Image { rect: Rect, rgba: Arc<image::RgbaImage>, alpha: f32 },
     Region(usize),
+    RegionAt(usize,f64),
+    Privacy([f64;4],PrivacyStyle,f64),
     Full,
 }
 
@@ -69,6 +72,7 @@ struct Layer {
 #[derive(Clone, Copy, PartialEq)]
 struct Patch {
     op_index: usize,
+    style: PrivacyStyle,
     feather: Option<(Rect,f32)>,
     dst: Rect,
     size: [usize; 2],
@@ -106,6 +110,7 @@ impl Plan {
         for (op_index,op) in ops.iter().enumerate() {
             // Сохраняем исходную нумерацию и при пустой области между слоями.
             steps.push(Step::Skip);
+            let mut style=PrivacyStyle::Blur;
             let (dst,radius,feather) = match op {
                 Op::Image{rect,rgba,alpha} => {
                     if !rect.is_finite() || !rect.is_positive() || !rect.intersects(screen)
@@ -119,17 +124,26 @@ impl Plan {
                     }
                     continue;
                 }
-                Op::Region(idx) => {
-                    let Some(blur) = edit.blurs.get(*idx) else { continue };
+                Op::Region(idx)|Op::RegionAt(idx,_) => {
+                    let source=source_at.unwrap_or(edit.a);
+                    let clock=match op{Op::RegionAt(_,at)=>*at,_=>edit.mapped_time(source-edit.a)};
+                    let Some(blur) = edit.animated_blur(*idx,source,clock) else { continue };
                     let Some((bounds,pad)) = blur.patch(w,h) else { continue };
                     let feather = (pad>0).then(|| (rect(blur.pixel_rect(w,h).unwrap().map(|v|v as f32)),pad as f32));
                     (rect(bounds.map(|v| v as f32)),blur.radius(w,h) as usize,feather)
+                }
+                Op::Privacy([l,t,r,b],effect,strength)=>{
+                    style=*effect;
+                    let roi=rect([(*l*w as f64).floor() as f32-1.,(*t*h as f64).floor() as f32-1.,(*r*w as f64).ceil() as f32+1.,(*b*h as f64).ceil() as f32+1.]).intersect(canvas);
+                    if !roi.is_positive(){continue}
+                    let radius=(*strength*w.min(h) as f64/1800.).round() as usize;
+                    (roi,radius.max(1),None)
                 }
                 Op::Full => (canvas,26,None),
             };
             area += dst.area();
             steps[op_index]=Step::Blur(patches.len());
-            patches.push(Patch {op_index,feather,dst,size:[0,0],radius});
+            patches.push(Patch {op_index,style,feather,dst,size:[0,0],radius});
         }
         // Единый масштаб у пересекающихся областей. Бюджет даже для 4K
         // зависит от размера окна, а не от разрешения сохранённого файла.
@@ -143,13 +157,15 @@ impl Plan {
 
         let mut layers = vec![];
         let mut index = 0;
+        let prepared=source_at.is_some() && edit.studio.needs_frames();
         let regions = match source_at {
+            Some(_) if prepared=>vec![([0.,0.,w as f32,h as f32],Src::Frame([0.,0.,1.,1.]))],
             Some(at) => edit.regions_at(w as f32,h as f32,at),
             None => edit.regions(w as f32,h as f32),
         };
         for (box_,src) in regions {
             let mut dst = rect(box_);
-            let shape = edit.frame_shape(index);
+            let shape = if prepared{FrameShape::Rect}else{edit.frame_shape(index)};
             let (src,uv,shape) = match src {
                 Src::Black => continue,
                 Src::Stock(uv) => (Source::Stock,rect(uv),FrameShape::Rect),
@@ -316,6 +332,23 @@ fn composite(plan: &Plan, frame: &Frame, stock: Option<&Frame>) -> Vec<Vec<Pixel
                 }
                 Step::Skip => {}
             }
+        }
+        if p.style==PrivacyStyle::Fill{
+            pixels.fill([0;3]);
+            images.push(pixels);
+            continue;
+        }
+        if p.style==PrivacyStyle::Mosaic{
+            let block=(p.radius*2).max(3);
+            for y in (0..h).step_by(block){for x in (0..w).step_by(block){
+                let (r,b)=((x+block).min(w),(y+block).min(h));
+                let mut sum=[0u32;3];
+                for v in y..b{for u in x..r{for i in 0..3{sum[i]+=pixels[v*w+u][i] as u32}}}
+                let color=sum.map(|s|(s/((r-x)*(b-y)) as u32) as u8);
+                for v in y..b{pixels[v*w+x..v*w+r].fill(color);}
+            }}
+            images.push(pixels);
+            continue;
         }
         let original = p.feather.map(|_|pixels.clone());
         temp.resize(w*h,[0;3]);

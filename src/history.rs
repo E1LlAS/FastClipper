@@ -20,6 +20,11 @@ pub fn editor_path<'a>(c: &'a Clip, draft: Option<&'a str>) -> Option<&'a str> {
         return Path::new(path).is_file().then_some(path)
             .or_else(|| Path::new(&c.src).is_file().then_some(c.src.as_str()));
     }
+    // «Монтаж файла» takes the rendered file. A separate action reopens
+    // the linked project. Older cards can have both paths under one id.
+    if c.edited() && let Some(file)=c.files.iter().find(|file|Path::new(file).is_file()) {
+        return Some(file);
+    }
     files().find(|f| !f.is_empty() && Path::new(f).is_file())
 }
 
@@ -72,9 +77,12 @@ impl History {
         });
         // Сохраняем публичный адрес, без ссылки для редактирования на платформе.
         clip.edit_url.clear();
-        clip.rest.retain(|key, _| matches!(key.as_str(), "home" | "movie" | "source_offset" | "source_length" |
+        let source_track = clip.source_audio_track();
+        clip.rest.retain(|key, _| matches!(key.as_str(), "home" | "movie" | "compilation" | "source_offset" | "source_length" |
             "source_path" | "moment_offset" | "moment_clock" | "moment_trigger" | "slice_batch" | "views" | "download_bytes" |
-            "recording_quality" | "recording_duration" | "full_recording" | "chat_command" | "voice_command" | "clip_clock"));
+            "recording_quality" | "recording_duration" | "full_recording" | "chat_command" | "voice_command" | "clip_clock" |
+            "viewer_mark" | "viewer_votes"));
+        clip.remember_source_audio(source_track);
         if clip.url.is_empty() && !clip.slug.is_empty() && clip.source == "Клип зрителей" {
             clip.url = if let Some(id) = clip.slug.strip_prefix(crate::kick::CLIP_PREFIX) {
                 format!("https://kick.com/{}/clips/{id}", crate::kick::slug(&clip.login))
@@ -108,6 +116,21 @@ pub enum Source {
     Local(String, f64, f64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Missing {
+    Restore,
+    ChooseSource,
+    Import,
+}
+
+impl Missing {
+    pub(crate) fn action(c: &Clip, draft: bool) -> Self {
+        if Source::for_restore(c).is_some() { Self::Restore }
+        else if draft { Self::ChooseSource }
+        else { Self::Import }
+    }
+}
+
 fn legacy_start(title: &str) -> Option<f64> {
     let time = title.trim_end_matches(" · правка").rsplit_once(" · ")?.1;
     let (h, mm) = time.split_once('ч')?;
@@ -116,8 +139,19 @@ fn legacy_start(title: &str) -> Option<f64> {
 }
 
 impl Source {
+    /// A remembered local path alone cannot restore a missing clip.
+    pub(crate) fn for_restore(c: &Clip) -> Option<Self> {
+        if c.is_full_recording() && c.url.is_empty() { return None; }
+        Self::from_clip(c).filter(|source| match source {
+            Self::Local(path, ..) => Path::new(path).is_file(),
+            _ => true,
+        })
+    }
+
     pub fn from_clip(c: &Clip) -> Option<Self> {
-        if let Some(slug) = twitch::parse_clip_slug(&c.url) {
+        // A direct link or a timestamp in a title cannot restore a whole reel.
+        if c.is_compilation() { return None; }
+        if !c.url.is_empty() && let Some(slug) = twitch::parse_clip_slug(&c.url) {
             return Some(Self::Direct(slug));
         }
         if !c.slug.is_empty() && matches!(c.source.as_str(), "Клип зрителей" | "Эфир") {
@@ -219,7 +253,13 @@ impl Confirm {
     pub fn start(&self, engine: &Engine) {
         let (clip, source, quality, draft) = (self.clip.clone(), self.source.clone(), self.quality, self.draft);
         engine.start(move |e| {
-            let r = restore(&e, clip, source, quality, draft);
+            let r = restore(&e, clip, source, quality, draft).and_then(|c| {
+                if c.is_full_recording() {return Ok(c);}
+                let original=c.src.clone();
+                e.store.lock().map_err(|_|"Список клипов недоступен.".to_owned())?
+                    .commit_restoration(c)
+                    .map_err(|err|format!("Файл остался в папке «Восстановленные». Список клипов не обновлён. {} {}",store::disk_hint(&err),original))
+            });
             e.progress("", 0.0);
             e.emit(Event::Restored(r));
         });
@@ -245,8 +285,8 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
     let dest = dir.join(crate::store::layout::named(&c.login, &format!("clip_{tag}.mp4")));
     let result = (|| {
         e.progress("Восстанавливаю клип…", 0.02);
-        let cut = |src: &str, start: f64, length: f64| {
-            let result = ff::cut_exact(src, start, length, &out, &e.stop);
+        let cut = |src: &str, start: f64, length: f64, track: Option<usize>| {
+            let result = ff::cut_exact_on_track(src, start, length, &out, &e.stop, track);
             if ff::ok(&result) { Ok(()) } else { Err("Не удалось получить отрезок записи.".to_owned()) }
         };
         match source {
@@ -256,12 +296,12 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
             }
             Source::TwitchVod(id, start, length) => {
                 let (url, _) = twitch::vod_urls(&id, quality)?;
-                cut(&url.ok_or("Запись недоступна.")?, start, length)?;
+                cut(&url.ok_or("Запись недоступна.")?, start, length, None)?;
             }
             Source::Section(url, start, length) => {
                 extra::cut_url(&url, start, length, &out, quality, &e.stop, true)?;
             }
-            Source::Local(path, start, length) => cut(&path, start, length)?,
+            Source::Local(path, start, length) => cut(&path, start, length, c.source_audio_track())?,
         }
         if e.stopped() { return Err("Восстановление остановлено.".to_owned()); }
         let duration = ff::video_duration_stoppable(&out.to_string_lossy(), &e.stop);
@@ -273,7 +313,8 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
             }
         }
         if e.stopped() { return Err("Восстановление остановлено.".to_owned()); }
-        std::fs::rename(&out, &dest).map_err(|err| err.to_string())?;
+        store::publish_created(&out, &dest).map_err(|err| store::disk_hint(&err))?;
+        let _=c.claim_created_file(&dest);
         c.src = dest.to_string_lossy().into_owned();
         if matches!(Source::from_clip(&c), Some(Source::Direct(_))) {
             if let Ok(meta) = dest.metadata() { c.rest.insert("download_bytes".into(), meta.len().into()); }
@@ -294,8 +335,75 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
 }
 
 #[cfg(test)]
+pub(crate) fn restore_voice_fixture(e: &Engine, mut c: Clip) -> Result<Clip, String> {
+    let source = Source::from_clip(&c).unwrap();
+    c.src.clear();
+    c.files.clear();
+    restore(e, c, source, 480, None)
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn analysis_voice_history_keeps_only_the_source_index() {
+        let mut history = History::default();
+        let mut clip = Clip { id: "qa-voice".into(), ..Default::default() };
+        clip.remember_source_audio(Some(1));
+        history.remember(clip.clone());
+        assert_eq!(history.entries[0].clip.source_audio_track(), Some(1));
+        assert!(history.entries[0].clip.rest.get("audio_track").is_none());
+        clip.rest.insert("source_audio_track".into(), "not a stream".into());
+        history.remember(clip);
+        assert!(!history.entries[0].clip.rest.contains_key("source_audio_track"));
+    }
+
+    #[test]
+    fn history_recalls_the_viewer_badge_without_claiming_late_votes() {
+        let mut history = History::default();
+        let mut clip = Clip { id:"qa-chat".into(), ..Default::default() };
+        clip.rest.insert("viewer_mark".into(),true.into());
+        clip.rest.insert("viewer_votes".into(),17.into());
+        clip.rest.insert("viewer_mark_id".into(),"original".into());
+        history.remember(clip);
+        let memo=&history.entries[0].clip.rest;
+        assert_eq!(memo["viewer_mark"],true);
+        assert_eq!(memo["viewer_votes"],17);
+        assert!(!memo.contains_key("viewer_mark_id"));
+    }
     use super::*;
+
+    #[test]
+    fn missing_history_file_offers_import_or_draft_selection_without_a_source() {
+        let mut c = Clip { id: "original".into(), source: "Файл".into(), duration: 24., ..Default::default() };
+        assert_eq!(Missing::action(&c, false), Missing::Import);
+        assert_eq!(Missing::action(&c, true), Missing::ChooseSource);
+        c.url = "https://clips.twitch.tv/ExampleSlug".into();
+        assert_eq!(Missing::action(&c, false), Missing::Restore);
+        assert_eq!(Missing::action(&c, true), Missing::Restore);
+        // A public link on an edited compilation cannot restore the entire sequence.
+        c.rest.insert("compilation".into(), true.into());
+        assert_eq!(Missing::action(&c, false), Missing::Import);
+        assert_eq!(Missing::action(&c, true), Missing::ChooseSource);
+    }
+
+    #[test]
+    fn missing_history_slice_requires_an_existing_local_recording() {
+        let dir = crate::live::SessionDir::new("history-source").unwrap();
+        let path = dir.0.join("recording.mp4");
+        let mut c = Clip { source: "Запись стрима".into(), duration: 9., ..Default::default() };
+        c.rest.insert("source_offset".into(), 5.into());
+        c.rest.insert("source_path".into(), path.to_str().unwrap().into());
+        assert!(matches!(Source::from_clip(&c), Some(Source::Local(..))));
+        assert_eq!(Missing::action(&c, false), Missing::Import);
+        assert_eq!(Missing::action(&c, true), Missing::ChooseSource);
+        std::fs::write(&path, b"recording").unwrap();
+        assert_eq!(Missing::action(&c, false), Missing::Restore);
+        assert!(c.owned_media().is_empty());
+        c.source = "Полная запись".into();
+        c.rest.insert("full_recording".into(), true.into());
+        assert_eq!(Missing::action(&c, false), Missing::Import);
+    }
+
     #[test]
     #[ignore="Нужны интернет, общедоступная запись Kick и ffmpeg"]
     fn public_history_kick_section() {
@@ -338,6 +446,18 @@ mod tests {
         assert_eq!(editor_path(&c, None), Some(render.as_str()));
         assert_eq!(editor_path(&c, Some(&c.src)), None);
         assert_eq!(editor_path(&c, Some(&render)), Some(render.as_str()));
+    }
+    #[test]
+    fn rendered_file_and_its_original_are_different_editor_choices() {
+        let path=std::env::current_exe().unwrap();
+        let original=path.to_string_lossy().to_string();
+        let rendered=path.parent().unwrap().join(".").join(path.file_name().unwrap()).to_string_lossy().to_string();
+        assert_ne!(original,rendered);
+        let mut c=Clip {src:original.clone(),source:"Редактор".into(),files:vec![rendered.clone()],..Default::default()};
+        assert_eq!(editor_path(&c,None),Some(rendered.as_str()));
+        assert_eq!(editor_path(&c,Some(&original)),Some(original.as_str()));
+        c.source="Запись стрима".into();
+        assert_eq!(editor_path(&c,None),Some(original.as_str()));
     }
     #[test]
     fn drafts_allow_proportional_rescaling_only() {

@@ -1,68 +1,31 @@
+//! Keep UltraFace on the same isolated, cancellable WinML transport as
+//! person tracking. The editor still uses Seeta when no model is installed.
 use super::*;
-use windows::{
-    AI::MachineLearning::{
-        LearningModel, LearningModelBinding, LearningModelDevice, LearningModelDeviceKind,
-        LearningModelSession, TensorFloat,
-    },
-    core::{HSTRING, Interface, Result},
-};
-
-struct Apartment;
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { windows::Win32::System::WinRT::RoUninitialize() }
-    }
-}
+use crate::edit::studio::models::{Model, Network};
 
 pub(super) struct Engine {
-    session: LearningModelSession,
-    _apartment: Apartment,
+    network: Network,
 }
 
 impl Engine {
     pub(super) fn open() -> Option<Self> {
-        if !crate::store::neural_gpu() {
+        if !crate::performance::allow_gpu() || !Model::UltraFace.verify() {
             return None;
         }
-        let dir = crate::store::models_dir();
-        let path = dir.join("ultraface-rfb640-8f4c6592.onnx");
-        let bytes = include_bytes!("../../assets/ultraface-rfb640.onnx");
-        if std::fs::metadata(&path).ok()?.len() != bytes.len() as u64
-            || std::fs::read(&path).ok()?.as_slice() != bytes
-        {
-            return None;
-        }
-        match Self::load(&path) {
-            Ok(engine) => {
-                crate::diagnostics::record(format_args!("Вебка | UltraFace DirectX"));
-                Some(engine)
-            }
-            Err(err) => {
-                crate::diagnostics::record(format_args!(
-                    "Вебка | DirectX недоступен {:?} — CPU",
-                    err.code()
-                ));
-                None
-            }
-        }
-    }
-
-    fn load(path: &std::path::Path) -> Result<Self> {
-        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-        unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED)?;
-        }
-        let _apartment = Apartment;
-        let model = LearningModel::LoadFromFilePath(&HSTRING::from(path.as_os_str()))?;
-        let device = LearningModelDevice::Create(LearningModelDeviceKind::DirectXHighPerformance)?;
-        let session = LearningModelSession::CreateFromModelOnDevice(&model, &device)?;
-        Ok(Self {
-            session,
-            _apartment,
+        Some(Self {
+            network: Network::load(Model::UltraFace, &Model::UltraFace.path(), true),
         })
     }
-
-    pub(super) fn faces(&self, pixels: &[u8], w: usize, h: usize) -> Result<Vec<Face>> {
+    pub(super) fn device(&self) -> &'static str {
+        self.network.device()
+    }
+    pub(super) fn faces(
+        &mut self,
+        pixels: &[u8],
+        w: usize,
+        h: usize,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Vec<Face>, String> {
         let mut data = Vec::with_capacity(640 * 480 * 3);
         for y in 0..480 {
             let row = y * h / 480 * w;
@@ -72,29 +35,10 @@ impl Engine {
         }
         data.extend_from_within(..);
         data.extend_from_within(..640 * 480);
-        let input = TensorFloat::CreateFromShapeArrayAndDataArray(&[1, 3, 480, 640], &data)?;
-        let binding = LearningModelBinding::CreateFromSession(&self.session)?;
-        binding.Bind(&HSTRING::from("input"), &input)?;
-        let outputs = self
-            .session
-            .Evaluate(&binding, &HSTRING::new())?
-            .Outputs()?;
-        let read = |name: &str, n: usize| -> Result<Vec<f32>> {
-            let tensor: TensorFloat = outputs.Lookup(&HSTRING::from(name))?.cast()?;
-            let values = tensor.GetAsVectorView()?;
-            let mut out = vec![0.; n];
-            if values.Size()? as usize != n
-                || values.GetMany(0, &mut out)? as usize != n
-                || out.iter().any(|x| !x.is_finite())
-            {
-                return Err(windows::core::Error::from(
-                    windows::Win32::Foundation::E_FAIL,
-                ));
-            }
-            Ok(out)
-        };
-        let scores = read("scores", 17640 * 2)?;
-        let boxes = read("boxes", 17640 * 4)?;
+        let values = self
+            .network
+            .predict_while(&data, [1, 3, 480, 640], 17640 * 6, current)?;
+        let (scores, boxes) = values.split_at(17640 * 2);
         let mut indices: Vec<_> = (0..17640).filter(|i| scores[2 * i + 1] >= 0.73).collect();
         indices.sort_unstable_by(|a, b| scores[2 * b + 1].total_cmp(&scores[2 * a + 1]));
         let mut result: Vec<Face> = Vec::new();

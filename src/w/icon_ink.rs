@@ -102,35 +102,33 @@ mod tests {
         ];
         for (id, value) in accents {
             for theme in ["dark","oled","light","glass_dark","glass_light"] {
-                for solid in [false,true] {
-                    let cfg = store::Config { accent_preset:id.into(), accent:value.into(), glass_opaque:solid, ..Default::default() };
-                    let p = w::configured(theme, &cfg);
-                    let ordinary = [p.card, p.soft, p.soft_hover];
-                    let tinted = resolve(p.accent,p.text,&ordinary,p.soft,false);
-                    assert!(ordinary.iter().all(|&b| contrast_ratio(tinted,b) >= NORMAL), "{theme} {id} {value}");
-                    assert!(separated(tinted,p.text), "ordinary icon collapses into label {theme} {id} {value}");
-                    let primary = [p.accent,p.accent_hover];
-                    let stable = fit(p.accent,p.on_accent,&primary,PRIMARY);
-                    if !id.is_empty() {
-                        assert!(stable.is_some(), "preset cannot keep a stable tint {theme} {id}");
-                    }
-                    // Rare custom combinations straddle the luminance at which
-                    // black/white must change; judge against each actual frame.
-                    for step in 0..=4 {
-                        let surface = w::lerp(primary[0],primary[1],step as f32 / 4.0);
-                        let selected = resolve(p.accent,p.on_accent,&primary,surface,true);
-                        assert!(contrast_ratio(selected,surface) >= PRIMARY, "selected {theme} {id} {value} frame {step}: {primary:?} {selected:?}");
-                        if let Some(ink) = stable { assert_eq!(selected, ink); }
-                    }
-                    if id != "" && id != "mono" {
-                        // Direction of dominant hue must survive contrast adjustment.
-                        let rgb = |c: Color32| [c.r(),c.g(),c.b()];
-                        let src = rgb(p.accent);
-                        let dst = rgb(tinted);
-                        for j in 0..3 {
-                            for k in 0..3 {
-                                if src[j] > src[k] { assert!(dst[j] >= dst[k], "{theme} {id}"); }
-                            }
+                let cfg = store::Config { accent_preset:id.into(), accent:value.into(), ..Default::default() };
+                let p = w::configured(theme, &cfg);
+                let ordinary = [p.card, p.soft, p.soft_hover];
+                let tinted = resolve(p.accent,p.text,&ordinary,p.soft,false);
+                assert!(ordinary.iter().all(|&b| contrast_ratio(tinted,b) >= NORMAL), "{theme} {id} {value}");
+                assert!(separated(tinted,p.text), "ordinary icon collapses into label {theme} {id} {value}");
+                let primary = [p.accent,p.accent_hover];
+                let stable = fit(p.accent,p.on_accent,&primary,PRIMARY);
+                if !id.is_empty() {
+                    assert!(stable.is_some(), "preset cannot keep a stable tint {theme} {id}");
+                }
+                // Rare custom combinations straddle the luminance at which
+                // black/white must change; judge against each actual frame.
+                for step in 0..=4 {
+                    let surface = w::lerp(primary[0],primary[1],step as f32 / 4.0);
+                    let selected = resolve(p.accent,p.on_accent,&primary,surface,true);
+                    assert!(contrast_ratio(selected,surface) >= PRIMARY, "selected {theme} {id} {value} frame {step}: {primary:?} {selected:?}");
+                    if let Some(ink) = stable { assert_eq!(selected, ink); }
+                }
+                if id != "" && id != "mono" {
+                    // Direction of dominant hue must survive contrast adjustment.
+                    let rgb = |c: Color32| [c.r(),c.g(),c.b()];
+                    let src = rgb(p.accent);
+                    let dst = rgb(tinted);
+                    for j in 0..3 {
+                        for k in 0..3 {
+                            if src[j] > src[k] { assert!(dst[j] >= dst[k], "{theme} {id}"); }
                         }
                     }
                 }
@@ -160,21 +158,45 @@ mod tests {
             w::button(ui, &p, "Удалить", w::Kind::Danger);
             w::button(ui, &p, "YouTube", w::Kind::Soft);
         });
+        out.textures_delta.clear();
         let ink = |candidate: &str| out.shapes.iter().find_map(|s| match &s.shape {
             egui::Shape::Text(t) if t.galley.job.text == candidate =>
                 t.galley.job.sections.first().map(|section| section.format.color),
             _ => None,
         }).unwrap_or_else(|| panic!("missing painted text: {candidate}"));
-        let own = ink("\u{e30c}");
+        let mark = |label:&str| {
+            let at = out.shapes.iter().position(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.job.text == label)).unwrap();
+            out.shapes[..at].iter().rev().take_while(|s| !matches!(s.shape,egui::Shape::Text(_)))
+                .find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment{stroke,..} => Some(stroke.color),
+                    // A filled pivot uses its fill as ink. A ring uses its stroke.
+                    egui::Shape::Circle(c) if c.stroke.is_empty() => Some(c.fill),
+                    egui::Shape::Circle(c) => Some(c.stroke.color),
+                    egui::Shape::Path(p) if p.stroke.is_empty() => Some(p.fill),
+                    egui::Shape::Path(p) => match &p.stroke.color {
+                        egui::epaint::ColorMode::Solid(c) => Some(*c),
+                        _=>None,
+                    },
+                    _=>None
+                }).unwrap_or_else(||panic!("missing mark {label}"))
+        };
+        let own=mark("Найти ролик");
         assert_ne!(own, ink("Найти ролик"));
         assert_eq!(ink("Найти ролик"), p.text);
         assert!(contrast_ratio(own, p.soft) >= NORMAL);
-        assert_eq!(ink("\u{e8c2}"), ink("Видео"));
+        // A disabled painter applies opacity to the path and the label mesh.
+        // LayoutJob keeps the source color for the pre-opacity contrast check.
+        let rendered=out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text=="Видео"=>
+                t.galley.rows.first()?.visuals.mesh.vertices.first().map(|v|v.color),
+            _=>None,
+        }).unwrap();
+        assert_eq!(mark("Видео"), rendered);
         let disabled=ink("Видео");
         assert_eq!(disabled, w::lerp(p.card,p.text,0.61));
         assert!(contrast_ratio(disabled,p.card)>=3.0);
-        assert_eq!(ink("\u{e4a6}"), ink("Удалить"));
-        assert_eq!(ink("\u{e4fc}"), ink("YouTube"));
-        out.textures_delta.clear();
+        assert_eq!(mark("Удалить"), ink("Удалить"));
+        assert_eq!(mark("YouTube"), ink("YouTube"));
     }
 }

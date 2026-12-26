@@ -1,5 +1,11 @@
 use super::*;
 use crate::review::install::{self as pack, QWEN, SPEECH};
+mod versions;
+
+enum Completion {
+    Message(String),
+    Catalogue(R<versions::Report>),
+}
 
 pub(super) const FACE: &str = "ultraface-rfb640-8f4c6592.onnx";
 #[derive(Clone, Copy)]
@@ -30,7 +36,7 @@ fn catalog() -> Vec<Model> {
             "ggml-large-v3-turbo-q5_0.bin" => (
                 "Whisper large-v3-turbo · Q5_0",
                 "Точная расшифровка, субтитры и команды · нужен Whisper CLI",
-                574_000_000,
+                574_041_195,
             ),
             _ => continue,
         };
@@ -104,7 +110,7 @@ fn allowed(root: &Path, path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
-    [app, &app.join("models"), parent]
+    [app, &crate::storage::for_tools(root), parent]
         .iter()
         .all(|d| super::super::uninstall_plain_dir(d))
         && local(path)
@@ -144,7 +150,10 @@ fn remove(root: &Path, s: Spec, stop: &AtomicBool) -> R<()> {
 pub(super) struct Manager {
     pub(super) confirm: Vec<Spec>,
     all: bool,
-    job: Option<(Arc<Progress>, mpsc::Receiver<String>)>,
+    job: Option<(Arc<Progress>, mpsc::Receiver<Completion>)>,
+    scanning: bool,
+    version_action: bool,
+    versions: Option<versions::Report>,
     message: String,
     deleting: bool,
     pub(in crate::app) external_qwen: bool,
@@ -156,13 +165,17 @@ impl Manager {
             return false;
         };
         match rx.try_recv() {
-            Ok(msg) => self.message = msg,
+            Ok(Completion::Message(msg)) => self.message = msg,
+            Ok(Completion::Catalogue(Ok(report))) => self.versions = Some(report),
+            Ok(Completion::Catalogue(Err(e))) => self.message = e,
             Err(mpsc::TryRecvError::Disconnected) => self.message = "Операция прервана".into(),
             Err(mpsc::TryRecvError::Empty) => return false,
         }
         self.job = None;
         self.deleting = false;
-        true
+        // A read-only catalogue check must not change the setup flag, stop
+        // clip scoring or force another Ollama connection attempt.
+        !std::mem::take(&mut self.scanning)
     }
     pub(super) fn busy(&mut self, ui: &mut Ui, p: &Pal) -> bool {
         let Some((progress, _)) = &self.job else {
@@ -194,16 +207,46 @@ impl Manager {
             .request_repaint_after(std::time::Duration::from_millis(180));
         true
     }
-    fn run(&mut self, ctx: egui::Context, items: Vec<Spec>, delete: bool) {
+    fn scan(&mut self, ctx: egui::Context) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         self.job = Some((progress.clone(), rx));
         self.message.clear();
+        self.confirm.clear();
+        self.versions = None;
+        self.scanning = true;
+        self.version_action = true;
+        std::thread::spawn(move || {
+            let result = versions::scan(&store::tools_dir(), &progress);
+            let _ = tx.send(Completion::Catalogue(result));
+            ctx.request_repaint();
+        });
+    }
+    fn run(
+        &mut self,
+        ctx: egui::Context,
+        items: Vec<Spec>,
+        delete: bool,
+        upgrade: Option<versions::Offer>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        self.job = Some((progress.clone(), rx));
+        self.message.clear();
+        self.versions = None;
         self.deleting = delete;
+        self.version_action = upgrade.is_some();
         self.stop_reviews = delete;
         self.confirm.clear();
         std::thread::spawn(move || {
             let root = store::tools_dir();
+            if let Some(update) = upgrade
+                && let Err(e) = update.check(&root, &progress.stop)
+            {
+                let _ = tx.send(Completion::Message(e));
+                ctx.request_repaint();
+                return;
+            }
             let mut ok = 0;
             let mut errors = vec![];
             for (index, s) in items.iter().copied().enumerate() {
@@ -242,11 +285,11 @@ impl Manager {
             } else {
                 "Установлено"
             };
-            let _ = tx.send(format!(
+            let _ = tx.send(Completion::Message(format!(
                 "{action} {ok} из {}. {}",
                 items.len(),
                 errors.join(" · ")
-            ));
+            )));
             ctx.request_repaint();
         });
     }
@@ -269,14 +312,17 @@ impl Panel {
         self.models.busy(ui, p)
     }
     pub(in crate::app) fn stopping(&self) -> bool {
-        self.models
-            .job
-            .as_ref()
-            .is_some_and(|(p, _)| p.stop.load(Relaxed))
+        !self.models.scanning
+            && self
+                .models
+                .job
+                .as_ref()
+                .is_some_and(|(p, _)| p.stop.load(Relaxed))
     }
     pub(in crate::app) fn stop_download(&mut self) {
         if let Some((p, _)) = &self.models.job
             && !self.models.deleting
+            && !self.models.scanning
         {
             p.stop.store(true, Relaxed);
         }
@@ -365,7 +411,7 @@ impl Panel {
     fn start_models(&mut self, ui: &Ui, items: Vec<Spec>, delete: bool) {
         self.rows.clear();
         self.summary.clear();
-        self.models.run(ui.ctx().clone(), items, delete);
+        self.models.run(ui.ctx().clone(), items, delete, None);
         ui.ctx().request_repaint();
     }
     fn confirm_models(&mut self, ui: &mut Ui, p: &Pal) {
@@ -434,7 +480,7 @@ impl Panel {
             w::T_TEXT,
             false,
         );
-        let free = crate::twitch::download_space::available_on(&store::app_dir())
+        let free = crate::twitch::download_space::available_on(&store::models_dir())
             .ok()
             .flatten();
         if let Some(bytes) = free {
@@ -449,6 +495,7 @@ impl Panel {
         if self.job.is_some() || self.models.busy(ui, p) {
             return;
         }
+        let mut scan = false;
         ui.horizontal_wrapped(|ui| {
             if !missing.is_empty() && w::button(ui, p, "Установить все", Kind::Accent).clicked()
             {
@@ -458,17 +505,100 @@ impl Panel {
                     self.start_models(ui, missing, false);
                 }
             }
+            scan = w::button(ui, p, "Проверить версии", Kind::Soft)
+                .on_hover_text(
+                    "Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания.",
+                )
+                .clicked();
             if !added.is_empty() && w::button(ui, p, "Удалить все", Kind::Danger).clicked()
             {
                 self.models.all = true;
                 self.models.confirm = added;
             }
         });
+        if scan {
+            self.models.scan(ui.ctx().clone());
+            ui.ctx().request_repaint();
+            return;
+        }
+        if self.models.versions.is_some() {
+            w::label(
+                ui,
+                p,
+                concat!("Встроенный каталог FastClipper ", env!("CARGO_PKG_VERSION")),
+                w::T_HINT,
+                true,
+            );
+            self.version_report(ui, p, free);
+        }
         if self.models.all && !self.models.confirm.is_empty() {
             self.confirm_models(ui, p);
         }
     }
+
+    // Both settings pages use the same worker, cancellation flag and last
+    // report. Rendering these controls must not touch the model files or disk.
+    pub(in crate::app) fn model_updates(&mut self, ui: &mut Ui, p: &Pal, locked: bool) {
+        if self.models.busy(ui, p) {
+            return;
+        }
+        if locked || self.job.is_some() {
+            let hint = if locked {
+                "Проверь доступ к папке моделей и дождись завершения операций с хранилищем."
+            } else {
+                "Дождись завершения поиска компонентов."
+            };
+            w::wrap(ui, p, hint, w::T_HINT, true);
+            return;
+        }
+        if self.models.version_action && !self.models.message.is_empty() {
+            w::wrap(ui, p, &self.models.message, w::T_HINT, false);
+        }
+        if w::button(ui, p, "Проверить обновления моделей", Kind::Soft).clicked()
+        {
+            self.models.scan(ui.ctx().clone());
+            ui.ctx().request_repaint();
+            return;
+        }
+        self.version_report(ui, p, None);
+    }
+
+    fn version_report(&mut self, ui: &mut Ui, p: &Pal, free: Option<u64>) {
+        if let Some(report) = &mut self.models.versions {
+            if let Some(offer) = report.display(ui, p, free) {
+                self.rows.clear();
+                self.summary.clear();
+                self.models
+                    .run(ui.ctx().clone(), vec![offer.next.spec], false, Some(offer));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
 }
+#[test]
+fn storage_updates_are_read_only_until_requested() {
+    fn has_button(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Проверить обновления моделей"),
+            egui::Shape::Vec(group) => group.iter().any(has_button),
+            _ => false,
+        }
+    }
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    let palette = w::palette("dark");
+    let mut panel = Panel::default();
+    for locked in [false, true, false] {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            panel.model_updates(ui, &palette, locked);
+        });
+        let button = frame.shapes.iter().any(|entry| has_button(&entry.shape));
+        frame.textures_delta.clear();
+        assert_eq!(button, !locked);
+        assert!(!panel.tasks() && panel.models.versions.is_none() && !panel.models.scanning);
+    }
+}
+
 #[test]
 fn catalog_counts_shared_models_once() {
     let items = catalog();

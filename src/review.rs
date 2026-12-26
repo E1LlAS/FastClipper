@@ -31,7 +31,7 @@ pub(crate) fn eligible(c: &Clip) -> bool {
         && (c.files.iter().any(|f| !f.is_empty()) || (!c.edited() && !c.src.is_empty()))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Review {
     marks: [u8; 5],
     evidence: String,

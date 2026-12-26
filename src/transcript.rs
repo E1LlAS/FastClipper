@@ -1,4 +1,12 @@
 //! Индекс речи записи и точная вырезка выбранного результата.
+mod catalog;
+mod semantic;
+mod studio;
+mod heat;
+mod publication;
+use publication::{Outcome, Retry};
+pub use studio::Studio;
+pub(crate) use catalog::voice_commands;
 use crate::w::{GlassCombo as _, GlassUi as _};
 use crate::audio::{Audio, Pos};
 use crate::engine::{Engine, Event};
@@ -12,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Source {
     Twitch(String),
     YouTube(String),
@@ -44,22 +52,59 @@ impl Source {
         }
     }
 
-    fn cache_id(&self) -> Result<String, String> {
-        match self {
-            Self::Twitch(id) => Ok(format!("vod:{id}")),
-            Self::YouTube(url) => Ok(format!("youtube:{}", crate::yt_preview::video_id(url).unwrap_or(url))),
-            Self::FileOrUrl(url) if self.local_file().is_none() => Ok(format!("url:{url}")),
-            Self::FileOrUrl(file) => {
+    pub(crate) fn cache_id(&self) -> Result<String, String> {
+        Ok(SourceVersion::capture(self)?.key)
+    }
+}
+
+const STALE_SOURCE: &str = "Исходная запись изменилась или недоступна. Обнови индекс или пересчитай карту.";
+
+/// Remote identifiers retain the v1 layout. Local v1 entries had no file identity:
+/// retain the entry and its preferences but ask for re-indexing rather than silently
+/// attaching a transcript or activity map to a different file of identical length.
+#[derive(Clone)]
+struct SourceVersion {
+    key: String,
+    local: Option<store::OwnedMedia>,
+}
+
+impl SourceVersion {
+    fn capture(source: &Source) -> Result<Self, String> {
+        let mut local = None;
+        let key = match source {
+            Source::Twitch(id) => format!("vod:{id}"),
+            Source::YouTube(url) => format!("youtube:{}", crate::yt_preview::video_id(url).unwrap_or(url)),
+            Source::FileOrUrl(url) if source.local_file().is_none() => format!("url:{url}"),
+            Source::FileOrUrl(file) => {
                 let path = std::fs::canonicalize(file).map_err(|e| format!("Не удалось открыть файл записи: {e}"))?;
-                let meta = path.metadata().map_err(|e| e.to_string())?;
-                if !meta.is_file() {
-                    return Err("Для распознавания нужен файл записи.".into());
+                match store::OwnedMedia::inspect(&path) {
+                    Ok(item) => {
+                        let key = item.cache_key();
+                        local = Some(item);
+                        key
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                        // Some removable filesystems have no reliable file index.
+                        let meta = path.metadata().map_err(|e| e.to_string())?;
+                        if !meta.is_file() { return Err("Для распознавания нужен файл записи.".into()); }
+                        let stamp = |t: std::io::Result<std::time::SystemTime>| {
+                            t.ok().and_then(|v| v.duration_since(UNIX_EPOCH).ok())
+                                .map(|v| v.as_nanos()).unwrap_or_default()
+                        };
+                        format!("file2-weak:{}:{}:{}:{}", meta.len(), stamp(meta.created()), stamp(meta.modified()), path.display())
+                    }
+                    Err(err) => return Err(format!("Не удалось прочитать исходный файл: {err}")),
                 }
-                let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|t| t.as_nanos()).unwrap_or_default();
-                Ok(format!("file:{}:{}:{modified}", path.display(), meta.len()))
             }
+        };
+        Ok(Self { key, local })
+    }
+    fn verify(&self, source: &Source) -> Result<(), String> {
+        let current = Self::capture(source).map_err(|_| STALE_SOURCE.to_owned())?;
+        if self.key != current.key || self.local != current.local {
+            return Err(STALE_SOURCE.into());
         }
+        Ok(())
     }
 }
 
@@ -128,8 +173,8 @@ fn tokens(value: &str) -> Vec<String> {
 }
 
 enum Finished {
-    Text(Result<(Transcript, bool), String>),
-    Clip(Result<Clip, String>),
+    Text(Result<(Transcript, bool, SourceVersion), String>),
+    Clip(Result<Outcome, String>),
 }
 
 const RESULTS_PER_PAGE: usize = 100;
@@ -155,6 +200,8 @@ pub struct Dialog {
     error: String,
     cached: bool,
     saved: Option<Clip>,
+    retry: Option<Retry>,
+    source_version: Option<SourceVersion>,
     preview: Option<Audio>,
     preview_error: &'static str,
 }
@@ -182,6 +229,8 @@ impl Dialog {
             error: String::new(),
             cached: false,
             saved: None,
+            retry: None,
+            source_version: None,
             preview: None,
             preview_error: "",
         }
@@ -234,13 +283,21 @@ impl Dialog {
     fn collect_job(&mut self) {
         let Some(job) = &self.job else { return };
         match job.try_recv() {
-            Ok(Finished::Text(Ok((text, cached)))) => {
+            Ok(Finished::Text(Ok((text, cached, version)))) => {
+                self.source_version=Some(version);
                 self.index = Some(Index::new(text));
                 self.cached = cached;
                 self.refresh_query();
             }
-            Ok(Finished::Clip(Ok(clip))) => self.saved = Some(clip),
-            Ok(Finished::Text(Err(err)) | Finished::Clip(Err(err))) => self.error = err,
+            Ok(Finished::Clip(Ok(Outcome::Added(clip)))) => {
+                self.retry=None;
+                self.saved=Some(clip);
+            }
+            Ok(Finished::Clip(Ok(Outcome::Pending(retry)))) => self.retry=Some(retry),
+            Ok(Finished::Text(Err(err)) | Finished::Clip(Err(err))) => {
+                if err==STALE_SOURCE {self.index=None;self.source_version=None;self.refresh_query();}
+                self.error=err;
+            }
             Err(mpsc::TryRecvError::Disconnected) => self.error = "Обработка записи прервалась.".into(),
             Err(mpsc::TryRecvError::Empty) => return,
         };
@@ -249,6 +306,7 @@ impl Dialog {
 
     fn start_recognition(&mut self, eng: &Engine) {
         let source = self.source.clone();
+        let title=self.title.clone();
         let (quality, model) = (MODELS[self.model].0, MODELS[self.model].1);
         let lang = if self.model == 0 { LANGS[LANGS.len() - 1].0 } else { LANGS[self.lang].0 };
         let progress = self.progress.clone();
@@ -262,8 +320,17 @@ impl Dialog {
                 *progress.lock().unwrap() = (name.clone(), ratio as f32);
                 e.progress(name, ratio);
             };
-            let cache = cache_path(&store::app_dir().join("transcripts"), &source, model, lang);
-            let result = cache.and_then(|path| prepare(&e, &source, quality, lang, &path, &report));
+            let result=SourceVersion::capture(&source).and_then(|version| {
+                let path=cache_path_for_id(&crate::storage::transcripts(),&version.key,model,lang);
+                let (text,cached)=prepare_verified(&e,&source,&version,quality,lang,&path,&report)?;
+                version.verify(&source)?;
+                let info=catalog::Info::new(source.clone(),title).enrich(&e.stop);
+                version.verify(&source)?;
+                if let Err(err)=catalog::register_verified(&info,&version,model,lang,&text){
+                    e.log(format!("Поиск по всем записям · {err}"));
+                }
+                Ok((text,cached,version))
+            });
             if let Err(err) = &result {
                 e.log(format!("Поиск по тексту: {err}"));
             }
@@ -275,6 +342,7 @@ impl Dialog {
         self.preview = None;
         self.preview_error = "";
         let (Some(index), Some(hit)) = (&self.index, self.selected) else { return };
+        let Some(version)=self.source_version.clone() else { return; };
         let (t0, t1) = index.moment(hit);
         let total = index.transcript.duration;
         let window = clip_window(t0, t1, total, self.before, self.after);
@@ -293,13 +361,12 @@ impl Dialog {
                 *progress.lock().unwrap() = (name.clone(), ratio as f32);
                 e.progress(name, ratio);
             };
-            let result = save_search_clip(&e, &source, &cfg, window, t0, &title, &report).map(|mut c| {
+            let result = save_search_clip(&e, &source, &version, &cfg, window, t0, &title, &report).and_then(|mut c| {
+                version.verify(&source)?;
                 c.rest.insert("recording_duration".into(), total.into());
-                c
+                Ok(Retry::new(c).register(&e))
             });
-            if let Ok(clip) = &result {
-                e.add_clip(clip.clone());
-            } else if let Err(err) = &result {
+            if let Err(err) = &result {
                 e.log(format!("Клип из текста: {err}"));
             }
             let _ = tx.send(Finished::Clip(result));
@@ -328,8 +395,11 @@ impl Dialog {
         self.preview_error = "";
         if was_playing { return; }
         let Some(path) = self.source.local_file() else { return };
-        if !Path::new(path).is_file() {
-            self.preview_error = "Исходный файл записи не найден.";
+        if self.source_version.as_ref().is_none_or(|v|v.verify(&self.source).is_err()) {
+            self.index=None;
+            self.source_version=None;
+            self.refresh_query();
+            self.error=STALE_SOURCE.into();
             return;
         }
         let volume = Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()));
@@ -343,7 +413,7 @@ impl Dialog {
         self.poll_preview(ctx);
         let working = self.job.is_some();
         let available = !working && !eng.is_busy();
-        let (mut recognize, mut cut, mut close) = (false, false, false);
+        let (mut recognize, mut cut, mut close, mut retry) = (false, false, false, false);
         let mut listen = None;
         let modal = egui::Modal::new(Id::unique("transcript"))
             .backdrop_color(w::backdrop(p))
@@ -394,8 +464,7 @@ impl Dialog {
                         if !self.hits.is_empty() {
                             let first = self.page * RESULTS_PER_PAGE;
                             let last = (first + RESULTS_PER_PAGE).min(self.hits.len());
-                            egui::ScrollArea::vertical().id_salt(("transcript_hits", self.version, self.page))
-                                .max_height((area.y - 390.0).clamp(90.0, 300.0)).show(ui, |ui| {
+                            w::modal_scroll((area.y - 390.0).clamp(90.0, 300.0)).id_salt(("transcript_hits", self.version, self.page)).show(ui, |ui| {
                                     for &hit in &self.hits[first..last] {
                                         let active = self.selected == Some(hit);
                                         let label = hit_label(index, hit, p, ui);
@@ -407,7 +476,7 @@ impl Dialog {
                                                     ui.add(egui::Label::new(label).wrap());
                                                 });
                                             });
-                                        let response = ui.interact(row.response.rect, ui.id().with(("hit", hit.first, hit.last)), egui::Sense::click());
+                                        let response = ui.interact(row.response.rect, ui.scope_id().with(("hit", hit.first, hit.last)), egui::Sense::click());
                                         if response.hovered() && !working {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                             if !active {
@@ -494,6 +563,9 @@ impl Dialog {
                 if self.saved.is_some() {
                     w::label(ui, p, "Клип сохранён.", w::T_HINT, true);
                 }
+                if let Some(item)=&self.retry {
+                    retry=item.ui(ui,p,available);
+                }
                 ui.add_space(w::GAP_S);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if working {
@@ -507,9 +579,9 @@ impl Dialog {
                             eng.emit(Event::OpenEditor(clip.clone()));
                             close = true;
                         }
-                    } else if self.index.is_none() {
+                    } else if self.retry.is_none() && self.index.is_none() {
                         recognize = w::button_dim(ui, p, "Подготовить текст", Kind::Accent, available, false).clicked() && available;
-                    } else {
+                    } else if self.retry.is_none() {
                         let enabled = available && self.selected.is_some();
                         cut = w::button_dim(ui, p, "Вырезать клип", Kind::Accent, enabled, false).clicked() && enabled;
                     }
@@ -526,6 +598,12 @@ impl Dialog {
         }
         if cut {
             self.start_clip(eng);
+        }
+        if retry && let Some(item)=self.retry.clone() {
+            let (tx,rx)=mpsc::channel();
+            self.job=Some(rx);
+            *self.progress.lock().unwrap()=("Обновляю библиотеку".into(),0.);
+            eng.start(move |e|{let _=tx.send(Finished::Clip(Ok(item.register(&e))));});
         }
         !(close || (!working && modal.should_close()))
     }
@@ -571,9 +649,12 @@ impl Drop for Temporary {
 }
 
 fn cache_path(root: &Path, source: &Source, model: &str, language: &str) -> Result<PathBuf, String> {
-    let identity = source.cache_id()?;
+    Ok(cache_path_for_id(root, &source.cache_id()?, model, language))
+}
+
+fn cache_path_for_id(root: &Path, identity: &str, model: &str, language: &str) -> PathBuf {
     let hash = Sha256::digest(format!("v1\0{identity}\0{model}\0{language}").as_bytes());
-    Ok(root.join(format!("{hash:x}.json")))
+    root.join(format!("{hash:x}.json"))
 }
 
 fn valid_cache(text: &Transcript) -> bool {
@@ -610,7 +691,13 @@ fn audio_source(eng: &Engine, source: &Source, work: &Path, report: &dyn Fn(Stri
     Ok(path)
 }
 
+#[cfg(test)]
 fn prepare(eng: &Engine, source: &Source, quality: &str, lang: &str, cache: &Path, report: &dyn Fn(String, f64)) -> Result<(Transcript, bool), String> {
+    prepare_verified(eng, source, &SourceVersion::capture(source)?, quality, lang, cache, report)
+}
+
+fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quality: &str, lang: &str, cache: &Path, report: &dyn Fn(String, f64)) -> Result<(Transcript, bool), String> {
+    version.verify(source)?;
     if let Some(text) = store::read_json::<Transcript>(cache).filter(valid_cache) {
         report("Расшифровка найдена".into(), 1.0);
         return Ok((text, true));
@@ -634,9 +721,10 @@ fn prepare(eng: &Engine, source: &Source, quality: &str, lang: &str, cache: &Pat
         report(msg,0.205+0.785*progress);
     })?.into_iter().map(Word::from).collect();
     let text = Transcript { duration, words };
+    version.verify(source)?;
     if let Some(dir) = cache.parent() {
         match std::fs::create_dir_all(dir).and_then(|_| store::write_json(cache, &text)) {
-            Ok(()) => (),
+            Ok(()) => crate::storage::remember(cache),
             Err(err) => eng.log(format!("Расшифровка готова, кэш не записан: {err}")),
         }
     }
@@ -651,17 +739,23 @@ fn clip_window(t0: f64, t1: f64, duration: f64, before: u32, after: u32) -> (f64
 }
 
 fn save_search_clip(
-    eng: &Engine, source: &Source, cfg: &Config, window: (f64, f64), moment: f64, title: &str,
+    eng: &Engine, source: &Source, version:&SourceVersion, cfg: &Config, window: (f64, f64), moment: f64, title: &str,
     report: &dyn Fn(String, f64),
 ) -> Result<Clip, String> {
+    save_labeled_clip(eng,source,version,cfg,window,moment,title,"Поиск по тексту",None,report)
+}
+
+fn save_labeled_clip(eng:&Engine,source:&Source,version:&SourceVersion,cfg:&Config,window:(f64,f64),moment:f64,title:&str,
+    origin:&str, track: Option<usize>, report:&dyn Fn(String,f64))->Result<Clip,String>{
     let (start, length) = window;
-    let (files, src, duration) = render_section(eng, source, cfg, window, "Поиск по тексту", false, report)?;
+    let track = track.filter(|_| source.local_file().is_some());
+    let (files, src, duration) = render_verified(eng, source, version, cfg, window, origin, true, track, report)?;
     let title = title.trim().to_owned();
     let mut clip = Clip {
         id: format!("{:016x}", rand::random::<u64>()),
         files,
         src,
-        source: "Поиск по тексту".into(),
+        source: origin.into(),
         title: title.clone(),
         desc: title,
         duration,
@@ -672,15 +766,16 @@ fn save_search_clip(
             ("recording_quality".into(), cfg.quality.into()),
             ("source_path".into(), source.local_file().unwrap_or_default().into()),
             ("moment_offset".into(), (moment as u64).into()),
-            ("moment_trigger".into(), "Поиск по тексту".into()),
+            ("moment_trigger".into(), origin.into()),
             ("movie".into(), (source.home() == "Фильмы").into()),
             ("home".into(), source.home().into()),
         ]),
         ..Default::default()
     };
+    clip.remember_source_audio(track);
     claim_search_outputs(&mut clip)?;
 
-    report("Клип сохранён".into(), 1.0);
+    report("Добавляю видео в библиотеку".into(), 0.99);
     Ok(clip)
 }
 
@@ -716,9 +811,21 @@ fn remove_transcript_files_preserves_input_and_existing_notes() {
 /// Экспорт из исходной записи. Горизонтальный исходник остаётся доступен редактору.
 pub(crate) fn render_section(
     eng: &Engine, source: &Source, cfg: &Config, window: (f64, f64), folder: &str,
-    require_full_range: bool, report: &dyn Fn(String, f64),
+    require_full_range: bool, track: Option<usize>, report: &dyn Fn(String, f64),
 ) -> Result<(Vec<String>, String, f64), String> {
+    let version=SourceVersion::capture(source)?;
+    render_verified(eng,source,&version,cfg,window,folder,require_full_range,track,report)
+}
+
+fn render_verified(
+    eng:&Engine, source:&Source, version:&SourceVersion, cfg:&Config, window:(f64,f64), folder:&str,
+    require_full_range:bool, track: Option<usize>, report:&dyn Fn(String,f64),
+) -> Result<(Vec<String>,String,f64),String> {
+    version.verify(source)?;
     let (start, length) = window;
+    if !start.is_finite() || start < 0. || !length.is_finite() || length<=0. {
+        return Err("Проверь границы отрезка.".into());
+    }
     crate::ff::ensure_ffmpeg(&|stage| report(stage, 0.01))?;
     let work = Temporary::new()?;
     let (media, trim_start) = if let Some(path) = source.local_file() {
@@ -740,19 +847,30 @@ pub(crate) fn render_section(
     let horiz = work.0.join("source.mp4");
     let vert = work.0.join("source_9x16.mp4");
     let mut gpu = cfg.gpu_encode;
-    crate::ff::slice_exact(&media, (trim_start, length), &horiz, vertical.then_some((&vert, cfg.vertical_mode.as_str())), &mut gpu, &eng.stop,
+    version.verify(source)?;
+    crate::ff::slice_exact_on_track(&media, (trim_start, length), &horiz, vertical.then_some((&vert, cfg.vertical_mode.as_str())),
+        &mut gpu, &eng.stop, track.filter(|_| source.local_file().is_some()),
         |v| report("Сохраняю выбранный клип…".into(), 0.28 + 0.69 * v))?;
     if eng.stopped() {
         return Err("Сохранение клипа остановлено.".into());
     }
     let duration = crate::ff::video_duration_hint(&horiz.to_string_lossy())
         .unwrap_or_else(|| crate::ff::media_duration(&horiz.to_string_lossy()));
-    if duration <= 0.0 {
+    if !duration.is_finite() || duration <= 0.0 {
         return Err("У сохранённого клипа нет кадров видео.".into());
     }
-    if duration + 0.30 < length && require_full_range {
+    let tolerance=(length*0.1).clamp(1.0/30.0,0.30);
+    if require_full_range && duration + tolerance < length {
         return Err("Исходная запись оказалась короче выбранного отрезка. Проверь её длительность.".into());
     }
+    if vertical && require_full_range {
+        let output=crate::ff::video_duration_hint(&vert.to_string_lossy())
+            .unwrap_or_else(||crate::ff::media_duration(&vert.to_string_lossy()));
+        if !output.is_finite() || output<=0. || output+tolerance<length {
+            return Err("Вертикальная версия оказалась короче выбранного отрезка.".into());
+        }
+    }
+    version.verify(source)?;
     let tag = format!("{}_{:08x}", chrono::Local::now().format("%Y%m%d_%H%M%S"), rand::random::<u32>());
     let base = Engine::output_base(cfg, "Нарезки", folder, &tag);
     let horiz_out = if cfg.format == "vertical" {
@@ -767,20 +885,26 @@ pub(crate) fn render_section(
     if vertical {
         targets.push((&vert, &vert_out));
     }
-    let mut written = Vec::new();
+    // Stage both variants beside their destinations. A cancellation or a
+    // replaced source never publishes an incomplete file under the final name.
+    let mut staged = Vec::new();
     for (from, to) in targets {
-        let result = if eng.stopped() {
-            Err(std::io::Error::other("остановлено"))
-        } else {
-            copy_new(from, to)
-        };
-        if let Err(err) = result {
-            for path in written {
-                let _ = std::fs::remove_file(path);
+        let temp=stage_clip(from,to,eng).map_err(|e|store::disk_hint(&e))?;
+        staged.push((temp,to));
+    }
+    let mut written = Vec::<store::OwnedMedia>::new();
+    for (temp,to) in staged {
+        let result=version.verify(source).and_then(|_|{
+            if eng.stopped() {return Err("Сохранение клипа остановлено.".into());}
+            temp.publish_new(to).map_err(|e|store::disk_hint(&e))
+        });
+        if let Err(err)=result {
+            for output in written {
+                let _=output.remove_owned();
             }
-            return Err(format!("Не удалось сохранить клип: {err}"));
+            return Err(err);
         }
-        written.push(to);
+        if let Ok(item)=store::OwnedMedia::inspect(to) {written.push(item);}
     }
     let src = horiz_out.to_string_lossy().into_owned();
     let mut files = Vec::new();
@@ -793,15 +917,19 @@ pub(crate) fn render_section(
     Ok((files, src, duration))
 }
 
-fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+fn stage_clip(from: &Path,to:&Path,eng:&Engine)->std::io::Result<store::PendingFile>{
+    use std::io::{Read,Write};
     let mut input = std::fs::File::open(from)?;
-    let mut output = std::fs::File::options().write(true).create_new(true).open(to)?;
-    let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-    drop(output);
-    if result.is_err() {
-        let _ = std::fs::remove_file(to);
+    let (tmp,mut output)=store::PendingFile::create(to,"clip")?;
+    let mut buffer=vec![0u8;1024*1024];
+    loop {
+        if eng.stopped(){return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));}
+        let n=input.read(&mut buffer)?;
+        if n==0{break;}
+        output.write_all(&buffer[..n])?;
     }
-    result
+    output.sync_all()?;
+    Ok(tmp)
 }
 
 #[cfg(test)]
@@ -856,7 +984,7 @@ mod tests {
         let (begin, end) = index.moment(found[0]);
         assert!(begin >= 0.0 && begin < end && end <= index.transcript.duration + 0.1);
         let window = clip_window(begin, end, index.transcript.duration, 1, 1);
-        let clip = save_search_clip(&eng, &source, &cfg, window, begin, &phrase, &report).unwrap();
+        let clip = save_search_clip(&eng, &source, &SourceVersion::capture(&source).unwrap(), &cfg, window, begin, &phrase, &report).unwrap();
         assert_eq!(clip.title, phrase);
         assert_eq!(clip.rest["source_offset"].as_f64(), Some(window.0));
         assert_eq!(clip.rest["moment_offset"].as_u64(), Some(begin as u64));

@@ -194,29 +194,33 @@ pub(crate) fn scan_frames(
     if !a.is_finite() || !b.is_finite() || b <= a {
         return Err("Проверь границы отрезка.".into());
     }
-    crate::store::require_neural()?;
+    let _ai = crate::performance::acquire_ai_while(&||active.load(Ordering::Relaxed))?;
     let mut det = Finder::new();
-    #[cfg(windows)]
-    let accelerated = det.gpu.is_some();
-    #[cfg(not(windows))]
-    let accelerated = false;
-    let mut modes = if accelerated {
-        vec!["cuda", "d3d11va", "cpu"]
-    } else {
-        vec!["cpu"]
-    };
-    for mode in modes.drain(..) {
-        if !active.load(Ordering::Relaxed) {
+    let target = crate::performance::encoder_target();
+    let mut modes = Vec::new();
+    if crate::performance::decode() {
+        if target.codec.is_none_or(|enc| enc == "h264_nvenc") && !crate::performance::gaming() {
+            modes.push(("cuda",target.nvenc.map(|index|index.to_string())));
+        }
+        modes.push(("d3d11va",target.index.map(|index|index.to_string())));
+    }
+    modes.push(("cpu",None));
+    for (mode,device) in modes {
+        if !active.load(Ordering::Relaxed) || !crate::store::neural() {
             break;
         }
-        match decode(path, a, b, active, progress, &mut det, mode) {
-            Err(_) if mode != "cpu" && progress.load(Ordering::Relaxed) == 0 => continue,
+        match decode(path, a, b, active, progress, &mut det, mode, device.as_deref()) {
+            Err(msg) if mode != "cpu" && msg == DECODE_ERROR => {
+                progress.store(0,Ordering::Relaxed);
+                continue;
+            }
             result => return result,
         }
     }
     Err("Поиск остановлен.".into())
 }
 
+const DECODE_ERROR: &str = "Не удалось прочитать все кадры. Рамки сохранены.";
 fn decode(
     path: &str,
     a: f64,
@@ -225,10 +229,13 @@ fn decode(
     progress: &AtomicUsize,
     det: &mut Finder,
     mode: &str,
+    device: Option<&str>,
 ) -> Result<Vec<(f64, Layout)>, String> {
     let mut cmd = crate::ff::base_cmd();
+    crate::ff::ai_priority(&mut cmd);
     if mode != "cpu" {
         cmd.args(["-hwaccel", mode]);
+        if let Some(index) = device {cmd.args(["-hwaccel_device",index]);}
     }
     let scale = if mode == "cuda" {
         cmd.args(["-hwaccel_output_format", "cuda"]);
@@ -298,7 +305,7 @@ fn decode(
     let mut cached = Vec::new();
     let mut last = None;
     let mut complete = false;
-    while active.load(Ordering::Relaxed) {
+    while active.load(Ordering::Relaxed) && crate::store::neural() {
         match out.read(&mut buf[..1]) {
             Ok(0) => {
                 complete = true;
@@ -342,7 +349,7 @@ fn decode(
             scan.push(a + t.max(0.), gray, std::iter::empty());
         } else {
             if buf != previous {
-                cached = det.find(&buf, FW, FH);
+                cached = det.find(&buf, FW, FH, &||active.load(Ordering::Relaxed));
                 previous.clone_from(&buf);
             }
             scan.push(a + t.max(0.), gray, cached.iter().copied());
@@ -366,7 +373,7 @@ fn decode(
         return Err("Слишком много смен кадра. Выбери отрезок короче.".into());
     }
     if !complete || !ok || last.is_none() {
-        return Err("Не удалось прочитать все кадры. Рамки сохранены.".into());
+        return Err(DECODE_ERROR.into());
     }
     if scan.scenes.is_empty() {
         return Err("Вебка не распознана. Оставил текущие рамки.".into());
@@ -462,4 +469,20 @@ fn corner_stays_locked_when_the_face_disappears() {
     assert!(
         matches!(scan.scenes[0].1,Layout::Split{cam,..} if cam[0]>0.76 && cam[2]==1. && cam[3]<0.24)
     );
+}
+
+#[test]
+#[ignore="30 fps full webcam → top-right overlay → full webcam test recording"]
+fn webcam_double_transition_returns_to_full_frame(){
+    let path=std::env::var("FC_CAM_TEST").unwrap();
+    let progress=AtomicUsize::new(0);
+    let scenes=scan_frames(&path,0.,2.,&AtomicBool::new(true),&progress).unwrap();
+    eprintln!("Scenes: {scenes:?}");
+    assert!(progress.load(Ordering::Relaxed)>=96);
+    assert_eq!(scenes.len(),3);
+    assert_eq!(scenes[0].1,Layout::Full);
+    assert!((scenes[1].0-0.5).abs()<0.034);
+    assert!(matches!(scenes[1].1, Layout::Split{cam,..} if cam[0]>0.6 && cam[3]<0.4));
+    assert!((scenes[2].0-1.5).abs()<0.034);
+    assert_eq!(scenes[2].1,Layout::Full);
 }

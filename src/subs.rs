@@ -35,6 +35,9 @@ pub struct Word {
     pub t0: f64,
     pub t1: f64,
     pub text: String,
+    /// Смещения только для автоматической замены звука. Метки текста остаются исходными.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) alignment: Option<crate::censor::Alignment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,12 +216,14 @@ pub fn ready(quality: &str) -> bool {
 /// То же, что `transcribe`, но если модель сейчас занята другим клипом – сразу ошибка, без ожидания.
 /// Для эфира: клип на Twitch ждать нельзя.
 pub fn transcribe_now(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool) -> R<Vec<Word>> {
+    let _ai = crate::performance::try_ai(stop)?;
     let g = LOCK.try_lock().map_err(|_| "распознавание занято")?;
     transcribe_locked(g, path, a, b, quality, lang, stop, &|_| {}, None)
 }
 
 pub fn transcribe(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
-    let g = LOCK.lock().unwrap();
+    let _ai = crate::performance::acquire_ai(stop)?;
+    let g = speech_lock(&LOCK,stop)?;
     transcribe_locked(g, path, a, b, quality, lang, stop, step, None)
 }
 
@@ -250,7 +255,10 @@ pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &
             report(msg,progress);
         };
         step("Распознаю речь…".into());
-        let text=transcribe_locked(LOCK.lock().unwrap(),path,from,to,quality,lang,stop,&step,track)?;
+        let text = {
+            let _ai = crate::performance::acquire_ai(stop)?;
+            transcribe_locked(speech_lock(&LOCK,stop)?,path,from,to,quality,lang,stop,&step,track)?
+        };
         words.extend(text.into_iter().filter(|w| {
             let middle=(w.t0+w.t1)*0.5;
             middle>=base && (middle<edge || (i+1==parts && middle<=edge))
@@ -289,7 +297,7 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     }
     step("Слушаю речь…".into());
     let code = speech_language(lang);
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
+    let threads = crate::performance::ai_threads() as usize;
     let out = work.join("out");
     if preset == "parakeet" {
         let r = parakeet(&cli, &model, &wav, a, threads, stop, step);
@@ -303,6 +311,80 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     let result = whisper_words(&cli, &model, &wav, &out, a, b, quality, code, preset, threads, None, stop, step);
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+// Every entry point takes the shared permit before the speech-specific
+// lock. Reversing this order can deadlock a nested editor operation.
+fn speech_lock<'a>(lock:&'a Mutex<()>, stop:&AtomicBool) -> R<std::sync::MutexGuard<'a,()>> {
+    loop {
+        if stop.load(Ordering::Acquire) {return Err("остановлено".into());}
+        crate::store::require_neural()?;
+        match lock.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(80)),
+        }
+    }
+}
+
+fn cpu_switch(help:&str)->Option<&'static str> {
+    if help.split_ascii_whitespace().any(|token|token.trim_end_matches(',')=="--no-gpu") {Some("--no-gpu")}
+    else if help.split_ascii_whitespace().any(|token|token.trim_end_matches(',')=="-ng") {Some("-ng")}
+    else {None}
+}
+#[test]
+fn speech_only_passes_an_advertised_cpu_switch() {
+    assert_eq!(cpu_switch(" -ng, --no-gpu disable acceleration"),Some("--no-gpu"));
+    assert_eq!(cpu_switch(" -ng, disable acceleration"),Some("-ng"));
+    assert_eq!(cpu_switch(" --no-gpu-layers"),None);
+    assert_eq!(cpu_switch(""),None);
+}
+fn speech_run(
+    cli:&Path, args:&[String], help:&str, wav:&Path, parakeet:bool,
+    slow:&str, stop:&AtomicBool, step:&dyn Fn(String)
+)->R<String> {
+    let cpu = cpu_switch(help);
+    let mut gpu = crate::store::neural_gpu();
+    let log = wav.with_extension("log");
+    loop {
+        if stop.load(Ordering::Acquire) {return Err("остановлено".into());}
+        crate::store::require_neural()?;
+        let mut c = Command::new(cli);
+        ff::ai_priority(&mut c);
+        c.current_dir(cli.parent().unwrap_or(Path::new("."))).args(args);
+        if !gpu && let Some(switch) = cpu {c.arg(switch);}
+        let stderr = std::fs::File::create(&log).map_err(|e|e.to_string())?;
+        let stdout = if parakeet {Stdio::from(stderr.try_clone().map_err(|e|e.to_string())?)} else {Stdio::null()};
+        c.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        let mut child = c.spawn().map_err(|e|format!("программа распознавания не запустилась ({e})"))?;
+        let (t0, mut shown) = (std::time::Instant::now(), 0u64);
+        let status = loop {
+            let sec = t0.elapsed().as_secs();
+            if sec != shown {
+                shown = sec;
+                step(format!("Слушаю речь… {sec} с.{slow}"));
+            }
+            if stop.load(Ordering::Acquire) || !crate::store::neural() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("остановлено".into());
+            }
+            if let Some(st) = poll_speech(&mut child)? {break st;}
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        };
+        if status.success() && !parakeet {return Ok(String::new());}
+        let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+        if status.success() {return Ok(text);}
+        let diagnostic = text.to_ascii_lowercase();
+        if gpu && cpu.is_some() && ["gpu","cuda","vulkan","directml","opencl","hipblas"]
+            .iter().any(|tag|diagnostic.contains(tag)) {
+            gpu = false;
+            step("Видеокарта не справилась. Повторяю распознавание на CPU…".into());
+            continue;
+        }
+        let last = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
+        return Err(format!("распознавание не получилось ({last})"));
+    }
 }
 
 fn poll_speech(child: &mut std::process::Child) -> R<Option<std::process::ExitStatus>> {
@@ -333,39 +415,8 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
     } else {
         args.push("-oj".into());
     }
-    let mut c = Command::new(&cli);
-    ff::hide(&mut c);
-    c.current_dir(cli.parent().unwrap_or(Path::new(".")));
-    c.args(&args);
-    // У каждого задания собственная папка. Даже длинная диагностика не блокирует процесс.
-    let log = wav.with_extension("log");
-    let stderr = std::fs::File::create(&log).map_err(|e| e.to_string())?;
-    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
-    let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
-    let (t0, mut shown) = (std::time::Instant::now(), 0u64);
     let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт дольше самого отрезка." } else { "" };
-    loop {
-        let sec = t0.elapsed().as_secs();
-        if sec != shown {
-            shown = sec;
-            step(format!("Слушаю речь… {sec} с.{slow}"));
-        }
-        if stop.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("остановлено".into());
-        }
-        if let Some(st) = poll_speech(&mut child)? {
-            if !st.success() {
-                let bytes = std::fs::read(&log).unwrap_or_default();
-                let e = String::from_utf8_lossy(&bytes);
-                let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-                return Err(format!("распознавание не получилось ({last})"));
-            }
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
+    speech_run(cli,&args,&help,wav,false,slow,stop,step)?;
     let text = std::fs::read(out.with_extension("json")).map_err(|e| format!("распознавание ничего не вернуло ({e})"))?;
     let offline_levels;
     let env = match live_levels {
@@ -408,11 +459,14 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
             to = f + 0.06;
         }
         prev_end = to;
-        words.push(Word { t0: ((a + f) * 100.0).round() / 100.0, t1: ((a + to) * 100.0).round() / 100.0, text: t });
+        words.push(Word { alignment: None, t0: ((a + f) * 100.0).round() / 100.0, t1: ((a + to) * 100.0).round() / 100.0, text: t });
     }
     drop_ghosts(&mut words, b);
     snap_onsets(&mut words, env, a);
     tidy(&mut words, b);
+    if dtw && live_levels.is_none() && !stop.load(Ordering::Relaxed) {
+        crate::censor::align(&mut words, wav, a);
+    }
     Ok(words)
 }
 
@@ -427,7 +481,7 @@ pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurat
     let (cli,model)=if ready(quality) {
         (ensure_cli(binary,&|_|{})?,checked_model(&model_path(quality))?)
     }else{
-        let _setup=LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _setup=speech_lock(&LOCK,stop)?;
         if stop.load(Ordering::Acquire){return Err("остановлено".into())}
         let cli=ensure_cli(binary,&report)?;
         if !have_model(quality){report(format!("Готовлю модель «{quality}» для голосовых команд (около {mb} МБ)…"))}
@@ -437,10 +491,11 @@ pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurat
     };
     if stop.load(Ordering::Acquire){return Err("остановлено".into())}
     // Подготовка модели не должна задерживать эфиры с уже установленной моделью.
-    let _slot=LIVE.lock().unwrap_or_else(|e|e.into_inner());
+    let _ai = crate::performance::acquire_ai(stop)?;
+    let _slot=speech_lock(&LIVE,stop)?;
     if stop.load(Ordering::Acquire){return Err("остановлено".into())}
     started();
-    let threads=std::thread::available_parallelism().map(|n|n.get()/2).unwrap_or(2).clamp(1,if accurate {8} else {3});
+    let threads=crate::performance::ai_threads().min(if accurate {8} else {3}) as usize;
     if accurate {
         return whisper_words(&cli,&model,wav,&wav.with_file_name("words"),start,end,quality,"ru",preset,threads,Some(levels),stop,&|_|{})
     }
@@ -448,37 +503,8 @@ pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurat
 }
 
 fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
-    let log = wav.with_extension("log");
-    let f = std::fs::File::create(&log).map_err(|e| e.to_string())?;
-    let f2 = f.try_clone().map_err(|e| e.to_string())?;
-    let mut c = Command::new(cli);
-    ff::hide(&mut c);
-    c.current_dir(cli.parent().unwrap_or(Path::new(".")));
-    c.args(["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-t", &threads.to_string(), "-np", "-ps"]);
-    c.stdin(Stdio::null()).stdout(f).stderr(f2);
-    let mut child = c.spawn().map_err(|e| format!("программа распознавания не запустилась ({e})"))?;
-    let (t0, mut shown) = (std::time::Instant::now(), 0u64);
-    let st = loop {
-        let sec = t0.elapsed().as_secs();
-        if sec != shown {
-            shown = sec;
-            step(format!("Слушаю речь… {sec} с."));
-        }
-        if stop.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("остановлено".into());
-        }
-        if let Some(st) = poll_speech(&mut child)? {
-            break st;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    };
-    let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).to_string();
-    if !st.success() {
-        let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-        return Err(format!("распознавание не получилось ({last})"));
-    }
+    let args = ["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-t", &threads.to_string(), "-np", "-ps"].map(String::from);
+    let text = speech_run(cli,&args,&cli_help(cli),wav,true,"",stop,step)?;
     Ok(parakeet_words(&text, a))
 }
 
@@ -519,7 +545,7 @@ fn parakeet_words(text: &str, a: f64) -> Vec<Word> {
                     w.t1 = w.t1.max(t1 + 0.08);
                 }
             }
-            _ => words.push(Word { t0, t1: (t1 + 0.08).max(t0 + 0.06), text: piece.to_string() }),
+            _ => words.push(Word { alignment: None, t0, t1: (t1 + 0.08).max(t0 + 0.06), text: piece.to_string() }),
         }
     }
     // слова не наезжают друг на друга
@@ -855,7 +881,7 @@ mod parakeet_tests {
 mod title_tests {
     use super::*;
     fn w(t0: f64, text: &str) -> Word {
-        Word { t0, t1: t0 + 0.3, text: text.into() }
+        Word { alignment: None, t0, t1: t0 + 0.3, text: text.into() }
     }
 
     #[test]

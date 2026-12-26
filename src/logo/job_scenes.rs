@@ -113,7 +113,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePref
             if let Some(body) = st.paint_acting(&painter,r,r.width(),p,p.festive,acting(scene,elapsed)) {
                 draw_scene(&painter,r,body,p,scene,None,elapsed);
             }
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            request_motion_frame(ui, 1. / 30.);
         }
     }
 }
@@ -189,7 +189,7 @@ pub(super) fn paint(ui: &Ui, r: Rect, body: Silhouette, p: &Pal, cue: &Cue) {
     // Stay on the mascot's own layer, below modal windows.
     let painter = ui.painter().with_clip_rect(r.expand(r.width() * 0.62).intersect(ui.ctx().content_rect()));
     draw_scene(&painter,r,body,p,cue.kind,cue.movie.as_ref(),cue.elapsed);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        request_motion_frame(ui, 1. / 30.);
 }
 
 mod art;

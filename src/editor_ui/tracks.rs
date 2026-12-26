@@ -11,7 +11,51 @@ pub(super) struct Row {
     track: Option<V>,
 }
 
+impl Row {
+    fn label(self, auto: bool) -> String {
+        let n = self.index.map_or(0, |i| i + 1);
+        match self.kind {
+            Lane::Text if n > 0 => format!("Текст {n}"),
+            Lane::Text => "Текст".into(),
+            Lane::Banner if n > 0 => format!("Медиа {n}"),
+            Lane::Banner => "Медиа".into(),
+            Lane::Blur if auto => "18+ авто".into(),
+            Lane::Blur => format!("Размытие {n}"),
+            Lane::Sub => "Субтитры".into(),
+            Lane::Music => "Музыка".into(),
+        }
+    }
+
+    fn icon(self) -> char {
+        match self.kind {
+            Lane::Text => '\u{e48a}',
+            Lane::Banner => '\u{e2ca}',
+            Lane::Blur => '\u{e210}',
+            Lane::Sub => '\u{e1a4}',
+            Lane::Music => '\u{e33c}',
+        }
+    }
+}
+
 pub(super) const RULER_HEIGHT: f32 = 46.0;
+
+/// One ruler, subtitles and padding occupy 84 pt. Reserve additional tracks
+/// by whole rows so a compact monitor cannot bisect the last caption.
+pub(super) fn visible_lane_height(stage: f32, total: f32) -> f32 {
+    let cap = (stage * 0.32).clamp(84., 196.);
+    total.min(84. + 28. * ((cap - 84.) / 28.).floor())
+}
+
+#[test]
+fn studio_reserves_whole_tracks_at_compact_heights() {
+    for h in 320..1000 {
+        let value = visible_lane_height(h as f32, 336.);
+        assert!((84.0..=196.0).contains(&value));
+        assert_eq!((value-84.) % 28., 0.);
+    }
+    assert_eq!(visible_lane_height(489., 140.), 140.);
+    assert_eq!(visible_lane_height(552., 84.), 84.);
+}
 
 pub(super) struct PinnedRuler<'a> {
     pub ui: &'a mut Ui,
@@ -21,6 +65,13 @@ pub(super) struct PinnedRuler<'a> {
 impl EditorUi {
     pub(super) fn remove_track(&mut self, which:V) {
         self.track_drag = None;
+        use crate::edit::studio::keys::Target;
+        match which{
+            V::Text(i)=>self.e.studio.remove_object(Target::Label(i)),
+            V::Banner(i)=>self.e.studio.remove_object(Target::Banner(i)),
+            V::Blur(i)=>self.e.studio.remove_object(Target::Blur(i)),
+            V::Subs=>{}
+        }
         if self.e.track_order.is_empty() { return; }
         self.e.track_order.retain(|t|*t!=which);
         for id in &mut self.e.track_order {
@@ -74,7 +125,7 @@ impl EditorUi {
         } else { 0 };
         let collapsed=self.e.blurs.iter().filter(|b|b.auto).count().saturating_sub(1);
         84. + 28. * (self.e.texts.len()+self.e.blurs.len()-collapsed+self.e.banners.len()
-            +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize) as f32
+            +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize + self.studio_lane_count()) as f32
     }
 
     pub(super) fn timeline_gutter(&self) -> f32 {
@@ -106,35 +157,52 @@ impl EditorUi {
                 self.timeline_with_ruler(ui,p,(width-gutter).max(40.),pinned);
             });
         let mut insert = None;
+        let title = |y: f32, height: f32, name: &str, index: Option<usize>, fixed: Option<char>| {
+            let rect = Rect::from_min_size(pos2(origin.x, y), vec2(gutter, height));
+            if !ui.is_rect_visible(rect) {
+                return false;
+            }
+            // Fixed lanes take a type icon in the same 22 pt slot that
+            // movable lanes reserve for their drag handle.
+            if p.glass && let Some(glyph) = fixed {
+                w::icon_hover_for(ui, rect.left_center() + vec2(11., 0.), glyph, 16., p.muted,
+                    ui.scope_id().with(("lane-type", name, index)), ui.is_enabled() && ui.rect_contains_pointer(rect));
+            }
+            let label = rect.with_min_x(rect.left() + 24.).with_max_x(rect.right() - 3.);
+            w::icon_label(&ui.painter_at(label), label.left_center(), Align2::LEFT_CENTER, name, w::f(11.), p.text);
+            ui.rect_contains_pointer(label)
+        };
+        if sticky {
+            self.studio_gutter(ui, p, logical_rows, gutter);
+            // At a distant zoom an interval may only fit its number. Keep
+            // the lane identifiable even while its first cut is offscreen.
+            if p.glass && self.has_scene_lane()
+                && title(logical_rows.bottom() - 28., 24., "Сцены", None, Some('\u{e8c2}'))
+            {
+                self.lane_hint = Some(format!("Сцена {} из {}", self.e.scene + 1, self.e.scenes.len()));
+            }
+        }
         let mut auto_label_drawn=false;
         for row in &rows {
+            // Multiple auto blurs share one lane and its first grip.
+            let auto = row.kind == Lane::Blur && row.index.is_some_and(|i| self.e.blurs[i].auto);
+            if auto && auto_label_drawn { continue; }
+            auto_label_drawn |= auto;
+            let center = pos2(origin.x + 11., row.rect.center().y);
+            let grip = row.track.filter(|_| movable);
             if sticky && row.rect.intersects(ui.clip_rect()) {
-                // In a horizontally zoomed/panned clip these names remain in the gutter.
-                // Auto-censorship has several objects but occupies one physical lane.
-                let auto=row.kind==Lane::Blur && row.index.is_some_and(|i|self.e.blurs[i].auto);
-                let repeated=auto && auto_label_drawn;
-                auto_label_drawn |= auto;
-                if !repeated {
-                    let n=row.index.map_or(0,|i|i+1);
-                    let name = match row.kind {
-                        Lane::Text if n>0=>format!("Текст {n}"),
-                        Lane::Text=>"Текст".into(),
-                        Lane::Banner if n>0=>format!("Медиа {n}"),
-                        Lane::Banner=>"Медиа".into(),
-                        Lane::Blur if row.index.is_some_and(|i|self.e.blurs[i].auto)=>"18+ авто".into(),
-                        Lane::Blur=>format!("Размытие {n}"),
-                        Lane::Sub=>"Субтитры".into(),
-                        Lane::Music=>"Музыка".into(),
-                    };
-                    let label = Rect::from_min_max(pos2(origin.x+24.,row.rect.top()),pos2(origin.x+gutter-3.,row.rect.bottom()));
-                    ui.painter_at(label).text(label.left_center(),Align2::LEFT_CENTER,&name,w::f(11.),p.text);
-                    if ui.rect_contains_pointer(label) { self.lane_hint=Some(name); }
+                let name = row.label(auto);
+                if title(row.rect.top(), row.rect.height(), &name, row.index, grip.is_none().then(|| row.icon())) {
+                    self.lane_hint = Some(name);
                 }
             }
-            let Some(t) = row.track.filter(|_|movable) else {continue};
-            let rect = Rect::from_center_size(pos2(origin.x+11.,row.rect.center().y),vec2(22.,row.rect.height()));
+            let Some(t) = grip else {continue};
+            let rect = Rect::from_center_size(center,vec2(22.,row.rect.height()));
             let response = ui.interact(rect,ui.scope_id().with(("track_grip",t)),Sense::click_and_drag());
-            if response.clicked_by(egui::PointerButton::Primary)
+            response.widget_info(|| egui::WidgetInfo::labeled(
+                egui::Role::Button, response.enabled(), format!("Выбрать дорожку «{}»", row.label(auto)),
+            ));
+            if response.clicked()
                 && !self.track_selection.suspended && !ui.ctx().text_edit_focused()
                 && let Some(body)=self.track_selection.body {
                 let key=super::track_selection::Track::row(row,&self.e);
@@ -143,14 +211,39 @@ impl EditorUi {
             if response.drag_started_by(egui::PointerButton::Primary) { self.track_drag=Some(t); }
             let on = self.track_drag == Some(t);
             let hot = response.hovered();
-            if hot || on { ui.painter().rect_filled(rect,5.,if on {p.accent} else {p.soft_hover}); }
-            let color = if on {p.on_accent} else if hot {p.text} else {p.muted};
-            if matches!(t,V::Blur(i) if self.e.blurs[i].auto) {
-                ui.painter().text(rect.center(),Align2::CENTER_CENTER,"18+",w::fb(10.),color);
+            let dragging = self.track_drag.is_some();
+            let lift = !dragging && response.enabled() && (hot || response.has_focus());
+            if p.glass {
+                let focus = response.has_focus() && !hot;
+                let t = w::glass_progress(ui, response.id.with("grip"), hot || on || focus);
+                let color = w::lerp(p.muted, p.text, t);
+                if auto && !sticky {
+                    ui.painter().text(center,Align2::CENTER_CENTER,"18+",w::fb(10.),color);
+                } else {
+                    let id = if dragging { response.id.with("held") } else { response.id };
+                    w::icon_hover_for(ui, center, '\u{eae2}', 17., color, id, lift);
+                }
+                if focus || on {
+                    ui.painter().hline(rect.shrink(5.).x_range(), rect.bottom() - 2., Stroke::new(1.6, p.text));
+                }
             } else {
-            for x in [-2.5,2.5] {
-                for y in [-5.,0.,5.] { ui.painter().circle_filled(rect.center()+vec2(x,y),1.35,color); }
-            }
+                if hot || on { ui.painter().rect_filled(rect,5.,if on {p.accent} else {p.soft_hover}); }
+                let color = if on {p.on_accent} else if hot {p.text} else {p.muted};
+                if auto {
+                    ui.painter().text(center,Align2::CENTER_CENTER,"18+",w::fb(10.),color);
+                } else {
+                    // Retain the larger dots of the flat grip. Pick up each pair in order.
+                    let t = w::symbol_phase(ui, response.id.with("grip-pairs"), lift);
+                    for row in [0., 1., 2.] {
+                        let f = ((t - 0.18 * row) / 0.64).clamp(0., 1.);
+                        let pull = if dragging { 0. } else { f * f * (3. - 2. * f) };
+                        let y = (row - 1.) * 5. - 1.8 * (std::f32::consts::PI * pull).sin().powi(2);
+                        let width = 2.5 + 0.55 * pull;
+                        for x in [-width, width] {
+                            ui.painter().circle_filled(center + vec2(x, y), 1.35, color);
+                        }
+                    }
+                }
             }
             let response=response.on_hover_cursor(egui::CursorIcon::Grab);
             if sticky {
@@ -169,8 +262,16 @@ impl EditorUi {
                     let new = others.iter().filter(|r|pt.y>=r.rect.center().y).count();
                     if old != new {
                         let y = if new < old {others[new].rect.top()-2.} else {others[new-1].rect.bottom()+2.};
-                        ui.painter().hline(area.x_range(),y,Stroke::new(2.,p.accent));
-                        ui.painter().circle_filled(pos2(origin.x+4.,y),3.,p.accent);
+                        if p.glass {
+                            let tip = pos2(origin.x + 11., y);
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![tip - vec2(7., 4.), tip, tip + vec2(-7., 4.)], p.text, Stroke::NONE,
+                            ));
+                            ui.painter().hline(tip.x..=area.right(), y, Stroke::new(1.6, p.text));
+                        } else {
+                            ui.painter().hline(area.x_range(),y,Stroke::new(2.,p.accent));
+                            ui.painter().circle_filled(pos2(origin.x+4.,y),3.,p.accent);
+                        }
                         if !down {
                             stack.remove(old);
                             stack.insert(new,t);
@@ -194,10 +295,15 @@ impl EditorUi {
 }
 
 pub(super) fn blur_hint(ui:&mut Ui,p:&Pal) {
-    let (r,resp) = ui.allocate_exact_size(vec2(22.,24.),Sense::hover());
-    let c = r.center();
-    let ink = if resp.hovered() {p.text} else {p.muted};
-    ui.painter().circle_stroke(c,8.,Stroke::new(1.3,ink));
-    ui.painter().text(c,Align2::CENTER_CENTER,"i",w::fb(12.),ink);
-    resp.on_hover_text("Пока идёт баннер, размываются видео и все дорожки ниже него. Сам баннер и дорожки выше остаются чёткими.\n\nЧтобы текст остался чётким, перетащи его дорожку выше баннера за точки слева. После баннера размытие выключится.");
+    let (r,resp) = ui.allocate_exact_size(vec2(22.,24.),Sense::focusable_noninteractive());
+    let ink = if resp.hovered() || resp.has_focus() {p.text} else {p.muted};
+    w::icon_hover_for(ui, r.center(), '\u{e2ce}', 19., ink, resp.id,
+        resp.enabled() && (resp.hovered() || resp.has_focus()));
+    let text = "Пока идёт баннер, размываются видео и все дорожки ниже него. Сам баннер и дорожки выше остаются чёткими.\n\nЧтобы текст остался чётким, перетащи его дорожку выше баннера за точки слева. После баннера размытие выключится.";
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, resp.enabled(), "Размытие под баннером"));
+    if resp.has_focus() && !resp.hovered() {
+        resp.show_tooltip_text(text);
+    } else {
+        resp.on_hover_text(text);
+    }
 }

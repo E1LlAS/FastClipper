@@ -28,8 +28,7 @@ impl App {
         if finished {
             self.model_check.cancel();
         }
-        // On normal close while downloading, resume only missing items at next launch.
-        // Explicit Stop, completion or a deletion permanently finish the first-run pass.
+        // Keep the legacy setup marker for profiles opened by older builds.
         if (stopped || finished) && !self.cfg(|c| c.model_setup_started) {
             self.set_cfg(|c| c.model_setup_started = true);
         }
@@ -44,14 +43,6 @@ impl App {
         self.model_check.poll(ui.ctx());
         self.components
             .external_rating(self.model_check.state == Availability::Ready);
-        if !self.cfg(|c| c.model_setup_started)
-            && std::env::var_os("FC_TEST").is_none()
-            && self.components.model_install(ui, None)
-        {
-            if !self.components.model_active() {
-                self.set_cfg(|c| c.model_setup_started = true);
-            }
-        }
     }
 
     pub(super) fn review_settings(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut store::Config) {

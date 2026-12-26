@@ -1,5 +1,44 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Make small, immediately available swatches once, at build time.
+    // The full-size wallpaper is decoded only when actually selected.
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for name in [
+        "silk", "onyx", "tide", "platinum", "graphite", "wave", "sunset",
+    ] {
+        let path = format!("assets/glass/{name}.webp");
+        println!("cargo:rerun-if-changed={path}");
+        let photo = image::open(&path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .into_rgb8();
+        assert_eq!(photo.width() * 4, photo.height() * 5, "{path} must be 5:4");
+        // Filter each level from the original RGB photo. Add opaque alpha here
+        // so opening the picker only copies the seven ready-to-upload buffers.
+        let rgba_mip = |w, h| {
+            let mip = image::imageops::thumbnail(&photo, w, h);
+            image::DynamicImage::ImageRgb8(mip).into_rgba8()
+        };
+        let small = rgba_mip(320, 256);
+        std::fs::write(out.join(format!("{name}.rgba")), small.as_raw()).unwrap();
+
+        // A prefiltered intermediate mip for the first frame after a click.
+        // Premultiplied RGBA can go directly into the texture upload buffer.
+        let rgba = rgba_mip(1280, 1024);
+        let data = zstd::bulk::compress(rgba.as_raw(), 4).expect("wallpaper mip");
+        std::fs::write(out.join(format!("{name}.rgba.zst")), data).unwrap();
+
+        // Full-image sRGB luma percentiles for adapting the glass tint.
+        let mut bins = [0_u64; 256];
+        for rgb in photo.as_raw().chunks_exact(3) {
+            let y = 2126 * u32::from(rgb[0]) + 7152 * u32::from(rgb[1]) + 722 * u32::from(rgb[2]);
+            bins[((y + 5000) / 10000) as usize] += 1;
+        }
+        for i in 1..bins.len() {
+            bins[i] += bins[i - 1];
+        }
+        let tone = |p: u64| bins.partition_point(|&n| n * 100 < bins[255] * p) as u8;
+        std::fs::write(out.join(format!("{name}.tones")), [tone(5), tone(95)]).unwrap();
+    }
     println!("cargo:rerun-if-changed=assets/icon.ico");
     // Cargo represents the optional fourth numeric release component as build metadata.
     let version = env!("CARGO_PKG_VERSION").replace('+', ".");

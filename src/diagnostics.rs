@@ -37,6 +37,14 @@ fn append(dir: &Path, line: &str) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Window creation can fail before the normal logging session starts.
+pub(crate) fn record_startup_failure(advice: &'static str) -> bool {
+    if crate::store::NO_SAVE.load(Ordering::Relaxed) { return false; }
+    let _guard=LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append(&crate::store::app_dir().join("logs"),
+        &format!("FastClipper {} | {advice}", crate::update::VERSION)).is_ok()
+}
+
 pub fn start() {
     ACTIVE.store(true, Ordering::Release);
     record(format_args!(
@@ -47,31 +55,46 @@ pub fn start() {
     ));
 }
 
-/// Remove common URI credentials and query strings before detailed logs are
-/// shown, copied or written. Only redact recognized shapes; never add secrets.
+/// Session messages still describe the user's operations. Strip credentials
+/// before displaying them. Technical events never use these descriptions.
 pub(crate) fn redact(text: &str) -> String {
-    static URI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\b(?:https?|socks5h?)://[^\s<>"']+"#).unwrap()
+    use std::sync::LazyLock;
+    static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(\b(?:bearer|basic)\s+|\b(?:oauth|access_token|refresh_token|client_secret|api[_-]?key|password|token|пароль|токен)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&<>"']+)"#).unwrap()
     });
-    let text = URI.replace_all(text, |c: &regex::Captures| {
-        let original = &c[0];
-        let (scheme, tail) = original.split_once("://").unwrap();
-        let authority_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
-        let (authority, path) = tail.split_at(authority_end);
-        let host = authority.rsplit('@').next().unwrap_or("");
-        let path = path.split(['?', '#']).next().unwrap_or("");
-        format!("{scheme}://{host}{path}")
+    static URL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?|socks[45]h?|wss?|ftp|file)://[^\s<>"']+"#).unwrap()
     });
-    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(bearer\s+|oauth:|access_token[=:]\s*)[^\s,;&<>"']+"#).unwrap()
+    static ACCOUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)[^\s<>"'@]+@[\w.:_-]+"#).unwrap()
     });
-    TOKEN.replace_all(&text, "${1}[скрыто]").into_owned()
+    static PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s]+\\|/(?:home|users|mnt|tmp)/)[^\r\n"<>|]*"#).unwrap()
+    });
+    let text = URL.replace_all(text, "[ссылка]");
+    let text = SECRET.replace_all(&text, |m: &regex::Captures<'_>| {
+        // Preserve the closing delimiter of a redacted JSON field. Running
+        // the display filter on an already sanitized log must be idempotent.
+        let token = &m[0][m[1].len()..];
+        let tail = &token[token.trim_end_matches('}').len()..];
+        format!("{}[скрыто]{}", &m[1], tail)
+    });
+    let text = ACCOUNT.replace_all(&text, "[адрес]");
+    PATH.replace_all(&text, "[путь]").into_owned()
 }
 
 #[test]
 fn technical_log_removes_synthetic_credentials() {
     let clean = redact("https://name:secret@host.test/abc?k=secret Bearer token123");
-    assert_eq!(clean,"https://host.test/abc Bearer [скрыто]");
+    assert_eq!(clean,"[ссылка] Bearer [скрыто]");
+    let raw = r#"{"password":"first last"} ws://local:12/stream OAuth:x-secret test@secret.ru D:\Users\User Name\movie.mp4"#;
+    let clean = redact(raw);
+    for marker in ["first", "last", "local", "stream", "secret", "User", "movie"] {
+        assert!(!clean.contains(marker), "{clean}");
+    }
+    assert_eq!(clean, redact(&clean));
+    let safe = "Монтаж | фон=true баннеров=8 сцен=1 | код=Some(0)";
+    assert_eq!(safe, redact(safe));
 }
 
 pub fn record(event: std::fmt::Arguments<'_>) {
@@ -96,7 +119,8 @@ fn read_tail(dir: &Path) -> io::Result<String> {
     let s = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<_> = s.lines().rev().take(180).collect();
     lines.reverse();
-    Ok(lines.join("\n"))
+    // Include rotated, pre-upgrade files only through the same filter.
+    Ok(redact(&lines.join("\n")))
 }
 pub fn recent() -> io::Result<String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,7 +161,12 @@ mod tests {
         assert!(dir.join("ready").exists());
         let log_dir = dir.join("FastClipper").join("logs");
         append(&log_dir, "Restart").unwrap();
-        assert!(read_tail(&log_dir).unwrap().contains("Сохраняю видео"));
+        let log = read_tail(&log_dir).unwrap();
+        append(&log_dir, r"История проверки D:\Users\Synthetic Name\movie.mp4").unwrap();
+        let exported = read_tail(&log_dir).unwrap();
+        assert!(!exported.contains("Synthetic Name") && !exported.contains("movie.mp4"));
+        let phase = format!("Экспорт | {}", crate::export_progress::Stage::Encode.title());
+        assert!(log.find(&phase).is_some_and(|at| log[at..].contains("Restart")));
         for _ in 0..2 {
             fs::OpenOptions::new()
                 .write(true)

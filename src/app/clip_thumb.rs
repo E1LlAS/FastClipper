@@ -127,14 +127,14 @@ pub(super) fn load(id: &str, dur: f64, paths: &[String]) -> Option<egui::ColorIm
             // The first native wide decode is already the correct JPEG. Never
             // promote a portrait cache entry or another failed candidate.
             if native {
-                let _ = std::fs::rename(tmp.path(), &out);
+                if std::fs::rename(tmp.path(), &out).is_ok() { crate::storage::remember(&out); }
             } else if let Ok((cached, mut writer)) = store::PendingFile::create(&out, "jpg") {
                 let saved = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92)
                     .encode_image(&im)
                     .is_ok();
                 drop(writer);
                 if saved {
-                    let _ = std::fs::rename(cached.path(), &out);
+                    if std::fs::rename(cached.path(), &out).is_ok() { crate::storage::remember(&out); }
                 }
             }
             im

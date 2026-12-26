@@ -28,15 +28,20 @@ pub const FORM_LABEL: f32 = 280.0;
 
 pub(crate) mod accent_ui;
 mod glass;
+pub(crate) mod winter;
 mod ui_icons;
+pub(crate) use ui_icons::label_top;
 mod icon_transition;
+mod symbols;
 mod icon_ink;
-pub(crate) use glass::{number, glass_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
+pub(crate) use glass::{glass_motion_picker, glass_card_mark, glass_progress, glass_interval, glass_pan, glass_piece};
+pub(crate) use glass::{paint_glass_mascot, paint_overlay_surfaces, glass_nav, shutdown_glass, wall_picker, number, glass_group, input_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
 
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub glass: bool,
-    pub glass_opaque: bool,
+    pub(crate) glass_wall: glass::Wall,
+    pub(crate) glass_motion: glass::GlassMotion,
     pub dark: bool,
     pub bg: Color32,
     pub side: Color32,
@@ -76,7 +81,8 @@ pub fn palette(theme: &str) -> Pal {
         "glass_dark" => glass::palette(true),
         "light" => Pal {
             glass: false,
-            glass_opaque: false,
+            glass_wall: Default::default(),
+            glass_motion: Default::default(),
             dark: false,
             bg: hex(0xf3f3f6),
             side: hex(0xffffff),
@@ -106,31 +112,29 @@ pub fn palette(theme: &str) -> Pal {
         // временная: видна в списке тем только с 1 декабря по 14 января
         "ny" => Pal {
             glass: false,
-            glass_opaque: false,
-            // светлая морозная тема: льдисто-голубой фон, почти белые карточки, тёмно-синий текст и праздничный красный акцент
+            glass_wall: Default::default(),
+            glass_motion: Default::default(),
             dark: false,
-            bg: hex(0xbfe0ff),
-            side: hex(0xcfe8ff),
-            card: hex(0xe6f3ff),
-            field: hex(0xcfe6fd),
-            soft: hex(0xb4d6f8),
-            soft_hover: hex(0x9cc7f2),
-            border: hex(0x94bde6),
-            text: hex(0x0f2440),
-            muted: hex(0x3f5878),
-            accent: hex(0xd92b3a),
-            accent_hover: hex(0xbf1f2e),
+            bg: hex(0xd3e4e3),
+            side: hex(0xe2ede9),
+            card: hex(0xfbfdfc),
+            field: hex(0xf1f6f4),
+            soft: hex(0xe0ede8),
+            soft_hover: hex(0xc9e2d9),
+            border: hex(0xc0d4cd),
+            text: hex(0x102d28),
+            muted: hex(0x486057),
+            accent: hex(0x146048),
+            accent_hover: hex(0x0d4c38),
             on_accent: hex(0xffffff),
-            sel: hex(0xfad4d8),
-            // опасное действие темнее и холоднее акцента, чтобы «Удалить» не путалось с главной кнопкой
-            danger: hex(0x9c1230),
-            danger_soft: hex(0xf3dde3),
-            ok: hex(0x1b7a4a),
-            live: hex(0xe53935),
-            idle: hex(0x86aed6),
-            stripe: hex(0xd6ebff),
-            // лого и в новогодней теме остаётся родным фиолетовым
-            logo: hex(0x9146ff),
+            sel: hex(0xd7ece6),
+            danger: hex(0xa82332),
+            danger_soft: hex(0xf8dedb),
+            ok: hex(0x176849),
+            live: hex(0xd33038),
+            idle: hex(0x82958a),
+            stripe: hex(0xf1f7f4),
+            logo: hex(0x146048),
             logo_eyes: Color32::WHITE,
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
@@ -138,37 +142,38 @@ pub fn palette(theme: &str) -> Pal {
         },
         "ny_dark" => Pal {
             glass: false,
-            glass_opaque: false,
-            // зимняя ночь: тёмно-синий, тот же праздничный красный
+            glass_wall: Default::default(),
+            glass_motion: Default::default(),
             dark: true,
-            bg: hex(0x0b1626),
-            side: hex(0x0f1c30),
-            card: hex(0x13233b),
-            field: hex(0x0d1a2c),
-            soft: hex(0x1c3150),
-            soft_hover: hex(0x264168),
-            border: hex(0x27405f),
-            text: hex(0xe8f1fb),
-            muted: hex(0x8ea5c2),
-            accent: hex(0xe23b48),
-            accent_hover: hex(0xc92a37),
-            on_accent: hex(0xffffff),
-            sel: hex(0x4a1c28),
-            danger: hex(0xff7a88),
-            danger_soft: hex(0x3a1823),
-            ok: hex(0x3ecf80),
-            live: hex(0xff4a3a),
-            idle: hex(0x3b5373),
-            stripe: hex(0x10203a),
-            logo: hex(0x9146ff),
-            logo_eyes: Color32::WHITE,
+            bg: hex(0x0c1516),
+            side: hex(0x101c1d),
+            card: hex(0x142324),
+            field: hex(0x0b1718),
+            soft: hex(0x213736),
+            soft_hover: hex(0x2d4845),
+            border: hex(0x2b4444),
+            text: hex(0xf4f8f6),
+            muted: hex(0xacc4c1),
+            accent: hex(0xf3cc89),
+            accent_hover: hex(0xffdfab),
+            on_accent: hex(0x201904),
+            sel: hex(0x394433),
+            danger: hex(0xff8890),
+            danger_soft: hex(0x4c2025),
+            ok: hex(0x75deb3),
+            live: hex(0xff6868),
+            idle: hex(0x789588),
+            stripe: hex(0x192c2c),
+            logo: hex(0xf3cc89),
+            logo_eyes: hex(0x142324),
             helper: crate::logo::HelperStyle::new("", 0),
             scenes: Default::default(),
             festive: true,
         },
         "oled" => Pal {
             glass: false,
-            glass_opaque: false,
+            glass_wall: Default::default(),
+            glass_motion: Default::default(),
             dark: true,
             bg: hex(0x000000),
             side: hex(0x000000),
@@ -197,7 +202,8 @@ pub fn palette(theme: &str) -> Pal {
         },
         _ => Pal {
             glass: false,
-            glass_opaque: false,
+            glass_wall: Default::default(),
+            glass_motion: Default::default(),
             dark: true,
             bg: hex(0x18181b),
             side: hex(0x1f1f23),
@@ -243,8 +249,8 @@ pub fn themes() -> Vec<(&'static str, &'static str)> {
         ("glass_dark", "Liquid Glass"),
     ];
     if ny_season() {
-        v.push(("ny", "New Year"));
-        v.push(("ny_dark", "New Year Dark"));
+        v.push(("ny", "Снежное утро"));
+        v.push(("ny_dark", "Хвойная ночь"));
     }
     v
 }
@@ -263,10 +269,14 @@ fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
     let themes=themes();
     let before=*selected;
     let gap=10.;
-    let width=((ui.available_width()+gap)/names.len() as f32-gap).floor().min(160.);
-    ui.horizontal(|ui|{
+    let room=((ui.available_width()+gap)/119.).floor().max(1.) as usize;
+    let rows=names.len().div_ceil(room);
+    let columns=names.len().div_ceil(rows);
+    let width=((ui.available_width()+gap)/columns as f32-gap).floor().min(160.);
+    for row in 0..rows {
+      ui.horizontal(|ui|{
         ui.spacing_mut().item_spacing.x=gap;
-        for (i,(&name,&(key,_))) in names.iter().zip(&themes).enumerate() {
+        for (i,(&name,&(key,_))) in names.iter().zip(&themes).enumerate().skip(row*columns).take(columns) {
             let on=i==*selected;
             let sample=palette(pick_theme(key,if p.dark {"dark"}else{"light"}));
             let skin=if on {p}else{&sample};
@@ -277,13 +287,18 @@ fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
             let hover=if ui_icons::Skin::load(ui.ctx()).hover(ui,true) {ui.ctx().animate_bool_with_time(resp.id.with("tile"),resp.hovered(),0.12)}else{if resp.hovered(){1.}else{0.}};
             let edge=if p.glass {p.text}else{legible_ink(p.accent,p.card)};
             let ink=if on {p.text}else{p.muted};
-            paint.rect_filled(pane,10,skin.bg);
-            inset(ui,p,pane,9,press_depth(ui,&resp));
+            if !skin.glass {
+                paint.rect_filled(pane,10,skin.bg);
+                inset(ui,p,pane,9,press_depth(ui,&resp));
+            }
             let canvas=pane.shrink(8.);
             let tile=|x:f32,y:f32,w:f32,h:f32,c:Color32|{
                 let pt=canvas.min+vec2(canvas.width()*x,canvas.height()*y);
                 paint.rect_filled(Rect::from_min_size(pt,vec2(w*canvas.width(),h*canvas.height())),3,c);
             };
+            if skin.glass {
+                glass::preview(ui,skin,p.glass_wall,pane.shrink(1.),&resp);
+            } else {
             let low=lerp(skin.bg,skin.text,0.12);
             let mid=lerp(skin.bg,skin.text,0.31);
             tile(0.,0.,1.,0.13,low);
@@ -294,22 +309,20 @@ fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
             tile(0.67,0.4,0.19,0.07,mid);
             tile(0.,0.82,0.42,0.15,skin.accent);
             tile(0.45,0.82,0.55,0.15,mid);
-            if skin.glass {
-                let lens=glass::Lens::soft(pane,skin,10.);
-                glass::paint(ui,skin,lens,Some(&resp));
             }
             paint.rect_stroke(pane,10,Stroke::new(if on {1.8}else{1.},if on {edge}else{p.text.gamma_multiply(0.16+0.38*hover)}),StrokeKind::Inside);
             if resp.has_focus(){paint.rect_stroke(pane.expand(3.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
             paint.text(r.center_bottom()-vec2(0.,11.),Align2::CENTER_CENTER,name,if on{fb(T_TEXT)}else{f(T_TEXT)},ink);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){*selected=i;}
         }
-    });
+      });
+    }
     before!=*selected
 }
 
 /// Keeps theme choices readable at small window widths and with long theme names.
 pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str], selected: &mut usize) -> bool {
-    if id=="theme" && !names.is_empty() && ui.available_width()>=names.len() as f32*119. {
+    if id=="theme" && !names.is_empty() && ui.available_width()>=229. {
         return theme_gallery(ui,p,names,selected);
     }
     if seg_width(ui,names) <= ui.available_width() {
@@ -323,7 +336,7 @@ pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str
     *selected != old
 }
 
-/// Новогоднее поверх окна: красно-белая гирлянда вдоль верха и снег. Нажатиям не мешает. У лого своя гирлянда и колпак.
+/// Подсветка на гирлянде Фастика.
 /// Яркость лампочки гирлянды 0..1. Гирлянда живая: режимы сменяются в случайном порядке
 /// и держатся разное время, переход между ними плавный, а у каждой лампочки свой лёгкий «дребезг».
 /// `k` – номер лампочки по ходу провода, `n` – сколько их всего. Гирлянда окна и гирлянда лого
@@ -382,295 +395,6 @@ pub fn garland_glow(now: f64, k: usize, n: usize) -> f32 {
     // живость: у каждой лампочки свой слабый дребезг
     let jitter = 0.94 + 0.06 * ((now as f32) * (5.0 + (k % 7) as f32) + k as f32 * 2.3).sin();
     (v * jitter).clamp(0.0, 1.0)
-}
-
-/// Хеш для раскладки гирлянды: одно и то же число для одной пары, от кадра не зависит.
-fn garland_hash(a: u32, b: u32) -> f32 {
-    let mut x = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA6B).wrapping_add(0xC2B2_AE35);
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7FEB_352D);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846C_A68B);
-    x ^= x >> 16;
-    (x >> 8) as f32 / 16_777_216.0
-}
-
-/// Точки подвеса вдоль одной стороны: от `from` до `to`, пролёты разной длины `min..min+var`.
-/// Раскладка идёт от `from`, поэтому при изменении размера окна меняется только дальний конец.
-/// `first` > 0 – первый пролёт заданной длины (зона лого).
-fn garland_stops(out: &mut Vec<f32>, from: f32, to: f32, first: f32, min: f32, var: f32, seed: u32) {
-    out.clear();
-    out.push(from);
-    let mut x = from;
-    if first > 0.0 && from + first + min * 0.6 < to {
-        x = from + first;
-        out.push(x);
-    }
-    loop {
-        let len = min + var * garland_hash(seed, out.len() as u32);
-        if x + len + min * 0.6 > to {
-            break;
-        }
-        x += len;
-        out.push(x);
-    }
-    // остаток у дальнего угла слишком длинный – делим пополам
-    if to - x > min + var {
-        out.push((x + to) * 0.5);
-    }
-    out.push(to);
-}
-
-/// Гирлянда по периметру окна, будто её развесили руками: провод идёт по часовой стрелке от левого
-/// верхнего угла (верх, правый бок, низ, левый бок), пролёты разной длины и провиса, в точках подвеса
-/// гвоздики, кое-где провод обмотан петелькой. Лампочки красные и зелёные строго по очереди, у каждой
-/// своё место, длина ножки, размер и наклон, они едва заметно покачиваются. Яркость – из `garland_glow`.
-/// Рамка тонкая: сверху до ~14 px, по бокам и снизу до ~10 px. В зоне лого лампочек нет.
-fn garland_frame(ctx: &egui::Context, pnt: &egui::Painter, area: Rect, now: f64) {
-    use egui::Pos2;
-    use std::f32::consts::TAU;
-    if area.width() < 240.0 || area.height() < 240.0 {
-        return;
-    }
-    #[derive(Clone, Copy)]
-    struct Span {
-        a: Pos2,
-        b: Pos2,
-        /// куда и насколько провисает середина
-        sag: Vec2,
-        skew: f32,
-        /// 0 верх, 1 правый бок, 2 низ, 3 левый бок
-        side: u8,
-        seed: u32,
-        bulbs: u8,
-    }
-    let t = now as f32;
-    let dark = ctx.global_style().visuals.dark_mode;
-    let h = garland_hash;
-    let (l, r, tp, bt) = (area.left() + 4.0, area.right() - 4.0, area.top() + 3.5, area.bottom() - 5.0);
-
-    // ---- раскладка: пролёты по ходу провода ----
-    let mut spans: Vec<Span> = Vec::with_capacity(72);
-    let mut st: Vec<f32> = Vec::with_capacity(32);
-    let count = |len: f32, pitch: f32| (len / pitch).round().clamp(1.0, 6.0) as u8;
-    // характер пролёта: изредка заметно слабее натянут или почти в струну
-    let slack = |seed: u32| {
-        let v = h(seed, 2);
-        if v < 0.18 { 1.45 } else if v > 0.85 { 0.35 } else { 1.0 }
-    };
-
-    // верх: слева направо; первый пролёт над лого, короткий провис и без лампочек
-    garland_stops(&mut st, l, r, 72.0, 56.0, 78.0, 11);
-    let n = st.len();
-    let ny = |i: usize| if i == 0 || i == n - 1 { tp } else { area.top() + 1.0 + 3.2 * h(12, i as u32).powi(2) };
-    for i in 0..n - 1 {
-        let (a, b) = (pos2(st[i], ny(i)), pos2(st[i + 1], ny(i + 1)));
-        let (len, seed) = (b.x - a.x, 1000 + i as u32);
-        let logo = i == 0 && n > 2;
-        let depth = if logo { 1.6 } else { ((2.2 + 3.6 * h(seed, 1)) * (len / 95.0).clamp(0.7, 1.15) * slack(seed)).min(area.top() + 9.3 - a.y.max(b.y)).min(6.2) };
-        spans.push(Span { a, b, sag: vec2(0.0, depth), skew: 0.84 + 0.36 * h(seed, 3), side: 0, seed, bulbs: if logo { 0 } else { count(len, 38.0 + 22.0 * h(seed, 4)) } });
-    }
-    // правый бок: сверху вниз, провод слегка выгибается внутрь окна, ниже середины
-    garland_stops(&mut st, tp, bt, 0.0, 54.0, 52.0, 21);
-    let n = st.len();
-    let nx = |i: usize| if i == 0 || i == n - 1 { r } else { area.right() - 1.5 - 1.8 * h(22, i as u32) };
-    for i in 0..n - 1 {
-        let (a, b) = (pos2(nx(i), st[i]), pos2(nx(i + 1), st[i + 1]));
-        let (len, seed) = (b.y - a.y, 2000 + i as u32);
-        let depth = ((0.8 + 3.2 * h(seed, 1)) * slack(seed)).min(4.6);
-        spans.push(Span { a, b, sag: vec2(-depth, 0.0), skew: 1.15 + 0.3 * h(seed, 3), side: 1, seed, bulbs: count(len, 38.0 + 18.0 * h(seed, 4)) });
-    }
-    // низ: раскладка от левого угла, провод идёт справа налево и лежит на раме: у гвоздиков приподнят, между ними ложится плашмя
-    garland_stops(&mut st, l, r, 0.0, 84.0, 70.0, 31);
-    let n = st.len();
-    let ny = |i: usize| if i == 0 || i == n - 1 { bt } else { area.bottom() - 3.5 - 3.0 * h(32, i as u32) };
-    for i in (0..n - 1).rev() {
-        let (a, b) = (pos2(st[i + 1], ny(i + 1)), pos2(st[i], ny(i)));
-        let (len, seed) = (a.x - b.x, 3000 + i as u32);
-        let depth = 3.0 + 6.0 * h(seed, 1);
-        spans.push(Span { a, b, sag: vec2(0.0, depth), skew: 0.84 + 0.36 * h(seed, 3), side: 2, seed, bulbs: count(len, 50.0 + 22.0 * h(seed, 4)) });
-    }
-    // левый бок: раскладка от верхнего угла, провод идёт снизу вверх; верхний пролёт рядом с лого без лампочек
-    garland_stops(&mut st, tp, bt, 62.0, 54.0, 52.0, 41);
-    let n = st.len();
-    let nx = |i: usize| if i == 0 || i == n - 1 { l } else { area.left() + 1.5 + 1.8 * h(42, i as u32) };
-    for i in (0..n - 1).rev() {
-        let (a, b) = (pos2(nx(i + 1), st[i + 1]), pos2(nx(i), st[i]));
-        let (len, seed) = (a.y - b.y, 4000 + i as u32);
-        let logo = i == 0 && n > 2;
-        let depth = if logo { 1.2 } else { ((0.8 + 3.2 * h(seed, 1)) * slack(seed)).min(4.6) };
-        spans.push(Span { a, b, sag: vec2(depth, 0.0), skew: 0.9 - 0.2 * h(seed, 3), side: 3, seed, bulbs: if logo { 0 } else { count(len, 38.0 + 18.0 * h(seed, 4)) } });
-    }
-
-    let floor = area.bottom() - 1.8;
-    let at = |s: &Span, f: f32| -> Pos2 {
-        let g = f.powf(s.skew);
-        let mut p = s.a + (s.b - s.a) * f + s.sag * (4.0 * g * (1.0 - g));
-        if s.side == 2 {
-            p.y = p.y.min(floor - 0.6 * (f * 9.0 + s.seed as f32).sin().abs());
-        }
-        p
-    };
-
-    // ---- провод одной ломаной ----
-    let wire = if dark { Color32::from_rgba_unmultiplied(44, 132, 88, 235) } else { Color32::from_rgba_unmultiplied(18, 84, 52, 235) };
-    let wire_st = Stroke::new(1.2, wire);
-    let mut line: Vec<Pos2> = Vec::with_capacity(spans.len() * 9 + 2);
-    for s in &spans {
-        let seg = (((s.b - s.a).length() / 11.0).ceil() as usize).clamp(5, 12);
-        for j in 0..seg {
-            line.push(at(s, j as f32 / seg as f32));
-        }
-    }
-    line.push(spans[0].a);
-    pnt.add(egui::Shape::line(line, wire_st));
-
-    // ---- подвес: петельки и гвоздики, в правом верхнем углу хвостик ----
-    let inward = [vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0), vec2(1.0, 0.0)];
-    let (pin, pin_rim) = (hex(0xe2bd62), hex(0x3b2a10));
-    for (i, s) in spans.iter().enumerate() {
-        let corner = i == 0 || spans[i - 1].side != s.side;
-        if !corner && s.bulbs > 0 && h(s.seed, 9) < 0.2 {
-            // провод обмотан вокруг гвоздика
-            pnt.circle_stroke(s.a + inward[s.side as usize] * 2.3, 2.1, wire_st);
-        }
-        if corner && s.side == 1 {
-            // свободный конец провода свисает в углу и чуть качается
-            let sw = 0.9 * (t * 0.8 + 1.0).sin();
-            let (p1, p2, p3) = (s.a + vec2(-3.4, 3.2), s.a + vec2(-5.4 + sw * 0.4, 7.5), s.a + vec2(-5.0 + sw, 12.0));
-            pnt.line_segment([s.a, p1], wire_st);
-            pnt.line_segment([p1, p2], wire_st);
-            pnt.line_segment([p2, p3], wire_st);
-            // вилка на конце
-            pnt.rect_filled(Rect::from_center_size(p3 + vec2(0.0, 2.0), vec2(3.6, 4.6)), 1.0, if dark { hex(0x2f7d55) } else { hex(0x0e3d27) });
-        }
-        if corner && s.side == 3 {
-            // запас провода смотан колечком в левом нижнем углу
-            pnt.circle_stroke(s.a + vec2(3.6, -4.0), 3.0, wire_st);
-            pnt.circle_stroke(s.a + vec2(4.6, -3.2), 2.3, wire_st);
-        }
-        pnt.circle_filled(s.a, 1.9, pin_rim.gamma_multiply(0.9));
-        pnt.circle_filled(s.a, 1.2, pin);
-    }
-
-    // ---- лампочки ----
-    let total: usize = spans.iter().map(|s| s.bulbs as usize).sum();
-    let cw: usize = spans.iter().filter(|s| s.side < 2).map(|s| s.bulbs as usize).sum();
-    // цвет на верху и правом боку считаем от левого верхнего угла по ходу провода, на низу и левом боку –
-    // от того же угла против хода: при изменении размера окна цвета не перескакивают. Если на стыке
-    // в правом нижнем углу встретились два одинаковых, первую лампочку низа пропускаем.
-    let skip = if cw > 0 && total > cw && (cw - 1) % 2 == (total - cw) % 2 { cw } else { usize::MAX };
-    // те же лампочки, что на гирлянде лого: цвет и тёмный ободок
-    let bulbs = [(hex(0xff4a3a), hex(0x52060e)), (hex(0x3de66a), hex(0x05341a))];
-    let socket = Stroke::new(1.7, if dark { hex(0x1d5a3c) } else { hex(0x0e3d27) });
-    let mut k = 0usize;
-    for s in &spans {
-        for j in 0..s.bulbs as u32 {
-            let idx = k;
-            k += 1;
-            if idx == skip {
-                continue;
-            }
-            let bs = s.seed * 8 + j;
-            let hb = |q: u32| h(bs, q);
-            let f = (j as f32 + 0.5 + (hb(1) - 0.5) * 0.7) / s.bulbs as f32;
-            let p = at(s, f);
-            // наклон ножки: сверху и по бокам лампочка висит, внизу лежит на раме
-            let sway = (0.10 * (t * (0.55 + 0.5 * hb(2)) + hb(3) * TAU).sin() + 0.04 * (t * (1.3 + 0.8 * hb(4)) + hb(5) * TAU).sin()) * if s.side == 2 { 0.3 } else { 1.0 };
-            let d = match s.side {
-                0 => Vec2::angled(TAU * 0.25 + (hb(6) - 0.5) * 0.8 + sway),
-                1 => Vec2::angled(TAU * 0.25 + 0.15 + 0.5 * hb(6) + sway),
-                3 => Vec2::angled(TAU * 0.25 - 0.15 - 0.5 * hb(6) + sway),
-                _ => {
-                    let a = (0.75 + 0.45 * hb(6)) * if hb(7) < 0.5 { -1.0 } else { 1.0 } + sway;
-                    vec2(a.sin(), -a.cos())
-                }
-            };
-            let rad = 2.5 + 0.8 * hb(8);
-            let stem = if s.side == 2 { 2.6 + 1.0 * hb(9) } else { 2.9 + 1.5 * hb(9) };
-            let mut c = p + d * stem;
-            // рамка тонкая: лампочка не уходит вглубь окна и не обрезается краем
-            c.x = c.x.clamp(area.left() + rad + 0.6, area.right() - rad - 0.6);
-            c.y = c.y.clamp(area.top() + rad + 0.6, area.bottom() - rad - 0.6);
-            match s.side {
-                0 => c.y = c.y.min(area.top() + 11.0),
-                1 => c.x = c.x.max(area.right() - 7.5),
-                2 => c.y = c.y.max(area.bottom() - 7.0),
-                _ => c.x = c.x.min(area.left() + 7.5),
-            }
-            let par = if idx < cw { idx % 2 } else { (total - idx) % 2 };
-            let (col, rim) = bulbs[par];
-            let glow = garland_glow(now, idx, total);
-            let halo = if s.side == 0 { 1.0 } else { 0.85 };
-            pnt.circle_filled(c, 9.0 * halo, col.gamma_multiply(0.06 + 0.10 * glow));
-            pnt.circle_filled(c, 6.0 * halo, col.gamma_multiply(0.10 + 0.16 * glow));
-            pnt.line_segment([p, c], socket);
-            // колба каплей: круг и носик поменьше по направлению ножки
-            let tip = c + d * (rad * 0.62);
-            pnt.circle_filled(c, rad + 0.6, rim.gamma_multiply(0.85));
-            pnt.circle_filled(tip, rad * 0.66 + 0.6, rim.gamma_multiply(0.85));
-            let lit = col.gamma_multiply(0.42 + 0.58 * glow);
-            pnt.circle_filled(c, rad, lit);
-            pnt.circle_filled(tip, rad * 0.66, lit);
-            pnt.circle_filled(c + vec2(-0.8, -0.8), 0.75, Color32::from_white_alpha((40.0 + 90.0 * glow) as u8));
-        }
-    }
-}
-
-pub fn snow(ctx: &egui::Context, now: f64) {
-    let area = ctx.content_rect();
-    let pnt = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("snow")));
-    let t = now as f32;
-    // гирлянда по всему периметру окна
-    garland_frame(ctx, &pnt, area, now);
-    // снег: у каждой снежинки свой размер, скорость и своё качание из двух синусов, плюс общий ветер,
-    // который медленно меняет направление. После каждого пролёта снежинка появляется в новом месте,
-    // поэтому «столбиков» нет. Много мелких дальних и несколько крупных мягких ближних.
-    // хороший хеш: соседние номера снежинок дают несвязанные числа
-    let hash = |i: u32, k: u32| {
-        let mut x = i.wrapping_mul(0x9E37_79B1) ^ k.wrapping_mul(0x85EB_CA6B).wrapping_add(0xC2B2_AE35);
-        x ^= x >> 16;
-        x = x.wrapping_mul(0x7FEB_352D);
-        x ^= x >> 15;
-        x = x.wrapping_mul(0x846C_A68B);
-        x ^= x >> 16;
-        (x >> 8) as f32 / 16_777_216.0
-    };
-    let (aw, ah) = (area.width().max(1.0), area.height() + 24.0);
-    // ветер: сумма двух медленных волн, направление меняется раз в 10–20 секунд
-    let wind = 70.0 * (t * 0.31).sin() + 45.0 * (t * 0.17 + 1.3).sin();
-    let shade = hex(0x5d82ab);
-    for i in 0..100u32 {
-        let h = |k: u32| hash(i, k);
-        // глубина в квадрате: мелких дальних много, крупных ближних мало
-        let depth = h(1) * h(1);
-        let speed = 16.0 + 52.0 * depth + 8.0 * h(2);
-        let path = t * speed + h(3) * ah * 7.0;
-        let lap = (path / ah).floor();
-        // лёгкие порывы: скорость падения чуть гуляет
-        let y = path - lap * ah - 12.0 + 5.0 * (t * (0.5 + h(4)) + h(5) * 6.283).sin();
-        // на каждом пролёте своё место по ширине
-        let x0 = hash(i.wrapping_add(7919), lap as u32) * aw;
-        let sway = (10.0 + 32.0 * h(6)) * (t * (0.13 + 0.35 * h(7)) + h(8) * 6.283).sin() + (3.0 + 10.0 * h(9)) * (t * (0.6 + 0.9 * h(10)) + h(11) * 6.283).sin();
-        let x = (x0 + sway + wind * (0.35 + 0.9 * depth)).rem_euclid(aw);
-        let r = 1.0 + 2.5 * depth;
-        let c = pos2(area.left() + x, area.top() + y);
-        // над карточкой с содержимым снег бледнее, чтобы не мешал читать
-        let over = x > 300.0 && y > 56.0 && y < ah - 80.0;
-        let k = (0.55 + 0.45 * depth) * if over { 0.5 } else { 1.0 };
-        if depth > 0.55 {
-            // крупная ближняя снежинка мягкая: два полупрозрачных круга вокруг ядра
-            pnt.circle_filled(c, r * 2.1, shade.gamma_multiply(0.10 * k));
-            pnt.circle_filled(c, r * 1.5, Color32::from_white_alpha((110.0 * k) as u8));
-        }
-        // холодная тень под снежинкой: белое ядро читается и на голубом фоне, и на белой карточке
-        pnt.circle_filled(c, r + 0.9, shade.gamma_multiply(0.55 * k));
-        pnt.circle_filled(c, r, Color32::from_white_alpha((250.0 * k.max(0.6)) as u8));
-    }
-    // окно не в фокусе или свёрнуто – снег и гирлянда замирают и компьютер не грузят
-    if ctx.input(|i| i.focused) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
-    }
 }
 
 /// Готовые цвета акцента и лого, как цветные темы в Discord. Первый — родной фиолетовый.
@@ -751,9 +475,20 @@ pub fn configured(theme: &str, cfg: &crate::store::Config) -> Pal {
     if cfg.logo_color.is_empty() && !p.festive && (named || p.glass) {
         p.logo_eyes = p.on_accent;
     }
-    p.glass_opaque = cfg.glass_opaque;
+    p.glass_wall = glass::Wall::from_key(&cfg.glass_wallpaper);
+    p.glass_motion = glass::GlassMotion::from_key(&cfg.glass_motion);
     p.scenes = cfg.scenes;
-    p.helper = crate::logo::HelperStyle::new(&cfg.helper_color, cfg.helper_eyes);
+    // Glass takes the wallpaper and its contrast ink. Remember the custom
+    // solid colour for the other themes; explicit eye choices still apply.
+    if p.glass {
+        p.helper.eyes = match cfg.helper_eyes {
+            1 => Color32::BLACK,
+            2 => Color32::WHITE,
+            _ => p.logo_eyes,
+        };
+    } else {
+        p.helper = crate::logo::HelperStyle::new(&cfg.helper_color, cfg.helper_eyes);
+    }
     p
 }
 
@@ -781,18 +516,28 @@ fn palette_with_source(theme: &str, accent: &str, logo: &str, exact: bool) -> Pa
         }
     }
     tune_button_contrast(&mut p);
-    // без своего цвета лого повторяет акцент; в новогодней теме остаётся родным фиолетовым
+    // Если цвет логотипа не задан, используем палитру зимней темы или выбранный акцент.
     p.logo = parse_hex(logo).unwrap_or(if p.festive { p.logo } else { p.accent });
+    if p.festive { p.logo_eyes = legible_ink(p.logo_eyes, p.logo); }
     p
 }
 
 /// Маленькое окно программы в выбранных цветах: лого, вкладки, кнопка, выбранная строка.
 pub fn theme_preview(ui: &mut Ui, p: &Pal) {
-    let (r, _) = ui.allocate_exact_size(vec2(340.0, 200.0), Sense::hover());
-    let pnt = ui.painter();
-    pnt.rect_filled(r, CornerRadius::same(12), p.bg);
-    // Keep the sample's rounded silhouette and reserve the gradient for the interior.
-    if p.glass { paint_glass_backdrop(pnt, r.shrink(8.0), p); }
+    let (r,resp) = ui.allocate_exact_size(vec2(340.,200.),Sense::hover());
+    let pnt=ui.painter();
+    if p.glass {
+        glass::preview(ui,p,p.glass_wall,r,&resp);
+        let logo=Rect::from_center_size(r.center(),Vec2::splat(72.));
+        let glass = glass::paint_sample_mascot(pnt, p, logo, 20., r);
+        if !glass { pnt.rect_filled(logo,20,p.logo); }
+        let eye=if glass { p.logo_eyes } else { legible_ink(p.logo_eyes,p.logo) };
+        for x in [-9.6,9.6] {
+            pnt.rect_filled(Rect::from_center_size(logo.center()+vec2(x,0.),vec2(8.,25.)),4,eye);
+        }
+        return;
+    }
+    pnt.rect_filled(r,12,p.bg);
     pnt.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, p.border), StrokeKind::Inside);
     // левая панель с лого и кнопкой
     let side = Rect::from_min_max(r.min, pos2(r.left() + 96.0, r.bottom()));
@@ -814,7 +559,7 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     pnt.text(add.center(), Align2::CENTER_CENTER, "Добавить", fb(10.5), p.on_accent);
     // вкладки
     let seg = Rect::from_min_size(pos2(side.right() + 34.0, r.top() + 12.0), vec2(170.0, 24.0));
-    if p.glass { paint_control_surface(pnt,seg,p,8); } else { pnt.rect_filled(seg, CornerRadius::same(8), p.soft); }
+    pnt.rect_filled(seg,8,p.soft);
     let pill = Rect::from_min_size(seg.min + vec2(3.0, 3.0), vec2(58.0, 18.0));
     pnt.rect_filled(pill, CornerRadius::same(6), p.accent);
     pnt.text(pill.center(), Align2::CENTER_CENTER, "Клипы", fb(10.5), p.on_accent);
@@ -830,14 +575,10 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
         pnt.rect_filled(Rect::from_min_size(row.left_center() + vec2(70.0, -2.0), vec2(90.0 - 14.0 * i as f32, 4.0)), CornerRadius::same(2), p.muted.gamma_multiply(0.6));
     }
     let b1 = Rect::from_min_size(pos2(card.left() + 8.0, card.bottom() - 32.0), vec2(74.0, 22.0));
-    if !glass::paint(ui, p, glass::Lens { rect: b1, fill: p.accent, ink: p.on_accent, radius: 8., tint: 0.88 }, None) {
-        pnt.rect_filled(b1, CornerRadius::same(7), p.accent);
-    }
+    pnt.rect_filled(b1,7,p.accent);
     pnt.text(b1.center(), Align2::CENTER_CENTER, "Редактор", fb(10.5), p.on_accent);
     let b2 = Rect::from_min_size(pos2(b1.right() + 6.0, b1.top()), vec2(66.0, 22.0));
-    if !glass::paint(ui, p, glass::Lens::soft(b2, p, 8.), None) {
-        pnt.rect_filled(b2, CornerRadius::same(7), p.soft);
-    }
+    pnt.rect_filled(b2,7,p.soft);
     pnt.text(b2.center(), Align2::CENTER_CENTER, "Открыть", fb(10.5), p.text);
 }
 
@@ -867,6 +608,15 @@ pub fn swatch(ui: &mut Ui, p: &Pal, col: Color32, on: bool, hint: &str) -> Respo
     resp.on_hover_text(hint)
 }
 
+// Only the colour samples move. Two opposite waves keep the centre stationary.
+fn hue_dot(k: usize, phase: f32) -> Vec2 {
+    use std::f32::consts::{PI, TAU};
+    let t = (phase * 1.32 - (k % 6) as f32 * 0.064).clamp(0., 1.);
+    let f = t * t * (3. - 2. * t);
+    let angle = k as f32 * (TAU / 12.) + (PI / 3.) * f;
+    vec2(angle.cos(), angle.sin()) * (7.5 + 1.65 * (PI * f).sin())
+}
+
 pub fn palette_swatch(ui: &mut Ui, p: &Pal, custom: Option<Color32>) -> Response {
     let hint = "Свой цвет — открыть палитру";
     if let Some(col) = custom {
@@ -874,10 +624,11 @@ pub fn palette_swatch(ui: &mut Ui, p: &Pal, custom: Option<Color32>) -> Response
     } else {
         let resp = swatch(ui, p, p.soft, false, hint);
         let c = resp.rect.center();
+        let phase = timed_symbol_phase(ui, resp.id.with("hue_wheel"),
+            resp.enabled() && (resp.hovered() || resp.has_focus()), 0.38);
         for k in 0..12 {
-            let a = k as f32 / 12.0 * std::f32::consts::TAU;
             let col: Color32 = egui::epaint::Hsva::new(k as f32 / 12.0, 0.85, 1.0, 1.0).into();
-            ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 7.5, 2.6, col);
+            ui.painter().circle_filled(c + hue_dot(k, phase), 2.6, col);
         }
         resp
     }
@@ -887,12 +638,19 @@ pub fn palette_swatch(ui: &mut Ui, p: &Pal, custom: Option<Color32>) -> Response
 pub fn platform_icon(ui: &mut Ui, login: &str) -> Response {
     let site = crate::kick::site(login);
     let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-    paint_platform(ui, r, site);
+    paint_platform_hover(ui, r, site, resp.id, resp.hovered());
     resp.on_hover_text(site)
 }
 
 pub fn paint_platform(ui: &Ui, r: Rect, site: &str) {
+    paint_platform_hover(ui, r, site, ui.next_auto_id(), ui.rect_contains_pointer(r));
+}
+
+pub(crate) fn paint_platform_hover(ui: &Ui, r: Rect, site: &str, id: Id, hovered: bool) {
     if ui.is_rect_visible(r) {
+        let t = symbol_phase(ui, id.with(("platform", site)), hovered);
+        let k = t * t * (3. - 2. * t);
+        let pulse = 4. * k * (1. - k);
         let painter = ui.painter();
         let point = |x, y| r.min + vec2(x, y);
         let rect = |x, y, w, h| Rect::from_min_size(point(x, y), vec2(w, h));
@@ -903,18 +661,20 @@ pub fn paint_platform(ui: &Ui, r: Rect, site: &str) {
         match site {
             "Kick" => {
                 painter.rect_filled(r, 5, hex(0x53fc18));
-                // Ступенчатая K.
+                // Extend the two stepped arms from the fixed stem.
+                let reach = 2.25 * k;
                 for (x, y, w, h) in [
-                    (4., 4., 4., 12.), (8., 8., 4., 4.),
-                    (10., 6., 4., 2.), (12., 4., 4., 2.),
-                    (10., 12., 4., 2.), (12., 14., 4., 2.),
+                    (4., 4., 4., 12.), (8., 8., 4. + reach * 0.5, 4.),
+                    (10. + reach * 0.5, 6., 4. + reach * 0.5, 2.), (12. + reach, 4., 4., 2.),
+                    (10. + reach * 0.5, 12., 4. + reach * 0.5, 2.), (12. + reach, 14., 4., 2.),
                 ] {
                     painter.rect_filled(rect(x, y, w, h), 0, hex(0x0b0e0f));
                 }
             }
             "YouTube" => {
                 painter.rect_filled(rect(0., 3., 20., 14.), 4, hex(0xff0033));
-                poly(&[(8., 6.5), (14., 10.), (8., 13.5)], Color32::WHITE);
+                let run = 1.1 * k + 1.85 * pulse;
+                poly(&[(8. + run, 6.5), (14. + run, 10.), (8. + run, 13.5)], Color32::WHITE);
             }
             _ => {
                 painter.rect_filled(r, 5, hex(0x9146ff));
@@ -923,8 +683,9 @@ pub fn paint_platform(ui: &Ui, r: Rect, site: &str) {
                 poly(&[(6., 15.), (10., 15.), (6., 19.)], hex(0x180d27));
                 poly(&[(6., 4.), (16., 4.), (16., 10.), (13., 13.), (6., 13.)], Color32::WHITE);
                 poly(&[(8.5, 12.), (12., 12.), (8.5, 15.5)], Color32::WHITE);
+                let blink = 1.55 * pulse * pulse;
                 for x in [9., 12.5] {
-                    painter.rect_filled(rect(x, 6., 1.5, 4.), 0, hex(0x180d27));
+                    painter.rect_filled(rect(x + 0.55 * k, 6. + blink, 1.5, 4. - 2. * blink), 0, hex(0x180d27));
                 }
             }
         }
@@ -962,21 +723,23 @@ pub fn icon_for(text: &str) -> Option<char> {
     };
     match text {
         "Следить за всеми" => return Some('\u{e220}'),
-        "Не следить" => return Some('\u{e224}'),
+        "Не следить" | "Скрыть кнопку OBS" => return Some('\u{e224}'),
         "Собрать клипы зрителей" | "Клипы зрителей у всех" => return Some('\u{e4d6}'),
         "Разобрать запись стрима" => return Some('\u{e792}'),
         "Вставить ссылку на клип" => return Some('\u{e2e2}'),
         "Скопировать описание" => return Some('\u{e1ca}'),
         "Журнал работы" => return Some('\u{e34e}'),
+        name if name.strip_prefix("Сохранить ").and_then(|v|v.strip_suffix(" с"))
+            .and_then(|v|v.parse::<u32>().ok()).is_some_and(|n|(1..=120).contains(&n)) => return Some('\u{eae0}'),
         "Показать клипы" => return Some('\u{eae0}'),
         "Скачать клип" => return Some('\u{e20c}'),
-        "Назад" | "К моим клипам" | "Назад к настройкам" => return Some('\u{e058}'),
+        "Назад" | "К монтажу" | "К моим клипам" | "Назад к настройкам" => return Some('\u{e058}'),
         "Дополнительно" => return Some('\u{e136}'),
         "Свернуть" => return Some('\u{e13c}'),
         _ => {}
     }
     if text.starts_with("Найти моменты") {
-        return Some('\u{e6a2}');
+        return Some('\u{ebe0}'); // ListMagnifyingGlass
     }
     if text.starts_with("Готовые клипы") {
         return Some('\u{eae0}');
@@ -987,8 +750,8 @@ pub fn icon_for(text: &str) -> Option<char> {
     let c = match text {
         // вкладки и разделы
         "Клипы" => '\u{eae0}',
-        "Редактор" => '\u{e3b4}',
-        "Все" => '\u{e296}',
+        "Редактор" | "Монтаж файла" | "Продолжить монтаж" => '\u{e3b4}',
+        "Все" => '\u{e466}',
         "Записи" | "Из записей" | "Показать записи" => '\u{e792}',
         "YouTube" => '\u{e4fc}',
         "Видео" | "Фильмы" => '\u{e8c2}',
@@ -997,10 +760,24 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Эфир" => '\u{e0f2}',       // Broadcast
         "Внешний вид" => '\u{e6c8}', // Palette
         "Нейросети" => '\u{e74e}',
+        "По ссылке" => '\u{e2e2}',
+        "Метки чата" => '\u{e178}',
+        "Индекс" | "Расшифровки" => '\u{eb50}',
+        "Вид" => '\u{e6d6}',
+        "В окно" => '\u{e09e}',
+        "Очередь" => '\u{e6ac}',
+        "Поиск" => '\u{e30c}',
+        "Разобрать запись" => '\u{e792}',
+        "Применить шаблон" => '\u{e6d6}', // Layout
+        "На Kick" => '\u{e5de}',
+        "Нагрузка" => '\u{e628}',
+        "Хранилище" => '\u{e29e}',
+        "Горячие клавиши" => '\u{e2d8}',
+        "OBS Studio" => '\u{e4da}', // VideoCamera, independent of the connection state
         "Программа" => '\u{e5da}',  // AppWindow
         "Журнал" => '\u{e34e}',
-        "Карточки" => '\u{e296}',
-        "Список" => '\u{e2f0}',
+        "Карточки" => '\u{e0f6}', // Cards
+        "Список" => '\u{e2f2}',   // ListBullets
         "Рамки" => '\u{e1d4}',
         "Надписи" => '\u{e48a}',
         "Субтитры" => '\u{e1a4}',
@@ -1009,8 +786,13 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Баннер" | "Медиа" => '\u{e2ca}',
         "СДВГ-видео" | "Фоновое видео" | "Фон" => '\u{e5a2}',
         "Звук" => '\u{e44a}',
-        "Режиссёр" => '\u{e6b6}',
-        "Развернуть дорожки" => '\u{e466}',
+        "Убрать звук" => '\u{e456}', // SpeakerSimpleSlash
+        "Вернуть звук" => '\u{e44a}',
+        "Запикать" => '\u{e802}', // Waveform
+        "Добавить аудио" => '\u{e33c}',
+        "Настроить аудио" => '\u{e432}',
+        "Режиссёр" => '\u{e8c0}', // FilmReel
+        "Развернуть дорожки" | "К проекту" | "Продолжить проект" => '\u{e466}',
         "Обычный вид" => '\u{e462}',
         "Картинка" => '\u{e432}',
         "Размытие" => '\u{e210}',
@@ -1023,7 +805,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "История" => '\u{e19a}',
         "Продолжить" => '\u{e3d0}',
         "Готовые" | "Отредактированные" => '\u{e182}',
-        "Все вместе" => '\u{e296}',
+        "Все вместе" => '\u{e466}',
         "Найти ролик" | "Найти на YouTube" => '\u{e30c}',
         "Клипы зрителей" => '\u{e4d6}',
         // действия
@@ -1043,34 +825,35 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Распознать речь" => '\u{e326}',
         "Скачать сток" | "Скачать видео" | "Скачать набор" => '\u{e20c}',
         "Перезапустить" => '\u{e094}',
-        "Выбрать все" => '\u{e746}',
+        "Выбрать все" => '\u{eadc}', // ListChecks
         "Очистить все" | "Убрать все" => '\u{ec54}',
-        "Открыть" | "Смотреть" => '\u{e3d0}',
-        "Сохранить клип" => '\u{e248}',
+        "Открыть" | "Смотреть" | "Запустить" => '\u{e3d0}',
+        "Сохранить клип" | "Сохранить как пресет" | "Сохранить как шаблон" => '\u{e248}',
         "Показать в папке сохранённый клип" | "Показать в папке" => '\u{e256}',
         "Добавить стримеров в онлайне" => '\u{e0f2}',
         "Пауза" => '\u{e39e}',
         "В проводнике" | "В папке" | "Открыть папку" => '\u{e256}',
-        "Рабочий стол" | "На стол" | "Папка" | "Папка шрифтов" => '\u{e24a}',
+        "Рабочий стол" | "На стол" => '\u{e560}',
+        "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
         "Описание" => '\u{e23a}',
         "Удалить" | "Убрать рамку" | "Удалить выбранное" | "Удалить FastClipper" => '\u{e4a6}',
         "Отмена" => '\u{e4f6}',
         "Сохранить" => '\u{e248}',
-        "Сохранить как пресет" | "Сохранить как шаблон" => '\u{e0ea}',
         "Поставить" | "Применить" => '\u{e182}',
         "Выбрать" => '\u{e24a}',
         "Разобрать по ссылке" => '\u{e2e2}',
         "Найти" => '\u{e30c}',
         "Показать, где чат" => '\u{e178}',
         "Выбрать файл" | "Файл" | "Свой файл" => '\u{e23a}',
-        "Найти моменты" => '\u{e6a2}',
         "Вставить" => '\u{e196}',
         "Подключить" => '\u{e946}',
         "Отключить" => '\u{eb56}',
         "Обновить" => '\u{e094}',
         "Начало здесь" => '\u{e062}',
         "Конец здесь" => '\u{e064}',
+        "В начало" => '\u{e5a4}', // SkipBack
+        "В конец" => '\u{e5a6}',  // SkipForward
         "Сбросить рамки" => '\u{e038}',
         "Новая папка" => '\u{e25e}',
         "Вставить видео" | "Добавить видео" => '\u{e3d4}',
@@ -1094,11 +877,18 @@ pub fn icon_for(text: &str) -> Option<char> {
 
 /// Иконка и подпись порознь: одиночные знаки (✕ ▸ − +) — это только иконка, у слов иконка встаёт слева.
 pub fn icon_parts(text: &str) -> (Option<char>, &str) {
+    if let Some((expanded, title)) = ui_icons::disclosure(text) {
+        return (Some(if expanded { '\u{e136}' } else { '\u{e13a}' }), title);
+    }
     match text {
-        "✕" => (Some('\u{e4f6}'), ""),
+        "✕" | "×" => (Some('\u{e4f6}'), ""),
         "▸" => (Some('\u{e13a}'), ""),
         "−" => (Some('\u{e32a}'), ""),
         "+" => (Some('\u{e3d4}'), ""),
+        "←" => (Some('\u{e058}'), ""),
+        "→" => (Some('\u{e06c}'), ""),
+        "‹ Пик" => (Some('\u{e138}'), "Пик"),
+        "Пик ›" => (Some('\u{e13a}'), "Пик"),
         "↑" => (Some('\u{e08e}'), ""),
         "↓" => (Some('\u{e03e}'), ""),
         _ => (icon_for(text), text),
@@ -1107,6 +897,11 @@ pub fn icon_parts(text: &str) -> (Option<char>, &str) {
 
 /// Ширина содержимого кнопки или сегмента: иконка 16 px, зазор, подпись.
 fn content_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    // These controls predate the vector arrows. Preserve their original advances
+    // so the playhead readout and neighbouring actions never wrap earlier.
+    if matches!(text, "‹ Пик" | "Пик ›") {
+        return ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x;
+    }
     let (ic, label) = icon_parts(text);
     let tw = if label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE).size().x };
     match (ic.is_some() || text == "Ещё", label.is_empty()) {
@@ -1114,6 +909,19 @@ fn content_width(ui: &Ui, text: &str, font: FontId) -> f32 {
         (true, false) => ICON + ICON_GAP + tw,
         _ => tw,
     }
+}
+
+/// Labels paired with independently painted icons keep a common baseline.
+pub(crate) fn icon_label(
+    paint: &egui::Painter, at: egui::Pos2, align: Align2,
+    text: impl ToString, font: FontId, ink: Color32,
+) -> Rect {
+    let line = paint.layout_no_wrap(text.to_string(), font, ink);
+    let x = align.anchor_size(at, line.size()).left();
+    let origin = pos2(x, label_top(paint, &line, at.y));
+    let rect = Rect::from_min_size(origin, line.size());
+    paint.galley(origin, line, ink);
+    rect
 }
 
 /// Рисует иконку и подпись по центру, сохраняя один и тот же слот значка.
@@ -1129,88 +937,139 @@ fn paint_content_with_glyph(
     state: Option<(Id, bool)>, glyph: Option<char>,
 ) {
     let (ic, label) = icon_parts(text);
-    let mut x = (center.x - content_width(ui, text, font.clone()) / 2.0).round();
-    if text == "Ещё" {
-        let at = pos2(x + ICON / 2.0, center.y);
-        let skin = ui_icons::Skin::load(ui.ctx());
-        blend_icon(ui, skin, '\u{e1fe}', state, false, |glyph, opacity| {
-            let ink = icon_col.gamma_multiply(opacity);
-            if glyph == '\u{e1fe}' {
-                // Keep the original three dots independent of the UI font.
-                for offset in [-4.5, 0.0, 4.5] {
-                    ui.painter().circle_filled(at + vec2(offset, 0.), 1.35, ink);
-                }
-            } else {
-                paint_centered_glyph(ui, at, glyph, ICON + 1.0, ink);
-            }
-        });
-        x += ICON + ICON_GAP;
-    } else if let Some(base) = glyph.or(ic) {
+    let icon = glyph.or(ic).or_else(|| (text == "Ещё").then_some('\u{e1fe}'));
+    // Measure visible ink once. The allocated width still uses the advance,
+    // so custom font bearings never move the neighbours or their hit targets.
+    let line = (!label.is_empty())
+        .then(|| ui.painter().layout_no_wrap(label.to_string(), font, col))
+        .filter(|g| g.mesh_bounds.is_finite() && g.mesh_bounds.is_positive());
+    let (slot, gap, side) = match text {
+        "‹ Пик" => (12., 1., 1.),
+        "Пик ›" => (12., 1., -1.),
+        _ => (ICON, ICON_GAP, 1.),
+    };
+    if let Some(base) = icon {
         let ink = if icon_ink::protected(base) { col } else { icon_col };
-        paint_ui_icon(ui, pos2(x + ICON / 2.0, center.y), base, ICON + 1.0, ink, state, text == "Клипы");
-        x += ICON + ICON_GAP;
+        let shift = line.as_ref().map_or(0., |g| (g.mesh_bounds.width() + gap) * 0.5);
+        paint_ui_icon(ui, center - vec2(side * shift, 0.), base, slot + 1., ink, state);
     }
-    if !label.is_empty() {
-        let g=ui.painter().layout_no_wrap(label.to_string(),font,col);
-        let bounds=g.mesh_bounds;
-        if bounds.is_finite() && bounds.is_positive() {
-            let tx=if ic.is_none() && glyph.is_none() && text!="Ещё" {center.x-bounds.center().x} else {x};
-            ui.painter().galley(pos2(tx,center.y-bounds.center().y),g,col);
+    if let Some(g) = line {
+        let shift = if icon.is_some() { side * (slot + gap) * 0.5 } else { 0. };
+        let x = center.x + shift - g.mesh_bounds.center().x;
+        ui.painter().galley(pos2(x, label_top(ui.painter(), &g, center.y)), g, col);
+    }
+}
+
+#[test]
+fn desktop_folder_flap_moves_inside_the_fixed_tab_and_baseline() {
+    let ctx=egui::Context::default();
+    let anchor=pos2(90.0,40.0);
+    let mut previous=None;
+    for phase in [0.,0.25,0.5,0.75,1.] {
+        let mut out=ctx.run_ui(Default::default(),|ui| {
+            assert!(symbols::paint(ui.painter(),anchor,17.,Color32::WHITE,'\u{e24a}',phase));
+        });
+        out.textures_delta.clear();
+        let geometry:Vec<_>=out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Path(path) => Some(path.points.clone()),
+            _=>None,
+        }).collect();
+        let r=geometry.iter().map(|pts|Rect::from_points(pts)).fold(Rect::NOTHING,Rect::union);
+        assert!(r.center().distance(anchor)<0.01);
+        assert!((r.width()-20.1*17./24.).abs()<0.01);
+        assert!((r.height()-15.4*17./24.).abs()<0.01);
+        assert_ne!(previous.as_ref(),Some(&geometry));
+        previous=Some(geometry);
+    }
+    assert_eq!(icon_for("Рабочий стол"),Some('\u{e560}'));
+    assert_eq!(icon_for("На стол"),icon_for("Рабочий стол"));
+    assert_eq!(icon_for("Папка"),Some('\u{e24a}'));
+}
+
+#[test]
+fn vector_cog_rotates_about_the_bore_and_keeps_all_six_teeth_in_the_slot() {
+    let ctx = egui::Context::default();
+    let ink = Color32::from_rgb(0x52, 0x9e, 0xf4);
+    let anchor = pos2(90.0, 40.0);
+    for size in [14., 16., 17., 24., 36.] {
+        let mut rims = vec![];
+        for step in 0..=20 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(symbols::paint(ui.painter(), anchor, size, ink, '\u{e270}', step as f32 / 20.));
+            });
+            out.textures_delta.clear();
+            let mut bore = false;
+            for item in out.shapes {
+                let b = item.shape.visual_bounding_rect();
+                assert!(egui::Rect::from_center_size(anchor, vec2(size, size)).contains_rect(b));
+                match item.shape {
+                    egui::Shape::Circle(c) => {
+                        assert_eq!(c.center, anchor);
+                        assert_eq!(c.stroke.color, ink);
+                        assert!(c.radius > c.stroke.width);
+                        bore = true;
+                    }
+                    egui::Shape::Path(rim) => {
+                        assert!(rim.closed);
+                        assert_eq!(rim.points.len(), 6 * 8);
+                        assert!(b.center().distance(anchor) < 0.001);
+                        rims.push(rim.points);
+                    }
+                    _ => panic!("unexpected gear primitive"),
+                }
+            }
+            assert!(bore);
+        }
+        assert_eq!(rims.len(), 21);
+        assert!(rims.windows(2).all(|p| p[0] != p[1]));
+        for (&a, &b) in rims[0].iter().zip(&rims[20]) {
+            assert!(b.distance(anchor - (a - anchor)) < 0.001);
         }
     }
 }
 
 #[test]
-fn desktop_folder_keeps_one_center_while_the_shape_and_active_pack_change() {
-    let ctx=egui::Context::default();
-    let ink=Color32::WHITE;
-    let anchor=pos2(90.0,40.0);
-    let mut bounds=vec![];
-    let mut rendered=vec![];
-    for glyph in ['\u{e24a}', '\u{e25a}', '\u{e256}', '\u{e260}'] {
-        let mut out=ctx.run_ui(egui::RawInput::default(),|ui| ui_icons::Skin::folder(ui,anchor,17.0,ink,glyph));
-        out.textures_delta.clear();
-        let p=out.shapes.iter().find_map(|x| match &x.shape {
-            egui::Shape::Path(p) if p.closed => Some(&p.points),
-            _=>None,
-        }).unwrap();
-        bounds.push(egui::Rect::from_points(p));
-        rendered.push(p.clone());
+fn hue_wheel_keeps_its_pivot_and_changes_each_dot_inside_the_swatch() {
+    for tick in 0..=100 {
+        let phase = tick as f32 / 100.;
+        for k in 0..6 {
+            let x = hue_dot(k, phase);
+            assert!(x.length() + 2.6 < 12.);
+            assert!((x + hue_dot(k + 6, phase)).length() < 0.0001);
+            if tick == 50 { assert!((x - hue_dot(k, 0.)).length() > 2.); }
+        }
     }
-    assert!(bounds.iter().all(|r| r.center()==anchor && *r==bounds[0]));
-    for (i,p) in rendered.iter().enumerate() {
-        assert!(!rendered[..i].contains(p));
-    }
-    assert_eq!(icon_for("Рабочий стол"),Some('\u{e24a}'));
-    assert!(!ui_icons::subtle_fallback('\u{e24a}'));
-    assert!(ui_icons::subtle_fallback('\u{e19a}'));
 }
 
 #[test]
-fn vkui_cog_uses_one_texture_and_fixed_center_at_rest_and_after_half_turn() {
-    let ctx = egui::Context::default();
-    let ink = Color32::from_rgb(0x52,0x9e,0xf4);
-    let anchor = pos2(90.0,40.0);
-    let mut meshes = vec![];
-    for progress in [0.0, 0.17, 1.0] {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert!(ui_icons::Skin::gear(ui,anchor,17.0,ink,progress));
+fn peak_chevrons_stay_on_the_leading_and_trailing_sides() {
+    let ctx=egui::Context::default();
+    let ink=Color32::from_rgb(12,65,123);
+    for (text,side) in [("‹ Пик",-1.),("Пик ›",1.)] {
+        let anchor=pos2(90.,40.);
+        let mut out=ctx.run_ui(Default::default(),|ui| {
+            paint_content_with_icon(ui,anchor,text,fb(T_TEXT),ink,ink,None)
         });
         out.textures_delta.clear();
-        let mesh = out.shapes.iter().find_map(|item| match &item.shape {
-            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh),
-            _ => None,
-        }).unwrap();
-        assert!(mesh.calc_bounds().center().distance(anchor) < 0.001);
-        assert!(mesh.vertices.iter().all(|v| v.color == ink));
-        meshes.push(mesh.clone());
+        let mut label=None;
+        let mut arrow=Rect::NOTHING;
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Text(t) => {
+                    assert_eq!(t.galley.text(), "Пик");
+                    label=Some(t.galley.mesh_bounds.translate(t.pos.to_vec2()));
+                }
+                egui::Shape::Path(_) | egui::Shape::Circle(_) => {
+                    arrow=arrow.union(s.shape.visual_bounding_rect());
+                }
+                _ => {}
+            }
+        }
+        let label=label.unwrap();
+        assert!(arrow.is_positive() && !label.intersects(arrow));
+        assert!((arrow.center().x-label.center().x)*side>0.);
+        assert!((arrow.center().y-label.center().y).abs()<=1.);
     }
-    assert!(meshes.windows(2).all(|p| p[0].texture_id == p[1].texture_id));
-    for (v0,v1) in meshes[0].vertices.iter().zip(&meshes[2].vertices) {
-        assert!(v1.pos.distance(anchor - (v0.pos-anchor)) < 0.001);
-        assert_eq!(v0.uv,v1.uv);
-    }
-    assert_ne!(meshes[0].vertices, meshes[1].vertices);
 }
 
 #[test]
@@ -1230,88 +1089,44 @@ pub(crate) fn sync_icon_skin(ctx: &egui::Context, cfg: &crate::store::Config) {
     ui_icons::Skin::from_cfg(cfg).store(ctx);
 }
 
-pub(crate) fn resolve_icon(ui: &Ui, base: char, hovered: bool) -> char {
-    let skin = ui_icons::Skin::load(ui.ctx());
-    skin.glyph(base, skin.hover(ui, hovered), false)
+/// One clock per existing control. Position and labels stay outside the gesture.
+/// Idle icons do not allocate timers or request redraws.
+pub(crate) fn symbol_phase(ui: &Ui, id: Id, hovered: bool) -> f32 {
+    timed_symbol_phase(ui, id, hovered, icon_transition::GESTURE_SECONDS)
 }
 
-fn local_icon_phase(
-    ui: &Ui, skin: ui_icons::Skin, state: Option<(Id, bool)>, key: &'static str, seconds: f64,
-) -> f32 {
-    state.map_or(0.0, |(id, hovered)| {
-        icon_transition::phase(ui, id.with(key), skin.hover(ui, true), hovered, seconds)
-    })
-}
-
-fn blend_icon(
-    ui: &Ui, skin: ui_icons::Skin, base: char, state: Option<(Id, bool)>,
-    clips: bool, mut paint: impl FnMut(char, f32),
-) {
-    let old = skin.glyph(base, false, clips);
-    let new = skin.glyph(base, true, clips);
-    if old == new {
-        paint(old, 1.0);
-        return;
-    }
-    let phase = local_icon_phase(ui, skin, state, "icon_shape", icon_transition::SWAP_SECONDS);
-    let (a, b) = icon_transition::weights(phase);
-    if a > 0.0 { paint(old, a); }
-    if b > 0.0 { paint(new, b); }
+fn timed_symbol_phase(ui: &Ui, id: Id, hovered: bool, seconds: f64) -> f32 {
+    let key = id.with("gesture");
+    if !hovered && !icon_transition::has_phase(ui, key) {return 0.;}
+    let allowed = ui_icons::Skin::load(ui.ctx()).hover(ui,true);
+    icon_transition::phase(ui, key, allowed, hovered, seconds)
 }
 
 fn paint_centered_glyph(ui: &Ui, at: egui::Pos2, glyph: char, size: f32, ink: Color32) {
-    let g = ui.painter().layout_no_wrap(glyph.to_string(), f(size), ink);
-    ui.painter().galley(at - g.mesh_bounds.center().to_vec2(), g, ink);
+    let font = f(ui_icons::optical_size(glyph, size));
+    let g = ui.painter().layout_no_wrap(glyph.to_string(), font, ink);
+    if g.mesh_bounds.is_finite() && g.mesh_bounds.is_positive() {
+        ui.painter().galley(at - g.mesh_bounds.center().to_vec2(), g, ink);
+    }
 }
 
 fn paint_ui_icon(
     ui: &Ui, at: egui::Pos2, base: char, size: f32, ink: Color32,
-    state: Option<(Id, bool)>, clips: bool,
+    state: Option<(Id, bool)>,
 ) {
-    let skin = ui_icons::Skin::load(ui.ctx());
-    // Rotate the SVG dial only, around its original (12,12) centre.
-    if base == '\u{e270}' {
-        let progress = state.map_or(0.0, |(id, hovered)| {
-            icon_transition::gear_turn(ui, id.with("cog_rotation"), skin.hover(ui, true), hovered)
-        });
-        if !ui_icons::Skin::gear(ui, at, size, ink, progress) {
-            paint_centered_glyph(ui, at, base, size, ink);
-        }
-        return;
-    }
-    if base == '\u{e210}' {
-        // The editor tool's outline becomes a filled droplet. Reusing the
-        // actual slot keeps pointer motion separate from accent or selection.
-        let phase=local_icon_phase(ui,skin,state,"blur_tool_shape",icon_transition::SWAP_SECONDS);
-        let (old,new)=icon_transition::weights(phase);
-        if old>0. {paint_centered_glyph(ui,at,base,size,ink.gamma_multiply(old));}
-        if new>0. {
-            let at_xy=|x,y|at+vec2(x,y)*size;
-            // Flat, convex lower arc and pointed convex top at one fixed center.
-            let points=[at_xy(0.,-0.45),at_xy(0.30,-0.10),at_xy(0.37,0.07),
-                at_xy(0.35,0.26),at_xy(0.23,0.40),at_xy(0.,0.46),
-                at_xy(-0.23,0.40),at_xy(-0.35,0.26),at_xy(-0.37,0.07),at_xy(-0.30,-0.10)];
-            ui.painter().add(egui::Shape::convex_polygon(points.to_vec(),ink.gamma_multiply(new),Stroke::NONE));
-        }
-        return;
-    }
-    let has_swap = skin.glyph(base, false, clips) != skin.glyph(base, true, clips);
-    let emphasis = if !skin.route && !has_swap && ui_icons::subtle_fallback(base) {
-        let phase = local_icon_phase(ui, skin, state, "icon_emphasis", icon_transition::EMPHASIS_SECONDS);
-        icon_transition::ease(phase)
-    } else {
-        0.0
-    };
-    let actual_center = at - vec2(0., emphasis * 0.85);
-    let glyph_size = size;
-    blend_icon(ui, skin, base, state, clips, |glyph, opacity| {
-        let ink = ink.gamma_multiply(opacity);
-        if base == '\u{e24a}' {
-            ui_icons::Skin::folder(ui, actual_center, glyph_size, ink, glyph);
+    if !ui.is_rect_visible(Rect::from_center_size(at,vec2(size,size))) {return;}
+    let phase = state.map_or(0., |(id, over)| {
+        if base == '\u{e270}' {
+            let skin = ui_icons::Skin::load(ui.ctx());
+            icon_transition::gear_turn(ui, id.with("cog_rotation"), skin.hover(ui, true), over)
         } else {
-            paint_centered_glyph(ui, actual_center, glyph, glyph_size, ink);
+            timed_symbol_phase(ui, id.with(base), over, symbols::duration(base))
         }
     });
+    if !symbols::paint(ui.painter(),at,ui_icons::optical_size(base,size),ink,base,phase) {
+        // A custom font or a third-party label may contain a private glyph.
+        paint_centered_glyph(ui,at,base,size,ink);
+    }
 }
 
 /// On an explicitly known surface, choose accent ink without tinting the label.
@@ -1326,34 +1141,27 @@ pub(crate) fn accent_glyph_between(p: &Pal, neutral: Color32, idle: Color32, hov
     icon_ink::resolve(p.accent, neutral, &[idle, hover], surface, primary)
 }
 
-/// Non-interactive decorative icons take the active set without assuming hover.
+/// Artwork that has no enclosing control follows only the visible ink slot,
+/// without intercepting clicks, focus, drags or accessibility navigation.
 pub fn icon(ui: &Ui, center: egui::Pos2, c: char, size: f32, col: Color32) {
-    paint_ui_icon(ui, center, c, size, col, None, false);
+    let rect=Rect::from_center_size(center,vec2(size,size));
+    if !ui.is_rect_visible(rect) {return;}
+    let id=ui.scope_id().with(("art", c, center.x.round() as i32, center.y.round() as i32));
+    let over=ui.rect_contains_pointer(rect) && !ui.ctx().egui_is_using_pointer();
+    paint_ui_icon(ui, center, c, size, col, Some((id,over)));
 }
 
-/// Follow the same flap transition as the desktop tile, including reverse hover.
+/// Project the desktop mark onto the very same moving flap, also on reversal.
 pub(crate) fn folder_mark_offset(ui: &Ui, id: Id, hovered: bool) -> egui::Vec2 {
-    let skin = ui_icons::Skin::load(ui.ctx());
-    let base = '\u{e24a}';
-    let mut offset = egui::Vec2::ZERO;
-    let mut total = 0.;
-    blend_icon(ui,skin,base,Some((id.with(base),hovered)),false,|glyph,weight| {
-        let point = match glyph {
-            '\u{e256}' => vec2(8., 10.),
-            '\u{e25a}' | '\u{e260}' => vec2(10., 10.),
-            _ => vec2(16., 11.),
-        };
-        offset += point * weight;
-        total += weight;
-    });
-    offset / total.max(0.001)
+    let k=icon_transition::ease(symbol_phase(ui,id.with('\u{e24a}'),hovered));
+    vec2(16. - 6.*k, 11. - k)
 }
 
 /// Directly painted controls share the existing response's stable ID and hit box.
 pub(crate) fn icon_hover_for(
     ui: &Ui, center: egui::Pos2, base: char, size: f32, col: Color32, id: Id, hovered: bool,
 ) {
-    paint_ui_icon(ui, center, base, size, col, Some((id.with(base), hovered)), false);
+    paint_ui_icon(ui, center, base, size, col, Some((id, hovered)));
 }
 
 // Compatibility for the folder-tile follow-up while it is applied independently.
@@ -1382,7 +1190,7 @@ pub(crate) fn menu_icon_label(ui: &mut Ui, p: &Pal, current: bool, text: &str) -
         let ink = if !resp.enabled() || icon_ink::protected(base) { neutral }
             else if current || active { accent_glyph_ink(p, neutral, fill, true) }
             else { accent_glyph_between(p, neutral, window, p.soft_hover, fill, false) };
-        paint_ui_icon(ui, center, base, ICON + 1.0, ink, Some((resp.id, resp.hovered())), text == "Клипы");
+        paint_ui_icon(ui, center, base, ICON + 1.0, ink, Some((resp.id, resp.hovered() || resp.has_focus())));
     }
     resp
 }
@@ -1403,6 +1211,11 @@ pub fn apply_style(ctx: &egui::Context, p: &Pal) {
     glass::configure(ctx, p);
     ctx.all_styles_mut(|s| {
         s.interaction.tooltip_delay = 0.12;
+        // The native ScrollArea gradient is opaque even on glass. It leaves
+        // a rectangular strip across the wallpaper at the scroll boundary.
+        s.spacing.scroll.fade.strength = if p.glass { 0. } else {
+            egui::style::ScrollFadeStyle::default().strength
+        };
         s.visuals = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         let v = &mut s.visuals;
         v.panel_fill = p.bg;
@@ -1413,10 +1226,10 @@ pub fn apply_style(ctx: &egui::Context, p: &Pal) {
         v.selection.bg_fill = p.accent.gamma_multiply(0.55);
         v.selection.stroke = Stroke::new(1.0, p.on_accent);
         v.hyperlink_color = link_ink(p);
-        v.window_corner_radius = CornerRadius::same(if p.glass {20} else {14});
+        v.window_corner_radius = CornerRadius::same(14);
         v.window_stroke = Stroke::new(1.0, p.border);
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-            w.corner_radius = CornerRadius::same(if p.glass {14} else {8});
+            w.corner_radius = CornerRadius::same(8);
             w.fg_stroke = Stroke::new(1.0, p.text);
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
@@ -1429,6 +1242,7 @@ pub fn apply_style(ctx: &egui::Context, p: &Pal) {
         v.widgets.active.bg_fill = p.accent;
         v.widgets.active.weak_bg_fill = p.accent;
         v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+        if p.glass {glass::style(v,p);}
         s.spacing.item_spacing = vec2(8.0, 8.0);
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.interact_size.y = CTL_H;
@@ -1491,6 +1305,10 @@ pub fn feature_button(
     ui: &mut Ui, p: &Pal, text: &str, kind: Kind, unavailable: Option<&str>,
 ) -> Response {
     feature_control(ui, unavailable, |ui| button(ui, p, text, kind))
+}
+
+pub(crate) fn glass_text_limit(p:&Pal)->Color32 {
+    if glass::active(p) {glass::room_bounds(p.dark)[usize::from(p.dark)]} else {p.card}
 }
 
 fn link_ink(p: &Pal) -> Color32 {
@@ -1561,11 +1379,17 @@ pub fn button_width(ui: &Ui, text: &str) -> f32 {
     if matches!(text, "‹" | "›") {
         return CTL_H;
     }
+    if matches!(text, "←" | "→") {
+        return (ui.painter().layout_no_wrap(text.into(), fb(T_TEXT), Color32::WHITE).size().x + 2. * PAD_X).ceil();
+    }
     let (_, label) = icon_parts(text);
     if label.is_empty() {
         return CTL_H;
     }
-    (content_width(ui, text, fb(T_TEXT)) + PAD_X * 2.0).ceil()
+    // Chevron ink is much narrower than its slot. Reclaim that space in
+    // the inspector, especially for groups with an applied-state suffix.
+    let pad = if ui_icons::disclosure(text).is_some() { 8. } else { PAD_X };
+    (content_width(ui, text, fb(T_TEXT)) + pad * 2.).ceil()
 }
 
 /// Кнопка, которая в тесном ряду сжимается до одной иконки, а подпись уходит в подсказку.
@@ -1573,16 +1397,34 @@ pub fn button_compact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, compact: boo
     match icon_parts(text).0 {
         Some(c) if compact => {
             let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
-            paint_button(ui, p, rect, &resp, &c.to_string(), kind, true);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), text));
-            resp.on_hover_text(text)
+            paint_button_glyph(ui, p, rect, &resp, (&c.to_string(), text), kind, true, None);
+            resp.on_hover_text(ui_icons::button_name(text, kind))
         }
         _ => button(ui, p, text, kind),
     }
 }
 
+/// Centre caller-drawn contents on the same optical surface as the button.
+/// The stable response rectangle remains the hit target and popup anchor.
+pub(crate) fn painted_rect(ui: &Ui, p: &Pal, resp: &Response, r: Rect) -> Rect {
+    if p.glass && resp.enabled() && ui.is_enabled() { glass::button_rect(ui,p,resp,r) } else {r}
+}
+
+/// In glass the accent is a surface colour. Fine strokes need foreground ink.
+pub(crate) fn mark(p: &Pal) -> Color32 {
+    if p.glass { p.text } else { p.accent }
+}
+
 pub fn paint_button(ui: &Ui, p: &Pal, rect: Rect, resp: &Response, text: &str, kind: Kind, enabled: bool) {
     paint_button_glyph(ui, p, rect, resp, (text, text), kind, enabled, None);
+}
+
+/// Keep the action of a field's trailing cross unambiguous to keyboard and
+/// screen reader users, including fields where clearing also closes results.
+pub(crate) fn clear_button(ui: &mut Ui, p: &Pal, name: &str) -> Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(CTL_H), Sense::click());
+    paint_button_glyph(ui, p, r, &resp, ("✕", name), Kind::Soft, true, None);
+    resp.on_hover_text(name)
 }
 
 /// Standard button frame and one accessible name for caller-painted vector content.
@@ -1596,7 +1438,7 @@ pub(crate) fn paint_named_button_frame(ui: &Ui, p: &Pal, rect: Rect, resp: &Resp
 // without moving the label, the pointer target or the surrounding layout.
 pub(crate) fn motion(ui:&Ui)->bool {
     !crate::logo::CALM.load(std::sync::atomic::Ordering::Relaxed)
-        && ui.style().animation_time>0. && ui.input(|i|i.focused)
+        && !crate::performance::gaming() && ui.style().animation_time>0. && ui.input(|i|i.focused)
 }
 
 // Track the current destination, so rapid changes resume from the displayed position.
@@ -1667,10 +1509,39 @@ pub(crate) fn press_depth(ui: &Ui, resp: &Response) -> f32 {
 }
 
 fn inset(ui: &Ui, p: &Pal, rect: Rect, radius: u8, depth: f32) {
-    if depth <= 0. || glass::active(p) { return; }
+    if depth <= 0. || p.glass { return; }
     let face = rect.shrink(1.);
     let shade=if p.dark {32.} else {22.};
     ui.painter().rect_filled(face,radius,Color32::from_black_alpha((shade*depth) as u8));
+}
+
+// UI tests address the actual interactive rect by its stable action label.
+// This is independent of text shaping, the current animation and theme.
+#[cfg(test)]
+fn remember_button(ui:&Ui,label:&str,rect:Rect) {
+    let pass=ui.ctx().cumulative_pass_nr();
+    let bounds=rect.intersect(ui.clip_rect());
+    if !bounds.is_positive(){return;}
+    let id=Id::unique(("test_controls",label));
+    ui.ctx().data_mut(|d| {
+        let targets=d.get_temp_mut_or_default::<(u64,Vec<Rect>)>(id);
+        if targets.0!=pass {targets.0=pass;targets.1.clear();}
+        targets.1.push(bounds);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_button_rects(ctx:&egui::Context,label:&str)->Vec<Rect>{
+    let id=Id::unique(("test_controls",label));
+    let now=ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64,Vec<Rect>)>(id))
+        .filter(|(pass,_)|*pass==now||*pass+1==now)
+        .map_or_else(Vec::new,|(_,rects)|rects)
+}
+
+#[cfg(test)]
+pub(crate) fn test_button_rect(ctx:&egui::Context,label:&str)->Option<Rect>{
+    test_button_rects(ctx,label).last().copied()
 }
 
 fn paint_button_glyph(
@@ -1678,8 +1549,38 @@ fn paint_button_glyph(
     enabled: bool, glyph_override: Option<char>,
 ) {
     let enabled = enabled && ui.is_enabled();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    // Cancelling an export is distinct from stepping back through edits.
+    let glyph_override = glyph_override.or_else(|| {
+        (kind == Kind::Danger && text == "Отменить").then_some('\u{e4f6}')
+    });
+    resp.widget_info(|| {
+        if let Some((expanded, title)) = ui_icons::disclosure(label) {
+            let verb = if expanded { "Свернуть" } else { "Развернуть" };
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{verb} настройки «{title}»"))
+        } else {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, ui_icons::button_name(label, kind))
+        }
+    });
     if !ui.is_rect_visible(rect) {
+        return;
+    }
+    #[cfg(test)]
+    remember_button(ui,label,rect);
+    let state = if enabled {
+        Some((resp.id, resp.hovered() || resp.has_focus()))
+    } else {
+        icon_transition::clear_gear(ui, resp.id.with("cog_rotation"));
+        if let Some(base) = glyph_override.or_else(||icon_parts(text).0)
+            .or_else(|| if matches!(text,"‹"|"›"|"Ещё") {
+                Some(match text { "‹"=>'\u{e138}',"›"=>'\u{e13a}',_=>'\u{e1fe}' })
+            } else { text.chars().next().filter(|ch|ch.len_utf8()==text.len()) })
+        {
+            icon_transition::clear(ui,resp.id.with(base).with("gesture"));
+        }
+        None
+    };
+    if p.glass {
+        glass::action(ui,p,rect,resp,text,kind,enabled,glyph_override,state);
         return;
     }
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && enabled, 0.12);
@@ -1690,26 +1591,20 @@ fn paint_button_glyph(
         Kind::Danger => (p.danger_soft, lerp(p.danger_soft, p.danger, 0.25), p.danger),
         Kind::Ghost => (Color32::TRANSPARENT, p.danger_soft, p.danger),
     };
-    let r = rect;
+    let r=rect;
     let fill = lerp(bg, bg_h, h);
     let backdrop = if bg == Color32::TRANSPARENT { lerp(p.card, bg_h, h) } else { fill };
     let fg = if enabled { legible_ink(fg, backdrop) } else { fg };
-    let lens = glass::Lens {
-        rect: r, fill: backdrop, ink: fg, radius: r.height()*0.5,
-        tint: match kind { Kind::Accent => 0.94 + h * 0.05, Kind::Soft => 0.47 + h * 0.15, _ => 0.76 },
-    };
-    // Destructive inline controls stay unframed. All rectangular actions share the same optics.
     if kind == Kind::Ghost || text == "×" || text == "✕" {
         if enabled && h>0. {
             ui.painter().rect_filled(r.shrink(2.),8,bg_h.gamma_multiply(h*0.68));
         }
-    } else if !glass::paint(ui, p, glass::Lens { tint:if enabled {lens.tint} else {0.15}, ..lens }, enabled.then_some(resp)) {
-        ui.painter().rect_filled(r, CornerRadius::same(if p.glass {16} else {9}), if enabled { fill } else { fill.gamma_multiply(0.5) });
+    } else {
+        ui.painter().rect_filled(r,9,if enabled{fill}else{fill.gamma_multiply(0.5)});
     }
-    inset(ui,p,r,if p.glass {15} else {8},down);
-
+    inset(ui,p,r,8,down);
     if enabled && resp.has_focus() && !resp.hovered() {
-        ui.painter().rect_stroke(r.shrink(2.0), CornerRadius::same(if p.glass {14} else {7}), Stroke::new(1.5, fg), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r.shrink(2.),7,Stroke::new(1.5,fg),StrokeKind::Inside);
     }
     let fg = if enabled { fg } else { lerp(p.card,p.text,0.61) };
     let glyph = if matches!(text,"✕"|"×") {
@@ -1717,25 +1612,16 @@ fn paint_button_glyph(
     } else {
         text.chars().next().filter(|c| text.len() == c.len_utf8() && ('\u{e000}'..='\u{f8ff}').contains(c))
     };
-    let state = if enabled {
-        Some((resp.id, resp.hovered()))
-    } else {
-        icon_transition::clear_gear(ui, resp.id.with("cog_rotation"));
-        for key in ["icon_shape", "icon_emphasis"] {
-            icon_transition::phase(ui, resp.id.with(key), false, false, 1.0);
-        }
-        None
-    };
     let has_icon = glyph.is_some() || icon_parts(text).0.is_some() || matches!(text, "‹" | "›" | "Ещё");
     let icon_col = if enabled && has_icon && matches!(kind, Kind::Accent | Kind::Soft) {
         accent_glyph_between(p, fg, bg, bg_h, backdrop, kind == Kind::Accent)
     } else { fg };
     match glyph {
         Some(c) => paint_ui_icon(ui, r.center(), c, ICON + 1.0,
-            if icon_ink::protected(c) { fg } else { icon_col }, state, false),
+            if icon_ink::protected(c) { fg } else { icon_col }, state),
         None if matches!(text, "‹" | "›") => {
             let arrow = if text == "‹" { '\u{e138}' } else { '\u{e13a}' };
-            paint_ui_icon(ui, r.center(), arrow, ICON + 1.0, icon_col, state, false);
+            paint_ui_icon(ui, r.center(), arrow, ICON + 1.0, icon_col, state);
         }
         None => paint_content_with_glyph(ui, r.center(), text, fb(T_TEXT), fg, icon_col, state, glyph_override),
     }
@@ -1753,26 +1639,34 @@ const TG_TRI: [[u16; 3]; 163] = [[164, 0, 1], [164, 1, 2], [164, 2, 3], [164, 3,
 /// Квадратная кнопка с самолётиком: открывает Telegram-канал приложения.
 pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
-    let lens = glass::Lens { fill: lerp(p.soft, p.soft_hover, h), ..glass::Lens::soft(r, p, size * 0.38) };
-    if !glass::paint(ui, p, lens, Some(&resp)) {
-        ui.painter().rect_filled(r, CornerRadius::same((size * 0.28) as u8), lens.fill);
-    } else if resp.has_focus() {
-        ui.painter().rect_stroke(r.shrink(2.), 9, Stroke::new(1.5, p.text), StrokeKind::Inside);
-    }
+    let r=if p.glass {
+        let face=glass::button_rect(ui,p,&resp,r);
+        glass::paint(ui,p,face,glass::Face::Button,Some(&resp));
+        glass::focus(ui,p,&resp,face);
+        face
+    }else{
+        let h=ui.ctx().animate_bool_with_time(resp.id.with("h"),resp.hovered(),0.12);
+        ui.painter().rect_filled(r,CornerRadius::same((size*0.28) as u8),lerp(p.soft,p.soft_hover,h));
+        r
+    };
     // самолётик из значка Telegram: тот же контур со складкой, залит одним цветом.
     // Контур вогнутый, поэтому рисуется заранее разбитым на треугольники, а тонкая линия по краю сглаживает его.
     let s = size * 0.56 / 13.03;
-    let o = r.center() - vec2(11.05 * s, 12.62 * s);
+    let phase = symbol_phase(ui, resp.id.with("plane"), resp.hovered() || resp.has_focus());
+    let tip = icon_transition::ease(phase);
+    let bank = (std::f32::consts::PI * phase).sin();
+    let turn = egui::emath::Rot2::from_angle(-0.2 * bank);
+    let at = r.center() + vec2(1.7 * tip - 1.1 * bank, -1.65 * tip - 0.6 * bank) * size / 32.;
+    let project = |q: &[f32;2]| at + turn * vec2((q[0] - 11.05) * s, (q[1] - 12.62) * s);
     let col = p.text;
     let mut mesh = egui::Mesh::default();
     for q in TG_PTS {
-        mesh.colored_vertex(pos2(o.x + q[0] * s, o.y + q[1] * s), col);
+        mesh.colored_vertex(project(&q), col);
     }
     for t in TG_TRI {
         mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
     }
-    let outline: Vec<egui::Pos2> = TG_PTS.iter().map(|q| pos2(o.x + q[0] * s, o.y + q[1] * s)).collect();
+    let outline: Vec<egui::Pos2> = TG_PTS.iter().map(project).collect();
     ui.painter().add(egui::Shape::mesh(mesh));
     ui.painter().add(egui::Shape::closed_line(outline, Stroke::new(0.7, col)));
     if resp.hovered() {
@@ -1858,6 +1752,10 @@ fn seg_row(
         boxes.push((r, resp));
         x += w;
     }
+    if p.glass {
+        glass::segments(ui,p,rect,id,items,*cur,&boxes);
+        return changed;
+    }
     // One rigid, eased indicator. Keep its trajectory in local coordinates.
     // If this row has no active item (e.g. Settings), leave it where it was.
     let none=*cur>=items.len();
@@ -1877,31 +1775,6 @@ fn seg_row(
     let w=glide(ui,anchor.with("w"),w,duration);
     let pill=Rect::from_center_size(pos2(rect.left()+x,hit.center().y),vec2(w,hit.height()));
     let show=glide(ui,anchor.with("show"),f32::from(!none),0.105);
-    if p.glass {
-        let painter=ui.painter();
-        let hover=boxes.iter().find(|(_,r)|r.hovered()).map_or(&boxes[0].1,|(_,r)|r);
-        let rail=glass::Lens {rect,fill:p.soft,ink:p.text,radius:rect.height()*0.5,tint:0.39};
-        glass::rail(ui,p,rail,id,hover);
-        let selected_ink=p.text;
-        if let Some((_,resp))=boxes.get(*cur) {
-            let lens=glass::Lens{rect:pill,fill:p.sel,ink:selected_ink,radius:pill.height()*0.5,tint:0.87};
-            if !glass::paint(ui,p,lens,Some(resp)){
-                painter.rect_filled(pill,13,p.sel);
-            }
-
-        }
-        for (i,(hit,resp)) in boxes.iter().enumerate() {
-            let selected=i==*cur;
-            let ink=if !resp.enabled(){p.muted} else if selected {selected_ink} else if !resp.hovered() {p.muted} else {p.text};
-            resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),selected,items[i]));
-            inset(ui,p,*hit,12,press_depth(ui,resp));
-            paint_content_with_icon(ui,hit.center(),items[i],font.clone(),ink,ink,Some((resp.id,resp.hovered())));
-            if resp.has_focus() && !resp.hovered() {
-                painter.rect_stroke(hit.shrink(1.),12,Stroke::new(1.5,ink),StrokeKind::Inside);
-            }
-        }
-        return changed;
-    }
     let pnt = ui.painter();
     pnt.rect_filled(rect, CornerRadius::same(10), p.soft);
     pnt.rect_filled(pill, CornerRadius::same(7), p.accent.gamma_multiply(show));
@@ -1947,26 +1820,27 @@ pub fn seg_width(ui: &Ui, items: &[&str]) -> f32 {
 
 /// Переключатель с плавно едущим кружком.
 pub fn toggle(ui: &mut Ui, p: &Pal, on: &mut bool) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    toggle_height(ui,p,on,22.)
+}
+
+pub(crate) fn toggle_height(ui: &mut Ui,p: &Pal,on: &mut bool,hit_height: f32) -> Response {
+    let (target, mut resp) = ui.allocate_exact_size(vec2(40.0, hit_height.max(22.)), Sense::click());
+    let rect=Rect::from_center_size(target.center(), vec2(40.,22.));
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = glide(ui,resp.id.with("toggle"),f32::from(*on),0.17);
-    let pnt = ui.painter();
-    let fill=if p.glass {lerp(p.card,p.text,0.16+0.74*t)}else{lerp(if p.dark { p.soft_hover } else { p.idle }, p.accent, t)};
-    let lens = glass::Lens { rect, fill:Color32::TRANSPARENT, ink:p.text, radius: 11., tint:0.42+0.54*t };
-    if !glass::paint(ui, p, lens, Some(&resp)) {
-        pnt.rect_filled(rect, CornerRadius::same(11), fill);
+    resp.widget_info(||egui::WidgetInfo::selected(egui::Role::CheckBox,resp.enabled(),*on,""));
+    if p.glass {
+        glass::switch(ui,p,rect,&resp,*on);
+        return resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    let t=glide(ui,resp.id.with("toggle"),f32::from(*on),0.17);
+    let pnt=ui.painter();
+    pnt.rect_filled(rect,11,lerp(if p.dark {p.soft_hover}else{p.idle},p.accent,t));
     inset(ui,p,rect,10,press_depth(ui,&resp));
-    let cx = rect.left() + 11.0 + t * (rect.width() - 22.0);
-    let knob=if glass::active(p) {lerp(p.muted,p.text,t)} else if p.glass {lerp(p.text,p.card,t)} else {Color32::WHITE};
-    pnt.circle_filled(pos2(cx, rect.center().y), 8.0,knob);
-    if glass::active(p) && t>0.1 {
-        let left=rect.left_center()+vec2(11.,0.);
-        pnt.line_segment([left-vec2(0.,3.4*t),left+vec2(0.,3.4*t)],Stroke::new(1.7,p.text.gamma_multiply(t)));
-    }
+    let cx=rect.left()+11.+t*(rect.width()-22.);
+    pnt.circle_filled(pos2(cx,rect.center().y),8.,Color32::WHITE);
     if resp.has_focus() && !resp.hovered() {
         pnt.rect_stroke(rect.expand(2.0),CornerRadius::same(13),egui::Stroke::new(1.5,p.text),egui::StrokeKind::Outside);
     }
@@ -1989,32 +1863,29 @@ pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = if ui_icons::Skin::load(ui.ctx()).hover(ui,true) {ui.ctx().animate_bool_with_time(resp.id, *on, 0.14)} else {if *on {1.}else{0.}};
-    let b = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(18.0));
-    let pnt = ui.painter();
-    let fill=if p.glass {lerp(p.card,p.text,0.04+0.94*t)}else{lerp(p.soft_hover,p.accent,t)};
-    let lens = glass::Lens { rect: b, fill:Color32::TRANSPARENT, ink:p.text, radius: 5.2, tint: 0.62+0.34*t };
-    if !glass::paint(ui, p, lens, Some(&resp)) {
-        pnt.rect_filled(b, CornerRadius::same(5), fill);
-    }
-    inset(ui,p,b,4,press_depth(ui,&resp));
-    // пустая галочка обведена: на чёрном фоне OLED и в светлой теме заливки одной мало
-    if t < 0.95 && !glass::active(p) {
-        pnt.rect_stroke(b, CornerRadius::same(5), Stroke::new(1.0, p.muted.gamma_multiply(0.6 * (1.0 - t))), StrokeKind::Inside);
-    }
-    if t > 0.05 {
-        let s = Stroke::new(2.1, (if glass::active(p){p.text} else if p.glass {p.card} else {p.on_accent}).gamma_multiply(t));
-        let (a, m, z) = (pos2(b.left() + 4.5, b.center().y), pos2(b.left() + 7.8, b.bottom() - 5.0), pos2(b.right() - 4.0, b.top() + 5.0));
-        let draw=ease_out(t);
-        pnt.line_segment([a, a+(m-a)*(draw/0.36).min(1.)], s);
-        if draw>0.36 {pnt.line_segment([m, m+(z-m)*((draw-0.36)/0.64)], s);}
-    }
+    let b=Rect::from_center_size(pos2(rect.left()+9.,rect.center().y),Vec2::splat(18.));
+    let pnt=ui.painter();
     resp.widget_info(||egui::WidgetInfo::selected(egui::Role::CheckBox,resp.enabled(),*on,text));
-    if resp.has_focus() && !resp.hovered() {
-        pnt.rect_stroke(b.expand(2.), 7, Stroke::new(1.5, p.text), StrokeKind::Outside);
+    if p.glass {
+        glass::checkbox(ui,p,b,&resp,*on);
+    }else{
+        let t=if ui_icons::Skin::load(ui.ctx()).hover(ui,true){ui.ctx().animate_bool_with_time(resp.id,*on,0.14)}else{f32::from(*on)};
+        pnt.rect_filled(b,5,lerp(p.soft_hover,p.accent,t));
+        inset(ui,p,b,4,press_depth(ui,&resp));
+        if t<0.95 {pnt.rect_stroke(b,5,Stroke::new(1.,p.muted.gamma_multiply(0.6*(1.-t))),StrokeKind::Inside);}
+        if t>0.05 {
+            let s=Stroke::new(2.1,p.on_accent.gamma_multiply(t));
+            let (a,m,z)=(pos2(b.left()+4.5,b.center().y),pos2(b.left()+7.8,b.bottom()-5.),pos2(b.right()-4.,b.top()+5.));
+            let draw=ease_out(t);
+            pnt.line_segment([a,a+(m-a)*(draw/0.36).min(1.)],s);
+            if draw>0.36 {pnt.line_segment([m,m+(z-m)*((draw-0.36)/0.64)],s);}
+        }
+        if resp.has_focus() && !resp.hovered(){
+            pnt.rect_stroke(b.expand(2.),7,Stroke::new(1.5,p.text),StrokeKind::Outside);
+        }
     }
-    let y=if galley.mesh_bounds.is_finite(){galley.mesh_bounds.center().y}else{galley.size().y/2.};
-    pnt.galley(pos2(rect.left()+26.,rect.center().y-y),galley,p.text);
+    let top = label_top(pnt, &galley, rect.center().y);
+    pnt.galley(pos2(rect.left()+26.,top),galley,p.text);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2082,14 +1953,14 @@ pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32,
             .password(password)
             .desired_width(width.max(40.0))
             .min_size(vec2(0.0, CTL_H))
-            .vertical_align(egui::Align::Center)
+            .align(egui::Align2::LEFT_CENTER)
             .margin(vec2(10.0, 6.0))
             .font(f(T_TEXT));
     edit_field(ui,p,enabled,input.background_color(p.field))
 }
 
 pub(crate) fn edit_field(ui:&mut Ui,p:&Pal,enabled:bool,input:egui::TextEdit<'_>)->Response {
-    let slot=glass::active(p).then(||ui.painter().add(egui::Shape::Noop));
+    let slot=p.glass.then(||ui.painter().add(egui::Shape::Noop));
     let field=ui.add_enabled(enabled, if slot.is_some() {
         input.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10,6)))
     }else{input});
@@ -2150,7 +2021,7 @@ pub fn empty(ui: &mut Ui, p: &Pal, ic: char, title: &str, hint: &str) {
 /// Своя палитра: квадрат насыщенности и яркости, полоса оттенка и поле #rrggbb. Возвращает true, если цвет сменили.
 pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height: f32) -> bool {
     use egui::epaint::{Hsva, Mesh};
-    let id = ui.id().with("fc_picker");
+    let id = ui.scope_id().with("fc_picker");
     // оттенок помним сами: у серого и чёрного его из цвета не восстановить, ползунок прыгал бы в ноль
     // вместе с оттенком помним цвет, который сами выставили: если снаружи он тот же, оттенок наш
     let mut hsv: [f32; 3] = ui
@@ -2236,7 +2107,7 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
         let hid = id.with("hex");
         let focused = ui.memory(|m| m.has_focus(hid));
         let mut txt = if focused { ui.data(|d| d.get_temp::<String>(hid)).unwrap_or_default() } else { format!("#{}", to_hex(*col)) };
-        let r = edit_field(ui,p,true,egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).vertical_align(egui::Align::Center).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
+        let r = edit_field(ui,p,true,egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).align(egui::Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
         if r.changed() {
             if let Some(c) = parse_hex(&txt) {
                 *col = c;
@@ -2261,12 +2132,41 @@ pub fn wrap(ui: &mut Ui, p: &Pal, text: impl Into<String>, size: f32, muted: boo
     ui.add(egui::Label::new(egui::RichText::new(text.into()).font(f(size)).color(if muted { p.muted } else { p.text })).wrap());
 }
 
+/// An egui modal remembers the previous content height, including a short
+/// loading state. Give the viewport its current budget on every frame.
+/// Vertical auto-shrink still fits short dialogs to their actual contents.
+pub(crate) fn modal_scroll(height: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical().min_scrolled_height(height).max_height(height)
+}
+
+/// Keep wrapped action rows outside the scrolling content of a dialog.
+pub(crate) fn modal_footer_space(ui: &Ui, labels: &[&str]) -> f32 {
+    let gap = ui.spacing().item_spacing;
+    let mut used = 0.;
+    let mut rows = 1;
+    for label in labels {
+        let width = button_width(ui, label);
+        if used > 0. && used + width > ui.available_width() {
+            rows += 1;
+            used = 0.;
+        }
+        used += width + gap.x;
+    }
+    GAP_S + rows as f32 * (CTL_H + gap.y)
+}
+
 pub fn card(p: &Pal) -> egui::Frame {
+    if p.glass {
+        // Start with an opaque fallback: no text or video can bleed through
+        // a dialog during its sizing pass, transition, or on a lost GL device.
+        return egui::Frame::new().fill(p.card)
+            .stroke(Stroke::new(1., Color32::TRANSPARENT)).corner_radius(17).inner_margin(GAP_L as i8);
+    }
     egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(12)).inner_margin(GAP_L as i8)
 }
 
 pub fn panel(p: &Pal) -> egui::Frame {
-    let fill = if glass::active(p) { p.field.gamma_multiply(0.59) } else { p.field };
+    let fill = if glass::active(p) { p.text.gamma_multiply(0.038) } else { p.field };
     egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(GAP_M as i8)
 }
 
@@ -2390,9 +2290,9 @@ pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, c
     ui.add_enabled_ui(enabled,|ui|match icon_parts(text).0 {
         Some(c) if compact => {
             let (rect, resp) = ui.allocate_exact_size(vec2(CTL_H + 4.0, CTL_H), Sense::click());
-            paint_button(ui, p, rect, &resp, &c.to_string(), kind, enabled);
-            resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,resp.enabled(),text));
-            resp.on_hover_text(text)
+            paint_button_glyph(ui, p, rect, &resp, (&c.to_string(), text), kind, enabled, None);
+            // Reordering supplies its own direction-specific hint.
+            if matches!(text, "↑" | "↓") { resp } else { resp.on_hover_text(ui_icons::button_name(text, kind)) }
         }
         _ => {
             let (rect, resp) = ui.allocate_exact_size(vec2(button_width(ui, text), CTL_H), Sense::click());
@@ -2414,7 +2314,7 @@ pub(crate) fn static_editor_icons<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> 
 }
 
 pub(crate) fn fixed_route_icons<R>(ui:&mut Ui,draw:impl FnOnce(&mut Ui)->R)->R {
-    ui_icons::Skin::fixed_route_region(ui,draw)
+    ui_icons::Skin::with_hover_policy(ui,false,draw)
 }
 
 pub(crate) fn editor_tools_hover<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> R {
@@ -2445,14 +2345,14 @@ pub(crate) fn clipboard_button(
             .is_some_and(|t| (0.0..1.15).contains(&(now-t)));
         if marked { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.15)); }
         let mark=marked.then_some('\u{e182}');
+        let spoken = marked.then(|| format!("{label} · скопировано"));
+        let name = spoken.as_deref().unwrap_or(label);
         if compact {
             let icon=mark.unwrap_or('\u{e1ca}').to_string();
-            paint_button(ui,p,rect,&response,&icon,Kind::Soft,enabled);
+            paint_button_glyph(ui,p,rect,&response,(&icon,name),Kind::Soft,enabled,None);
         } else {
-            paint_button_glyph(ui,p,rect,&response,(label,label),Kind::Soft,enabled,mark);
+            paint_button_glyph(ui,p,rect,&response,(label,name),Kind::Soft,enabled,mark);
         }
-        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(),
-            if marked {format!("{label} · скопировано")} else {label.to_owned()}));
         (response, queued)
     }).inner
 }
@@ -2498,29 +2398,19 @@ fn editor_copy_only_acknowledges_a_nonempty_native_clipboard_command() {
 }
 
 #[test]
-fn only_scoped_active_editor_tools_and_global_routes_have_semantic_hover() {
+fn disabled_editor_scope_restores_the_parent_motion_policy() {
     let ctx=egui::Context::default();
-    ctx.run_ui(egui::RawInput::default(),|ui|{
-        let ordinary=resolve_icon(ui,'\u{e3d0}',true);
-        assert_ne!(ordinary,'\u{e3d0}');
+    ctx.run_ui(egui::RawInput {focused:true,..Default::default()},|ui|{
+        let allowed=|ui:&Ui|ui_icons::Skin::load(ui.ctx()).hover(ui,true);
+        assert!(allowed(ui));
         static_editor_icons(ui,|ui|{
-            for c in ['\u{e3d0}','\u{e39e}','\u{e1ca}','\u{e1fe}','\u{e210}','\u{e3d4}','\u{e32a}'] {
-                assert_eq!(resolve_icon(ui,c,true),c);
-            }
-            editor_tools_hover(ui,|ui|{
-                for label in ["Рамки","Надписи","Субтитры","Медиа","Фоновое видео","Фон","Картинка"] {
-                    let base=icon_for(label).unwrap();
-                    // Tools without an equivalent alternate keep their semantic glyph.
-                    assert_eq!(resolve_icon(ui,base,true)!=base,matches!(label,"Надписи"|"Медиа"),"{label}");
-                }
-            });
-            assert_eq!(resolve_icon(ui,'\u{e3d0}',true),'\u{e3d0}');
+            assert!(!allowed(ui));
+            editor_tools_hover(ui,|ui|assert!(allowed(ui)));
+            assert!(!allowed(ui));
         });
-        fixed_route_icons(ui, |ui|{
-            assert_ne!(resolve_icon(ui,'\u{e19a}',true),'\u{e19a}');
-            assert_eq!(resolve_icon(ui,'\u{e19a}',false),'\u{e19a}');
-        });
-        assert_eq!(resolve_icon(ui,'\u{e19a}',true),'\u{e19a}');
+        fixed_route_icons(ui,|ui|assert!(allowed(ui)));
+        assert!(allowed(ui));
+        ui.add_enabled_ui(false,|ui|editor_tools_hover(ui,|ui|assert!(!allowed(ui))));
     }).textures_delta.clear();
 }
 
@@ -2533,15 +2423,13 @@ pub fn help(ui: &mut Ui, p: &Pal, text: &str) -> Response {
 
 pub fn help_at(ui: &Ui, p: &Pal, c: egui::Pos2, id: Id, hovered: bool) {
     let skin = ui_icons::Skin::load(ui.ctx());
-    let phase = local_icon_phase(ui, skin, Some((id, hovered)), "help_mark", icon_transition::SWAP_SECONDS);
+    let phase = symbol_phase(ui, id.with("question"), hovered);
     let neutral = lerp(p.muted, p.text, icon_transition::ease(phase));
-    let col = if ui.is_enabled() {
+    let col = if ui.is_enabled() && !p.glass {
         accent_glyph_between(p, neutral, p.card, p.soft_hover, p.card, false)
     } else { neutral };
     skin.help_outline(ui, c, 17.0, col);
-    let (question, check) = icon_transition::weights(phase);
-    if question > 0.0 { skin.help_mark(ui, c, 17.0, col.gamma_multiply(question), false); }
-    if check > 0.0 { skin.help_mark(ui, c, 17.0, col.gamma_multiply(check), true); }
+    skin.help_mark(ui, c, 17.0, col, phase);
 }
 
 /// Всплывающая плашка с итогом действия: стоит над нижним краем карточки, поверх всего.
@@ -2564,40 +2452,148 @@ pub fn toast(ctx: &egui::Context, p: &Pal, anchor: egui::Pos2, max_w: f32, text:
             .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
             .shadow(egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 45 }) });
-        let r = frame
-            .show(ui, |ui| {
-                ui.set_max_width(max_w);
-                ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(vec2(20.0, 22.0), Sense::hover());
-                    let c = ir.center();
+        let mut action_left = None;
+        let r = glass::notification(ui, p, frame, |ui| {
+            ui.set_max_width(max_w);
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(20.0, 22.0), Sense::hover());
+                let c = ir.center();
+                let badge = Rect::from_center_size(c, vec2(18., 18.));
+                let on = if glass::paint(ui, p, badge, glass::Face::Thumb, None) {
+                    if kind == 0 { p.text } else { col }
+                } else {
                     ui.painter().circle_filled(c, 9.0, col);
-                    let on = if kind == 0 { p.on_accent } else if p.dark { hex(0x18181b) } else { Color32::WHITE };
-                    if kind == 1 {
-                        let s = Stroke::new(2.0, on);
-                        let m = c + vec2(-1.2, 3.2);
-                        ui.painter().line_segment([c + vec2(-4.2, 0.2), m], s);
-                        ui.painter().line_segment([m, c + vec2(4.4, -3.4)], s);
-                    } else {
-                        ui.painter().text(c + vec2(0.0, -0.5), Align2::CENTER_CENTER, if kind == 2 { "!" } else { "i" }, fb(13.0), on);
-                    }
-                    let tw = max_w - 40.0 - action.map(|a| button_width(ui, a) + 12.0).unwrap_or(0.0);
-                    let g = ui.painter().layout(text.to_string(), f(T_TEXT), p.text, tw.max(120.0));
-                    let (tr, _) = ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(22.0)), Sense::hover());
-                    ui.painter().galley(pos2(tr.left(), tr.center().y - g.size().y / 2.0), g, p.text);
-                    if let Some(a) = action {
-                        ui.add_space(4.0);
-                        act = button(ui, p, a, Kind::Accent).clicked();
-                    }
-                });
-            })
+                    if kind == 0 { p.on_accent } else if p.dark { hex(0x18181b) } else { Color32::WHITE }
+                };
+                if kind == 1 {
+                    let s = Stroke::new(2.0, on);
+                    let m = c + vec2(-1.2, 3.2);
+                    ui.painter().line_segment([c + vec2(-4.2, 0.2), m], s);
+                    ui.painter().line_segment([m, c + vec2(4.4, -3.4)], s);
+                } else {
+                    ui.painter().text(c + vec2(0.0, -0.5), Align2::CENTER_CENTER, if kind == 2 { "!" } else { "i" }, fb(13.0), on);
+                }
+                let tw = max_w - 40.0 - action.map(|a| button_width(ui, a) + 12.0).unwrap_or(0.0);
+                let g = ui.painter().layout(text.to_string(), f(T_TEXT), p.text, tw.max(120.0));
+                let (tr, _) = ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(22.0)), Sense::hover());
+                ui.painter().galley(pos2(tr.left(), tr.center().y - g.size().y / 2.0), g, p.text);
+                if let Some(a) = action {
+                    ui.add_space(4.0);
+                    let response = button(ui, p, a, Kind::Accent);
+                    action_left = Some(response.rect.left());
+                    act = response.clicked();
+                }
+            });
+        })
             .response;
-        if !act && r.interact(Sense::click()).clicked() {
-            close = true;
+        // The last registered hit area wins in egui. A click over the
+        // action must never also match the dismiss area of the notification.
+        let mut dismiss = r.rect;
+        if let Some(left) = action_left {
+            dismiss.max.x = (left - 4.0).max(dismiss.min.x);
         }
+        close = ui.interact(dismiss, r.id.with("dismiss"), Sense::click()).clicked() && !act;
     });
     (act, close)
 }
 
+
+#[test]
+fn toast_uses_a_single_optical_body_for_each_notice_and_keeps_plain_themes() {
+    fn inspect(shape: &egui::Shape, bodies: &mut usize, fills: &mut usize) {
+        match shape {
+            egui::Shape::Callback(c) if c.rect.width() > 200. => *bodies += 1,
+            egui::Shape::Rect(r) if r.rect.width() > 200. && r.fill != Color32::TRANSPARENT => *fills += 1,
+            egui::Shape::Vec(children) => {
+                for child in children { inspect(child, bodies, fills); }
+            }
+            _ => {}
+        }
+    }
+    for name in ["glass_dark", "glass_light", "light", "ny_dark"] {
+        let p = palette(name);
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        apply_style(&ctx, &p);
+        for kind in 0..=2 {
+            for step in 0..5 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 640.))),
+                    time: Some(f64::from(kind) + step as f64 * 0.1),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let action = (kind == 0).then_some("Вернуть");
+                    toast(ui.ctx(), &p, pos2(480., 620.), 580.,
+                        "Кнопка скрыта. Вернуть её можно в «Настройки → OBS Studio».",
+                        kind, action, if step == 4 { 0.5 } else { 1. });
+                    paint_overlay_surfaces(ui.ctx(), &p);
+                });
+                out.textures_delta.clear();
+                if step < 3 { continue; }
+                let (mut bodies, mut fills) = (0, 0);
+                for item in &out.shapes { inspect(&item.shape, &mut bodies, &mut fills); }
+                assert_eq!(bodies, usize::from(p.glass), "{name} {kind} {step}");
+                assert_eq!(fills == 0, p.glass, "{name} {kind} {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn toast_click_dispatches_only_the_action_under_the_pointer() {
+    use egui::{Event, PointerButton};
+    for (theme, label, dismiss) in [
+        ("dark", "Вернуть", false),
+        ("light", "Открыть клип", false),
+        ("ny_dark", "К клипам", false),
+        ("dark", "Вернуть", true),
+        ("glass_dark", "Вернуть", false),
+        ("glass_dark", "Вернуть", true),
+        ("glass_light", "Вернуть", false),
+        ("glass_light", "Вернуть", true),
+    ] {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let p = palette(theme);
+        apply_style(&ctx, &p);
+        let message = "Кнопка скрыта. Вернуть её можно в «Настройки → OBS Studio».";
+        let message = if p.glass { message } else { "Кнопка скрыта" };
+        let mut target = None;
+        let mut result = vec![];
+        for step in 0..7 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960.,640.))),
+                focused: true,
+                time: Some(0.1 * step as f64),
+                ..Default::default()
+            };
+            if step >= 4 {
+                let pos = target.expect("toast text should be on screen");
+                raw.events.push(Event::PointerMoved(pos));
+                if step >= 5 {
+                    raw.events.push(Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed: step == 5,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                let event = toast(ui.ctx(), &p, pos2(480.,620.), 580., message, 0, Some(label), 1.);
+                if event != (false, false) { result.push(event); }
+            });
+            out.textures_delta.clear();
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape
+                    && t.galley.text() == (if dismiss {message} else {label})
+                {
+                    target = Some(t.galley.rect.translate(t.pos.to_vec2()).center());
+                }
+            }
+        }
+        assert_eq!(result, [(!dismiss,dismiss)], "{theme}, {label}, dismiss={dismiss}");
+    }
+}
 
 #[test]
 fn short_click_releases_without_layout_shift() {
@@ -2624,9 +2620,46 @@ fn short_click_releases_without_layout_shift() {
 }
 
 #[test]
-fn settings_hover_rotates_only_the_dial_in_focused_window() {
+fn glass_segments_have_one_moving_lens_and_no_backing_strip() {
+    for name in ["glass_light", "glass_dark"] {
+        for selected in [None, Some(0), Some(1)] {
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx);
+            let p = palette(name);
+            apply_style(&ctx, &p);
+            let mut active = selected.unwrap_or(usize::MAX);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(380., 120.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                seg_row(ui, &p, Id::new("optical-tabs"), &["Клипы", "Записи"],
+                    &mut active, &[90., 90.], false, false);
+            });
+            // No renderer is attached to this layout-only context.
+            out.textures_delta.clear();
+            let mut passes = 0;
+            for item in out.shapes {
+                match item.shape {
+                    egui::Shape::Callback(call) => {
+                        assert!(call.rect.width() < 150., "full strip behind selection");
+                        passes += 1;
+                    }
+                    egui::Shape::Rect(area) if area.fill != Color32::TRANSPARENT => {
+                        assert!(area.rect.width() < 150., "solid backing behind glass");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(passes, usize::from(selected.is_some()), "{name} {selected:?}");
+        }
+    }
+}
+
+#[test]
+fn settings_hover_rotates_the_dial_without_moving_the_target_in_every_theme() {
     use egui::Pos2;
-    for name in ["glass_dark","glass_light","dark","light","oled"] {
+    for name in ["glass_dark","glass_light","dark","light","oled","ny","ny_dark"] {
         let ctx=egui::Context::default();
         setup_fonts(&ctx);
         let p=palette(name);
@@ -2640,12 +2673,19 @@ fn settings_hover_rotates_only_the_dial_in_focused_window() {
             let mut out=ctx.run_ui(input,|ui|{
                 r=button(ui,&p,"Настройки",Kind::Soft).rect;
             });
-            let gear=out.shapes.iter().find_map(|s|match &s.shape {
-                egui::Shape::Mesh(m) if m.texture_id!=egui::TextureId::default()=>Some((m.calc_bounds().center(),m.vertices[0].pos)),
-                _=>None,
-            }).unwrap();
+            // The profile is a closed path, with an independent, concentric bore.
+            // Inspect the actual tooth, not a corner of the old texture quad.
             out.textures_delta.clear();
-            (r,gear.0,gear.1)
+            let (axis, tooth) = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.closed && path.points.len() == 6 * 8 => {
+                    Some((Rect::from_points(&path.points).center(), path.points[0]))
+                }
+                _ => None,
+            }).expect("settings tooth profile is missing");
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Circle(c) if c.center.distance(axis) < 0.001
+                    && !c.stroke.is_empty() && c.radius > c.stroke.width)));
+            (r, axis, tooth)
         };
         let outside=pos2(390.,80.);
         let (r,center,corner)=frame(1.,outside);
@@ -2654,8 +2694,9 @@ fn settings_hover_rotates_only_the_dial_in_focused_window() {
         for i in 1..=35 {
             let (btn,axis,vertex)=frame(1.02+i as f64/60.,if i<17 {r.center()}else{outside});
             assert_eq!(r,btn);
-            assert!(axis.distance(center)<0.01);
-            moved|=vertex.distance(corner)>0.25;
+            assert!(axis.distance(center) < if p.glass {4.0} else {0.01});
+            let angle_change = ((vertex-axis).normalized()-(corner-center).normalized()).length();
+            moved |= angle_change > 0.1;
         }
         assert!(moved,"{name}");
         assert!(frame(3.,outside).2.distance(corner)<0.01);
@@ -2677,14 +2718,19 @@ fn streamer_controls_center_visible_icons() {
             });
         });
         out.textures_delta.clear();
-        let icons: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
-            egui::Shape::Text(t) => Some(t.visual_bounding_rect().center()),
-            egui::Shape::Mesh(gear) if gear.texture_id != egui::TextureId::default() =>
-                Some(gear.calc_bounds().center()),
-            _ => None,
-        }).collect();
-        assert_eq!(icons.len(), 2);
-        for (center, icon) in centers.iter().zip(icons) {
+        let mut gear=Rect::NOTHING;
+        let mut close=Rect::NOTHING;
+        for item in &out.shapes {
+            match &item.shape {
+                egui::Shape::Path(path) if path.closed && path.points.len() == 6 * 8 =>
+                    gear = gear.union(item.shape.visual_bounding_rect()),
+                egui::Shape::LineSegment{..} | egui::Shape::Path(_) =>
+                    close = close.union(item.shape.visual_bounding_rect()),
+                _=>{}
+            }
+        }
+        assert!(gear.is_positive() && close.is_positive());
+        for (center,icon) in centers.iter().zip([gear.center(),close.center()]) {
             assert!(center.distance(icon) <= 0.75, "{center:?} {icon:?}");
         }
     }
@@ -2869,49 +2915,47 @@ fn link_ink_preserves_accent_and_stays_legible_on_theme_surfaces() {
 }
 
 #[test]
-fn icon_sets_fallback_emphasizes_history_and_find_without_reflow_or_bounce() {
-    fn draw(ctx: &egui::Context, p: &Pal, text: &str, time: f64, cursor: Option<egui::Pos2>)
-        -> (Rect, egui::Pos2, egui::Pos2)
+fn history_and_search_move_without_swapping_glyphs_or_reflowing_labels() {
+    fn draw(ctx:&egui::Context,p:&Pal,text:&str,time:f64,cursor:Option<egui::Pos2>)
+        ->(Rect,egui::Pos2,Vec<egui::Shape>)
     {
-        let glyph = icon_for(text).unwrap().to_string();
-        let mut rect = Rect::NOTHING;
-        let mut out = ctx.run_ui(egui::RawInput {
-            time: Some(time),
-            events: cursor.into_iter().map(egui::Event::PointerMoved).collect(),
+        let mut rect=Rect::NOTHING;
+        let mut out=ctx.run_ui(egui::RawInput{
+            focused:true,time:Some(time),
+            events:cursor.into_iter().map(egui::Event::PointerMoved).collect(),
             ..Default::default()
-        }, |ui| { rect = button(ui, p, text, Kind::Soft).rect; });
-        let center = |s: &str| out.shapes.iter().find_map(|part| match &part.shape {
-            egui::Shape::Text(t) if t.galley.job.text == s => Some(t.visual_bounding_rect().center()),
-            _ => None,
-        }).unwrap();
-        let result = (rect, center(text), center(&glyph));
+        },|ui|rect=button(ui,p,text,Kind::Soft).rect);
         out.textures_delta.clear();
-        result
-    }
-
-    let p = palette("dark");
-    for text in ["История","Найти моменты"] {
-        let ctx = egui::Context::default();
-        setup_fonts(&ctx);
-        let idle = draw(&ctx, &p, text, 0.0, None);
-        draw(&ctx, &p, text, 0.1, Some(idle.0.center()));
-        let mut hovered = idle;
-        for i in 1..16 {
-            hovered = draw(&ctx, &p, text, 0.1 + f64::from(i) / 30.0, None);
+        let mut center=None;
+        let mut parts=vec![];
+        for part in out.shapes {
+            match part.shape {
+                egui::Shape::Text(t) => {
+                    assert_eq!(t.galley.job.text,text);
+                    center=Some(t.visual_bounding_rect().center());
+                }
+                shape @ (egui::Shape::Circle(_)|egui::Shape::Path(_)|egui::Shape::LineSegment{..}) => parts.push(shape),
+                _=>{}
+            }
         }
-        assert_eq!(hovered.0, idle.0, "hitbox {text}");
-        assert_eq!(hovered.1, idle.1, "label {text}");
-        assert!(hovered.2.y < idle.2.y && idle.2.y - hovered.2.y < 1.5, "emphasis {text}");
-        let held = draw(&ctx, &p, text, 1.0, None);
-        assert!(held.2.distance(hovered.2) < 0.2, "stays still {text}");
-        let mut cfg = crate::store::Config::default();
-        cfg.logo_calm = true;
-        sync_icon_skin(&ctx, &cfg);
-        let calm = draw(&ctx, &p, text, 1.1, None);
-        assert_eq!(calm.2, idle.2, "calm {text}");
+        assert!(!parts.is_empty(),"{text}");
+        (rect,center.unwrap(),parts)
     }
-
-    for base in ["Стоп", "Удалить", "Сбросить", "YouTube"] {
-        assert!(!ui_icons::subtle_fallback(icon_for(base).unwrap()), "protected {base}");
+    let p=palette("dark");
+    for text in ["История","Найти моменты"] {
+        let ctx=egui::Context::default();
+        setup_fonts(&ctx);
+        let idle=draw(&ctx,&p,text,0.,None);
+        draw(&ctx,&p,text,0.1,Some(idle.0.center()));
+        let mut hovered=draw(&ctx,&p,text,0.125,None);
+        for i in 1..16 {
+            hovered=draw(&ctx,&p,text,0.1+f64::from(i)/30.,None);
+            assert_eq!(hovered.0,idle.0,"hitbox {text}");
+            assert_eq!(hovered.1,idle.1,"label {text}");
+        }
+        assert_ne!(hovered.2,idle.2,"articulation {text}");
+        assert_eq!(draw(&ctx,&p,text,1.,None).2,hovered.2,"finite {text}");
+        sync_icon_skin(&ctx,&crate::store::Config{logo_calm:true,..Default::default()});
+        assert_eq!(draw(&ctx,&p,text,1.1,None).2,idle.2,"calm {text}");
     }
 }

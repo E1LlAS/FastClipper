@@ -59,6 +59,12 @@ pub(crate) struct Reel {
     pub(super) proof: SourceId,
     parts: Vec<Part>,
 }
+pub(super) fn keep_sources(e: &Edit, out:&mut Vec<String>) {
+    if let Some(reel)=&e.reel {
+        out.push(reel.original.clone());
+        out.extend(reel.parts.iter().map(|p|p.path.clone()));
+    }
+}
 pub(super) fn original(e: &Edit) -> &str {
     e.reel.as_ref().map_or(&e.path, |r| &r.original)
 }
@@ -264,6 +270,14 @@ fn remap(e: &mut Edit, line: &Line) {
         }
         new += sec(p.len);
     }
+    let old_marks=std::mem::take(&mut e.markers);
+    for &(l,r,t) in &spans {
+        for &at in &old_marks {
+            let time=at-e.a;
+            if time>=l && time<r {e.markers.push(t+time-l);}
+        }
+    }
+    let banner_indices = e.remap_studio(&spans);
     let map = |a: f64, b: f64| -> Vec<(f64, f64)> {
         spans
             .iter()
@@ -275,11 +289,11 @@ fn remap(e: &mut Edit, line: &Line) {
             .collect()
     };
     macro_rules! timed {
-        ($items:expr) => {
+        ($items:expr, $origin:expr) => {
             $items = std::mem::take(&mut $items)
                 .into_iter()
                 .flat_map(|v| {
-                    map(v.t0, v.t1).into_iter().map(move |(t0, t1)| {
+                    map(v.t0 - $origin, v.t1 - $origin).into_iter().map(move |(t0, t1)| {
                         let mut item = v.clone();
                         item.t0 = t0;
                         item.t1 = t1;
@@ -290,32 +304,54 @@ fn remap(e: &mut Edit, line: &Line) {
             $items.sort_by(|a, b| a.t0.total_cmp(&b.t0));
         };
     }
-    timed!(e.ranges);
-    timed!(e.subs);
+    // Cuts and signals start at the in-point. Imported, recognized and typed
+    // captions use source seconds (sub_at / sub_frames), just like markers.
+    // The new reel starts at zero, even when the previous edit was trimmed.
+    timed!(e.ranges, 0.);
+    let source_start = e.a;
+    timed!(e.subs, source_start);
     let span = e.span();
     macro_rules! regions {
-        ($items:expr) => {
-            $items = std::mem::take(&mut $items)
-                .into_iter()
-                .flat_map(|v| {
-                    if v.length.is_none() && v.at <= 0. {
-                        return vec![v];
+        ($items:expr) => {{
+            let mut indices = Vec::with_capacity($items.len());
+            for v in std::mem::take(&mut $items) {
+                let start = $items.len();
+                if v.length.is_none() && v.at <= 0. {
+                    $items.push(v);
+                } else {
+                    for (a, b) in map(v.at, v.length.map_or(span, |d| v.at + d)) {
+                        let mut item = v.clone();
+                        item.at = a;
+                        item.length = Some(b - a);
+                        $items.push(item);
                     }
-                    map(v.at, v.length.map_or(span, |d| v.at + d))
-                        .into_iter()
-                        .map(|(a, b)| {
-                            let mut item = v.clone();
-                            item.at = a;
-                            item.length = Some(b - a);
-                            item
-                        })
-                        .collect()
-                })
-                .collect();
-        };
+                }
+                indices.push(start..$items.len());
+            }
+            indices
+        }};
     }
-    regions!(e.texts);
-    regions!(e.blurs);
+    let text_indices = regions!(e.texts);
+    let blur_indices = regions!(e.blurs);
+    // Custom layer order is indexed, not keyed by path. Copying an earlier
+    // banner or dropping a text must not exchange foreground and background.
+    if !e.track_order.is_empty() {
+        use crate::edit::VideoTrack::*;
+        for layer in std::mem::take(&mut e.track_order) {
+            match layer {
+                Banner(i) => if let Some(copies)=banner_indices.get(i) {
+                    e.track_order.extend(copies.clone().map(Banner));
+                },
+                Text(i) => if let Some(copies)=text_indices.get(i) {
+                    e.track_order.extend(copies.clone().map(Text));
+                },
+                Blur(i) => if let Some(copies)=blur_indices.get(i) {
+                    e.track_order.extend(copies.clone().map(Blur));
+                },
+                Subs => e.track_order.push(Subs),
+            }
+        }
+    }
     for b in &mut e.blurs {
         if b.auto {
             b.review = true;
@@ -327,41 +363,10 @@ fn remap(e: &mut Edit, line: &Line) {
             .find(|&&(l, r, _)| l <= x && x < r)
             .map(|&(l, _, t)| t + x - l)
     };
-    e.banners.retain_mut(|b| {
-        if let Some(at) = point(b.t) {
-            b.t = at;
-            true
-        } else {
-            false
-        }
-    });
     if let Some(m) = &mut e.music {
         m.at = point(m.at).unwrap_or(0.);
     }
-    if !e.scenes.is_empty() {
-        e.save_scene();
-        let mut scenes = vec![];
-        for &(a, b, t) in &spans {
-            let mut base = e.scenes[e.scene_at(e.a + a)].clone();
-            base.at = t;
-            base.camera_tween = None;
-            scenes.push(base);
-            for s in &e.scenes {
-                if s.at > e.a + a && s.at < e.a + b {
-                    let mut x = s.clone();
-                    x.at = t + s.at - e.a - a;
-                    x.camera_tween = None;
-                    scenes.push(x);
-                }
-            }
-        }
-        if let Some(first) = scenes.first_mut() {
-            first.at = 0.;
-            e.rects = first.rects.clone();
-        }
-        e.scenes = scenes;
-        e.scene = 0;
-    }
+    e.remap_scenes(&spans);
     e.words.clear();
     e.speech_origin = None;
     e.speech_signals.clear();
@@ -387,6 +392,9 @@ impl Drop for Job {
 }
 pub(super) struct Board {
     line: Line,
+    // Preserve the initial arrangement even if the bounded undo history rolls off.
+    original: Vec<Part>,
+    confirm_discard: bool,
     undo: Vec<Line>,
     redo: Vec<Line>,
     job: Option<Job>,
@@ -403,6 +411,26 @@ impl Drop for Board {
     }
 }
 impl Board {
+    fn dirty(&self) -> bool {
+        self.line.parts != self.original
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.job.is_some() || self.grab.is_some() || self.dirty()
+    }
+
+    // Returns true only for a clean, idle board. A second Escape cancels the
+    // question; accepting a destructive action requires its own button.
+    pub(super) fn request_close(&mut self) -> bool {
+        if self.job.is_some() || self.grab.is_some() {
+            self.note = "Сначала заверши действие на дорожке или останови обработку.".into();
+            self.confirm_discard = false;
+            return false;
+        }
+        self.confirm_discard = self.dirty();
+        !self.confirm_discard
+    }
+
     fn change(&mut self, f: impl FnOnce(&mut Line)) {
         let prev = self.line.clone();
         f(&mut self.line);
@@ -450,6 +478,12 @@ impl Board {
             let _ = tx.send(work(&stop, &percent));
             ctx.request_repaint();
         });
+    }
+    pub(super) fn insert_files(&mut self,ctx:egui::Context,files:Vec<PathBuf>)->Result<(),String>{
+        if self.job.is_some(){return Err("Дождись завершения текущей вставки.".into())}
+        if self.confirm_discard{return Err("Сначала вернись к монтажу дорожки.".into())}
+        self.files(ctx,files);
+        Ok(())
     }
     fn files(&mut self, ctx: egui::Context, files: Vec<PathBuf>) {
         self.worker(ctx, move |stop, pct| {
@@ -540,10 +574,19 @@ impl Board {
                         continue;
                     }
                     let selected = i == self.line.selection;
-                    let bg = if selected { p.accent } else { p.soft_hover };
                     let fg = if selected { p.on_accent } else { p.text };
-                    paint.rect_filled(b, 5, bg);
-                    paint.rect_stroke(b, 5, Stroke::new(1., p.card), StrokeKind::Inside);
+                    if p.glass {
+                        let surface = b.shrink2(vec2(b.width().min(2.) * 0.45, 0.));
+                        let hot = resp.hover_pos().is_some_and(|pt| b.contains(pt));
+                        w::glass_piece(&paint, p, surface, 6., if selected {1.} else if hot {0.52} else {0.13}, None);
+                        if selected && b.width() > 8. {
+                            paint.rect_stroke(surface, 6, Stroke::new(1.25, p.text.gamma_multiply(0.84)), StrokeKind::Inside);
+                        }
+                    } else {
+                        let bg = if selected { p.accent } else { p.soft_hover };
+                        paint.rect_filled(b, 5, bg);
+                        paint.rect_stroke(b, 5, Stroke::new(1., p.card), StrokeKind::Inside);
+                    }
                     if b.width() > 32. {
                         let text = paint.with_clip_rect(b.shrink(7.).intersect(ui.clip_rect()));
                         text.text(
@@ -628,7 +671,7 @@ impl Board {
                 }
             });
     }
-    fn controls(&mut self, ui: &mut Ui, p: &Pal, edit: &Edit, apply: bool) -> bool {
+    fn controls(&mut self, ui: &mut Ui, p: &Pal, edit: &Edit, apply: bool, keys:&crate::bindings::Bindings) -> bool {
         if let Some(job) = &self.job {
             ui.add(
                 egui::ProgressBar::new(job.percent.load(Ordering::Relaxed) as f32 / 100.)
@@ -647,22 +690,31 @@ impl Board {
         let last = self.line.parts.len() - 1;
         let offset = self.line.cursor - self.line.start(i);
         let part = self.line.parts[i].clone();
-        let (undo, redo, del, split, step) = ui.input_mut(|input| {
-            use egui::{Key, Modifiers as M};
-            (
-                input.consume_key(M::COMMAND, Key::Z),
-                input.consume_key(M::COMMAND | M::SHIFT, Key::Z),
-                input.consume_key(M::NONE, Key::Delete),
-                input.consume_key(M::COMMAND, Key::B),
-                if input.consume_key(M::NONE, Key::ArrowLeft) {
-                    -1
-                } else if input.consume_key(M::NONE, Key::ArrowRight) {
-                    1
-                } else {
-                    0
-                },
-            )
-        });
+        let action=if ui.ctx().text_edit_focused() || egui::Popup::is_any_open(ui.ctx()) {None}
+            else {ui.input_mut(|input|{
+                let mut action=None;
+                input.events.retain(|e|{
+                    if action.is_none() && let Some(a)=keys.resolve(e){action=Some(a);return false}
+                    true
+                });
+                action
+            })};
+        let undo=action==Some(KeyAction::Undo);
+        let redo=action==Some(KeyAction::Redo);
+        let del=action==Some(KeyAction::Remove);
+        let split=action==Some(KeyAction::Split);
+        let step=match action{
+            Some(KeyAction::Back)=>-1,Some(KeyAction::Forward)=>1,
+            Some(KeyAction::Back5)=>-150,Some(KeyAction::Forward5)=>150,_=>0i32,
+        };
+        if action==Some(KeyAction::Duplicate) {
+            self.change(|line|{
+                let idx=line.selection+1;
+                line.parts.insert(idx,line.parts[line.selection].clone());
+                line.select(idx);
+            });
+            return false;
+        }
         let mut files = None;
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Вставить видео", Kind::Accent)
@@ -675,7 +727,7 @@ impl Board {
             }
             let can = offset > 0 && offset < part.len;
             if (btn_if(ui, p, "Разделить", Kind::Soft, can)
-                .on_hover_text("Ctrl+B")
+                .on_hover_text(keys.hint(KeyAction::Split,"Разделить"))
                 .clicked()
                 || split)
                 && can
@@ -715,14 +767,14 @@ impl Board {
                 .clicked()
                 || step < 0
             {
-                self.line.seek(self.line.cursor.saturating_sub(1));
+                self.line.seek(self.line.cursor.saturating_sub(u64::from(step.unsigned_abs().max(1))));
             }
             if w::button(ui, p, "›", Kind::Soft)
                 .on_hover_text("На кадр вперёд")
                 .clicked()
                 || step > 0
             {
-                self.line.seek(self.line.cursor + 1);
+                self.line.seek(self.line.cursor + u64::from(step.unsigned_abs().max(1)));
             }
             if w::button(ui, p, "−", Kind::Soft).clicked() {
                 self.zoom = (self.zoom / 2.).max(1.);
@@ -780,6 +832,7 @@ impl Board {
 
 impl EditorUi {
     pub(super) fn start_board(&mut self) {
+        if self.board.is_some() {return;}
         if self.exporting.is_some() {
             self.say("Дождись завершения экспорта.");
             return;
@@ -797,6 +850,8 @@ impl EditorUi {
         self.commit_step();
         self.timeline_tools.open = None;
         self.board = Some(Board {
+            original: line.parts.clone(),
+            confirm_discard: false,
             line,
             undo: vec![],
             redo: vec![],
@@ -824,12 +879,14 @@ impl EditorUi {
                     Ok(Ok(Done::Built(e))) => {
                         self.commit_step();
                         let previous = self.e.clone();
+                        let separated=previous.studio.mix.is_some();
                         self.restore(*e);
                         self.undo.push(previous);
                         self.redo.clear();
                         self.seek_preview(sec(board.line.cursor).min((self.e.b - 0.04).max(0.)));
                         self.remember_draft(true);
-                        self.say("Монтаж применён. Ctrl+Z вернёт исходную дорожку.");
+                        self.say(if separated{"Монтаж применён. Для новой дорожки повтори разделение звука. Ctrl+Z вернёт предыдущую."}
+                            else{"Монтаж применён. Ctrl+Z вернёт исходную дорожку."});
                         return;
                     }
                     Ok(Err(err)) => board.note = err,
@@ -839,6 +896,7 @@ impl EditorUi {
         }
         let bounds = ui.ctx().content_rect();
         let mut close = false;
+        let mut discard = false;
         egui::Modal::new(egui::Id::unique("single_track_editor"))
             .frame(w::card(p).inner_margin(16))
             .show(ui.ctx(), |ui| {
@@ -847,28 +905,51 @@ impl EditorUi {
                 ui.horizontal(|ui| {
                     w::title(ui, p, "Основная дорожка", w::T_HEAD);
                     if board.job.is_none() {
-                        apply = btn_if(ui, p, "Применить", Kind::Accent, !board.undo.is_empty()).clicked();
+                        apply = btn_if(ui, p, "Применить", Kind::Accent, board.dirty() && board.grab.is_none()).clicked();
+                        if apply { board.confirm_discard = false; }
                     }
+                    if board.confirm_discard {return;}
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if w::button(ui, p, "Закрыть", Kind::Soft)
-                            .on_hover_text("Отменить неприменённые изменения")
+                        if btn_if(ui, p, "Закрыть", Kind::Soft, board.job.is_none())
+                            .on_hover_text("Закрыть монтаж дорожки")
                             .clicked()
                         {
                             close = true;
                         }
                     });
                 });
-                egui::ScrollArea::vertical()
-                    .min_scrolled_height((bounds.height() - 110.).clamp(90., 460.))
-                    .max_height((bounds.height() - 110.).max(90.))
+                w::modal_scroll((bounds.height() - 110.).max(90.))
                     .show(ui, |ui| {
-                        board.controls(ui, p, &self.e, apply);
+                        if board.confirm_discard {
+                            w::wrap(ui, p, "Закрыть дорожку без сохранения? Изменения после открытия дорожки будут потеряны.", w::T_TEXT, false);
+                            ui.horizontal_wrapped(|ui| {
+                                if w::button(ui, p, "Продолжить монтаж", Kind::Soft).clicked() {
+                                    board.confirm_discard = false;
+                                }
+                                let close = w::button(ui, p, "Закрыть без сохранения", Kind::Ghost);
+                                #[cfg(debug_assertions)]
+                                if std::env::var_os("FC_TEST_INTERACTION").is_some() {
+                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-discard-track"),close.rect.center()));
+                                }
+                                discard = close.clicked();
+                            });
+                        } else {
+                            board.controls(ui, p, &self.e, apply,&self.keys);
+                            if board.job.is_some() && !board.note.is_empty() {
+                                w::wrap(ui, p, &board.note, w::T_TEXT, false);
+                            }
+                        }
                     });
             })
             .inner;
-        if !close && !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.board = Some(board);
+        let esc = !egui::Popup::is_any_open(ui.ctx()) &&
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc && board.confirm_discard {
+            board.confirm_discard = false;
+        } else if close || esc {
+            discard = board.request_close();
         }
+        if !discard { self.board = Some(board); }
     }
 }
 impl Board {
@@ -882,6 +963,259 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn caption_fixture() -> (Edit, Line) {
+        let id = serde_json::from_value(serde_json::json!({"sha256":vec![1u8;32],"bytes":50})).unwrap();
+        let mut edit = Edit::from_probe("source.mp4", (24., (960,540), vec![])).0;
+        edit.a = 3.;
+        edit.b = 19.;
+        edit.subs = [
+            (1., 2.8, "before"),
+            (4.5, 6., "first"),
+            (8.1, 10.3, "second"),
+            (12., 15., "third"),
+            (15.98, 17.48, "manual"),
+            (21., 23., "outside"),
+        ].into_iter().map(|(t0,t1,text)|crate::subs::Phrase{t0,t1,text:text.into()}).collect();
+        let line = Line::new(&edit, id, 11.);
+        (edit, line)
+    }
+
+    #[test]
+    fn copied_media_preserves_pause_keys_and_order_after_removing_first_layer() {
+        use crate::edit::{Banner,VideoTrack};
+        use crate::edit::studio::keys::{Target,Param,Key,Curve};
+        let (mut edit,mut line)=caption_fixture();
+        let banner=|name:&str,t:f64,pause:bool| Banner {
+            path:name.into(), x:0.5,y:0.5,w:0.25,t,d:1.,max:2.,video:false,pause,aspect:1.,
+            anim:"Без анимации".into(),out:"Без анимации".into(),
+            vol:0.,sound:false,blur:false,chroma:None,
+        };
+        edit.banners=vec![banner("removed.png",2.,false),banner("pause.png",8.,true),banner("mark.png",10.,false)];
+        edit.track_order=vec![VideoTrack::Banner(2),VideoTrack::Subs,VideoTrack::Banner(1),VideoTrack::Banner(0)];
+        for i in 0..3 {
+            for at in [0.,1.] {
+                edit.studio.put_key(Target::Banner(i),Param::X,Key{
+                    at,value:0.1*(i+1) as f64 + at*0.2,curve:Curve::Linear,
+                });
+            }
+        }
+        line.split();
+        line.parts=vec![line.parts[1].clone(),line.parts[1].clone()];
+        remap(&mut edit,&line);
+        assert_eq!(edit.banners.iter().map(|b|(b.path.as_str(),b.t,b.pause)).collect::<Vec<_>>(),
+            [("pause.png",0.,true),("pause.png",8.,true),("mark.png",2.,false),("mark.png",10.,false)]);
+        assert_eq!(edit.video_tracks(),[VideoTrack::Banner(2),VideoTrack::Banner(3),VideoTrack::Subs,
+            VideoTrack::Banner(0),VideoTrack::Banner(1)]);
+        for (i,want) in [0.3,0.3,0.4,0.4].into_iter().enumerate() {
+            let v=edit.studio.value(Target::Banner(i),Param::X,0.5,-1.);
+            assert!((want-v).abs()<1e-6,"{i} {v}");
+        }
+        assert!(edit.studio.track(Target::Banner(4),Param::X).is_none());
+    }
+
+    #[test]
+    #[ignore="requires local FFmpeg and FC_PROFILE_DIR"]
+    fn repeated_shot_matches_camera_and_watermark_in_the_export() {
+        use crate::edit::{Banner, studio::keys::{Target,Param,Key,Curve}};
+        let dir = crate::live::SessionDir::new("camera-repeat-qa").unwrap();
+        let base=dir.0.join("camera.mp4");
+        let sticker=dir.0.join("mark.png");
+        let path=dir.0.join("output.mp4");
+        let run=|args:&[&str]|{
+            let out=crate::ff::run(args);
+            assert!(crate::ff::ok(&out),"{}",crate::ff::err_text(&out));
+            out.stdout
+        };
+        run(&["-f","lavfi","-i","nullsrc=s=320x180:r=30:d=6,geq=lum=24+0.52*X+0.1*Y:cb=128:cr=128",
+            "-f","lavfi","-i","sine=frequency=440","-shortest","-c:v","libx264","-crf","12","-c:a","aac",&base.to_string_lossy()]);
+        run(&["-f","lavfi","-i","color=c=red:s=64x64","-frames:v","1",&sticker.to_string_lossy()]);
+        let stop=AtomicBool::new(false);
+        let source=PreparedMedia::read(&base.to_string_lossy(),true,&stop).unwrap();
+        let mut edit=source.opened.clone();
+        edit.mode="split".into();
+        edit.a=1.; edit.b=5.; edit.default_rects();
+        assert!(edit.install_camera_motion(0,vec![
+            (1.,[0.05,0.10,0.37,0.62]),(4.5,[0.59,0.20,0.77,0.4925]),
+        ]));
+        edit.banners.push(Banner{path:sticker.to_string_lossy().into(),x:0.5,y:0.75,w:0.12,
+            t:2.4,d:1.2,max:6.,video:false,pause:false,aspect:1.,anim:"Без анимации".into(),
+            out:"Без анимации".into(),vol:0.,sound:false,blur:false,chroma:None});
+        for (at,value) in [(0.,-22.),(1.2,22.)] {
+            edit.studio.put_key(Target::Banner(0),Param::X,Key{at,value,curve:Curve::Linear});
+        }
+        let mut line=Line::new(&edit,source.source().clone(),3.);
+        line.split();
+        line.parts.push(line.parts[1].clone());
+        let progress=std::sync::atomic::AtomicU32::new(0);
+        let result=assemble(edit.clone(),line,&dir.0,&stop,&progress).unwrap();
+        assert_eq!(result.banners.len(),2);
+        result.export(&path).unwrap();
+        let pixels=run(&["-i",&path.to_string_lossy(),"-map","0:v:0","-vf","scale=108:192:flags=area,format=rgb24",
+              "-f","rawvideo","pipe:1"]);
+        const W:usize=108;
+        const H:usize=192;
+        assert_eq!(pixels.len(),W*H*3*180);
+        let mut marks=[0;2];
+        let mut max_error=0.0f64;
+        for (f,data) in pixels.chunks_exact(W*H*3).enumerate() {
+            let at=sec(f as u64);
+            let old=if f<120 {at+1.} else {at-1.};
+            let uv=edit.regions_at(1080.,1920.,old).into_iter().find_map(|(_,s)| {
+                if let crate::edit::Src::Frame(uv)=s { Some(uv) } else { None }
+            }).unwrap();
+            let x=(f64::from(uv[0])+f64::from(uv[2]))*160.;
+            let y=(f64::from(uv[1])+f64::from(uv[3]))*90.;
+            let expected=(24.+0.52*x+0.1*y-16.)*255./219.;
+            let sample=data[(48*W+54)*3+1] as f64;
+            max_error=max_error.max((sample-expected).abs());
+            assert!((sample-expected).abs()<9.,"frame={f} observed={sample} expected={expected}");
+            let red:Vec<_>=data[144*W*3..145*W*3].chunks_exact(3).enumerate()
+                .filter_map(|(i,p)|(p[0]>165 && p[1]<75 && p[2]<75).then_some(i)).collect();
+            let t=old-3.4;
+            if (0.04..1.16).contains(&t){
+                assert!(!red.is_empty(),"watermark missing on frame {f}");
+                let mid=red.iter().sum::<usize>() as f64/red.len() as f64;
+                let want=(0.28+0.44*t/1.2)*W as f64;
+                assert!((mid-want).abs()<3.0,"watermark offset at {f}: {mid} vs {want}");
+                marks[usize::from(f>=120)]+=1;
+            }else if !(-0.04..1.24).contains(&t){
+                assert!(red.is_empty(),"stray watermark on frame {f}");
+            }
+        }
+        assert!(marks[0]>=32 && marks[0]==marks[1]);
+        eprintln!("camera frames=180 worst level error={max_error:.2} watermark frames={marks:?}");
+    }
+
+    fn moving_camera() -> (Edit, Line) {
+        let (mut edit,line)=caption_fixture();
+        edit.mode="split".into();
+        edit.default_rects();
+        assert!(edit.install_camera_motion(0,vec![
+            (4., [0.1,0.12,0.4,0.6]), (14., [0.45,0.16,0.65,0.48]),
+            (17., [0.22,0.1,0.52,0.58]),
+        ]));
+        (edit,line)
+    }
+
+    fn preview_x(edit:&Edit,at:f64)->f32 {
+        edit.regions_at(1080.,1920.,at).into_iter().find_map(|(_,s)| {
+            if let crate::edit::Src::Frame(uv)=s { Some(uv[0]) } else { None }
+        }).unwrap()
+    }
+
+    #[test]
+    fn split_keeps_camera_ramps_and_a_copy_replays_the_same_motion() {
+        let (mut edit,mut line)=moving_camera();
+        let before=edit.clone();
+        line.split();
+        line.parts.push(line.parts[1].clone());
+        remap(&mut edit,&line);
+        for f in 0..720 {
+            let at=sec(f);
+            let old=if f<480 {3.+at} else {11.+at-16.};
+            assert!((preview_x(&edit,at)-preview_x(&before,old)).abs()<1e-5,"frame {f}");
+        }
+    }
+
+    #[test]
+    fn inserted_clip_between_moving_camera_parts_does_not_get_a_crossfade() {
+        let (mut edit,mut line)=moving_camera();
+        let before=edit.clone();
+        let mut added=line.parts[0].clone();
+        added.len=frame(7.);
+        added.old=None;
+        line.insert(vec![added]);
+        remap(&mut edit,&line);
+        let at_cut=preview_x(&before,11.-1./30.);
+        for f in 0..690 {
+            let at=sec(f);
+            let old=if f<240 {preview_x(&before,3.+at)} else if f<450 {at_cut} else {preview_x(&before,at-4.)};
+            assert!((preview_x(&edit,at)-old).abs()<1e-5,"frame {f}");
+        }
+    }
+
+    #[test]
+    fn trimmed_reel_preserves_source_subtitles_when_second_half_is_duplicated() {
+        let (mut edit, mut line) = caption_fixture();
+        edit.ranges = vec![crate::edit::Range{ t0: 1.5, t1: 2., cut:true, beep:0., sound:Default::default() }];
+        line.split();
+        line.parts.push(line.parts[1].clone());
+        remap(&mut edit, &line);
+        assert_eq!((edit.a,edit.b), (0.,24.));
+        assert_eq!(edit.ranges[0].t0, 1.5);
+        assert_eq!(edit.subs.len(), 6);
+        for (at, text) in [(1.66,"first"), (6.,"second"), (9.5,"third"), (13.7,"manual"), (17.5,"third"), (21.7,"manual")] {
+            assert_eq!(edit.sub_at(at).unwrap().text, text);
+        }
+        assert!((edit.subs[3].t0 - 12.98).abs() < 1e-6);
+        assert!((edit.subs[5].t1 - 22.48).abs() < 1e-6);
+        assert!(edit.sub_at(0.7).is_none());
+    }
+
+    #[test]
+    fn insertion_splits_a_crossing_caption_and_never_extends_it_over_new_footage() {
+        let (mut edit, mut line) = caption_fixture();
+        edit.subs = vec![crate::subs::Phrase {t0:9., t1:14., text:"a".into()}];
+        let mut added = line.parts[0].clone();
+        added.len = frame(7.);
+        added.old = None;
+        line.insert(vec![added]);
+        remap(&mut edit, &line);
+        assert_eq!(edit.subs.iter().map(|p|(p.t0,p.t1)).collect::<Vec<_>>(), [(6.,8.),(15.,18.)]);
+        assert!(edit.sub_at(10.).is_none());
+    }
+
+    #[test]
+    fn caption_times_follow_reordered_trimmed_sections_and_clip_at_edges() {
+        let (mut edit, mut line) = caption_fixture();
+        edit.subs = vec![crate::subs::Phrase{t0:2.,t1:4.,text:"left".into()},crate::subs::Phrase{t0:17.,t1:22.,text:"right".into()}];
+        line.split();
+        line.reorder(0);
+        remap(&mut edit, &line);
+        assert_eq!(edit.subs.iter().map(|p|(p.t0,p.t1)).collect::<Vec<_>>(), [(6.,8.),(8.,9.)]);
+        assert_eq!(edit.sub_at(7.5).unwrap().text,"right");
+        assert_eq!(edit.sub_at(8.5).unwrap().text,"left");
+    }
+
+    #[test]
+    fn pending_splices_cannot_be_lost_by_close_switch_or_shutdown() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let store = Arc::new(std::sync::Mutex::new(store::Store { cfg: Default::default(), clips: vec![] }));
+        let mut ed = EditorUi::new(store.clone(), Engine::new(store, crossbeam_channel::unbounded().0), ctx);
+        ed.e.dur = 10.;
+        ed.e.b = 10.;
+        ed.e.size = (1920,1080);
+        ed.e.path = "single-track-fixture.mp4".into();
+        ed.active_source = Some(serde_json::from_value(serde_json::json!({"sha256":vec![0u8;32],"bytes":20})).unwrap());
+        ed.start_board();
+        let b = ed.board.as_mut().unwrap();
+        assert!(b.request_close());
+        b.line.seek(90);
+        b.split_here();
+        assert!(b.dirty() && !b.request_close());
+        assert!(ed.background_jobs_active());
+        assert!(!ed.prepare_close());
+        ed.start_board();
+        let b = ed.board.as_mut().unwrap();
+        assert_eq!(b.line.parts.len(), 2);
+        assert!(b.confirm_discard);
+        b.confirm_discard = false;
+        b.history(false);
+        assert!(!b.dirty() && b.request_close());
+        let (_tx,rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        b.job = Some(Job{rx,stop:stop.clone(),percent:Default::default()});
+        assert!(!ed.prepare_close() && ed.background_jobs_active());
+        assert!(!stop.load(Ordering::Acquire));
+        let b = ed.board.as_mut().unwrap();
+        assert!(!b.request_close() && !b.confirm_discard);
+        b.job = None;
+        b.history(true);
+        assert!(b.dirty());
+        b.undo.clear(); // history cap has been reached
+        assert!(b.pending() && !b.request_close());
+    }
     #[test]
     fn plate_styles_roundtrip_and_resize() {
         let mut e = Edit::default();

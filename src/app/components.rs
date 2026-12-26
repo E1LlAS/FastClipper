@@ -93,7 +93,7 @@ impl Spec {
     }
     fn target(self, root: &Path) -> PathBuf {
         if self.model() {
-            let models = root.with_file_name("models");
+            let models = crate::storage::for_tools(root);
             if self.name.ends_with(".bin") {
                 models.join("whisper")
             } else {
@@ -595,7 +595,7 @@ fn install_tracked(
     let parent = target.parent().ok_or("Нет папки")?;
     fs::create_dir_all(parent).map_err(err)?;
     let base = if spec.model() {
-        root.with_file_name("models")
+        crate::storage::for_tools(root)
     } else {
         root.to_owned()
     };
@@ -682,7 +682,14 @@ fn install_tracked(
     } else {
         None
     };
-    if let Err(e) = fs::rename(&source, &target) {
+    // A file can appear between inspection and publication. A normal model
+    // install must never replace it, including an optional catalogue upgrade.
+    let publish = if spec.model() && backup.is_none() {
+        store::publish_created(&source, &target)
+    } else {
+        fs::rename(&source, &target)
+    };
+    if let Err(e) = publish {
         if let Some(old) = &backup
             && fs::rename(old, &target).is_err()
         {
@@ -702,6 +709,7 @@ pub(super) struct Panel {
     full: bool,
 }
 impl Panel {
+    pub(super) fn tasks(&self)->bool{self.job.is_some()||self.model_active()}
     fn start(&mut self, ctx: egui::Context, installing: bool, folder: Option<PathBuf>) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
@@ -778,7 +786,9 @@ impl Panel {
         if self.models.busy(ui,p) {return false;}
         self.progress_ui(ui,p,false)
     }
-    fn progress_ui(&mut self,ui:&mut Ui,p:&Pal,models_only:bool)->bool {
+    // A user can close the import prompt while a requested search is still
+    // running. Collect its report even when no tools panel is visible.
+    pub(super) fn poll_tools(&mut self)->bool {
         let mut refresh = false;
         if let Some((progress, rx, installing)) = &self.job {
             let count = progress.count.load(Relaxed);
@@ -820,38 +830,46 @@ impl Panel {
                     self.summary = "Проверка прервалась. Повтори поиск.".into();
                     self.job = None;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.label(if stopped {
-                            "Останавливаю…".to_string()
-                        } else if *installing || progress.copying.load(Relaxed) {
-                            progress
-                                .current
-                                .lock()
-                                .ok()
-                                .filter(|v| !v.is_empty())
-                                .map(|v| v.clone())
-                                .unwrap_or_else(|| "Подготовка…".to_string())
-                        } else {
-                            format!("Проверяю папки · {count}")
-                        });
-                        let active = progress.active.load(Relaxed);
-                        if active > 0
-                            && !stopped
-                            && w::button(ui, p, "Пропустить", Kind::Soft).clicked()
-                        {
-                            progress.skip.store(active, Relaxed);
-                        }
-                        if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
-                            progress.stop.store(true, Relaxed);
-                        }
-                    });
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(200));
-                    return false;
-                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        refresh
+    }
+
+    fn progress_ui(&mut self,ui:&mut Ui,p:&Pal,models_only:bool)->bool {
+        let refresh=self.poll_tools();
+        if let Some((progress, _, installing)) = &self.job {
+            let stopped = progress.stop.load(Relaxed);
+            let count = progress.count.load(Relaxed);
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(if stopped {
+                    "Останавливаю…".to_string()
+                } else if *installing || progress.copying.load(Relaxed) {
+                    progress
+                        .current
+                        .lock()
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.clone())
+                        .unwrap_or_else(|| "Подготовка…".to_string())
+                } else {
+                    format!("Проверяю папки · {count}")
+                });
+                let active = progress.active.load(Relaxed);
+                if active > 0
+                    && !stopped
+                    && w::button(ui, p, "Пропустить", Kind::Soft).clicked()
+                {
+                    progress.skip.store(active, Relaxed);
+                }
+                if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
+                    progress.stop.store(true, Relaxed);
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+            return false;
         }
         if models_only {return refresh;}
         ui.horizontal_wrapped(|ui| {
@@ -924,12 +942,13 @@ impl Panel {
                         }
                     });
                     if row.found.len() > 1 {
+                        use crate::w::{GlassCombo as _, GlassUi as _};
                         egui::ComboBox::from_id_salt(spec.name)
                             .selected_text(format!("Копия {} из {}", row.idx + 1, row.found.len()))
-                            .show_ui(ui, |ui| {
+                            .show_combo(ui, |ui| {
                                 for (i, c) in row.found.iter().enumerate() {
                                     if ui
-                                        .selectable_value(
+                                        .fc_value(
                                             &mut row.idx,
                                             i,
                                             c.path.display().to_string(),
@@ -1062,6 +1081,18 @@ mod tests {
     fn fixture() -> Arc<crate::live::SessionDir> {
         crate::live::SessionDir::new("component-tests").unwrap()
     }
+    #[test]
+    fn hidden_tools_panel_collects_one_report_without_restarting_search() {
+        let mut panel=Panel::default();
+        let (tx,rx)=mpsc::channel();
+        panel.job=Some((Arc::new(Progress::default()),rx,false));
+        assert!(!panel.poll_tools() && panel.tasks());
+        tx.send(Vec::new()).unwrap();
+        assert!(panel.poll_tools());
+        assert!(!panel.tasks() && !panel.poll_tools());
+        assert!(panel.summary.contains("Проверено папок"));
+    }
+
     #[test]
     fn batch_continues_after_eighth_stalls() {
         use std::time::Duration;

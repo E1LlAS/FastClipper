@@ -1,29 +1,44 @@
 //! Один индикатор на экспорт. Фазы не делят фиктивные проценты между собой.
 //! Время пересчитываем только при поступлении новой порции выполненной работы.
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Stage { Prepare, Download, Unpack, Extract, Enhance, Assemble, Encode, Verify, Publish }
+pub enum Stage { Prepare, Analyze, Download, Unpack, Extract, Enhance, Captions, Assemble, Encode, Verify, Publish }
 
 impl Stage {
     pub fn title(self) -> &'static str {
         match self {
             Self::Prepare => "Готовлю клип",
+            Self::Analyze => "Анализирую исходник",
             Self::Download => "Скачиваю нейросеть",
             Self::Unpack => "Распаковываю нейросеть",
             Self::Extract => "Извлекаю кадры",
             Self::Enhance => "Улучшаю кадры",
-            Self::Assemble => "Собираю кадры",
-            Self::Encode => "Сохраняю видео",
+            Self::Captions => "Готовлю субтитры",
+            Self::Assemble => "Собираю видео",
+            Self::Encode => "Кодирую видео",
             Self::Verify => "Проверяю файл",
             Self::Publish => "Записываю файл",
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Fragment {
+    pub index: usize,
+    pub count: usize,
+    pub first_frame: u64,
+    pub frames: u64,
+    pub total_frames: u64,
+    pub preroll: u64,
+}
+
 pub struct Snapshot {
+    pub fps: Option<f64>,
+    pub frame_count: u64,
+    pub fragment: Option<Fragment>,
     pub stage: Stage,
     pub frames: Option<(u32,u32)>,
     pub fraction: f64,
@@ -34,6 +49,7 @@ pub struct Snapshot {
 }
 
 struct Meter {
+    frame_samples: VecDeque<(Instant, u64)>,
     encoder: Option<&'static str>,
     activity: Option<Instant>,
     stage: Stage,
@@ -43,7 +59,7 @@ struct Meter {
 
 impl Meter {
     fn new(stage:Stage, now:Instant) -> Self {
-        Self { encoder:None, activity:None, stage, frames:None, samples:VecDeque::from([(now,0.)]) }
+        Self { frame_samples:VecDeque::from([(now,0)]), encoder:None, activity:None, stage, frames:None, samples:VecDeque::from([(now,0.)]) }
     }
 
     fn observe(&mut self, now:Instant, fraction:f64) {
@@ -69,24 +85,58 @@ impl Meter {
             && !stopping && fraction < 1. && fraction > base {
             Some(((1.-fraction)*elapsed/(fraction-base)).ceil().max(1.) as u64)
         } else { None };
-        Snapshot {encoder:self.encoder,stage:self.stage, frames:self.frames, fraction, remaining, stalled, stopping}
+        let (f_start, first) = self.frame_samples[0];
+        let (f_end, frame_count) = *self.frame_samples.back().unwrap();
+        let delta = f_end.duration_since(f_start).as_secs_f64();
+        let fps = if delta >= 0.25 && frame_count > first && stalled.is_none() && !stopping {
+            Some((frame_count - first) as f64 / delta)
+        } else if let Some((_, total)) = self.frames.filter(|_| elapsed >= 0.25 && stalled.is_none() && !stopping) {
+            Some((fraction - base) * f64::from(total) / elapsed)
+        } else { None };
+        Snapshot {fps, frame_count, fragment:None, encoder:self.encoder,stage:self.stage, frames:self.frames, fraction, remaining, stalled, stopping}
     }
 }
 
 pub struct Progress {
     meter:Mutex<Meter>,
+    fragment:Mutex<Option<Fragment>>,
+    gpu: AtomicBool,
+    saved: AtomicU64,
+    last_encoder:Mutex<Option<&'static str>>,
     pub stop:Arc<AtomicBool>,
 }
 
 impl Default for Progress {
     fn default() -> Self {
-        Self { meter:Mutex::new(Meter::new(Stage::Prepare,Instant::now())), stop:Arc::new(AtomicBool::new(false)) }
+        Self { saved: AtomicU64::new(0), gpu: AtomicBool::new(true), fragment:Mutex::new(None), last_encoder:Mutex::new(None), meter:Mutex::new(Meter::new(Stage::Prepare,Instant::now())), stop:Arc::new(AtomicBool::new(false)) }
     }
 }
 
 impl Progress {
     pub fn snapshot(&self) -> Snapshot {
-        self.meter.lock().unwrap().view(Instant::now(),self.cancelled())
+        let mut view = self.meter.lock().unwrap().view(Instant::now(),self.cancelled());
+        view.fragment = self.fragment();
+        view.encoder = view.encoder.or_else(||*self.last_encoder.lock().unwrap());
+        view
+    }
+
+    pub(crate) fn saved_through(&self, n:u64) { self.saved.store(n, Ordering::Release); }
+    pub(crate) fn saved_frames(&self) -> u64 { self.saved.load(Ordering::Acquire) }
+    pub(crate) fn allow_gpu(&self, enabled:bool) { self.gpu.store(enabled,Ordering::Relaxed); }
+    pub(crate) fn gpu_allowed(&self)->bool { self.gpu.load(Ordering::Relaxed) }
+
+    pub(crate) fn fragment(&self) -> Option<Fragment> { *self.fragment.lock().unwrap() }
+
+    pub(crate) fn set_fragment(&self, piece:Option<Fragment>) { *self.fragment.lock().unwrap() = piece; }
+
+    fn observe_frame(&self, frame:u64) {
+        let now=Instant::now();
+        let mut m=self.meter.lock().unwrap();
+        if frame <= m.frame_samples.back().unwrap().1 { return; }
+        m.frame_samples.push_back((now, frame));
+        while m.frame_samples.len() > 2 && now.duration_since(m.frame_samples[1].0).as_secs() >= 5 {
+            m.frame_samples.pop_front();
+        }
     }
 
     pub fn can_retry_startup(&self) -> bool { self.can_retry_before_output(15) }
@@ -143,7 +193,7 @@ impl Progress {
             .and_then(|a| a[1].as_ref().to_str())
             .filter(|s| matches!(*s,"libx264"|"h264_nvenc"|"h264_amf"|"h264_qsv"|"h264_mf"|"copy")).unwrap_or("auto");
         if stage == Stage::Encode {
-            self.meter.lock().unwrap().encoder = match codec {
+            let label = match codec {
                 "h264_nvenc" => Some("NVIDIA NVENC"),
                 "h264_amf" => Some("AMD AMF"),
                 "h264_qsv" => Some("Intel QSV"),
@@ -151,11 +201,13 @@ impl Progress {
                 "libx264" => Some("CPU"),
                 _ => None,
             };
+            self.meter.lock().unwrap().encoder = label;
+            *self.last_encoder.lock().unwrap() = label;
         }
         let opencl=args.iter().any(|a| a.as_ref()=="-init_hw_device");
         crate::diagnostics::record(format_args!("FFmpeg | {codec} OpenCL={opencl} длина={seconds:.2}с"));
         let mut last=Instant::now();
-        let result=crate::ff::run_monitored_with(exe,args,&self.stop,Duration::MAX,Some((seconds,&mut |part|{
+        let result=crate::ff::run_with_frames(exe,args,&self.stop,seconds,&mut |part|{
             let now = Instant::now();
             let mut m = self.meter.lock().unwrap();
             if stage == Stage::Encode { m.activity = Some(now); }
@@ -165,7 +217,7 @@ impl Progress {
                 crate::diagnostics::record(format_args!("FFmpeg | {codec} {:.0}%",part*100.));
                 last=Instant::now();
             }
-        })));
+        },&mut |frame| self.observe_frame(frame));
         crate::diagnostics::record(format_args!("FFmpeg | {codec} завершён код={:?}",result.status.code()));
         result
     }

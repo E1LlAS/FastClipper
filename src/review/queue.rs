@@ -162,7 +162,7 @@ impl Queue {
                 }
                 (
                     s.clips.iter().find(|c| c.id == id && eligible(c)).cloned(),
-                    !s.cfg.neural_cpu && s.cfg.gpu_encode,
+                    !s.cfg.neural_cpu,
                 )
             };
             // Check before decoding. A missing runtime must not cause a full-library rescan.

@@ -248,6 +248,8 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
     }
     progress.begin(Stage::Enhance);
     progress.frames(0,n);
+    step("Жду свободное место для Real-ESRGAN…".into());
+    let ai = crate::performance::acquire_ai(&progress.stop)?;
     step("Улучшаю кадры нейросетью…".into());
     let t0 = Instant::now();
     let mut cmd = std::process::Command::new(&exe);
@@ -256,15 +258,11 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    crate::ff::ai_priority(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("нейросеть не запустилась: {e}"))?;
     let errors=child.stderr.take().map(|pipe|std::thread::spawn(move ||error_tail(pipe)));
     let status = loop {
-        if progress.cancelled() {
+        if progress.cancelled() || !crate::store::neural() {
             let _ = child.kill();
             let _ = child.wait();
             break Err("остановлено".into());
@@ -282,6 +280,7 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         }
     };
     let err=errors.and_then(|worker|worker.join().ok()).unwrap_or_default();
+    drop(ai);
     let status=status?;
     progress.check()?;
     let done = count(&fout);

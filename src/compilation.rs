@@ -125,8 +125,7 @@ impl Dialog {
                             w::label(ui, p, format!("Всего {}", crate::app::fmt_offset(total_duration)), w::T_HINT, true);
                         });
                     });
-                    egui::ScrollArea::vertical().id_salt("compilation_order")
-                        .max_height((area.y - 340.0).clamp(88.0, 280.0)).show(ui, |ui| {
+                    w::modal_scroll((area.y - 340.0).clamp(88.0, 280.0)).id_salt("compilation_order").show(ui, |ui| {
                             for (i, clip) in self.clips.iter().enumerate() {
                                 let row = egui::Frame::new().fill(p.field).corner_radius(8).inner_margin(6).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -235,13 +234,7 @@ impl Dialog {
                     *progress.lock().unwrap() = (label.clone(), fraction as f32);
                     e.progress(label, fraction);
                 };
-                let result = compile(&e, &clips, &title, format, &cfg, &report).and_then(|clip| {
-                    let saved = e.store.lock().unwrap().add_clip_checked(clip)
-                        .map_err(|err| format!("Файлы остались в папке «Подборки», но запись не добавилась в список. {}", store::disk_hint(&err)))?;
-                    e.emit(Event::ClipAdded);
-                    e.review_new(&saved);
-                    Ok(saved)
-                });
+                let result = compile(&e, &clips, &title, format, &cfg, &report).and_then(|clip| e.add_clip(clip));
                 match &result {
                     Ok(_) => report("Подборка готова".into(), 1.0),
                     Err(err) => e.log(format!("Сборка подборки: {err}")),
@@ -400,9 +393,7 @@ fn publish_outputs(clip: &mut Clip, complete: &[(PathBuf, PathBuf, f64)]) -> Res
             // Roll back only a file this transaction still owns. Never infer
             // ownership from the path or remove a colliding existing file.
             for owned in clip.owned_media() {
-                if owned.still_owned().unwrap_or(false) {
-                    let _ = std::fs::remove_file(&owned.path);
-                }
+                let _ = owned.remove_owned();
             }
             return Err(format!("Не удалось сохранить подборку. {}", store::disk_hint(&err)));
         }

@@ -334,8 +334,12 @@ impl Shelf {
         self.dirty = true;
         self.flush();
     }
+    pub(crate) fn pending_save(&self) -> bool {
+        self.dirty && !store::NO_SAVE.load(Ordering::Relaxed)
+    }
+
     pub fn flush(&mut self) {
-        if !self.dirty || store::NO_SAVE.load(Ordering::Relaxed) {
+        if !self.pending_save() {
             return;
         }
         self.last_write = Some(Instant::now());

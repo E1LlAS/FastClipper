@@ -310,21 +310,18 @@ mod tests {
             let icons=ui_icons::Skin::from_cfg(&cfg);
             for theme in ["glass_light","glass_dark"] {
                 cfg.theme=theme.into();
-                for solid in [false,true] {
-                    cfg.glass_opaque=solid;
-                    let before=serde_json::to_string(&cfg).unwrap();
-                    let g=configured(theme,&cfg);
-                    let stock=palette(theme);
-                    assert_eq!([g.accent,g.accent_hover,g.on_accent,g.sel,g.logo,link_ink(&g)],
-                               [stock.accent,stock.accent_hover,stock.on_accent,stock.sel,stock.accent,link_ink(&Pal{glass_opaque:solid,..stock})]);
-                    assert_eq!(g.logo_eyes,stock.on_accent);
-                    assert!(ui_icons::Skin::from_cfg(&cfg)==ui_icons::Skin::default());
-                    assert_eq!(effective_hex(theme,&cfg),"");
-                    assert_eq!(before,serde_json::to_string(&cfg).unwrap());
-                    cfg.logo_color="48c69d".into();
-                    assert_eq!(configured(theme,&cfg).logo,hex(0x48c69d));
-                    cfg.logo_color.clear();
-                }
+                let before=serde_json::to_string(&cfg).unwrap();
+                let g=configured(theme,&cfg);
+                let stock=palette(theme);
+                assert_eq!([g.accent,g.accent_hover,g.on_accent,g.sel,g.logo,link_ink(&g)],
+                           [stock.accent,stock.accent_hover,stock.on_accent,stock.sel,stock.accent,link_ink(&stock)]);
+                assert_eq!(g.logo_eyes,stock.on_accent);
+                assert!(ui_icons::Skin::from_cfg(&cfg)==ui_icons::Skin::default());
+                assert_eq!(effective_hex(theme,&cfg),"");
+                assert_eq!(before,serde_json::to_string(&cfg).unwrap());
+                cfg.logo_color="48c69d".into();
+                assert_eq!(configured(theme,&cfg).logo,hex(0x48c69d));
+                cfg.logo_color.clear();
             }
             cfg.theme="dark".into();
             assert_eq!((&*cfg.accent_preset,&*cfg.accent,&*cfg.ui_layout),(id,accent,"timeline"));
@@ -337,37 +334,35 @@ mod tests {
     fn fixed_controls_ignore_pointer_and_tab_reaches_the_next_control() {
         use egui::{Event, Key, RawInput, PointerButton};
         for theme in ["glass_light","glass_dark"] {
-            for solid in [false,true] {
-                let ctx=egui::Context::default();
-                setup_fonts(&ctx);
-                let p=Pal{glass_opaque:solid,..palette(theme)};
-                apply_style(&ctx,&p);
-                let mut positions=[egui::Pos2::ZERO;2];
-                let mut next=false;
-                let frame=|events:Vec<Event>, positions:&mut [egui::Pos2;2], next:&mut bool| {
-                    ctx.run_ui(RawInput {events,focused:true,..Default::default()},|ui|{
-                        let (combo, custom)=fixed_controls(ui,&p);
-                        *positions=[combo.rect.center(),custom.rect.center()];
-                        for r in [combo,custom] {
-                            assert!(!r.enabled() && !r.has_focus() && !r.clicked());
-                        }
-                        let mut on=false;
-                        *next=check(ui,&p,&mut on,"Далее").has_focus();
-                    }).textures_delta.clear();
-                };
-                frame(vec![],&mut positions,&mut next);
-                for pos in positions {
-                    for pressed in [true,false] {
-                        frame(vec![Event::PointerMoved(pos), Event::PointerButton {
-                            pos,button:PointerButton::Primary,pressed,modifiers:Default::default()
-                        }],&mut positions,&mut next);
+            let ctx=egui::Context::default();
+            setup_fonts(&ctx);
+            let p=palette(theme);
+            apply_style(&ctx,&p);
+            let mut positions=[egui::Pos2::ZERO;2];
+            let mut next=false;
+            let frame=|events:Vec<Event>, positions:&mut [egui::Pos2;2], next:&mut bool| {
+                ctx.run_ui(RawInput {events,focused:true,..Default::default()},|ui|{
+                    let (combo, custom)=fixed_controls(ui,&p);
+                    *positions=[combo.rect.center(),custom.rect.center()];
+                    for r in [combo,custom] {
+                        assert!(!r.enabled() && !r.has_focus() && !r.clicked());
                     }
+                    let mut on=false;
+                    *next=check(ui,&p,&mut on,"Далее").has_focus();
+                }).textures_delta.clear();
+            };
+            frame(vec![],&mut positions,&mut next);
+            for pos in positions {
+                for pressed in [true,false] {
+                    frame(vec![Event::PointerMoved(pos), Event::PointerButton {
+                        pos,button:PointerButton::Primary,pressed,modifiers:Default::default()
+                    }],&mut positions,&mut next);
                 }
-                frame(vec![Event::PointerGone,Event::Key{key:Key::Tab,physical_key:None,
-                    pressed:true, repeat:false, modifiers:Default::default()}], &mut positions,&mut next);
-                frame(vec![],&mut positions,&mut next);
-                assert!(next,"Tab must skip locked controls");
             }
+            frame(vec![Event::PointerGone,Event::Key{key:Key::Tab,physical_key:None,
+                pressed:true, repeat:false, modifiers:Default::default()}], &mut positions,&mut next);
+            frame(vec![],&mut positions,&mut next);
+            assert!(next,"Tab must skip locked controls");
         }
     }
 
@@ -431,9 +426,12 @@ mod tests {
         save_preset(&mut cfg, PRESETS.iter().find(|x| x.id == "mono"));
         let inherited = configured("dark", &cfg);
         assert!(contrast_ratio(inherited.logo, inherited.logo_eyes) >= 10.);
-        let festive = configured("ny_dark", &cfg);
-        assert_eq!(festive.logo, palette("ny_dark").logo);
-        assert_eq!(festive.logo_eyes, Color32::WHITE);
+        for theme in ["ny","ny_dark"] {
+            let festive = configured(theme, &cfg);
+            assert_eq!(festive.logo, palette(theme).logo);
+            assert_eq!(festive.logo_eyes, palette(theme).logo_eyes);
+            assert!(contrast_ratio(festive.logo,festive.logo_eyes)>=4.5);
+        }
 
         cfg.logo_color = to_hex(inherited.logo); // Even when the explicit color matches.
         cfg.helper_color = "ffd34d".to_owned();

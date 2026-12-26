@@ -10,12 +10,14 @@ mod user_words;
 mod compilation;
 mod library;
 mod live;
+mod moments;
 mod transcript;
 mod extend;
 mod youtube_live;
 mod edit;
 mod editor_ui;
 mod export_progress;
+mod export_queue;
 mod engine;
 mod extra;
 mod logo;
@@ -26,12 +28,18 @@ mod full_recording;
 mod history;
 mod kick;
 mod proxy;
+mod performance;
+mod storage;
+mod maintenance;
+mod bindings;
+mod studio_link;
 mod paint;
 mod player;
 mod score;
 mod review;
 mod scroll;
 mod selftest;
+mod display;
 mod store;
 mod subs;
 mod tgs;
@@ -41,48 +49,48 @@ mod update;
 mod w;
 mod yt_preview;
 
-/// Иконка окна: те же два глаза, что в лого.
+/// Use the same supplied artwork for the executable and the initial viewport.
+/// Display installs the hand-tuned small variants once the window has a DPI.
 fn icon() -> egui::IconData {
-    let s = 64u32;
-    let mut px = vec![0u8; (s * s * 4) as usize];
-    let r = s as f32 * 0.28;
-    for y in 0..s {
-        for x in 0..s {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let cx = fx.clamp(r, s as f32 - r);
-            let cy = fy.clamp(r, s as f32 - r);
-            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            let a = (r - d + 0.5).clamp(0.0, 1.0);
-            let i = ((y * s + x) * 4) as usize;
-            let mut c = [0x91u8, 0x46, 0xff];
-            let ew = s as f32 * 0.13;
-            let eh = s as f32 * 0.36;
-            for ex in [0.38, 0.64] {
-                let ecx = s as f32 * ex;
-                let ecy = s as f32 / 2.0;
-                let qx = (fx - ecx).abs() - ew / 2.0 + ew / 2.0;
-                let qy = ((fy - ecy).abs() - (eh / 2.0 - ew / 2.0)).max(0.0);
-                if (qx * qx + qy * qy).sqrt() <= ew / 2.0 {
-                    c = [255, 255, 255];
-                }
-            }
-            px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], (a * 255.0) as u8]);
-        }
-    }
-    egui::IconData { rgba: px, width: s, height: s }
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon.ico"), image::ImageFormat::Ico,
+    ).expect("bundled application icon").into_rgba8();
+    let (width, height) = image.dimensions();
+    egui::IconData { rgba: image.into_raw(), width, height }
 }
 
-struct Root(app::App, Option<selftest::Test>, Option<scroll::AutoScroll>, Option<std::path::PathBuf>);
+#[test]
+fn application_icon_has_the_loop_palette_and_transparent_corners() {
+    let image = icon();
+    assert_eq!((image.width, image.height), (256, 256));
+    assert_eq!(image.rgba[3], 0);
+    for color in [[0x91, 0x46, 0xff, 0xff], [0xfc, 0xf2, 0x53, 0xff]] {
+        assert!(image.rgba.chunks_exact(4).filter(|pixel| **pixel == color).count() > 4096);
+    }
+}
+
+struct Root(app::App, Option<selftest::Test>, Option<scroll::AutoScroll>, Option<std::path::PathBuf>, display::Display);
 
 impl eframe::App for Root {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.4.update_icons(_f, ui.ctx());
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
-        if closing {
-            if self.0.editor.is_exporting() {
+        if closing || self.0.closing_after_jobs() {
+            if !self.0.finish_auxiliary_jobs(ui.ctx()) || self.0.editor.batch_running() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.0.editor.is_exporting() || self.0.eng.exports.is_busy() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.0.notice_export_before_exit();
-            } else if self.0.update_blocks_shutdown() || !self.0.editor.prepare_close() {
+            } else if self.0.update_blocks_shutdown() || !self.0.editor.prepare_close() || !self.0.allow_preferences_exit(ui.ctx()) || !self.0.seal_obs_exit(ui.ctx()) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if !closing {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.0.editor.seal_exit();
+                // Do not process another click, a periodic write or a new job
+                // after the successful close decision.
+                return;
             }
         }
         if let Some(t) = self.1.as_mut().filter(|t| t.emoji) {
@@ -91,12 +99,15 @@ impl eframe::App for Root {
             }
             return;
         }
+        let viewport = self.1.as_ref().and_then(|v|v.viewport);
+        if self.4.adapt(ui.ctx(), viewport) && !closing { return; }
         if let Some(scroll) = &self.2 { scroll.apply(ui.ctx()); }
         self.0.frame(ui);
         self.0.editor.close_dialog(ui.ctx());
+        w::paint_overlay_surfaces(ui.ctx(), &self.0.pal);
         if let Some(marker) = self.3.take() {
-            if let Err(message) = update::acknowledge_ready(&marker) {
-                diagnostics::record(format_args!("Не удалось подтвердить запуск после обновления: {message}"));
+            if update::acknowledge_ready(&marker).is_err() {
+                diagnostics::record(format_args!("Не удалось подтвердить запуск после обновления"));
             }
         }
         if let Some(scroll) = &self.2 { scroll.draw(ui.ctx()); }
@@ -110,17 +121,23 @@ impl eframe::App for Root {
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(t) = self.1.as_mut() {
-            if std::env::var_os("FC_TEST_GLASS").is_some() { raw.focused = true; }
+            if ["FC_TEST_GLASS","FC_TEST_START","FC_TEST_LINK","FC_TEST_WINTER"].iter().any(|k|std::env::var_os(k).is_some()) {
+                raw.focused = true;
+            }
             raw.events.append(&mut t.input);
+            #[cfg(debug_assertions)]
+            t.send_input(raw);
         }
         scroll::capture(&mut self.2, raw);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl)=gl {w::shutdown_glass(gl);}
+        self.0.stop_preference_writer();
         self.0.eng.stop_all();
         self.0.editor.leave();
         self.0.flush_history();
-        self.0.store.lock().unwrap().save();
+        self.0.save_at_exit();
         // запись эфира завершает свой ffmpeg сама, когда видит флаг остановки: даём ей на это время,
         // иначе ffmpeg останется работать без программы и будет писать во временную папку
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -135,17 +152,41 @@ fn startup_error(text: &str) {
 }
 
 fn open_profile_writer() -> Option<store::ProfileWriter> {
+    open_profile_or_report(true)
+}
+
+fn open_profile_or_report(interactive: bool) -> Option<store::ProfileWriter> {
+    let report = |text: &str| if interactive { startup_error(text); } else { eprintln!("{text}"); };
     match store::ProfileWriter::acquire() {
         Ok(writer) => Some(writer),
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-            startup_error("Этот профиль FastClipper уже открыт. Закрой другое окно или используй отдельный профиль.");
+            report("Этот профиль FastClipper уже открыт. Закрой другое окно или используй отдельный профиль.");
             None
         }
-        Err(err) => { startup_error(&format!("Не удалось открыть профиль FastClipper: {err}")); None }
+        Err(err) => { report(&format!("Не удалось открыть профиль FastClipper: {err}")); None }
     }
 }
 
+fn window_advice(error: &str) -> &'static str {
+    // OS messages can include machine and user paths. Keep only the error category.
+    let lowercase = error.to_ascii_lowercase();
+    if ["opengl","glutin","graphics","pixel format","gl context","renderer","wgl"].iter().any(|key| lowercase.contains(key)) {
+        "Не удалось запустить графику FastClipper. Проверь драйвер видеокарты и запусти приложение на основном экране компьютера."
+    } else {
+        "Не удалось открыть окно FastClipper. Проверь подключение дисплея и повтори запуск в локальном сеансе Windows."
+    }
+}
+
+#[test]
+fn window_failure_reports_advice_without_driver_paths() {
+    let message=window_advice("OpenGL: failure C:/private/driver.dll");
+    assert!(message.contains("драйвер") && !message.contains("private"));
+    let message=window_advice("event loop C:/private/profile");
+    assert!(message.contains("окно") && !message.contains("private"));
+}
+
 fn main() -> eframe::Result {
+    if edit::studio::models::run_worker(){return Ok(())}
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(upscale::VULKAN_PROBE_ARG)) {
         // This process only queries Vulkan; never opens a profile, app window or network.
@@ -228,8 +269,10 @@ fn main() -> eframe::Result {
         let c = store::Clip { files: vec![args[3].clone()], login: "test".into(), source: "Эфир".into(), title: "Название стрима".into(), desc: "Название стрима
 #test".into(), duration: d, ..Default::default() };
         let t0 = std::time::Instant::now();
-        eng.add_clip(c);
-        let id = store.lock().unwrap().clips[0].id.clone();
+        let id = match eng.add_clip(c) {
+            Ok(clip) => clip.id,
+            Err(error) => { let _=std::fs::write(&args[2],error); return Ok(()); }
+        };
         let mut out = vec![format!("0.0 с: {}", "Название стрима")];
         let mut last = "Название стрима".to_string();
         while t0.elapsed().as_secs() < 400 {
@@ -438,16 +481,32 @@ fn main() -> eframe::Result {
         let _ = std::fs::write(&args[4], format!("{:?} за {:.0} с", r, t0.elapsed().as_secs_f64()));
         return Ok(());
     }
-    let Some(profile) = open_profile_writer() else { return Ok(()); };
+    let update_marker = update::ready_marker(&args);
+    let interactive = update_marker.is_none() && std::env::var_os("FC_TEST").is_none();
+    let Some(profile) = open_profile_or_report(interactive) else { return Ok(()); };
     // FC_TEST=папка: проверка по сценарию, окно за краем экрана, снимки и журнал в эту папку
     let test = std::env::var("FC_TEST").ok().map(selftest::Test::new);
-    let update_marker = update::ready_marker(&args);
-    let mut vb = egui::ViewportBuilder::default().with_title("FastClipper").with_inner_size([1360.0, 820.0]).with_min_inner_size([1100.0, 680.0]).with_icon(icon());
-    if test.is_some() {
-        vb = vb.with_position([-4000.0, -4000.0]).with_taskbar(false);
+    let mut vb = egui::ViewportBuilder::default().with_title("FastClipper").with_inner_size([1360.0, 820.0]).with_min_inner_size([540.0, 325.0]).with_icon(icon());
+    if let Some(t) = test.as_ref() {
+        vb = vb.with_position([-11000.0, -11000.0]).with_taskbar(false);
+        if let Some((size,_))=t.viewport {
+            vb = vb.with_inner_size(size).with_clamp_size_to_monitor_size(false);
+        }
     }
     let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
-    let result = eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None, update_marker)))));
+    let result = eframe::run_native("FastClipper", opts, Box::new(|cc| Ok(Box::new(Root(app::App::new(cc), test, None, update_marker, display::Display::default())))));
+    if let Err(err) = &result {
+        let advice=window_advice(&err.to_string());
+        let recorded=diagnostics::record_startup_failure(advice);
+        if interactive {
+            let mut message = advice.to_owned();
+            if recorded {
+                let log=store::app_dir().join("logs").join("diagnostics.log");
+                message.push_str(&format!("\n\nЖурнал запуска\n{}", log.display()));
+            }
+            startup_error(&message);
+        }
+    }
     diagnostics::record(format_args!("Закрытие окна | штатно={}", result.is_ok()));
     drop(profile);
     if !update::RESTART_REQUESTED.load(std::sync::atomic::Ordering::Acquire) || result.is_err() {

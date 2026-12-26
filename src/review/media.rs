@@ -92,7 +92,7 @@ fn sheet(path: &str, at: &[f64], vertical: bool, stop: &AtomicBool) -> Result<Ve
         "setpts=PTS-STARTPTS,select='{expr}',scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=3x{}:nb_frames={count}:padding=2",
         count / 3
     );
-    let r = ff::run_stoppable(
+    let r = ff::run_video_analysis(
         &[
             "-loglevel",
             "error",

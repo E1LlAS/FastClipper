@@ -63,18 +63,18 @@ pub(super) struct Routine {
 }
 
 // Та же геометрия, что у большого Фастика, включая небольшую асимметрию глаз.
-pub(super) fn helper(p: &Painter, c: Pos2, size: f32, look: f32, blink: f32, style: super::HelperStyle) {
-    p.rect_filled(
-        Rect::from_center_size(c, Vec2::splat(size)),
-        CornerRadius::same((size * 0.28).round() as u8),
-        style.body,
-    );
+pub(super) fn helper(p: &Painter, c: Pos2, size: f32, look: f32, blink: f32, pal: &super::Pal) {
+    let body = Rect::from_center_size(c, Vec2::splat(size));
+    let radius = (size * 0.28).round() as u8;
+    if !crate::w::paint_glass_mascot(p, pal, body, radius as f32) {
+        p.rect_filled(body, CornerRadius::same(radius), pal.helper.body);
+    }
     for x in [-0.12, 0.14] {
         let dim = vec2(0.13 + 0.07 * blink, 0.36 - 0.27 * blink) * size;
         p.rect_filled(
             Rect::from_center_size(c + vec2(x + 0.1 * look, 0.) * size, dim),
             CornerRadius::same((dim.x * 0.5).ceil() as u8),
-            style.eyes,
+            pal.helper.eyes,
         );
     }
 }
@@ -533,7 +533,7 @@ impl Routine {
         };
         vec2(x, y + nod) * self.amount(act) + vec2(-dir * lean * 0.063, dip)
     }
-    pub(super) fn screen_light(&self, p: &Painter, body: Rect, bg: Color32) {
+    pub(super) fn screen_light(&self, p: &Painter, body: Rect, bg: Option<Color32>) {
         let Some(act) = self.act else {
             return;
         };
@@ -577,7 +577,11 @@ impl Routine {
         let size = body.size();
         let center = body.center() + source * size;
         let strength = (base + f) * gate;
-        let shade = |v: Vec2| mix(bg, color, strength * (-3.9 * v.length_sq()).exp());
+        let shade = |v: Vec2| {
+            let light = strength * (-3.9 * v.length_sq()).exp();
+            // Glass already contains the wallpaper. Add only the screen glow.
+            bg.map_or_else(|| color.gamma_multiply(light), |base| mix(base, color, light))
+        };
         mesh.colored_vertex(center, shade(Vec2::ZERO));
         const SEG: u32 = 24;
         for ring in 1..=4 {
@@ -704,9 +708,9 @@ impl Routine {
         s: f32,
         bg: Color32,
         body: Option<Silhouette>,
-        style: super::HelperStyle,
+        pal: &super::Pal,
     ) {
-        let helper = |p: &Painter, c, size, look, blink| helper(p, c, size, look, blink, style);
+        let helper = |p: &Painter, c, size, look, blink| helper(p, c, size, look, blink, pal);
         let behind = body.is_none();
         let Some(act) = self.act else {
             return;
@@ -770,11 +774,10 @@ impl Routine {
                         0.76,
                         beat(t, 5.44, 5.53, 5.72),
                     );
-                    p.rect_filled(
-                        Rect::from_center_size(grip.lerp(bristle, 0.39), vec2(0.073, 0.092) * s),
-                        2,
-                        style.body,
-                    );
+                    let hand = Rect::from_center_size(grip.lerp(bristle, 0.39), vec2(0.073, 0.092) * s);
+                    if !crate::w::paint_glass_mascot(p, pal, hand, 2.) {
+                        p.rect_filled(hand, 2, pal.helper.body);
+                    }
                 }
             }
             return;
@@ -918,13 +921,22 @@ impl Routine {
         let silver = Color32::from_rgb(183, 195, 222);
         let laptop = |dx: f32, coding: bool| {
             let at = |x: f32, y: f32| pt(x + dx, y);
-            let plate = |v: Vec<Pos2>, color| {
-                p.add(Shape::convex_polygon(v, color, Stroke::new(s * 0.024, ink)));
+            let plate = |corners: [Pos2; 4], color| {
+                // Bevel each joint by 0.64 pt in the header. At a shallow
+                // angle an unbounded miter can project 15 pt past the lid.
+                let mut points = Vec::with_capacity(8);
+                for i in 0..4 {
+                    for j in [(i + 3) % 4, (i + 1) % 4] {
+                        let edge = (corners[j] - corners[i]).normalized();
+                        points.push(corners[i] + edge * (0.02 * s));
+                    }
+                }
+                p.add(Shape::convex_polygon(points, color, Stroke::new(s * 0.024, ink)));
             };
             let hinge = at(0.095, 0.565);
             let end = at(0.494, 0.445);
             let front = at(-0.426, 0.444);
-            plate(vec![front, at(-0.038, 0.322), end, hinge], silver);
+            plate([front, at(-0.038, 0.322), end, hinge], silver);
             line(front, hinge, 0.054, ink);
             line(front, hinge, 0.026, silver);
             if phase > 0.63 {
@@ -944,7 +956,7 @@ impl Routine {
             let a = hinge + tip;
             let b = end + tip;
 
-            plate(vec![hinge, a, b, end], Color32::from_rgb(89, 101, 135));
+            plate([hinge, a, b, end], Color32::from_rgb(89, 101, 135));
             line(a, b, 0.038, silver);
             line(a, hinge, 0.049, silver);
             line(hinge, end, 0.034, ink);
@@ -984,7 +996,10 @@ impl Routine {
                 if self.prefs.helper && self.prefs.tuck && peek > 0.02 {
                     let x = -0.43 + 0.06 * tuck;
                     for d in [-0.1, 0.1] {
-                        block(x + d, top, 0.083 * peek, 0.103 * peek, style.body);
+                        let hand = Rect::from_center_size(pt(x + d, top), vec2(0.083, 0.103) * (s * peek));
+                        if !crate::w::paint_glass_mascot(p, pal, hand, 2.) {
+                            block(x + d, top, 0.083 * peek, 0.103 * peek, pal.helper.body);
+                        }
                     }
                     let y = top - 0.15 * peek - 0.046 * beat(t, 1.18, 1.33, 1.62);
                     helper(
@@ -1564,6 +1579,41 @@ mod tests {
         assert_eq!(r.act, Some(Act::Type));
         assert_eq!(r.t, 0.);
     }
+    #[test]
+    fn folding_laptop_has_no_long_spikes_after_tessellation() {
+        let ctx = egui::Context::default();
+        let pal = crate::w::palette("light");
+        let rect = Rect::from_min_size(pos2(16., 11.), Vec2::splat(32.));
+        for act in [Act::Type, Act::Movie] {
+            let mut s = State::default();
+            s.activity.begin(act, 0.);
+            for step in 1..=30 {
+                s.activity.t = act.reach() * step as f32 / 30.;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    s.paint(ui.painter(), rect, rect.width(), &pal, false);
+                });
+                out.textures_delta.clear();
+                let mut panels = 0;
+                for shape in out.shapes {
+                    let Shape::Path(path) = &shape.shape else { continue };
+                    if path.fill != Color32::from_rgb(89, 101, 135)
+                        && path.fill != Color32::from_rgb(183, 195, 222)
+                    {
+                        continue;
+                    }
+                    panels += 1;
+                    let bounds = shape.shape.visual_bounding_rect().expand(2.);
+                    for batch in ctx.tessellate(vec![shape], out.pixels_per_point) {
+                        if let egui::epaint::Primitive::Mesh(mesh) = batch.primitive {
+                            assert!(mesh.vertices.iter().all(|v| bounds.contains(v.pos)), "{act:?} {step}");
+                        }
+                    }
+                }
+                assert_eq!(panels, 2, "{act:?} {step}");
+            }
+        }
+    }
+
     #[test]
     fn job_keeps_laptop_open_until_finished() {
         let mut r = Routine::default();

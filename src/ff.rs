@@ -9,6 +9,19 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
+mod lifetime;
+
+#[cfg(test)]
+mod long_qa;
+
+pub(crate) fn spawn_owned(command:&mut Command)->std::io::Result<Child> {
+    let child=command.spawn()?;
+    #[cfg(windows)]
+    lifetime::attach(&child);
+    Ok(child)
+}
+
 pub const NO_WINDOW: u32 = 0x0800_0000;
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 /// Сколько ffmpeg ждёт данных из сети, в микросекундах (30 с). Без предела он висит на оборванном соединении вечно.
@@ -30,6 +43,16 @@ pub fn hide(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Lower only analysis processes. Live capture and its stream reader keep
+/// normal scheduling even while the game mode throttles background work.
+pub(crate) fn ai_priority(cmd: &mut Command) {
+    hide(cmd);
+    #[cfg(windows)]
+    if crate::performance::ai_background() {
+        cmd.creation_flags(NO_WINDOW | 0x4000); // BELOW_NORMAL_PRIORITY_CLASS
+    }
+}
+
 pub(crate) fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
 }
@@ -45,7 +68,7 @@ pub(crate) fn imported(name:&str)->PathBuf {
 }
 
 static FFMPEG_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-pub(crate) fn refresh_path() { *FFMPEG_PATH.lock().unwrap() = None; }
+pub(crate) fn refresh_path() { *FFMPEG_PATH.lock().unwrap() = None; reset_gpu(); }
 pub fn ffmpeg() -> Option<PathBuf> {
     let mut g = FFMPEG_PATH.lock().unwrap();
     if g.as_ref().is_none_or(|p|!p.is_file()) {
@@ -132,6 +155,7 @@ fn export_memory(_: &Child) -> (String, bool) { (String::new(), false) }
 
 const STALLED: &str = "FastClipper: нет прогресса FFmpeg";
 const MEMORY_STOP: &str = "FastClipper: мало доступной памяти";
+const PROCESS_TIMEOUT: &str = "ffmpeg не уложился в отведённое время и был остановлен";
 
 pub(crate) fn memory_error(code: Option<i32>, stderr: &[u8]) -> bool {
     if matches!(code, Some(-12 | 244)) { return true; }
@@ -186,6 +210,35 @@ pub fn run_stoppable<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, m
     run_monitored(args, stop, max, None)
 }
 
+/// D3D11VA accepts the DXGI adapter number for NVIDIA, AMD and Intel.
+/// Request it explicitly so unsupported inputs can be retried on CPU.
+pub(crate) fn decode_options()->Vec<String> {
+    if !cfg!(windows) || !crate::performance::decode() {return Vec::new();}
+    let mut args = vec!["-hwaccel".into(),"d3d11va".into(),"-xerror".into()];
+    if let Some(id) = crate::performance::gpu_index() {
+        args.extend(["-hwaccel_device".into(),id.to_string()]);
+    }
+    args
+}
+pub(crate) fn run_video_analysis(args:&[&str],stop:&AtomicBool,max:Duration)->Output {
+    let mut hw = decode_options();
+    let began = Instant::now();
+    if !hw.is_empty() && !stop.load(Ordering::Acquire) {
+        hw.extend(args.iter().copied().map(String::from));
+        let out = run_stoppable(&hw,stop,max);
+        if ok(&out) || stop.load(Ordering::Acquire) || began.elapsed() >= max
+            || memory_error(out.status.code(),&out.stderr) {return out;}
+        crate::diagnostics::record(format_args!("Анализ кадров | D3D11VA недоступен, повтор на CPU"));
+    }
+    run_stoppable(args,stop,max.saturating_sub(began.elapsed()))
+}
+
+pub(crate) fn spawn_analysis<S:AsRef<std::ffi::OsStr>>(args:&[S])->std::io::Result<Child> {
+    let mut c = base_cmd();
+    ai_priority(&mut c);
+    spawn_owned(c.args(args).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()))
+}
+
 pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
     args: &[S], stop: &AtomicBool, max: Duration, progress: Option<(f64, &mut dyn FnMut(f64))>,
 ) -> Output {
@@ -195,7 +248,7 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
 /// Keep the entire bounded analysis log, not a diagnostic suffix.  If the
 /// event budget is exhausted the result is unusable, never a partial success.
 pub(crate) fn run_for_audio_analysis<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, max: Duration) -> Output {
-    run_with_log(None, args, stop, max, None, true)
+    run_with_log(None, args, stop, max, None, true, None)
 }
 
 fn analysis_log(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
@@ -220,22 +273,38 @@ pub(crate) fn run_monitored_with<S: AsRef<std::ffi::OsStr>>(
     exe: Option<&Path>, args: &[S], stop: &AtomicBool, max: Duration,
     progress: Option<(f64, &mut dyn FnMut(f64))>,
 ) -> Output {
-    run_with_log(exe, args, stop, max, progress, false)
+    run_with_log(exe, args, stop, max, progress, false, None)
+}
+
+/// Read actual encoded frame counts from the same progress pipe as out_time_us.
+pub(crate) fn run_with_frames<S: AsRef<std::ffi::OsStr>>(
+    exe: Option<&Path>, args: &[S], stop: &AtomicBool, seconds: f64,
+    progress: &mut dyn FnMut(f64), frames: &mut dyn FnMut(u64),
+) -> Output {
+    run_with_log(exe, args, stop, Duration::MAX, Some((seconds, progress)), false, Some(frames))
 }
 
 fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     exe: Option<&Path>, args: &[S], stop: &AtomicBool, max: Duration,
     mut progress: Option<(f64, &mut dyn FnMut(f64))>, whole_log: bool,
+    mut frames: Option<&mut dyn FnMut(u64)>,
 ) -> Output {
+    let output_dir=if frames.is_some() {
+        args.last().map(|arg|Path::new(arg.as_ref())).filter(|path|path.is_absolute()).and_then(Path::parent)
+    } else {None};
     let export = args.iter().any(|a| a.as_ref() == "-filter_complex_threads")
-        && args.iter().any(|a| a.as_ref() == "[v]") && progress.is_some();
+        && args.iter().any(|a| matches!(a.as_ref().to_str(), Some("[v]" | "[slice]" | "[resized]"))) && progress.is_some();
     let mut c = base_cmd_with(exe);
+    #[cfg(windows)]
+    if progress.is_some() && crate::performance::background() {
+        c.creation_flags(NO_WINDOW | 0x4000); // BELOW_NORMAL_PRIORITY_CLASS
+    }
     if progress.is_some() {
         c.args(["-progress", "pipe:1", "-stats_period", "0.5", "-nostats"]);
     }
     c.args(args).stdin(Stdio::null()).stderr(Stdio::piped())
         .stdout(if progress.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = match c.spawn() {
+    let mut child = match spawn_owned(&mut c) {
         Ok(c) => c,
         Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
     };
@@ -270,6 +339,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     let status = loop {
         if record_progress(&progress_rx, &mut high_water, &mut progress, export) {
             advanced = Instant::now();
+            if let Some(cb) = frames.as_mut() { cb(high_water.1); }
         }
 
         match child.try_wait() {
@@ -280,7 +350,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
         if stop.load(Ordering::Relaxed) {
             note = "остановлено";
         } else if began.elapsed() > max {
-            note = "ffmpeg не уложился в отведённое время и был остановлен";
+            note = PROCESS_TIMEOUT;
         } else if note.is_empty() && progress.is_some() && Instant::now() >= next_check {
             next_check = Instant::now() + Duration::from_secs(1);
             let (memory, critical) = export_memory(&child);
@@ -290,7 +360,9 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
             }
             if critical {
                 note = MEMORY_STOP;
-            } else if export && advanced.elapsed() >= Duration::from_secs(300) {
+            } else if output_dir.is_some_and(|dir|crate::twitch::download_space::available_on(dir).ok().flatten().is_some_and(|free|free<4*1024*1024)) {
+                note = "No space left on device";
+            } else if (export || frames.is_some()) && advanced.elapsed() >= Duration::from_secs(300) {
                 note = STALLED;
             }
             if !note.is_empty() { crate::diagnostics::record(format_args!("{note}")); }
@@ -309,6 +381,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     // try_wait can see exit before the stdout reader delivers its final report.
     // Finish counting it before the editor decides whether fallback is safe.
     record_progress(&progress_rx, &mut high_water, &mut progress, export);
+    if let Some(cb) = frames.as_mut() { cb(high_water.1); }
     let mut stderr = match reader.and_then(|t| t.join().ok()) {
         Some(Ok(log)) => log,
         Some(Err(e)) => return Output{status:failed_status(),stdout:vec![],stderr:e.to_string().into_bytes()},
@@ -376,7 +449,7 @@ pub fn spawn<S: AsRef<std::ffi::OsStr>>(args: &[S], stdout: bool) -> std::io::Re
     let mut c = base_cmd();
     c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     c.stdout(if stdout { Stdio::piped() } else { Stdio::null() });
-    c.spawn()
+    spawn_owned(&mut c)
 }
 
 /// Как spawn без stdout, но ошибки ffmpeg можно прочитать: по ним видно, почему он завершился.
@@ -384,7 +457,7 @@ pub fn spawn<S: AsRef<std::ffi::OsStr>>(args: &[S], stdout: bool) -> std::io::Re
 pub fn spawn_logged<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::io::Result<Child> {
     let mut c = base_cmd();
     c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    c.spawn()
+    spawn_owned(&mut c)
 }
 
 fn in_args(src: &str) -> Vec<String> {
@@ -397,16 +470,48 @@ fn in_args(src: &str) -> Vec<String> {
 
 /// Перекодирует границы с точностью до кадра, включая клипы между ключевыми кадрами.
 pub fn cut_exact(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool) -> Output {
-    let args = exact_args(src, start, duration, out, video_args(19, true, false).0);
+    cut_exact_on_track(src, start, duration, out, stop, None)
+}
+
+// Only the historical automatic selection permits a silent input. A missing
+// explicit stream must not turn a microphone clip into a silent/game clip.
+fn clip_audio_map(track: Option<usize>) -> String {
+    track.map_or_else(|| "0:a:0?".to_owned(), |i| format!("0:a:{i}"))
+}
+
+pub(crate) fn cut_exact_on_track(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool, track: Option<usize>) -> Output {
+    let args = exact_args(src, start, duration, out, video_args(19, true, false).0, &clip_audio_map(track));
     run_stoppable(&args, stop, Duration::from_secs(1800))
 }
 
-fn exact_args(src: &str, start: f64, duration: f64, out: &Path, video: Vec<String>) -> Vec<String> {
+/// OBS can skip video frames or stop writing audio before the last video PTS.
+/// Preserve all optional tracks, including their offsets, on one bounded timeline.
+pub(crate) fn cut_obs_replay(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool) -> Output {
+    if stop.load(Ordering::Acquire) || !start.is_finite() || start < 0. || !duration.is_finite() || duration < 0.001 {
+        return Output { status: failed_status(), stdout: vec![], stderr: b"Invalid or cancelled OBS replay".to_vec() };
+    }
+    let length = format!("{duration:.6}");
+    let mut args = vec!["-ss".into(), format!("{start:.6}")];
+    args.extend(["-threads:v", "2", "-filter_threads", "2", "-filter_complex_threads", "2",
+        "-protocol_whitelist", "file", "-i", src, "-t", &length,
+        "-map", "0:v:0", "-map", "0:a?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        // A VFR source can report the muxer's clock (e.g. 1000 Hz) as its frame rate.
+        "-fps_mode:v", "cfr", "-fpsmax:v", "120",
+    ].map(String::from));
+    args.extend(video_args(19, true, false).0);
+    args.push("-af".into());
+    args.push(format!("aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length}"));
+    args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    args.push(out.to_string_lossy().into_owned());
+    run_stoppable(&args, stop, Duration::from_secs(1800))
+}
+
+fn exact_args(src: &str, start: f64, duration: f64, out: &Path, video: Vec<String>, audio_map: &str) -> Vec<String> {
     let mut args = vec!["-ss".into(), format!("{start:.3}")];
     args.extend(["-threads:v", "2", "-filter_threads", "2", "-filter_complex_threads", "2"].map(String::from));
     args.extend(in_args(src));
     args.extend(["-t".into(), format!("{duration:.3}")]);
-    args.extend(["-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"].map(String::from));
+    args.extend(["-map", "0:v:0", "-map", audio_map, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"].map(String::from));
     args.extend(video);
     args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
     args.push(out.to_string_lossy().into_owned());
@@ -624,16 +729,24 @@ mod slice_copy_tests {
 }
 
 /// Один декодер на оба файла. Вертикальный кадр берём из оригинала, до сжатия исходника для редактора.
-pub fn slice_exact(src: &str, range: (f64, f64), out: &Path, vertical: Option<(&Path, &str)>, gpu: &mut bool, stop: &AtomicBool, mut progress: impl FnMut(f64)) -> Result<(), String> {
+pub fn slice_exact(src: &str, range: (f64, f64), out: &Path, vertical: Option<(&Path, &str)>, gpu: &mut bool, stop: &AtomicBool, progress: impl FnMut(f64)) -> Result<(), String> {
+    slice_exact_on_track(src, range, out, vertical, gpu, stop, None, progress)
+}
+
+pub(crate) fn slice_exact_on_track(
+    src: &str, range: (f64, f64), out: &Path, vertical: Option<(&Path, &str)>,
+    gpu: &mut bool, stop: &AtomicBool, track: Option<usize>, mut progress: impl FnMut(f64),
+) -> Result<(), String> {
     let (start, duration) = range;
+    let audio_map = clip_audio_map(track);
     let mut render = |gpu| {
         let (video, hardware) = video_args(19, true, gpu);
-        let mut args = exact_args(src, start, duration, out, video.clone());
+        let mut args = exact_args(src, start, duration, out, video.clone(), &audio_map);
         if let Some((path, mode)) = vertical {
             // Ограничиваем и вход, иначе после окончания первой дорожки вторая прочитает весь ролик.
             args.splice(2..2, ["-t".into(), format!("{duration:.3}")]);
             let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
-            args.extend(["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"].map(String::from));
+            args.extend(["-filter_complex", graph, "-map", "[v]", "-map", &audio_map].map(String::from));
             args.extend(video);
             args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
             args.push(path.to_string_lossy().into_owned());
@@ -663,6 +776,15 @@ pub fn probe(path: &str) -> (f64, (u32, u32), bool) {
     probe_info(&probe_log(path),(1280,720))
 }
 
+pub(crate) fn probe_for_analysis(path: &str, track: Option<usize>) -> Result<(f64, (u32, u32), bool), String> {
+    let Some(index) = track else { return Ok(probe(path)); };
+    let (duration, size, voices) = editor_info(path);
+    if voices.get(index).is_none() {
+        return Err("Не удалось прочитать выбранную звуковую дорожку. Открой запись заново.".into());
+    }
+    Ok((duration, size, true))
+}
+
 pub(crate) fn import_video_duration(path:&str)->Option<f64> {
     let log=probe_log(path);
     let streams=log.lines().filter(|l| l.trim_start().starts_with("Stream #") && !l.contains("attached pic"))
@@ -680,11 +802,72 @@ pub fn editor_info(path: &str) -> (f64, (u32, u32), Vec<crate::cinema::Voice>) {
     editor_info_tracked(path, &AtomicBool::new(false))
 }
 
+// Undo runs on the UI thread. Keep its original single bounded read.
+pub(crate) fn restored_voices(path: &str) -> Vec<crate::cinema::Voice> {
+    crate::cinema::voices(&probe_log(path))
+}
+
 pub(crate) fn editor_info_tracked(path: &str, stop: &AtomicBool) -> (f64, (u32, u32), Vec<crate::cinema::Voice>) {
-    let out = run_stoppable(&["-loglevel", "info", "-i", path], stop, Duration::from_secs(8));
-    let log = String::from_utf8_lossy(&out.stderr);
-    let (len, size, _) = probe_info(&log, (1280, 720));
-    (len, size, crate::cinema::voices(&log))
+    read_editor_info(stop, |limit| run_stoppable(&["-loglevel", "info", "-i", path], stop, limit))
+}
+
+fn clean_timeout(out: &Output) -> bool {
+    out.stderr.strip_suffix(PROCESS_TIMEOUT.as_bytes()) == Some(b"\n")
+}
+
+// A normal 'ffmpeg -i <file>' has no output target and exits with code 1.
+// Retry only our own empty timeout, never a silent video or a decoder error.
+fn read_editor_info(stop: &AtomicBool, mut probe: impl FnMut(Duration) -> Output)
+    -> (f64, (u32, u32), Vec<crate::cinema::Voice>)
+{
+    for seconds in [8, 24] {
+        if stop.load(Ordering::Acquire) { break; }
+        let out = probe(Duration::from_secs(seconds));
+        if stop.load(Ordering::Acquire) { break; }
+        if clean_timeout(&out) {
+            crate::diagnostics::record(format_args!(
+                "Чтение дорожек | истекло время проверки {seconds} с | повтор={}", seconds == 8));
+            continue;
+        }
+        let log = String::from_utf8_lossy(&out.stderr);
+        let (len, size, _) = probe_info(&log, (1280, 720));
+        return (len, size, crate::cinema::voices(&log));
+    }
+    (0., (0, 0), vec![])
+}
+
+#[test]
+fn editor_metadata_only_retries_an_empty_timeout_and_honors_cancel() {
+    let stop = AtomicBool::new(false);
+    let output = |message: &str| Output {
+        status: failed_status(), stdout: vec![], stderr: message.as_bytes().to_vec(),
+    };
+    let timeout = format!("\n{PROCESS_TIMEOUT}");
+    let movie = "Duration: 00:00:04.00\nStream #0:0: Video: h264, yuv420p, 1280x720";
+    let mut limits = Vec::new();
+    let (len, size, voices) = read_editor_info(&stop, |limit| {
+        limits.push(limit.as_secs());
+        if limits.len() == 1 { return output(&timeout); }
+        output(&format!("{movie}\nStream #0:1(rus): Audio: aac (default)\nStream #0:2(eng): Audio: aac"))
+    });
+    assert_eq!(limits, [8, 24]);
+    assert_eq!((len, size, voices.len()), (4., (1280, 720), 2));
+    assert!(voices[0].default && voices[1].language == "eng");
+    for err in [movie, "Invalid data", "Cannot allocate memory", &format!("corrupt packet{timeout}")] {
+        let mut calls = 0;
+        let info = read_editor_info(&stop, |_| { calls += 1; output(err) });
+        assert_eq!(calls, 1);
+        assert!(info.2.is_empty());
+        if err == movie { assert_eq!(info.0, 4.); }
+    }
+    let mut count = 0;
+    assert_eq!(read_editor_info(&stop, |_| { count += 1; output(&timeout) }).0, 0.);
+    assert_eq!(count, 2);
+    assert_eq!(read_editor_info(&stop, |_| {
+        stop.store(true, Ordering::Release);
+        output(&timeout)
+    }).0, 0.);
+    assert_eq!(read_editor_info(&stop, |_| panic!("already cancelled")).0, 0.);
 }
 
 pub fn export_probe(path:&str, stop:&AtomicBool) -> (f64,(u32,u32),bool) {
@@ -694,7 +877,7 @@ pub fn export_probe(path:&str, stop:&AtomicBool) -> (f64,(u32,u32),bool) {
     probe_info(&String::from_utf8_lossy(&out.stderr),(0,0))
 }
 
-fn probe_info(err:&str, fallback:(u32,u32)) -> (f64,(u32,u32),bool) {
+pub(crate) fn probe_info(err:&str, fallback:(u32,u32)) -> (f64,(u32,u32),bool) {
     let dur = regex::Regex::new(r"Duration: (\d+):(\d+):([\d.]+)")
         .unwrap()
         .captures(&err)
@@ -724,8 +907,10 @@ pub fn webm_decoder(path: &str) -> Option<&'static str> {
     if !path.to_ascii_lowercase().ends_with(".webm") {
         return None;
     }
-    let result = run(&["-loglevel", "info", "-i", path]);
-    let info = String::from_utf8_lossy(&result.stderr);
+    webm_codec(&probe_log(path))
+}
+
+pub(crate) fn webm_codec(info: &str) -> Option<&'static str> {
     if info.contains("Video: vp9") {
         Some("libvpx-vp9")
     } else if info.contains("Video: vp8") {
@@ -798,6 +983,35 @@ fn complete_mkv(mut file: std::fs::File, bytes: u64) -> bool {
     segment > 0 && file.stream_position().ok().and_then(|p|p.checked_add(segment)) == Some(bytes)
 }
 
+// Retry only a timeout issued by our monitor with no preceding decoder
+// errors. Both attempts use the same strict decoder and the same timestamp.
+fn decode_export_edge(position: &str, stop: &AtomicBool, mut check: impl FnMut(Duration) -> Output) -> bool {
+    for limit in [12, 35] {
+        if stop.load(Ordering::Acquire) { return false; }
+        let started = Instant::now();
+        let result = check(Duration::from_secs(limit));
+        let cancelled = stop.load(Ordering::Acquire);
+        if !cancelled && ok(&result) {
+            if limit == 35 {
+                crate::diagnostics::record(format_args!("Проверка кадра | секунда={position} | повтор успешен"));
+            }
+            return true;
+        }
+        let timeout = clean_timeout(&result);
+        let retry = !cancelled && timeout && limit == 12;
+        let reason = if cancelled { "отмена" }
+            else if timeout { "истекло время проверки" }
+            else if memory_error(result.status.code(), &result.stderr) { "нехватка памяти" }
+            else if result.stderr.starts_with("ffmpeg не запустился".as_bytes()) { "ошибка запуска FFmpeg" }
+            else { "ошибка чтения или декодирования" };
+        crate::diagnostics::record(format_args!(
+            "Проверка кадра | секунда={position} | {reason} | код={:?} | {:.2} с из {limit} с | повтор={retry}",
+            result.status.code(), started.elapsed().as_secs_f64()));
+        if !retry { return false; }
+    }
+    false
+}
+
 /// Check the expected bounds and decode two samples. This is not a full scan.
 pub(crate) fn decodes_export_edges(path: &str, duration: f64, stop: &AtomicBool) -> bool {
     if !duration.is_finite() || duration <= 0.0 || stop.load(Ordering::Acquire) { return false; }
@@ -813,17 +1027,50 @@ pub(crate) fn decodes_export_edges(path: &str, duration: f64, stop: &AtomicBool)
     for position in [0.0, tail] {
         if stop.load(Ordering::Acquire) { return false; }
         let position = format!("{position:.6}");
-        let result=run_stoppable(&[
+        let args = [
             "-xerror", "-abort_on", "empty_output", "-threads", "2",
             "-ss", &position, "-i", path, "-map", "0:v:0", "-frames:v", "1",
             "-f", "null", "-",
-        ],stop,Duration::from_secs(12));
-        if !ok(&result) || stop.load(Ordering::Acquire) {
-            crate::diagnostics::record(format_args!("Проверка кадра | секунда={position} | код={:?}",result.status.code()));
+        ];
+        if !decode_export_edge(&position, stop, |limit| run_stoppable(&args, stop, limit)) {
             return false;
         }
     }
     true
+}
+
+#[test]
+fn export_edge_check_retries_only_a_clean_timeout_once() {
+    let stop = AtomicBool::new(false);
+    let failed = |message: String| Output {
+        status: failed_status(), stdout: vec![], stderr: message.into_bytes(),
+    };
+    for recover in [true, false] {
+        let mut limits = vec![];
+        let result = decode_export_edge("3.750000", &stop, |limit| {
+            limits.push(limit.as_secs());
+            if recover && limits.len() == 2 {
+                Output { status: Default::default(), stdout: vec![], stderr: vec![] }
+            } else {
+                failed(format!("\n{PROCESS_TIMEOUT}"))
+            }
+        });
+        assert_eq!(result, recover);
+        assert_eq!(limits, [12, 35]);
+    }
+    for error in [
+        "Invalid data found".to_owned(), "Cannot allocate memory".into(),
+        "ffmpeg не запустился".into(), format!("corrupt packet\n{PROCESS_TIMEOUT}"),
+    ] {
+        let mut calls = 0;
+        assert!(!decode_export_edge("0", &stop, |_| { calls += 1; failed(error.clone()) }));
+        assert_eq!(calls, 1);
+    }
+    assert!(!decode_export_edge("0", &stop, |_| {
+        stop.store(true, Ordering::Release);
+        failed(format!("\n{PROCESS_TIMEOUT}"))
+    }));
+    assert!(!decode_export_edge("0", &stop, |_| panic!("cancelled before launch")));
 }
 
 #[test]
@@ -1282,13 +1529,34 @@ pub fn filter_path(p: &str) -> String {
 pub static GPU_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Какой кодировщик H.264 видеокарты реально работает на этом компьютере: проверяется один раз коротким пробным кадром.
-static GPU_ENC: std::sync::Mutex<Option<Option<&'static str>>> = std::sync::Mutex::new(None);
-/// почему видеокарта не подошла, если причина понятна (например, старый драйвер)
-static GPU_WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
-pub fn gpu_why() -> String {
-    GPU_WHY.lock().unwrap().clone()
+#[derive(Default)]
+struct EncoderCache {
+    epoch: u64,
+    result: Option<(crate::performance::EncoderTarget, Option<&'static str>)>,
+    why: String,
 }
+impl EncoderCache {
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.result = None;
+        self.why.clear();
+    }
+    fn publish(&mut self, epoch:u64, target:crate::performance::EncoderTarget, codec:Option<&'static str>, why:String)->bool {
+        if self.epoch != epoch {return false;}
+        self.result = Some((target,codec));
+        self.why = why;
+        true
+    }
+    fn known(&self,target:crate::performance::EncoderTarget)->Option<Option<&'static str>> {
+        self.result.filter(|(card,_)|*card==target).map(|(_,codec)|codec)
+    }
+}
+static GPU_ENC: std::sync::LazyLock<std::sync::Mutex<EncoderCache>> = std::sync::LazyLock::new(Default::default);
+fn gpu_cache()->std::sync::MutexGuard<'static,EncoderCache> {
+    GPU_ENC.lock().unwrap_or_else(|e|e.into_inner())
+}
+pub(crate) fn gpu_epoch()->u64 {gpu_cache().epoch}
+pub fn gpu_why() -> String {gpu_cache().why.clone()}
 
 fn nvenc_driver_reason(stderr: &str) -> Option<String> {
     let numeric = |text: &str| text.trim_start().chars()
@@ -1349,42 +1617,67 @@ pub(crate) fn editor_gpu_notice() -> Option<String> {
     }
 }
 
+pub(crate) fn reset_gpu() {
+    // Never block the UI on a driver probe, which may take seconds.
+    gpu_cache().reset();
+}
+
+pub(crate) fn probe_in_background() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true,Ordering::AcqRel) {return;}
+    if std::thread::Builder::new().name("fc-video-probe".into()).spawn(||{
+        let _ = gpu_encoder();
+        RUNNING.store(false,Ordering::Release);
+    }).is_err() {RUNNING.store(false,Ordering::Release);}
+}
+
 pub fn gpu_encoder() -> Option<&'static str> {
+    probed_encoder().map(|(enc,_)|enc)
+}
+
+fn probed_encoder() -> Option<(&'static str,crate::performance::EncoderTarget)> {
     static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _probe=PROBE.lock().unwrap_or_else(|e|e.into_inner());
-    if let Some(v) = *GPU_ENC.lock().unwrap() {
-        return v;
+    let epoch = gpu_epoch();
+    let target = crate::performance::encoder_target();
+    if let Some(v) = gpu_cache().known(target) {
+        return v.map(|codec|(codec,target));
     }
-    // ffmpeg ещё не скачан: проверять нечем, ответ не запоминаем
-    ffmpeg()?;
+    let exe = ffmpeg()?;
+    let card = target.nvenc.map(|id|id.to_string());
+    let mut why = String::new();
     let mut found = None;
     for enc in ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"] {
+        if gpu_epoch()!=epoch {return None;}
+        if target.codec.is_some_and(|want|want!=enc) {continue;}
         crate::diagnostics::record(format_args!("Тест кодировщика {enc}"));
         let mut args = vec!["-f", "lavfi", "-i", "color=black:s=320x240:d=0.3", "-c:v", enc];
+        if enc == "h264_nvenc" && let Some(i)=card.as_deref(){ args.extend(["-gpu",i]); }
         if enc == "h264_mf" {
             args.extend(["-pix_fmt", "nv12", "-hw_encoding", "1", "-rate_control", "quality", "-quality", "75"]);
         } else {
             args.extend(["-pix_fmt", "yuv420p"]);
         }
         args.extend(["-f", "null", "-"]);
-        let r = run_stoppable(&args,&AtomicBool::new(false),Duration::from_secs(6));
+        let r = run_monitored_with(Some(&exe),&args,&AtomicBool::new(false),Duration::from_secs(6),None);
         crate::diagnostics::record(format_args!("Тест {enc} | код={:?}",r.status.code()));
         if ok(&r) {
             found = Some(enc);
             break;
         }
         // карта есть, но драйвер старше, чем нужно этой сборке ffmpeg: это стоит сказать человеку
-        if enc == "h264_nvenc" && let Some(why)=nvenc_driver_reason(&String::from_utf8_lossy(&r.stderr)) {
-            *GPU_WHY.lock().unwrap() = why;
+        if enc == "h264_nvenc" && let Some(reason)=nvenc_driver_reason(&String::from_utf8_lossy(&r.stderr)) {
+            why = reason;
         }
     }
-    *GPU_ENC.lock().unwrap() = Some(found);
-    found
+    if crate::performance::encoder_target()!=target || !gpu_cache().publish(epoch,target,found,why) {return None;}
+    found.map(|codec|(codec,target))
 }
 
 /// Уже известный ответ без проверки: None – ещё не проверяли.
 pub fn gpu_known() -> Option<Option<&'static str>> {
-    *GPU_ENC.lock().unwrap()
+    let target = crate::performance::encoder_target();
+    gpu_cache().known(target)
 }
 
 /// Название видеокарты для подписи в настройках.
@@ -1401,11 +1694,20 @@ pub fn gpu_name(enc: &str) -> &'static str {
 /// Ключи кодирования видео: видеокарта, если включено и она есть, иначе процессор. `crf` – качество как у x264,
 /// `fast` – быстрый пресет процессора. Второе значение – true, если это видеокарта (при сбое повторяем на процессоре).
 pub fn video_args(crf: u32, fast: bool, gpu: bool) -> (Vec<String>, bool) {
-    let enc = if gpu && GPU_ON.load(Ordering::Relaxed) { gpu_encoder() } else { None };
-    codec_video_args(crf, fast, enc)
+    if gpu && GPU_ON.load(Ordering::Relaxed) && let Some((enc,target)) = probed_encoder()
+        && GPU_ON.load(Ordering::Relaxed) {
+        return codec_for_card(crf,fast,Some(enc),target.nvenc);
+    }
+    codec_for_card(crf,fast,None,None)
 }
 
+#[cfg(test)]
 fn codec_video_args(crf: u32, fast: bool, enc: Option<&str>) -> (Vec<String>, bool) {
+    codec_for_card(crf,fast,enc,crate::performance::encoder_target().nvenc)
+}
+
+fn codec_for_card(crf: u32, fast: bool, enc: Option<&str>, nvenc:Option<usize>) -> (Vec<String>, bool) {
+    let threads=crate::performance::threads().to_string();
     let q = crf.to_string();
     // У Media Foundation своя шкала 0–100. 55 близко к x264 CRF 19 по SSIM на тесте 1080p60.
     let mf_quality = (112i64 - 3 * crf as i64).clamp(1, 100).to_string();
@@ -1414,9 +1716,11 @@ fn codec_video_args(crf: u32, fast: bool, enc: Option<&str>) -> (Vec<String>, bo
         Some("h264_amf") => vec!["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-pix_fmt", "yuv420p"],
         Some("h264_qsv") => vec!["-c:v", "h264_qsv", "-global_quality", &q, "-pix_fmt", "nv12"],
         Some("h264_mf") => vec!["-c:v", "h264_mf", "-hw_encoding", "1", "-rate_control", "quality", "-quality", &mf_quality, "-pix_fmt", "nv12"],
-        _ => vec!["-c:v", "libx264", "-threads:v", "4", "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
+        _ => vec!["-c:v", "libx264", "-threads:v", &threads, "-preset", if fast { "veryfast" } else { "fast" }, "-crf", &q, "-pix_fmt", "yuv420p"],
     };
-    (v.into_iter().map(String::from).collect(), enc.is_some())
+    let mut args:Vec<_>=v.into_iter().map(String::from).collect();
+    if enc==Some("h264_nvenc") && let Some(i)=nvenc {args.extend(["-gpu".into(),i.to_string()]);}
+    (args, enc.is_some())
 }
 
 fn local_compat_path(path: &Path) -> bool {
@@ -1453,6 +1757,9 @@ pub(crate) fn valid_export_ffmpeg_path(path: &Path) -> bool {
 /// Opt-in for the editor's NVENC render only. Other tools never consult this setting.
 pub(crate) fn compat_export_encoder(size: (u32, u32), stop: &AtomicBool) -> Option<(PathBuf, Vec<String>)> {
     if !GPU_ON.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) { return None; }
+    let epoch = gpu_epoch();
+    let target = crate::performance::encoder_target();
+    if target.codec.is_some_and(|enc|enc!="h264_nvenc") {return None;}
     let configured = EXPORT_FFMPEG.lock().unwrap_or_else(|e|e.into_inner()).clone();
     let requested = std::env::var_os("FASTCLIPPER_EXPORT_FFMPEG").map(PathBuf::from).or(configured)?;
     let actual = local_compat_path(&requested).then(|| requested.canonicalize().ok()).flatten();
@@ -1460,14 +1767,33 @@ pub(crate) fn compat_export_encoder(size: (u32, u32), stop: &AtomicBool) -> Opti
         crate::diagnostics::record(format_args!("Совместимый FFmpeg: нужен абсолютный путь к локальному файлу. Использую обычный FFmpeg."));
         return None;
     };
-    let codec=codec_video_args(18, false, Some("h264_nvenc")).0;
+    let codec=codec_for_card(18, false, Some("h264_nvenc"),target.nvenc).0;
     let args=compat_probe_args(size, &codec);
     let mut advanced=false;
     let result=run_monitored_with(Some(&actual), &args, stop, Duration::from_secs(6),
         Some((0.4, &mut |part| advanced |= part > 0.)));
-    let success=ok(&result) && advanced && !stop.load(Ordering::Relaxed);
+    let success=ok(&result) && advanced && !stop.load(Ordering::Relaxed)
+        && GPU_ON.load(Ordering::Relaxed) && gpu_epoch()==epoch && crate::performance::encoder_target()==target;
     crate::diagnostics::record(format_args!("Совместимый FFmpeg: проба NVENC {}", if success {"прошла"} else {"не прошла; использую обычный FFmpeg"}));
     success.then_some((actual,codec))
+}
+
+#[test]
+fn old_encoder_probe_cannot_overwrite_a_new_selection_or_its_error() {
+    use crate::performance::EncoderTarget;
+    let a = EncoderTarget{index:Some(0),codec:Some("h264_nvenc"),nvenc:Some(0)};
+    let b = EncoderTarget{index:Some(2),codec:Some("h264_nvenc"),nvenc:Some(1)};
+    let mut cache = EncoderCache::default();
+    let old = cache.epoch;
+    cache.reset();
+    assert!(cache.publish(cache.epoch,b,b.codec,String::new()));
+    assert!(!cache.publish(old,a,None,"outdated".into()));
+    assert_eq!(cache.known(b),Some(b.codec));
+    assert_eq!(cache.known(a),None);
+    assert!(cache.why.is_empty());
+    let (args,_) = codec_for_card(18,false,b.codec,b.nvenc);
+    assert_eq!(&args[args.len()-2..],&["-gpu","1"]);
+    assert!(!codec_for_card(18,false,None,Some(1)).0.iter().any(|arg|arg=="-gpu"));
 }
 
 #[test]

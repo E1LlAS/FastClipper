@@ -487,9 +487,10 @@ fn click_scene_then_remove_game_and_merge() {
     ed.e.mode="split".into();
     ed.e.default_rects();
     ed.player.pos=5.;
+    let ctx=ed.ctx.clone();
     let mut draw=|events:Vec<Event>| {
         let input=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(342.,500.))),events,..Default::default()};
-        let mut output=ed.ctx.clone().run_ui(input,|ui|ed.frame_controls(ui,&w::palette("dark")));
+        let mut output=ctx.run_ui(input,|ui|ed.frame_controls(ui,&w::palette("dark")));
         output.textures_delta.clear();
         output.shapes.into_iter().filter_map(|s|match s.shape{
             egui::Shape::Text(t)=>Some((t.galley.text().to_owned(),t.visual_bounding_rect().center())),
@@ -498,13 +499,17 @@ fn click_scene_then_remove_game_and_merge() {
     };
     let mut click=|label:&str|{
         let text=draw(vec![]);
-        let pos=text.iter().find(|(t,_)|t==label).unwrap_or_else(||panic!("{label} {text:?}")).1;
+        let pos=if label=="Убрать рамку" {
+            w::test_button_rect(&ctx,label).expect("видимая кнопка удаления рамки").center()
+        } else {
+            text.iter().find(|(t,_)|t==label).unwrap_or_else(||panic!("{label} {text:?}")).1
+        };
         draw(vec![Event::PointerMoved(pos),button(pos,true)]);
         draw(vec![button(pos,false)]);
     };
     click("Новая сцена");
     click("Игра");
-    click(&w::icon_for("Убрать рамку").unwrap().to_string());
+    click("Убрать рамку");
     assert_eq!(ed.e.scenes.len(),2);
     assert_eq!(ed.e.rects.len(),1);
     assert_eq!(ed.e.rects[0].name,"Камера");

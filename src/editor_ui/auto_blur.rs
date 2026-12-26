@@ -7,6 +7,13 @@ use windows::{
 };
 
 struct Apartment;
+impl Apartment {
+    fn open()->windows::core::Result<Self> {
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
+        Ok(Self)
+    }
+}
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe { windows::Win32::System::WinRT::RoUninitialize() }
@@ -34,11 +41,7 @@ fn faster(cpu: std::time::Duration, gpu: std::time::Duration) -> bool {
 
 impl Detector {
     fn load(path: &std::path::Path) -> windows::core::Result<Self> {
-        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-        unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED)?;
-        }
-        let apartment = Apartment;
+        let apartment = Apartment::open()?;
         let model = LearningModel::LoadFromFilePath(&HSTRING::from(path.as_os_str()))?;
         let device = LearningModelDevice::Create(LearningModelDeviceKind::Cpu)?;
         let cpu = LearningModelSession::CreateFromModelOnDevice(&model, &device)?;
@@ -57,8 +60,10 @@ impl Detector {
         let gpu = match self.gpu.take() {
             Some(session) => session,
             None => {
-                let device =
-                    LearningModelDevice::Create(LearningModelDeviceKind::DirectXHighPerformance)?;
+                let device = match crate::performance::gpu_index() {
+                    Some(index) => crate::edit::studio::models::selected_device(index)?,
+                    None => LearningModelDevice::Create(LearningModelDeviceKind::DirectXHighPerformance)?,
+                };
                 LearningModelSession::CreateFromModelOnDevice(&self.model, &device)?
             }
         };
@@ -108,6 +113,7 @@ impl Detector {
     // Compare both outputs with single predictions before enabling pairs.
     fn base_pass(&mut self, images: &[f32], progress: &Progress) -> Result<Vec<f32>, String> {
         if images.len() == FRAME_BYTES * 2
+            && crate::performance::batch() > 1
             && self.pairs == Some(true)
             && self.choice == Some(GPU)
             && self.until_recheck > 1
@@ -129,6 +135,7 @@ impl Detector {
             output.extend(self.predict(input, progress).map_err(|e| e.to_string())?);
         }
         if images.len() == FRAME_BYTES * 2
+            && crate::performance::batch() > 1
             && self.pairs.is_none()
             && self.choice == Some(GPU)
             && crate::store::neural_gpu()
@@ -152,7 +159,7 @@ impl Detector {
                 && let Some((single, _)) = time(false)
                 && let Some((batch, _)) = time(true)
             {
-                self.pairs = Some(faster(single, batch));
+                self.pairs = Some(crate::performance::batch()>1 && faster(single, batch));
                 #[cfg(test)]
                 eprintln!(
                     "pairs single={single:?} batch={batch:?} enabled={:?}",
@@ -211,9 +218,25 @@ fn gpu_selection_requires_speed_and_valid_predictions() {
     assert!(!compatible(&cpu, &bad));
 }
 
+// A direct Detector::load on the test harness thread can tear down the
+// last WinML apartment between tests. Run even uncached probes on the
+// actual scanner thread, and propagate assertions back to the harness.
+#[cfg(test)]
+fn run_detector_probe(probe: fn()) {
+    let _ai = crate::performance::acquire_ai(&AtomicBool::new(false)).unwrap();
+    if let Err(panic) = on_blur_worker(move || std::panic::catch_unwind(probe)).unwrap() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[test]
 #[ignore = "FC_MODEL and FC_BENCH_VIDEO, isolated CPU/DirectX comparison"]
 fn compare_blur_devices() {
+    run_detector_probe(compare_blur_devices_on_worker);
+}
+
+#[cfg(test)]
+fn compare_blur_devices_on_worker() {
     let path = PathBuf::from(std::env::var_os("FC_MODEL").unwrap());
     let mut detector = Detector::load(&path).unwrap();
     let video = std::env::var("FC_BENCH_VIDEO").unwrap();
@@ -233,11 +256,18 @@ fn compare_blur_devices() {
         mode: Mode::Quick,
         ..Default::default()
     };
-    let mut run = |gpu| {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::store::set_neural(true, self.0);
+        }
+    }
+    assert!(crate::store::neural());
+    let _restore = Restore(!crate::store::neural_gpu());
+    let mut run = |gpu: bool| {
         let start = std::time::Instant::now();
-        let old = crate::ff::GPU_ON.swap(gpu, Relaxed);
+        crate::store::set_neural(true, !gpu);
         let samples = scan_chunk(&e, &progress, &mut detector, None, 0., span);
-        crate::ff::GPU_ON.store(old, Relaxed);
         let samples = samples.unwrap();
         eprintln!(
             "Video auto={gpu} device={} frames={} hits={} elapsed={:?}",
@@ -265,6 +295,11 @@ fn compare_blur_devices() {
 #[test]
 #[ignore = "requires local NudeNet model"]
 fn detector_smoke() {
+    run_detector_probe(detector_smoke_on_worker);
+}
+
+#[cfg(test)]
+fn detector_smoke_on_worker() {
     let path = std::env::var("FC_MODEL").unwrap();
     let mut det = Detector::load(std::path::Path::new(&path)).unwrap();
     let progress = Progress::default();
@@ -278,7 +313,7 @@ fn detector_smoke() {
 }
 
 use super::{EditorUi, Kind, Pal, Ui, w};
-use crate::edit::{BlurRegion, Edit, Layer, Rect4, Src};
+use crate::edit::{BlurRegion, Edit, Layer, Rect4};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -402,7 +437,7 @@ pub(crate) fn model_progress(dir:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))-
     result.map(|_| file)
 }
 
-fn project(r: Rect4, uv: [f32; 4], dst: [f32; 4], size: (u32, u32)) -> Option<Rect4> {
+pub(crate) fn project(r: Rect4, uv: [f32; 4], dst: [f32; 4], size: (u32, u32)) -> Option<Rect4> {
     let mut out = [0.; 4];
     for i in 0..4 {
         let j = i % 2;
@@ -527,24 +562,52 @@ pub(super) fn analyze_for_director(e: Edit, mode: Mode, stop: Arc<AtomicBool>) -
     scan(e, &progress, crate::store::models_dir())
 }
 
-struct Request {
-    large: Option<PathBuf>,
-    edit: Edit,
-    progress: Arc<Progress>,
-    path: PathBuf,
-    cache: PathBuf,
-    reply: mpsc::Sender<ScanResult>,
-}
-
 // Keep WinML and its apartment on one thread for the process lifetime.
 // Reinitializing WinML between clips can crash inside the native runtime.
+type BlurJob = Box<dyn FnOnce() + Send>;
+static BLUR_WORKER: std::sync::OnceLock<mpsc::Sender<BlurJob>> = std::sync::OnceLock::new();
+
+fn on_blur_worker<R: Send + 'static>(
+    task: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, &'static str> {
+    let worker = BLUR_WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<BlurJob>();
+        std::thread::spawn(move || {
+            let _runtime = Apartment::open();
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    });
+    let (reply, rx) = mpsc::channel();
+    let error = "Проверка прервалась.";
+    worker
+        .send(Box::new(move || {
+            // Drop this task's model sessions before releasing the caller's slot.
+            let result = task();
+            let _ = reply.send(result);
+        }))
+        .map_err(|_| error)?;
+    rx.recv().map_err(|_| error)
+}
+
+#[test]
+fn blur_worker_survives_changes_of_caller_and_reply_type() {
+    let first = on_blur_worker(|| std::thread::current().id()).unwrap();
+    assert_ne!(first, std::thread::current().id());
+    let same_worker = std::thread::spawn(move || {
+        on_blur_worker(move || std::thread::current().id() == first).unwrap()
+    });
+    assert!(same_worker.join().unwrap());
+}
+
 fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
     crate::store::require_neural()?;
     if dir == crate::store::models_dir() && (!dir.join("nudenet-320n-ir9.onnx").is_file()
         || (progress.mode!=Mode::Quick && !dir.join("nudenet-640m-ir9.onnx").is_file())) {
         return Err("Установи NudeNet 320 в «Настройки → Нейросети». Для точного и строгого режимов нужна также NudeNet 640.".into());
     }
-    static WORKER: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
     if progress.stop.load(Relaxed) || VisualCoverage::capture(&e,progress.mode).is_none() {
         return Err("Исходник недоступен или границы отрезка некорректны.".into());
     }
@@ -556,65 +619,21 @@ fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
         None
     };
     let path = model(dir, &progress.stop)?;
-    let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Request>();
-        std::thread::spawn(move || {
-            let mut session = None;
-            let mut verifier = None;
-            for req in rx {
-                if req.progress.stop.load(Relaxed) {
-                    continue;
-                }
-                if session.is_none() {
-                    match Detector::load(&req.path) {
-                        Ok(d) => session = Some(d),
-                        Err(err) => {
-                            let _ = req
-                                .reply
-                                .send(Err(format!("Windows не смогла открыть модель: {err}")));
-                            continue;
-                        }
-                    }
-                }
-                if let Some(path) = &req.large
-                    && verifier.is_none()
-                {
-                    match Detector::load(path) {
-                        Ok(d) => verifier = Some(d),
-                        Err(err) => {
-                            let _ = req
-                                .reply
-                                .send(Err(format!("Windows не открыла модель 640: {err}")));
-                            continue;
-                        }
-                    }
-                }
-                if let Some(detector) = &mut session {
-                    let _ = req.reply.send(scan_video(
-                        req.edit,
-                        &req.progress,
-                        detector,
-                        verifier.as_mut(),
-                        &req.cache,
-                    ));
-                }
-            }
-        });
-        tx
-    });
-    let (reply, rx) = mpsc::channel();
-    let error = "Проверка прервалась.";
-    worker
-        .send(Request {
-            large,
-            edit: e,
-            progress: progress.clone(),
-            path,
-            cache,
-            reply,
-        })
-        .map_err(|_| error)?;
-    rx.recv().map_err(|_| error)?
+    // Reserve on the caller before submitting to the serial WinML worker.
+    // The caller can already own a slot and waits for the reply below.
+    let _ai = crate::performance::acquire_ai(&progress.stop)?;
+    let progress = Arc::clone(progress);
+    on_blur_worker(move || {
+        if progress.stop.load(Relaxed) {
+            return Err("Проверка отменена.".into());
+        }
+        crate::store::require_neural()?;
+        let mut detector = Detector::load(&path)
+            .map_err(|err| format!("Windows не смогла открыть модель: {err}"))?;
+        let mut verifier = large.as_deref().map(Detector::load).transpose()
+            .map_err(|err| format!("Windows не открыла модель 640: {err}"))?;
+        scan_video(e, &progress, &mut detector, verifier.as_mut(), &cache)
+    })?
 }
 
 const BASE_OUTPUT: usize = 22 * 2100;
@@ -774,6 +793,7 @@ fn scan_video(
             .filter(|f|f.metadata().is_ok_and(|m|m.len()<=8*1024*1024))
             .and_then(|f| serde_json::from_reader::<_,Samples>(std::io::BufReader::new(f)).ok())
             .filter(|v| valid_chunk(v, duration, rate));
+        crate::store::require_neural()?;
         let samples = if let Some(v) = cached {
             progress.reused.fetch_add(v.len(), Relaxed);
             v
@@ -791,7 +811,7 @@ fn scan_video(
             }
             // A disk error prevents reuse next time, not applying a finished
             // scan. Nothing trusts the uncommitted or partial entry.
-            let _=crate::store::write_json(&file, &v);
+            if crate::store::write_json(&file, &v).is_ok(){crate::storage::remember(&file);}
             v
         };
         checked=checked.checked_add(samples.len()).ok_or("Слишком длинная проверка.")?;
@@ -819,14 +839,11 @@ fn scan_video(
                     j += 1;
                 }
             }
-            let regions = e.regions_at(size.0 as f32,size.1 as f32,source_at);
+            let layout = crate::edit::studio::render::Scene::new(&e,source_at,(size.0 as usize,size.1 as usize),true);
             history.retain(|(_, time)| t - *time <= 0.68);
             let mut current = vec![];
             for (r, review) in sample.hits {
-                for &(dst, ref src) in &regions {
-                    if let Src::Frame(uv) = src
-                        && let Some(rect) = project(r, *uv, dst, size)
-                    {
+                for rect in layout.project(r,0.) {
                         if let Some((old, time)) = bridge(&history, rect, t) {
                             let steps = ((t - time) * 12.).round() as usize;
                             for k in 1..steps {
@@ -845,7 +862,6 @@ fn scan_video(
                         }
                         follow(&mut pending, rect, t, span, shot, review);
                         current.push((rect, t));
-                    }
                 }
             }
             history.retain(|(r, _)| !current.iter().any(|(c, _)| overlap(*r, *c) > 0.12));
@@ -923,6 +939,14 @@ enum Decode {
     QsvScale,
 }
 impl Decode {
+    fn device(self)->Option<String> {
+        let card = crate::performance::encoder_target();
+        match self {
+            Self::Cuda | Self::CudaScale => card.nvenc.map(|id|id.to_string()),
+            Self::D3d => card.index.map(|id|id.to_string()),
+            _ => None,
+        }
+    }
     fn args(self) -> Vec<&'static str> {
         match self {
             Self::Cpu => vec![],
@@ -957,16 +981,49 @@ fn similar(a: &[u8], b: &[u8]) -> bool {
                 <= a.len().div_ceil(23) * 2
         })
 }
+// All candidates produce the same two seconds. A slower probe cannot win,
+// but timing out a plain decoder says nothing about its on-device scaler.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn probe_budget(best: std::time::Duration) -> std::time::Duration {
+    best.min(PROBE_LIMIT)
+}
+
+fn decoder_failed(elapsed: std::time::Duration, limit: std::time::Duration, empty: bool) -> bool {
+    empty && (elapsed < limit || limit == PROBE_LIMIT)
+}
+
+#[test]
+fn decode_probe_keeps_scalers_available_after_a_slow_trial() {
+    use std::time::Duration as D;
+    for ms in [1, 25, 167, 750, 1500, 3999, 4000, 6100] {
+        let best = D::from_millis(ms);
+        let budget = probe_budget(best);
+        assert!(budget <= PROBE_LIMIT);
+        assert!(!decoder_failed(budget, budget, false));
+        assert!(decoder_failed(budget / 2, budget, true));
+        if best < PROBE_LIMIT {
+            assert!(!faster(best, budget));
+            assert!(!decoder_failed(budget + D::from_millis(8), budget, true));
+        } else {
+            assert_eq!(budget, PROBE_LIMIT);
+            assert!(decoder_failed(budget, budget, true));
+        }
+    }
+}
+
 fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> Decode {
     use Decode::*;
-    if !crate::store::neural_gpu() || e.span() - offset < 15. {
+    if !crate::performance::decode() || e.span() - offset < 15. {
         return Cpu;
     }
     let start = (e.a + offset).to_string();
     let hz = progress.mode.sample_hz();
     let probe_frames = (2 * hz).to_string();
-    let probe = |mode: Decode| {
+    let probe = |mode: Decode, limit: std::time::Duration| {
+        let device = mode.device();
         let mut args = mode.args();
+        if let Some(ref id) = device {args.extend(["-hwaccel_device",id.as_str()]);}
         let vf = mode.filter(normal, e.size, hz);
         args.extend([
             "-ss",
@@ -987,7 +1044,7 @@ fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> De
             "pipe:1",
         ]);
         let now = std::time::Instant::now();
-        let Ok(mut child) = crate::ff::spawn(&args, true) else {
+        let Ok(mut child) = crate::ff::spawn_analysis(&args) else {
             return (now.elapsed(), vec![]);
         };
         let mut pipe = child.stdout.take().unwrap();
@@ -998,7 +1055,7 @@ fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> De
         let success = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
-                Ok(None) if now.elapsed().as_secs() < 4 && !progress.stop.load(Relaxed) => {
+                Ok(None) if now.elapsed() < limit && !progress.stop.load(Relaxed) => {
                     std::thread::sleep(std::time::Duration::from_millis(8))
                 }
                 _ => {
@@ -1011,16 +1068,19 @@ fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> De
         let bytes = reader.join().ok().flatten().unwrap_or_default();
         (now.elapsed(), if success { bytes } else { vec![] })
     };
-    let (mut best, reference) = probe(Cpu);
+    let (mut best, reference) = probe(Cpu, PROBE_LIMIT);
     if reference.is_empty() {
         return Cpu;
     }
     let mut selected = Cpu;
     let (w, h) = (e.size.0 as u64, e.size.1 as u64);
-    let can_scale = progress.mode != Mode::Quick && w >= h && h > 0 && 640 * h % (2 * w) == 0;
+    let can_scale = !crate::performance::gaming() && progress.mode != Mode::Quick && w >= h && h > 0 && 640 * h % (2 * w) == 0;
     let mut no_cuda = false;
     let mut no_qsv = false;
+    let preferred = crate::performance::encoder_target().codec;
     for candidate in [D3d, Cuda, Qsv, CudaScale, QsvScale] {
+        if matches!(candidate,Cuda|CudaScale) && preferred.is_some_and(|c|c!="h264_nvenc")
+            || matches!(candidate,Qsv|QsvScale) && preferred.is_some_and(|c|c!="h264_qsv") {continue;}
         if (candidate == CudaScale && no_cuda) || (candidate == QsvScale && no_qsv) {
             continue;
         }
@@ -1030,16 +1090,17 @@ fn choose_decode(e: &Edit, progress: &Progress, normal: &str, offset: f64) -> De
         if matches!(candidate, CudaScale | QsvScale) && !can_scale {
             continue;
         }
-        let (time, data) = probe(candidate);
+        let limit = probe_budget(best);
+        let (time, data) = probe(candidate, limit);
         if candidate == Cuda {
-            no_cuda = data.is_empty()
+            no_cuda = decoder_failed(time, limit, data.is_empty());
         }
         if candidate == Qsv {
-            no_qsv = data.is_empty()
+            no_qsv = decoder_failed(time, limit, data.is_empty());
         }
         #[cfg(test)]
         eprintln!(
-            "decode {candidate:?} {time:?} valid={}",
+            "decode {candidate:?} {time:?} limit={limit:?} valid={}",
             similar(&reference, &data)
         );
         if faster(best, time) && similar(&reference, &data) {
@@ -1060,7 +1121,7 @@ fn scan_chunk(
     span: f64,
 ) -> Result<Samples, String> {
     let (normal, _) = scan_view(e.size, progress.mode);
-    let mode = if progress.decode_failed.load(Relaxed) || !crate::store::neural_gpu() {
+    let mode = if progress.decode_failed.load(Relaxed) || !crate::performance::decode() {
         Decode::Cpu
     } else {
         *progress
@@ -1079,7 +1140,7 @@ fn scan_chunk(
         span,
         mode,
     );
-    if result.is_err() && mode != Decode::Cpu && !progress.stop.load(Relaxed) {
+    if result.is_err() && mode != Decode::Cpu && !progress.stop.load(Relaxed) && crate::store::neural() {
         progress.decode_failed.store(true, Relaxed);
         return decode_chunk(e, progress, detector, verifier, offset, span, Decode::Cpu);
     }
@@ -1146,7 +1207,9 @@ fn decode_chunk(
     let hz = f64::from(rate);
     let (filter, tiles) = scan_view(e.size, progress.mode);
     let filter = mode.filter(&filter, e.size, rate);
+    let device = mode.device();
     let mut args = mode.args();
+    if let Some(ref id) = device {args.extend(["-hwaccel_device",id.as_str()]);}
     if e.a + offset > 0. {
         args.extend(["-ss", start.as_str()]);
     }
@@ -1154,7 +1217,7 @@ fn decode_chunk(
         "-t", &duration, "-i", &e.path, "-an", "-vf", &filter, "-pix_fmt", "rgb24", "-f",
         "rawvideo", "pipe:1",
     ]);
-    let mut child = crate::ff::spawn(&args, true).map_err(|e| e.to_string())?;
+    let mut child = crate::ff::spawn_analysis(&args).map_err(|e| e.to_string())?;
     let result = (|| {
         let mut pipe = child.stdout.take().unwrap();
         let bytes = FRAME_BYTES * (if detailed { 4 } else { 1 + tiles.len() });
@@ -1178,6 +1241,7 @@ fn decode_chunk(
         let mut pipe_activity=std::time::Instant::now();
         loop {
             if progress.stop.load(Relaxed) { break; }
+            crate::store::require_neural()?;
             let batch=match rx.recv_timeout(std::time::Duration::from_millis(120)) {
                 Ok(batch)=>batch,
                 Err(mpsc::RecvTimeoutError::Disconnected)=>break,
@@ -1379,6 +1443,7 @@ impl EditorUi {
                         next += 1;
                         keep
                     });
+                    self.e.studio.remap_blurs(&new_index);
                     use crate::edit::VideoTrack;
                     self.e.track_order.retain_mut(|t| {
                         if let VideoTrack::Blur(i) = t {

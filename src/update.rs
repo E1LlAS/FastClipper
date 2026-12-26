@@ -159,7 +159,7 @@ pub fn install(rel: &Release, progress: impl FnMut(f64)) -> R<()> {
     }
     // Informational only. Never read an executable path or an expected digest from the profile.
     if let Err(e)=crate::store::write_json(&crate::store::app_dir().join("update-attempt.json"),&rel.version) {
-        crate::diagnostics::record(format_args!("Не удалось записать состояние обновления: {e}"));
+        crate::diagnostics::record(format_args!("Не удалось записать состояние обновления | {:?}", e.kind()));
     }
     *prepared = Some(Prepared {_lock:lock,target,stage,nonce,size:rel.size,sha:rel.sha256.clone()});
     Ok(())
@@ -218,12 +218,32 @@ fn replace_and_check(
     Ok(())
 }
 
+/// The first frame gets its own deadline. Once it appears, a separate
+/// stability window applies even on a slow disk at the end of startup.
+#[derive(Default)]
+struct LaunchWindow(Option<std::time::Duration>);
+
+impl LaunchWindow {
+    fn check(&mut self, elapsed:std::time::Duration, marker:bool) -> Result<bool, &'static str> {
+        use std::time::Duration;
+        match self.0 {
+            Some(_) if !marker => Err("подтверждение запуска исчезло"),
+            Some(at) => Ok(elapsed.saturating_sub(at) >= Duration::from_secs(2)),
+            None if elapsed > Duration::from_secs(60) => Err("не получено подтверждение от окна программы"),
+            None => {
+                if marker { self.0 = Some(elapsed); }
+                Ok(false)
+            }
+        }
+    }
+}
+
 fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) -> R<()> {
     use std::time::{Duration, Instant};
     let mut child = std::process::Command::new(target).arg(READY_ARG).arg(nonce)
         .spawn().map_err(|e| format!("Новая версия не запустилась: {e}"))?;
     let started = Instant::now();
-    let mut ready_at = None::<Instant>;
+    let mut launch = LaunchWindow::default();
     let marker = stage.join("ready");
     loop {
         match child.try_wait() {
@@ -235,14 +255,14 @@ fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) 
             }
             Ok(None) => {}
         }
-        if marker.is_file() {
-            let at = ready_at.get_or_insert_with(Instant::now);
-            if at.elapsed() >= Duration::from_secs(2) { return Ok(()); }
-        }
-        if started.elapsed() > Duration::from_secs(30) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("не получено подтверждение от окна программы".into());
+        match launch.check(started.elapsed(), marker.is_file()) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(reason) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(reason.into());
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -260,6 +280,29 @@ pub fn restart() -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_first_frame_gets_two_full_seconds_before_approval() {
+        use std::time::Duration as D;
+        for start in [0, 29_500, 59_999, 60_000] {
+            let mut probe = LaunchWindow::default();
+            assert_eq!(probe.check(D::from_millis(start), true), Ok(false));
+            assert_eq!(probe.check(D::from_millis(start+1999), true), Ok(false));
+            assert_eq!(probe.check(D::from_millis(start+2000), true), Ok(true));
+        }
+    }
+
+    #[test]
+    fn missing_or_disappearing_launch_marker_times_out_or_fails() {
+        use std::time::Duration as D;
+        let mut probe=LaunchWindow::default();
+        assert_eq!(probe.check(D::from_secs(59), false), Ok(false));
+        assert!(probe.check(D::from_secs(61), false).is_err());
+        assert!(probe.check(D::from_secs(61), true).is_err());
+        let mut probe=LaunchWindow::default();
+        assert_eq!(probe.check(D::from_secs(1), true), Ok(false));
+        assert!(probe.check(D::from_secs(3), false).is_err());
+    }
 
     #[test]
     fn updates_use_the_public_exe_and_its_own_digest() {

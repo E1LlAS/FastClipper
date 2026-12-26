@@ -6,6 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod credential;
+mod background;
+mod document;
+mod unlink;
+pub(crate) use unlink::remove_verified_group;
+mod output;
+pub(crate) use document::{folder_id,verify_project_files,expect_draft,remove_document,read_connection,observed_connection,remove_matching,verify_document};
+pub(crate) use background::{Preferences, PreferenceState, publish_render};
+
+// The connection vault has a separate payload format. DPAPI binds it to
+// this Windows account and the profile. Never serialize cleartext to cfg.
+pub(crate) fn connection_vault(bytes:&[u8],seal:bool)->std::io::Result<Vec<u8>> {
+    use credential::Protector;
+    if seal { credential::System.protect(&app_dir(),bytes) }
+    else { credential::System.unprotect(&app_dir(),bytes) }
+}
+
 
 /// Выставляется при удалении программы: после этого на диск ничего не сохраняется.
 pub static NO_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -56,14 +72,14 @@ pub fn set_neural(on:bool,cpu:bool) {
 }
 pub fn neural_gpu()->bool {
     use std::sync::atomic::Ordering::Relaxed;
-    !NEURAL_CPU.load(Relaxed) && crate::ff::GPU_ON.load(Relaxed)
+    neural() && !NEURAL_CPU.load(Relaxed)
 }
 pub fn neural() -> bool { NEURAL.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn require_neural() -> Result<(),String> {
     if neural() {Ok(())} else {Err("Включи нейросети в «Настройки → Нейросети».".into())}
 }
-pub fn models_dir() -> PathBuf { app_dir().join("models") }
-pub fn cache_dir() -> PathBuf { app_dir().join("cache") }
+pub fn models_dir() -> PathBuf { crate::storage::models() }
+pub fn cache_dir() -> PathBuf { crate::storage::cache() }
 pub fn tools_dir() -> PathBuf {
     app_dir().join("tools")
 }
@@ -98,9 +114,18 @@ where D: serde::Deserializer<'de> {
     String::deserialize(de).map(|key| normalize_ui_layout(&key).into())
 }
 
+fn deserialize_config_rest<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Map<String, Value>, D::Error> {
+    let mut rest = Map::<String, Value>::deserialize(de)?;
+    // Drop only the retired top-level switch, preserving other versions' fields.
+    rest.remove("glass_opaque");
+    Ok(rest)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default,skip_serializing_if="crate::bindings::Bindings::empty")]
+    pub shortcuts:crate::bindings::Bindings,
     pub streamers: Vec<Streamer>,
     pub streamer_sort: u8,
     #[serde(default,skip_serializing_if="crate::app::desktop::Desktop::empty")]
@@ -181,14 +206,23 @@ pub struct Config {
     pub logo_nudge: bool,
     /// спокойное лого: без самолётика, танца и сердечка
     pub logo_calm: bool,
-    pub glass_opaque: bool,
+    /// Only a preference for the header. The connection and hotkey live separately.
+    #[serde(default = "yes")]
+    pub show_obs_button: bool,
+    #[serde(default)]
+    pub glass_wallpaper: String,
+    #[serde(default)]
+    pub glass_motion: String,
+    pub winter_snow: bool,
+    pub performance: crate::performance::Settings,
+    pub storage_limits: crate::storage::Limits,
     /// обновляться прямо из программы, без браузера (выключено по умолчанию: антивирус может ругаться)
     pub direct_update: bool,
     /// Когда программу запускали в прошлый раз, секунды Unix. 0 – ещё ни разу.
     pub last_seen: i64,
     #[serde(skip)]
     pub incompatible: Map<String, Value>,
-    #[serde(flatten, serialize_with = "credential::safe_rest")]
+    #[serde(flatten, deserialize_with = "deserialize_config_rest", serialize_with = "credential::safe_rest")]
     pub rest: Map<String, Value>,
 }
 
@@ -253,7 +287,13 @@ impl Default for Config {
             scenes: ScenePrefs::default(),
             logo_nudge: false,
             logo_calm: false,
-            glass_opaque: false,
+            show_obs_button: true,
+            glass_wallpaper:String::new(),
+            glass_motion: String::new(),
+            shortcuts: Default::default(),
+            winter_snow: true,
+            performance: Default::default(),
+            storage_limits: Default::default(),
             direct_update: false,
             last_seen: 0,
             incompatible: Map::new(),
@@ -317,6 +357,10 @@ impl Config {
     }
 
     fn save_config(&self, path: &Path) -> io::Result<()> {
+        write_json(path, &self.config_document()?)
+    }
+
+    fn config_document(&self) -> io::Result<Value> {
         // A runtime token can only be committed through set_twitch_at.
         if !self.token.is_empty() && !matches!(self.twitch_storage, credential::Status::Saved(_)) {
             return Err(credential::unavailable());
@@ -332,7 +376,7 @@ impl Config {
             }
         }
         self.twitch_storage.insert(&mut data)?;
-        write_json(path,&data)
+        Ok(data)
     }
 
     pub(crate) fn twitch_storage_notice(&self) -> Option<&'static str> { self.twitch_storage.account_notice() }
@@ -386,7 +430,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Clip {
     pub id: String,
@@ -410,11 +454,26 @@ pub struct Clip {
     pub rest: Map<String, Value>,
 }
 
+pub(crate) fn publication_link(value:&str)->String {
+    let Ok(mut parsed)=url::Url::parse(value) else{return String::new();};
+    if !matches!(parsed.scheme(),"http"|"https") || !parsed.username().is_empty() || parsed.password().is_some(){
+        return String::new();
+    }
+    let youtube=parsed.host_str().is_some_and(|s|s=="youtube.com" || s.ends_with(".youtube.com") || s=="youtu.be");
+    let video=if youtube {
+        parsed.query_pairs().find(|(k,_)|k=="v").map(|(_,v)|v.into_owned())
+    } else {None};
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    if let Some(video)=video {parsed.query_pairs_mut().append_pair("v",&video);}
+    parsed.into()
+}
+
 const OWNED_MEDIA_KEY: &str = "fastclipper_created_files_v1";
 
 /// Ownership is explicit, never inferred from filenames, output folders,
 /// sidecar names, or a reference to the original recording.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct OwnedMedia {
     pub path: String,
     identity: (u64, u64),
@@ -429,14 +488,31 @@ impl OwnedMedia {
         }
         let path = path.canonicalize()?;
         let file = std::fs::File::open(&path)?;
+        Self::from_handle(&file, path.into_os_string().into_string().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?)
+    }
+
+    fn from_handle(file: &std::fs::File, path: String) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let time = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         Ok(Self {
-            path: path.into_os_string().into_string().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
-            identity: media_identity(&file, &metadata)?,
+            path,
+            identity: media_identity(file, &metadata)?,
             size: metadata.len(),
             modified: (time.as_secs(), time.subsec_nanos()),
+        })
+    }
+
+    /// Index a specific local recording, not another file subsequently put in its place.
+    pub(crate) fn cache_key(&self) -> String {
+        let (volume, index) = self.identity;
+        let (seconds, nanos) = self.modified;
+        format!("file2:{volume}:{index}:{}:{seconds}:{nanos}:{}", self.size, self.path)
+    }
+
+    pub(crate) fn remove_owned(&self) -> io::Result<bool> {
+        unlink::checked(Path::new(&self.path), |file| {
+            Ok(Self::from_handle(file, self.path.clone())? == *self)
         })
     }
 
@@ -450,13 +526,13 @@ impl OwnedMedia {
 }
 
 #[cfg(unix)]
-fn media_identity(_: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn media_identity(_: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn media_identity(file: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn media_identity(file: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct Identity {
@@ -486,7 +562,7 @@ fn media_identity(file: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u6
 }
 
 #[cfg(not(any(unix, windows)))]
-fn media_identity(_: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn media_identity(_: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -499,6 +575,25 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
 }
 
 impl Clip {
+    pub(crate) fn replace_editor_source(&mut self, path: &str) {
+        if self.rest.get("source_path").and_then(Value::as_str) != Some(path) {
+            self.rest.remove("source_audio_track");
+        }
+        self.src = path.to_owned();
+        self.rest.insert("source_path".into(), path.into());
+    }
+
+    /// Index in source_path only. The generated clip has its own stream 0.
+    pub(crate) fn source_audio_track(&self) -> Option<usize> {
+        self.rest.get("source_audio_track")?.as_u64()?.try_into().ok()
+    }
+
+    pub(crate) fn remember_source_audio(&mut self, track: Option<usize>) {
+        if let Some(index) = track {
+            self.rest.insert("source_audio_track".into(), index.into());
+        }
+    }
+
     /// Call only after a producer has successfully published a new file.
     pub(crate) fn clear_ownership(&mut self){self.rest.remove(OWNED_MEDIA_KEY);}
     pub(crate) fn claim_created_file(&mut self, path: &Path) -> io::Result<()> {
@@ -511,16 +606,67 @@ impl Clip {
         Ok(())
     }
 
+    pub(crate) fn claim_staged_output(&mut self, staged:&Path, target:&Path)->io::Result<()> {
+        if target.parent()!=staged.parent() || !self.owned_media().is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let name=target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut media=OwnedMedia::inspect(staged)?;
+        media.path=Path::new(&media.path).with_file_name(name).into_os_string()
+            .into_string().map_err(|_|io::ErrorKind::InvalidData)?;
+        self.rest.insert(OWNED_MEDIA_KEY.into(),serde_json::to_value([media])?);
+        Ok(())
+    }
+
+    pub(crate) fn abandon_publication(&self) {
+        let dir=app_dir();
+        let _=retire_publication(&dir,self);
+    }
+
+    pub(crate) fn sidecar_pending(&self)->bool {
+        self.rest.get("sidecar_pending").and_then(Value::as_bool)==Some(true)
+    }
+
     pub(crate) fn owned_media(&self) -> Vec<OwnedMedia> {
         self.rest.get(OWNED_MEDIA_KEY).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    }
+
+    /// Only files produced by these jobs can be restored from a receipt.
+    /// Referenced source recordings and files imported by the user do not
+    /// implicitly become owned by the application.
+    pub(crate) fn generated(&self)->bool {
+        matches!(self.source.as_str(), "Поиск по тексту" | "Карта активности" | "OBS"
+            | "Эфир" | "Клип зрителей" | "Запись стрима" | "YouTube" | "Фильм" | "Нарезка" | "Подборка")
+    }
+
+    fn same_publication(&self, incoming: &Clip) -> bool {
+        if self.id.is_empty() || self.id != incoming.id || self.files != incoming.files
+            || self.src != incoming.src || self.source != incoming.source {return false;}
+        if self == incoming {return true;}
+        let own=self.owned_media();
+        let other=incoming.owned_media();
+        !self.files.is_empty() && self.files.iter().all(|path|
+            own.iter().any(|entry|path_key(Path::new(&entry.path))==path_key(Path::new(path))
+                && other.contains(entry)))
     }
 
     /// The rendered media already exists. Persist a recovery record before
     /// notifying the UI, so unexpected shutdown cannot lose the sole link.
     pub(crate) fn remember_publication(&mut self) -> io::Result<()> {
         if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
+        document::check_profile(&app_dir())?;
         if self.id.is_empty() { self.id = format!("{:016x}", rand::random::<u64>()); }
+        if self.created.is_empty() { self.created = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(); }
+        self.grade = crate::score::grade(self.score).into();
         create_publication(&app_dir(), self)
+    }
+
+    /// A retry must never attach a replacement video under a stale caption.
+    pub(crate) fn intact_outputs(&self) -> bool {
+        let owned=self.owned_media();
+        !self.files.is_empty() && self.files.iter().chain(std::iter::once(&self.src).filter(|s|!s.is_empty()))
+            .all(|path| !path.is_empty() && owned.iter().any(|entry|
+                path_key(Path::new(&entry.path))==path_key(Path::new(path)) && entry.still_owned().unwrap_or(false)))
     }
 
     pub(crate) fn media_references(&self) -> impl Iterator<Item = &str> {
@@ -533,8 +679,13 @@ impl Clip {
         self.source == "Полная запись" && self.rest.get("full_recording").and_then(|v|v.as_bool())==Some(true)
     }
 
+    /// A compiled sequence has no single offset in a stream or source file.
+    pub(crate) fn is_compilation(&self) -> bool {
+        self.rest.get("compilation").and_then(Value::as_bool) == Some(true)
+    }
+
     pub fn moment_label(&self) -> Option<String> {
-        if self.is_full_recording() {return None;}
+        if self.is_full_recording() || self.is_compilation() {return None;}
         let clock = |sec: u64| format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60);
         let mut label = if let Some(sec) = self.rest.get("moment_offset").and_then(Value::as_u64) {
             if self.rest.contains_key("moment_clock") {format!("Эфир ≈ {}",clock(sec))} else {format!("Момент в записи {}", clock(sec))}
@@ -569,6 +720,36 @@ impl Clip {
         self.rest.contains_key("slice_batch")
     }
 
+    /// Display the export number at the start, even on a narrow card.
+    /// Keep persisted titles untouched for history, timestamps and old drafts.
+    pub(crate) fn library_title(&self) -> std::borrow::Cow<'_, str> {
+        if self.edited() && let Some(path)=self.files.first()
+            && let Some(title)=Self::version_title(&self.title, Path::new(path)) {
+            return std::borrow::Cow::Owned(title);
+        }
+        std::borrow::Cow::Borrowed(&self.title)
+    }
+
+    pub(crate) fn version_title(title:&str, path:&Path) -> Option<String> {
+        let (_, suffix) = path.file_stem()?.to_str()?.rsplit_once("_edit")?;
+        let number = suffix.parse::<u32>().ok().filter(|n| *n>0)?;
+        let name = title.trim_end_matches(" · правка").trim();
+        Some(if name.is_empty() { format!("Версия {number}") }
+            else { format!("Версия {number} · {name}") })
+    }
+
+    /// Only catalog identifiers can be used as links. Never treat arbitrary
+    /// metadata, file names or source URLs as paths to an editable project.
+    pub(crate) fn project_id(&self) -> Option<&str> {
+        let id = self.rest.get("project_id")?.as_str()?;
+        (self.edited() && id != self.id && Self::valid_project_id(id)).then_some(id)
+    }
+
+    pub(crate) fn valid_project_id(id: &str) -> bool {
+        !id.is_empty() && id.len() <= 160
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+
     pub fn edited(&self) -> bool {
         self.source == "Редактор"
     }
@@ -597,18 +778,82 @@ pub struct Store {
 }
 
 #[test]
+fn export_cards_show_version_without_changing_title_or_paths() {
+    let mut c = Clip {
+        source: "Редактор".into(),
+        title: "Тест · 04:32 · правка".into(),
+        files: vec!["D:/QA/Тест_edit12.mp4".into()],
+        ..Default::default()
+    };
+    assert_eq!(c.library_title(), "Версия 12 · Тест · 04:32");
+    assert_eq!(c.title, "Тест · 04:32 · правка");
+    assert_eq!(c.files[0], "D:/QA/Тест_edit12.mp4");
+    c.source = "Запись".into();
+    assert_eq!(c.library_title(), c.title);
+    c.source = "Редактор".into();
+    c.files[0] = "D:/QA/Тест_edited.mov".into();
+    assert_eq!(c.library_title(), c.title);
+}
+
+#[test]
 fn bulk_import_deduplicates_and_rolls_back() {
     let dir=crate::live::SessionDir::new("batch-test").unwrap();
     let mut store=Store{cfg:Default::default(),clips:vec![]};
     let batch=|| (0..501).map(|i| Clip{files:vec![format!("{}.mp4",i%500)],..Default::default()}).collect();
-    assert!(store.import_batch_at(batch(),&dir.0).is_err());
+    assert!(store.import_batch_at(batch(),&dir.0,&ImportKeys::default()).is_err());
     assert!(store.clips.is_empty());
-    let ids=store.import_batch_at(batch(),&dir.0.join("clips.json")).unwrap();
+    let ids=store.import_batch_at(batch(),&dir.0.join("clips.json"),&ImportKeys::default()).unwrap();
     assert_eq!(ids[0],ids[500]);
     assert_eq!(store.clips.len(),500);
 }
 
 pub type Shared = Arc<Mutex<Store>>;
+
+/// Resolve aliases on the import worker, never on a drag-hover frame or
+/// while holding the library mutex. Keep the first path spelling in the UI.
+#[derive(Default)]
+pub(crate) struct ImportKeys(std::collections::HashMap<String, PathBuf>);
+impl ImportKeys {
+    pub(crate) fn for_batch(store:&Shared, rows:&[Clip]) -> Self {
+        let mut keys=Self::default();
+        for path in rows.iter().flat_map(|c|&c.files) {
+            keys.0.entry(path.clone()).or_insert_with(||path_key(Path::new(path)));
+        }
+        let name=|p:&Path|p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let wanted=keys.0.values().map(|p|name(p)).collect::<std::collections::HashSet<_>>();
+        let possible=store.lock().unwrap().clips.iter().filter(|c|c.files.len()==1)
+            .map(|c|&c.files[0]).filter(|path|!keys.0.contains_key(*path) && wanted.contains(&name(Path::new(path))))
+            .cloned().collect::<Vec<_>>();
+        for path in possible {keys.0.entry(path.clone()).or_insert_with(||path_key(Path::new(&path)));}
+        keys
+    }
+    fn group(&self,c:&Clip) -> Vec<PathBuf> {
+        c.files.iter().map(|file|self.0.get(file).cloned().unwrap_or_else(||PathBuf::from(file))).collect()
+    }
+}
+#[test]
+fn import_aliases_keep_first_spelling_and_order_without_duplicate_rows() {
+    let dir=crate::live::SessionDir::new("alias-import").unwrap();
+    let shared=Arc::new(Mutex::new(Store{cfg:Default::default(),clips:vec![]}));
+    let catalog=dir.0.join("clips.json");
+    std::fs::create_dir(dir.0.join("other")).unwrap();
+    let original=dir.0.join("one.mp4");
+    std::fs::write(&original,b"original").unwrap();
+    let alias=dir.0.join("other").join("..").join("one.mp4");
+    let row=|p:&Path| Clip{files:vec![p.display().to_string()],..Default::default()};
+    let save=|batch:Vec<Clip>|{
+        let keys=ImportKeys::for_batch(&shared,&batch);
+        shared.lock().unwrap().import_batch_at(batch,&catalog,&keys).unwrap()
+    };
+    let ids=save(vec![row(&original),row(&alias),row(&dir.0.join("two.mp4"))]);
+    assert_eq!(ids[0],ids[1]);assert_ne!(ids[0],ids[2]);
+    assert_eq!(save(vec![row(&alias)]),[ids[0].clone()]);
+    #[cfg(windows)]
+    assert_eq!(save(vec![row(&dir.0.join("ONE.MP4"))]),[ids[0].clone()]);
+    let locked=shared.lock().unwrap();
+    assert_eq!(locked.clips.len(),2);
+    assert_eq!(locked.clips[1].files,row(&original).files);
+}
 
 /// Exactly one writer for a profile, independent of which executable opened it.
 /// The OS drops the lock on exit or crash; we never unlink the lock inode.
@@ -627,6 +872,7 @@ impl ProfileWriter {
         } else {
             prepare_profile(&legacy_dir(), &dir)?;
         }
+        document::bind_profile(&dir)?;
         Ok(guard)
     }
 
@@ -764,18 +1010,25 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> { std::fs::rename(from
 
 // Если файл не прочитался, нельзя записывать поверх него пустую коллекцию при выходе.
 static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+pub(crate) fn unread_projects()->bool {
+    let dir=app_dir();
+    UNREAD.lock().unwrap_or_else(|e|e.into_inner()).iter().any(|p| {
+        p.starts_with(dir.join("drafts")) ||
+        ["history.json","presets.json","clips.json","config.json","cinema.json"].iter().any(|name|*p==dir.join(name))
+    })
+}
 fn protect_unread(path:&Path) {
     let mut paths=UNREAD.lock().unwrap_or_else(|e|e.into_inner());
     if !paths.iter().any(|p|p==path) { paths.push(path.to_owned()); }
 }
 
 pub(crate) fn read_user_json<T: for<'a> Deserialize<'a>>(path:&Path)->Option<T> {
-    match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
+    match document::read(path) {
+        Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
             Ok(value) => Some(value),
             Err(_) => { protect_unread(path); None }
         },
-        Err(e) if e.kind()==io::ErrorKind::NotFound => None,
+        Ok(None) => None,
         Err(_) => { protect_unread(path); None }
     }
 }
@@ -798,13 +1051,14 @@ pub(crate) fn read_json<T: for<'a> Deserialize<'a>>(p: &Path) -> Option<T> {
 
 /// Личный временный файл рядом с результатом. Даже при сбое и панике не удаляем
 /// конечный путь, на котором за это время мог появиться другой файл.
-pub(crate) struct PendingFile(PathBuf);
+pub(crate) struct PendingFile(PathBuf, Option<unlink::Origin>);
 
 impl PendingFile {
     pub fn create(target: &Path, extension: &str) -> io::Result<(Self, std::fs::File)> {
         let path = target.with_file_name(format!(".fc-{:016x}.{extension}", rand::random::<u64>()));
         let file = std::fs::File::create_new(&path)?;
-        Ok((Self(path), file))
+        let origin = unlink::Origin::capture(&file).ok();
+        Ok((Self(path, origin), file))
     }
 
     pub fn path(&self) -> &Path { &self.0 }
@@ -827,10 +1081,29 @@ pub(crate) fn publish_created(staged: &Path, target: &Path) -> io::Result<()> {
 }
 
 impl Drop for PendingFile {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    fn drop(&mut self) {
+        if let Some(origin) = &self.1 { origin.discard(&self.0); }
+    }
+}
+
+/// Create-only, like publishing a new file, but register its exact identity
+/// while committing it. Autosave must be able to update it in this session.
+/// Never adopt an existing file or register the target after a separate rename.
+pub(crate) fn create_draft_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
+    expect_draft(p);
+    let (tmp,target) = stage_json(p, v)?;
+    target.commit_new(&tmp)?;
+    sync_parent(p)
 }
 
 pub(crate) fn write_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
+    let (tmp,target) = stage_json(p, v)?;
+    target.commit(&tmp)?;
+    sync_parent(p)
+}
+
+fn stage_json<T: Serialize>(p: &Path, v: &T) -> io::Result<(PendingFile, document::Target)> {
+    let target = document::Target::begin(p)?;
     if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).iter().any(|path|path==p) {
         return Err(io::Error::new(io::ErrorKind::InvalidData,"Исходный файл не прочитан и оставлен без изменений"));
     }
@@ -839,8 +1112,31 @@ pub(crate) fn write_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
     file.write_all(&text)?;
     file.sync_all()?;
     drop(file);
-    replace_file(tmp.path(), p)?;
-    sync_parent(p)
+    Ok((tmp,target))
+}
+
+/// Large derived data is streamed and compressed. The cache receipt is created
+/// only after the staged file has been flushed and atomically published.
+pub(crate) fn write_packed<T:Serialize>(path:&Path,value:&T)->io::Result<()> {
+    if let Some(dir)=path.parent(){std::fs::create_dir_all(dir)?;}
+    let (tmp,file)=PendingFile::create(path,"gz")?;
+    let gzip=flate2::write::GzEncoder::new(file,flate2::Compression::fast());
+    let mut buffer=std::io::BufWriter::new(gzip);
+    serde_json::to_writer(&mut buffer,value)?;
+    let file=buffer.into_inner().map_err(|e|e.into_error())?.finish()?;
+    file.sync_all()?;
+    drop(file);
+    replace_file(tmp.path(),path)?;
+    sync_parent(path)?;
+    crate::storage::remember(path);
+    Ok(())
+}
+
+pub(crate) fn read_packed<T:for<'a>Deserialize<'a>>(path:&Path,limit:u64)->Option<T>{
+    use std::io::Read;
+    let file=std::fs::File::open(path).ok()?;
+    let decoder=flate2::read::GzDecoder::new(file).take(limit);
+    serde_json::from_reader(std::io::BufReader::new(decoder)).ok()
 }
 
 pub(crate) fn write_description(path: &Path, text: &str) -> io::Result<()> {
@@ -852,21 +1148,33 @@ pub(crate) fn write_description(path: &Path, text: &str) -> io::Result<()> {
 
 /// Import into the managed media library without changing files already
 /// referenced by an edit. Same bytes and extension reuse the stable copy.
+#[cfg(test)]
 pub(crate) fn import_asset(source: &Path, folder: &Path) -> io::Result<PathBuf> {
+    import_asset_stoppable(source, folder, &|| false)
+}
+
+pub(crate) fn import_asset_stoppable(source: &Path, folder: &Path, stopped: &dyn Fn() -> bool) -> io::Result<PathBuf> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
+    let check = || -> io::Result<()> {
+        if stopped() { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) }
+    };
+    check()?;
     let ext = source.extension().and_then(|v| v.to_str())
         .filter(|ext| (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?.to_ascii_lowercase();
     let mut input = std::fs::File::open(source)?;
     if !input.metadata()?.is_file() { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
+    check()?;
     std::fs::create_dir_all(folder)?;
     let (staged, mut output) = PendingFile::create(&folder.join("asset"), "asset")?;
     let mut buf = vec![0u8; 128 * 1024];
     let mut sha = Sha256::new();
     loop {
+        check()?;
         let n = input.read(&mut buf)?;
         if n == 0 { break; }
+        check()?;
         sha.update(&buf[..n]);
         output.write_all(&buf[..n])?;
     }
@@ -874,6 +1182,9 @@ pub(crate) fn import_asset(source: &Path, folder: &Path) -> io::Result<PathBuf> 
     let digest = sha.finalize();
     let stem = shortened(&source.file_stem().unwrap_or_default().to_string_lossy(), 38);
     let target = folder.join(format!("{stem}-{digest:x}.{ext}"));
+    // Only the private staging file belongs to this task. A published asset
+    // may already be shared by other drafts, including on late cancellation.
+    check()?;
     match staged.publish_new(&target) {
         Ok(()) => Ok(target),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -883,10 +1194,12 @@ pub(crate) fn import_asset(source: &Path, folder: &Path) -> io::Result<PathBuf> 
             let mut found = std::fs::File::open(&target)?;
             let mut verify = Sha256::new();
             loop {
+                check()?;
                 let n = found.read(&mut buf)?;
                 if n == 0 { break; }
                 verify.update(&buf[..n]);
             }
+            check()?;
             if verify.finalize() == digest { Ok(target) } else { Err(err) }
         }
         Err(err) => Err(err),
@@ -904,6 +1217,7 @@ pub(crate) fn disk_hint(err: &io::Error) -> String {
     }
     match err.kind() {
         io::ErrorKind::InvalidData => "Не удалось прочитать исходный файл. Он оставлен без изменений. Проверь файл и перезапусти приложение.".into(),
+        io::ErrorKind::ResourceBusy => "Файл или папка изменились во время работы. Содержимое на диске не заменено.".into(),
         io::ErrorKind::AlreadyExists => "Имя уже занято. Повтори сохранение с другим именем.".into(),
         io::ErrorKind::PermissionDenied => "Нет доступа на запись. Проверь права на папку.".into(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "Папка недоступна. Проверь путь и подключение диска.".into(),
@@ -921,16 +1235,65 @@ fn create_publication(dir: &Path, clip: &Clip) -> io::Result<()> {
     let path = receipt_path(dir, &clip.id).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     sync_directory(dir)?;
-    write_description(&path, &serde_json::to_string(clip)?)
+    let mut entry=clip.clone();
+    entry.edit_url.clear();
+    entry.url=publication_link(&entry.url);
+    entry.neural_review=None;
+    // Keep only provenance required by the recovered clip. Never copy a
+    // producer's transient links or an arbitrary blob from an older project.
+    entry.rest.retain(|name,_| matches!(name.as_str(),
+        OWNED_MEDIA_KEY | "source_path" | "source_offset" | "source_length" | "source_clock"
+        | "recording_quality" | "recording_duration" | "moment_offset" | "moment_clock"
+        | "moment_trigger" | "voice_command" | "chat_command" | "clip_clock"
+        | "viewer_mark" | "viewer_mark_id" | "viewer_votes" | "views" | "download_bytes"
+        | "slice_batch" | "movie" | "home" | "compilation" | "speech_fast" | "recording_id"
+        | "full_recording" | "obs" | "obs_tracks" | "search_text" | "obs_webcam_source" | "obs_scenes_v1" | "sidecar_pending"));
+    entry.remember_source_audio(clip.source_audio_track());
+    if let Some(id) = clip.project_id() {
+        entry.rest.insert("project_id".into(), id.into());
+    }
+    if let Some(Value::String(path))=entry.rest.get_mut("source_path") && path.contains("://") {
+        *path=publication_link(path);
+    }
+    match write_description(&path, &serde_json::to_string(&entry)?) {
+        Err(err) if err.kind()==io::ErrorKind::AlreadyExists && is_our_receipt(&path,clip)=>Ok(()),
+        result=>result,
+    }
 }
 
-fn retire_publication(dir: &Path, id: &str) -> io::Result<()> {
-    let Some(path) = receipt_path(dir, id) else { return Ok(()); };
-    match std::fs::remove_file(&path) {
-        Ok(()) => sync_parent(&path),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
+fn is_our_receipt(path:&Path,clip:&Clip)->bool {
+    path.symlink_metadata().is_ok_and(|m|m.is_file() && !m.is_symlink() && m.len()<=16*1024*1024)
+        && read_json::<Clip>(path).is_some_and(|entry|clip.same_publication(&entry))
+}
+
+fn retire_publication(dir:&Path,clip:&Clip)->io::Result<()> {
+    let Some(path)=receipt_path(dir,&clip.id) else{return Ok(());};
+    document::remove_matching(&path,|path|is_our_receipt(path,clip)).map(|_|())
+}
+
+/// Only called for a receipt whose final video passed the file-ID check.
+/// A file already present is never attributed to us or modified here.
+fn recover_description(clip:&mut Clip) {
+    if !clip.edited() || clip.desc.is_empty() && !clip.sidecar_pending() {return;}
+    let Some(file)=clip.files.first() else{return};
+    let out=Path::new(file);
+    if !ExportFormat::ALL.iter().any(|f|out.extension().is_some_and(|e|e.eq_ignore_ascii_case(f.extension()))) {return;}
+    let txt=out.with_extension("txt");
+    let ok=match txt.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !meta.is_symlink() => {
+            !clip.sidecar_pending() || (meta.len()==clip.desc.len() as u64
+                && std::fs::read(&txt).is_ok_and(|bytes|bytes==clip.desc.as_bytes()))
+        }
+        Err(e) if e.kind()==io::ErrorKind::NotFound => {
+            if write_description(&txt,&clip.desc).is_ok(){
+                let _=clip.claim_created_file(&txt);
+                true
+            } else {false}
+        }
+        _=>false,
+    };
+    if ok {clip.rest.remove("sidecar_pending");}
+    else {clip.rest.insert("sidecar_pending".into(),true.into());}
 }
 
 fn recover_publications(dir: &Path, clips: &mut Vec<Clip>) -> io::Result<()> {
@@ -940,20 +1303,37 @@ fn recover_publications(dir: &Path, clips: &mut Vec<Clip>) -> io::Result<()> {
         Err(err) => return Err(err),
     };
     let mut verified = Vec::<Clip>::new();
-    let mut obsolete = Vec::<String>::new();
+    // Hold each verified output until the catalogue and its receipts agree.
+    // If a file is busy, leave its receipt for the next launch.
+    let mut recovery_handles = Vec::new();
+    let mut obsolete = Vec::<Clip>::new();
     for entry in receipts {
         let entry = entry?;
         if !entry.file_type()?.is_file() { continue; }
-        let Some(clip) = read_json::<Clip>(&entry.path()) else { continue; };
-        if !clip.edited() || receipt_path(dir, &clip.id).as_ref() != Some(&entry.path()) { continue; }
-        if clips.iter().any(|c| c.id == clip.id) {
-            obsolete.push(clip.id);
+        let Some(mut clip) = read_json::<Clip>(&entry.path()) else { continue; };
+        let recorded=clip.generated();
+        if !(clip.edited() || recorded) || receipt_path(dir, &clip.id).as_ref() != Some(&entry.path()) { continue; }
+        if let Some(current)=clips.iter().find(|c| c.id == clip.id) {
+            // A collision needs manual resolution. Never delete its proof
+            // merely because an unrelated row uses the same ID.
+            if current.same_publication(&clip) {obsolete.push(clip);}
+            continue;
+        }
+        let Ok(handles)=clip.pin_outputs() else {continue;};
+        if handles.is_empty() {continue;}
+        if recorded {
+            if clip.intact_outputs() {
+                recovery_handles.extend(handles);
+                verified.push(clip);
+            }
             continue;
         }
         let Some(output) = clip.files.first() else { continue; };
         let output = path_key(Path::new(output));
         let own = clip.owned_media();
         if own.iter().any(|a| path_key(Path::new(&a.path)) == output && a.still_owned().unwrap_or(false)) {
+            recover_description(&mut clip);
+            recovery_handles.extend(handles);
             verified.push(clip);
         }
     }
@@ -963,8 +1343,8 @@ fn recover_publications(dir: &Path, clips: &mut Vec<Clip>) -> io::Result<()> {
         write_json(&dir.join("clips.json"), &next)?;
         *clips = next;
     }
-    for id in obsolete.into_iter().chain(verified.into_iter().map(|c| c.id)) {
-        let _ = retire_publication(dir, &id);
+    for clip in obsolete.iter().chain(verified.iter()) {
+        let _ = retire_publication(dir, clip);
     }
     Ok(())
 }
@@ -1010,7 +1390,8 @@ impl Store {
             cfg.out_dir = Config::default().out_dir;
         }
         let mut clips: Vec<Clip> = read_user_json(&dir.join("clips.json")).unwrap_or_default();
-        if let Err(err) = recover_publications(&dir, &mut clips) {
+        if let Err(err) = recover_publications(&dir, &mut clips)
+            .and_then(|_| output::repair_descriptions(&dir,&mut clips)) {
             if let Ok(mut notice) = SAVE_ERROR.lock() {
                 *notice = Some(format!("Восстановление списка готовых клипов отложено. {}", disk_hint(&err)));
             }
@@ -1023,15 +1404,16 @@ impl Store {
         Self { cfg, clips }
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) { self.save_at_exit(true); }
+    pub(crate) fn save_at_exit(&self,include_preferences:bool) {
         // программа удаляет себя: настройки больше не пишем, иначе папка появилась бы снова
         if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let dir = app_dir();
-        let failed = match std::fs::create_dir_all(&dir) {
+        let failed = match document::check_profile(&dir).and_then(|_|std::fs::create_dir_all(&dir)) {
             Err(err) => Some(("Папка настроек недоступна.", err)),
-            Ok(()) => match (self.cfg.save_config(&dir.join("config.json")), write_json(&dir.join("clips.json"), &self.clips)) {
+            Ok(()) => match (if include_preferences {self.cfg.save_config(&dir.join("config.json"))} else {Ok(())}, write_json(&dir.join("clips.json"), &self.clips)) {
                 (Err(err), Err(_)) => Some(("Настройки и список клипов не сохранились.", err)),
                 (Err(err), _) => Some(("Настройки не сохранились.", err)),
                 (_, Err(err)) => Some(("Список клипов не сохранился.", err)),
@@ -1059,18 +1441,18 @@ impl Store {
         (after.map_or(0, |i| i + 1), c)
     }
 
-    pub(crate) fn import_batch(&mut self, incoming: Vec<Clip>) -> io::Result<Vec<String>> {
+    pub(crate) fn import_batch(&mut self, incoming: Vec<Clip>, keys:&ImportKeys) -> io::Result<Vec<String>> {
         self.ensure_catalog_removal()?;
-        self.import_batch_at(incoming, &app_dir().join("clips.json"))
+        self.import_batch_at(incoming, &app_dir().join("clips.json"), keys)
     }
 
-    fn import_batch_at(&mut self, incoming: Vec<Clip>, catalog: &Path) -> io::Result<Vec<String>> {
+    fn import_batch_at(&mut self, incoming: Vec<Clip>, catalog: &Path, keys:&ImportKeys) -> io::Result<Vec<String>> {
         let mut known=std::collections::HashMap::new();
-        for c in &self.clips { known.entry(c.files.clone()).or_insert_with(||c.id.clone()); }
+        for c in &self.clips { known.entry(keys.group(c)).or_insert_with(||c.id.clone()); }
         let mut fresh=Vec::new();
         let mut ids=Vec::new();
         for c in incoming {
-            let id=known.entry(c.files.clone()).or_insert_with(|| {
+            let id=known.entry(keys.group(&c)).or_insert_with(|| {
                 let (_, clip)=self.prepared_clip(c);
                 let id=clip.id.clone();
                 fresh.push(clip);
@@ -1089,11 +1471,39 @@ impl Store {
         Ok(ids)
     }
 
-    pub fn add_clip(&mut self, c: Clip) -> Clip {
-        let (at, c) = self.prepared_clip(c);
-        self.clips.insert(at, c.clone());
-        self.save();
-        c
+    /// A retry from the same producer can reuse a committed row, but
+    /// must keep edits made to its title, description or score since then.
+    fn published(&self, clip:&Clip) -> io::Result<Option<Clip>> {
+        if clip.id.is_empty() {return Ok(None);}
+        let Some(existing)=self.clips.iter().find(|c|c.id==clip.id) else{return Ok(None);};
+        if existing.same_publication(clip) {Ok(Some(existing.clone()))}
+        else {Err(io::Error::from(io::ErrorKind::AlreadyExists))}
+    }
+
+    pub(crate) fn commit_restoration(&mut self, clip:Clip) -> io::Result<Clip> {
+        self.ensure_catalog_removal()?;
+        self.commit_restoration_at(clip, &app_dir().join("clips.json"))
+    }
+
+    fn commit_restoration_at(&mut self, clip:Clip, catalog:&Path) -> io::Result<Clip> {
+        let Some(pos)=self.clips.iter().position(|c| c.id==clip.id) else {
+            return self.add_clip_checked_at(clip,catalog);
+        };
+        let mut next=self.clips[pos].clone();
+        next.src=clip.src;
+        next.files=clip.files;
+        next.duration=clip.duration;
+        next.source=clip.source;
+        next.title=clip.title;
+        for key in ["download_bytes", OWNED_MEDIA_KEY] {
+            if let Some(value)=clip.rest.get(key) {next.rest.insert(key.into(),value.clone());}
+        }
+        let old=std::mem::replace(&mut self.clips[pos],next.clone());
+        if let Err(e)=write_json(catalog,&self.clips) {
+            self.clips[pos]=old;
+            return Err(e);
+        }
+        Ok(next)
     }
 
     /// The editor must only retire a draft after this confirms the catalog write.
@@ -1101,11 +1511,13 @@ impl Store {
         self.ensure_saving()?;
         let dir = app_dir();
         let clip = self.add_clip_checked_at(c, &dir.join("clips.json"))?;
-        let _ = retire_publication(&dir, &clip.id);
+        let _ = retire_publication(&dir, &clip);
         Ok(clip)
     }
 
     fn add_clip_checked_at(&mut self, c: Clip, catalog: &Path) -> io::Result<Clip> {
+        let _pins=c.pin_outputs()?;
+        if let Some(existing)=self.published(&c)? { return Ok(existing); }
         let (at, c) = self.prepared_clip(c);
         self.clips.insert(at, c.clone());
         if let Err(err) = write_json(catalog, &self.clips) {
@@ -1117,6 +1529,7 @@ impl Store {
 
     pub(crate) fn ensure_catalog_removal(&self) -> io::Result<()> {
         self.ensure_saving()?;
+        verify_document(&app_dir().join("clips.json"))?;
         if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).contains(&app_dir().join("clips.json")) {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
@@ -1145,7 +1558,7 @@ impl Store {
     pub(crate) fn remove_catalog_clips_at(&mut self, ids: &std::collections::HashSet<String>, dir: &Path) -> io::Result<Vec<Clip>> {
         let (kept, removed): (Vec<_>, Vec<_>) = self.clips.iter().cloned().partition(|c| !ids.contains(&c.id));
         if removed.is_empty() { return Ok(removed); }
-        let mut staged = Vec::<(PathBuf,PathBuf)>::new();
+        let mut staged = Vec::<(PathBuf,PathBuf,OwnedMedia)>::new();
         let commit = (|| {
             for clip in &removed {
                 let Some(receipt) = receipt_path(dir,&clip.id) else { continue; };
@@ -1156,20 +1569,24 @@ impl Store {
                     Ok(_) => {}
                 }
                 // A coincidentally named file is not a publication receipt.
+                let mut owner=OwnedMedia::inspect(&receipt)?;
                 if !read_json::<Clip>(&receipt).is_some_and(|entry| entry.id == clip.id) { continue; }
+                if !owner.still_owned()? {return Err(document::changed());}
                 // Suppress recovery before committing the catalog, but keep
                 // the receipt bytes until the commit succeeds. On a crash
                 // before commit the old catalog row itself is still present.
                 let backup = receipt.with_file_name(format!(".deleting-{}-{:016x}.receipt",clip.id,rand::random::<u64>()));
+                owner.path=backup.to_str().ok_or(io::ErrorKind::InvalidData)?.to_owned();
                 move_file(&receipt,&backup)?;
-                staged.push((receipt,backup));
+                staged.push((receipt,backup,owner));
+                if !staged.last().unwrap().2.still_owned()? {return Err(document::changed());}
                 sync_parent(&staged.last().unwrap().1)?;
             }
             write_json(&dir.join("clips.json"), &kept)
         })();
         if let Err(error) = commit {
-            for (receipt, backup) in staged.into_iter().rev() {
-                if receipt.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound) {
+            for (receipt, backup, owner) in staged.into_iter().rev() {
+                if owner.still_owned().unwrap_or(false) && receipt.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound) {
                     if move_file(&backup,&receipt).is_ok() { let _ = sync_parent(&receipt); }
                 }
             }
@@ -1178,8 +1595,13 @@ impl Store {
         self.clips = kept;
         // These private backups no longer participate in recovery. A cleanup
         // error must not roll back a completed catalog transaction.
-        for (_, backup) in staged { let _ = std::fs::remove_file(&backup); }
+        for (_, _, owner) in staged { let _ = owner.remove_owned(); }
         Ok(removed)
+    }
+
+    pub(crate) fn save_catalog(&self) -> io::Result<()> {
+        self.ensure_catalog_removal()?;
+        write_json(&app_dir().join("clips.json"),&self.clips)
     }
 
     pub(crate) fn save_preferences(&self) -> io::Result<()> {
@@ -1203,9 +1625,10 @@ impl Store {
         if NO_SAVE.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        std::fs::create_dir_all(app_dir())
+        let dir=app_dir();
+        document::check_profile(&dir)?;
+        std::fs::create_dir_all(dir)
     }
-
 }
 
 pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
@@ -1293,8 +1716,8 @@ fn shortened(s: &str, max: usize) -> String {
     safe_name(&format!("{short}_{:08x}", crc32fast::hash(s.as_bytes())))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ExportFormat { Mp4, Mov, Mkv }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportFormat { #[default] Mp4, Mov, Mkv }
 
 impl ExportFormat {
     pub const ALL: [Self; 3] = [Self::Mp4, Self::Mov, Self::Mkv];
@@ -1304,17 +1727,29 @@ impl ExportFormat {
 }
 
 pub fn new_edit_path(root: &Path, login: &str, stem: &str, format: ExportFormat) -> Result<PathBuf, String> {
+    new_edit_path_reserved(root, login, stem, format, |_| false)
+}
+
+/// Resolve the same per-channel directory during export and crash recovery.
+/// Recovery must never create a missing output directory.
+pub(crate) fn edit_directory(root:&Path,login:&str) -> Result<PathBuf,String> {
     let root_len = root.to_string_lossy().encode_utf16().count();
     let room = 250usize.saturating_sub(root_len + 2);
     if room < 40 { return Err("слишком длинный путь. Выбери папку экспорта ближе к корню диска.".into()); }
     let dir = root.join(shortened(login, (room-30).min(80)));
+    Ok(dir)
+}
+
+/// The queue also reserves the description path across simultaneous formats.
+pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, format: ExportFormat, reserved: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+    let dir = edit_directory(root,login)?;
     std::fs::create_dir_all(&dir).map_err(|e|format!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
     let max = 250usize.saturating_sub(dir.to_string_lossy().encode_utf16().count()+16);
     let stem = shortened(&layout::named(login,stem),max);
     for n in 1..=99_999 {
         let out = dir.join(format!("{stem}_edit{n}.{}", format.extension()));
         let exists = |path:&Path| path.try_exists().map_err(|e|disk_hint(&e));
-        if !exists(&out)? && !exists(&out.with_extension("txt"))? {return Ok(out);}
+        if !reserved(&out) && !exists(&out)? && !exists(&out.with_extension("txt"))? {return Ok(out);}
     }
     Err("в папке слишком много версий этого клипа. Выбери другую папку экспорта.".into())
 }
@@ -1563,6 +1998,158 @@ mod profile_integrity_tests {
         recover_publications(&root, &mut clips).unwrap();
         assert_eq!(clips.len(), 1);
         assert!(!receipt_path(&root, &c.id).unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_map_and_obs_receipts_require_every_output_to_match() {
+        let root=case();
+        let mut clips=vec![];
+        for (index,source) in ["Поиск по тексту","Карта активности","OBS"].into_iter().enumerate() {
+            let horizontal=root.join(format!("{index}-horizontal.mp4"));
+            let vertical=root.join(format!("{index}-vertical.mp4"));
+            std::fs::write(&horizontal,b"horizontal").unwrap();
+            std::fs::write(&vertical,b"vertical").unwrap();
+            let mut c=Clip{id:format!("{index:016x}"),source:source.into(),
+                files:vec![vertical.display().to_string()],src:horizontal.display().to_string(),..Default::default()};
+            c.claim_created_file(&vertical).unwrap();
+            c.claim_created_file(&horizontal).unwrap();
+            create_publication(&root,&c).unwrap();
+            if source=="Карта активности" {std::fs::write(&horizontal,b"replaced").unwrap();}
+        }
+        recover_publications(&root,&mut clips).unwrap();
+        assert_eq!(clips.len(),2);
+        assert!(clips.iter().all(|c|c.source!="Карта активности" && c.intact_outputs()));
+        recover_publications(&root,&mut clips).unwrap();
+        assert_eq!(clips.len(),2);
+        assert!(receipt_path(&root,"0000000000000001").unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn receipt_retries_are_idempotent_and_preserve_unrelated_files() {
+        let root=case();
+        let file=root.join("one.mp4");
+        std::fs::write(&file,b"media").unwrap();
+        let mut clip=Clip{id:"000000000000000c".into(),source:"OBS".into(),
+            files:vec![file.to_string_lossy().into_owned()],..Default::default()};
+        clip.claim_created_file(&file).unwrap();
+        create_publication(&root,&clip).unwrap();
+        create_publication(&root,&clip).unwrap();
+        let mut different=clip.clone();
+        different.files=vec!["other.mp4".into()];
+        assert!(create_publication(&root,&different).is_err());
+        retire_publication(&root,&different).unwrap();
+        let path=receipt_path(&root,&clip.id).unwrap();
+        assert!(is_our_receipt(&path,&clip));
+        retire_publication(&root,&clip).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepared_export_recovers_description_after_atomic_rename_only() {
+        let root=case();
+        let file=root.join("preview.mp4");
+        let (staged,mut handle)=PendingFile::create(&file,"mp4").unwrap();
+        handle.write_all(b"verified synthetic result").unwrap();
+        drop(handle);
+        let mut clip=Clip{id:"000000000000000b".into(),source:"Редактор".into(),
+            files:vec![file.to_string_lossy().into_owned()],desc:"Название\nФоновое видео\nАвтор".into(),
+            ..Default::default()};
+        clip.rest.insert("sidecar_pending".into(),true.into());
+        clip.claim_staged_output(staged.path(),&file).unwrap();
+        create_publication(&root,&clip).unwrap();
+        let mut clips=vec![];
+        recover_publications(&root,&mut clips).unwrap();
+        assert!(clips.is_empty() && !file.with_extension("txt").exists());
+        staged.publish_new(&file).unwrap();
+        recover_publications(&root,&mut clips).unwrap();
+        assert_eq!(clips.len(),1);
+        assert!(clips[0].intact_outputs() && !clips[0].sidecar_pending());
+        assert_eq!(std::fs::read_to_string(file.with_extension("txt")).unwrap(),clip.desc);
+        assert_eq!(clips[0].owned_media().len(),2);
+        recover_publications(&root,&mut clips).unwrap();
+        assert_eq!(clips.len(),1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_never_claims_an_unrelated_video_or_description() {
+        let root=case();
+        let mut clips=vec![];
+        for id in 0..2 {
+            let video=root.join(format!("{id}.mov"));
+            let (staged,mut handle)=PendingFile::create(&video,"mov").unwrap();
+            handle.write_all(b"new").unwrap();
+            drop(handle);
+            let mut clip=Clip{id:format!("{id:016x}"),source:"Редактор".into(),
+                files:vec![video.display().to_string()],desc:"My caption".into(),..Default::default()};
+            clip.rest.insert("sidecar_pending".into(),true.into());
+            clip.claim_staged_output(staged.path(),&video).unwrap();
+            create_publication(&root,&clip).unwrap();
+            if id==0 {
+                std::fs::write(&video,b"different file").unwrap();
+                assert!(staged.publish_new(&video).is_err());
+            } else {
+                staged.publish_new(&video).unwrap();
+                std::fs::write(video.with_extension("txt"),b"customer notes").unwrap();
+            }
+        }
+        recover_publications(&root,&mut clips).unwrap();
+        assert_eq!(clips.len(),1);
+        assert_eq!(clips[0].id,"0000000000000001");
+        assert!(clips[0].sidecar_pending());
+        assert_eq!(clips[0].owned_media().len(),1);
+        assert_eq!(std::fs::read(root.join("1.txt")).unwrap(),b"customer notes");
+        assert!(!root.join("0.txt").exists());
+        assert_eq!(std::fs::read(root.join("0.mov")).unwrap(),b"different file");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recorder_receipts_recover_all_producers_without_private_links() {
+        let root=case();
+        let sources=["Эфир","Клип зрителей","Запись стрима","YouTube","Фильм","Нарезка","Подборка","OBS"];
+        for (i,source) in sources.iter().enumerate() {
+            let path=root.join(format!("{i}.mp4"));
+            std::fs::write(&path,b"recording").unwrap();
+            let mut c=Clip{id:format!("{i:016x}"),source:source.to_string(),src:path.display().to_string(),
+                title:"old".into(),files:vec![path.display().to_string()],
+                edit_url:"https://example.org/edit/secret".into(),url:"https://example.org/vod?token=secret".into(),
+                ..Default::default()};
+            c.rest.insert("private_value".into(),"secret".into());
+            c.claim_created_file(&path).unwrap();
+            create_publication(&root,&c).unwrap();
+            let raw=std::fs::read_to_string(receipt_path(&root,&c.id).unwrap()).unwrap();
+            assert!(!raw.contains("secret"));
+        }
+        let mut store=Store{cfg:Config::default(),clips:vec![]};
+        recover_publications(&root,&mut store.clips).unwrap();
+        assert_eq!(store.clips.len(),sources.len());
+        let mut again=store.clips[0].clone();
+        store.clips[0].title="manual".into();
+        let catalog=root.join("clips.json");
+        assert_eq!(store.add_clip_checked_at(again.clone(),&catalog).unwrap().title,"manual");
+        assert_eq!(store.clips.len(),sources.len());
+        again.files=vec!["unrelated.mp4".into()];
+        assert!(store.add_clip_checked_at(again,&catalog).is_err());
+        assert_eq!(store.clips.len(),sources.len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restoration_rolls_back_both_new_and_existing_rows_on_failure() {
+        let root=case();
+        let site=root.join("unwritable");
+        std::fs::create_dir(&site).unwrap();
+        let old=Clip{id:"live".into(),title:"old".into(),src:"before.mp4".into(),..Default::default()};
+        let mut store=Store{cfg:Config::default(),clips:vec![old.clone()]};
+        for id in ["live","new"]{
+            let change=Clip{id:id.into(),src:"after.mp4".into(),title:"new".into(),..Default::default()};
+            assert!(store.commit_restoration_at(change,&site).is_err());
+            assert_eq!(store.clips,vec![old.clone()]);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

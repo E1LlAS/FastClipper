@@ -1,6 +1,7 @@
 //! Настройки и буфер эфира. Для голосовой команды есть своё окно.
 pub mod voice;
-mod commands;
+pub mod marks;
+pub(crate) mod commands;
 use crate::{ff,store};
 use serde::{Deserialize,Serialize};
 use std::path::{Path,PathBuf};
@@ -14,12 +15,15 @@ pub struct Settings {
     pub sensitivity:u32, pub min_score:u32,
     pub use_chat:bool, pub use_audio:bool,
     pub accurate:bool, pub command:bool, pub command_pre:u32, pub command_post:u32,
+    pub viewer: marks::Rules,
+    pub weights: crate::moments::Weights,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self { pre:10, post:10, sensitivity:3, min_score:45, use_chat:true, use_audio:true,
-            accurate:false, command:true, command_pre:40, command_post:10 }
+            accurate:false, command:true, command_pre:40, command_post:10,
+            viewer: Default::default(), weights: Default::default() }
     }
 }
 
@@ -36,13 +40,16 @@ impl Settings {
         self.command_post=self.command_post.clamp(1,60);
         self.min_score=self.min_score.min(90);
         self.sensitivity=self.sensitivity.clamp(1,5);
+        self.viewer.normalize();
+        self.weights.normalize();
     }
 
     pub fn accepts(&self, moment: &Pending) -> bool {
         if moment.word.is_some() { return self.command; }
         match moment.by {
             "чат" => self.use_chat,
-            "звук" => self.use_audio,
+            "звук" | "эмоция" => self.use_audio,
+            marks::BY => self.viewer.enabled && !self.viewer.marker_only,
             _ => true,
         }
     }
@@ -54,7 +61,7 @@ impl Settings {
 
 #[cfg(test)]
 pub fn request(text:&str)->Option<String>{
-    let w=crate::subs::Word{t0:0.,t1:0.2,text:text.to_owned()};
+    let w=crate::subs::Word{alignment: None, t0:0.,t1:0.2,text:text.to_owned()};
     commands::detect(&[w]).into_iter().next().map(|(_,word)|word)
 }
 
@@ -64,20 +71,22 @@ pub struct Pending {
     pub due:f64,
     pub by:&'static str,
     pub word:Option<String>,
+    pub viewers:u32,
+    pub events:crate::moments::Events,
     pub pre:u32, pub post:u32,
 }
 
 impl Pending {
     pub fn new(event:f64,by:&'static str,word:Option<String>,settings:&Settings) -> Self {
         let (pre,post)=settings.window(word.is_some());
-        Self { event, due:event+post as f64, by, word, pre, post }
+        Self { event, due:event+post as f64, by, word, pre, post, viewers:0, events:Default::default() }
     }
 }
 
 /// Повтор команды (в том числе из перекрывающихся отрезков) не даёт второй клип.
 pub fn enqueue_command(pending:&mut Vec<Pending>, last:&mut f64, time:f64, word:String, settings:&Settings) -> bool {
     if !settings.command || time-*last < 20.0 { return false; }
-    pending.retain(|p| p.word.is_some() || (time-p.event).abs()>12.0);
+    pending.retain(|p| p.by==marks::BY || p.word.is_some() || (time-p.event).abs()>12.0);
     pending.push(Pending::new(time,"по голосу",Some(word),settings));
     *last=time;
     true

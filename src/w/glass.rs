@@ -1,43 +1,102 @@
-//! An app-owned optical layer for FastClipper. The exact same immutable
-//! texture is first drawn as the window background and then sampled through
-//! the controls. It contains no desktop, decoded frames, thumbnails, text,
-//! widgets or user data. No framebuffer copy, render callback or idle animation.
+//! Liquid Glass — one window-space image, one optical program. The main
+//! workspace has a quiet exposure; only controls have a refracting edge.
 use super::*;
+use egui::{Pos2, Shape, TextureId};
+mod controls;
+mod gpu;
+pub(crate) use controls::{glass_card_mark, glass_nav, glass_progress};
+pub(super) use controls::{action, checkbox, focus, segments, switch};
+mod motion;
 mod native;
-mod material;
-mod contact;
-use contact::Pulse;
-use material::*;
-pub(crate) use native::{GlassCombo, GlassUi, number};
-pub(super) use native::configure;
-use egui::{Pos2, Shape, TextureHandle, TextureId, epaint::{Mesh, Vertex}};
+#[cfg(test)]
+mod tests;
+mod wall;
 
+pub(crate) use gpu::shutdown_glass;
+use motion::Optical;
+pub(super) use motion::button_rect;
+pub(super) use native::configure;
+pub(crate) use native::paint_overlay_surfaces;
+pub(crate) use native::{GlassCombo, GlassUi, number};
+pub(super) use wall::preview;
+pub(crate) use wall::{Wall, wall_picker};
 pub(super) fn palette(dark: bool) -> Pal {
-    let (bg,side,card,field,soft,hover,border,text,muted,accent,accent_hover,ink,sel,danger,danger_soft,ok,live,idle,stripe) = if dark {
-        (0x151515,0x191919,0x222222,0x181818,0x414141,0x525252,0x595959,0xf5f5f5,0xc0c0c0,
-            0x515151,0x606060,0xffffff,0x535353,0xffa4aa,0x472b30,0x85e2ba,0xff8a94,0x9a9a9a,0x292929)
-    } else {
-        (0xe5e5e5,0xe3e3e3,0xfafafa,0xdedede,0xe3e3e3,0xd6d6d6,0xbcbcbc,0x161616,0x515151,
-            0xb3b3b3,0xa5a5a5,0x141414,0xbdbdbd,0xa02c40,0xffe6ec,0x167448,0xb23143,0x757575,0xeaeaea)
-    };
+    let neutral = |night, day| Color32::from_gray(if dark { night } else { day });
+    let accent = neutral(66, 196);
+    let text = neutral(255, 10);
     Pal {
-        glass: true, glass_opaque: false, dark, bg: hex(bg), side: hex(side), card: hex(card), field: hex(field),
-        soft: hex(soft), soft_hover: hex(hover), border: hex(border), text: hex(text), muted: hex(muted),
-        accent: hex(accent), accent_hover: hex(accent_hover), on_accent: hex(ink), sel: hex(sel),
-        danger: hex(danger), danger_soft: hex(danger_soft), ok: hex(ok), live: hex(live), idle: hex(idle),
-        stripe: hex(stripe), logo: hex(accent), logo_eyes: Color32::WHITE, helper: crate::logo::HelperStyle::new("", 0),
-        scenes: Default::default(), festive: false,
+        dark,
+        glass: true,
+        glass_wall: Wall::DefaultWall,
+        glass_motion: GlassMotion::default(),
+        bg: neutral(18, 236),
+        side: neutral(24, 240),
+        card: neutral(31, 248),
+        field: neutral(16, 230),
+        soft: neutral(48, 221),
+        soft_hover: neutral(71, 201),
+        border: neutral(70, 199),
+        text,
+        muted: neutral(225, 45),
+        accent,
+        accent_hover: neutral(83, 174),
+        on_accent: text,
+        sel: neutral(73, 185),
+        stripe: neutral(38, 241),
+        danger: if dark { hex(0xffb5ba) } else { hex(0x85192b) },
+        danger_soft: if dark { hex(0x432328) } else { hex(0xfde5e7) },
+        ok: if dark { hex(0x89e2be) } else { hex(0x0d6141) },
+        live: if dark { hex(0xff9fa9) } else { hex(0xa0263e) },
+        idle: neutral(171, 96),
+        logo: accent,
+        logo_eyes: text,
+        helper: crate::logo::HelperStyle { body: accent, eyes: text },
+        scenes: Default::default(),
+        festive: false,
     }
 }
 
-const SIZE: [usize; 2] = [576, 384];
+pub(super) fn style(v: &mut egui::Visuals, p: &Pal) {
+    // egui dims the whole disabled subtree. Keep explanatory actions legible
+    // above the brightest allowed patch of wallpaper.
+    v.disabled_alpha = 0.68;
+    v.window_corner_radius = CornerRadius::same(18);
+    v.window_stroke = Stroke::NONE;
+    v.window_shadow = egui::epaint::Shadow {
+        offset: [0, 7],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 68 } else { 32 }),
+    };
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 5],
+        blur: 17,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 63 } else { 35 }),
+    };
+    v.selection.bg_fill = lerp(p.card, p.text, 0.22);
+    v.selection.stroke = Stroke::new(1.3, p.text);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = CornerRadius::same(11);
+        w.bg_stroke = Stroke::NONE;
+        w.expansion = 0.;
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1., p.text.gamma_multiply(0.10));
+    v.widgets.open.bg_fill = p.sel;
+    v.widgets.open.weak_bg_fill = p.sel;
+}
 
-/// Conservative per-channel range of every colour in the room texture.
 pub(super) fn room_bounds(dark: bool) -> [Color32; 2] {
     if dark {
-        [Color32::from_gray(12), Color32::from_gray(33)]
+        [Color32::BLACK, Color32::from_gray(92)]
     } else {
-        [Color32::from_gray(206), Color32::from_gray(251)]
+        [Color32::from_gray(163), Color32::WHITE]
     }
 }
 
@@ -46,375 +105,438 @@ struct Room {
     texture: TextureId,
     origin: Pos2,
     extent: Vec2,
+    pixels: Vec2,
 }
-
 impl Room {
-    fn new(ctx: &egui::Context, dark: bool) -> Self {
-        let key = Id::unique(("fc_glass_studio_v5", dark));
-        let cached = ctx.data(|d| d.get_temp::<TextureHandle>(key));
-        let texture = if let Some(handle) = cached {
-            handle.id()
-        } else {
-            // Loading a texture while holding egui memory would deadlock.
-            let handle = ctx.load_texture("fc-glass", room_image(dark), egui::TextureOptions::LINEAR);
-            let id = handle.id();
-            ctx.data_mut(|d| d.insert_temp(key, handle));
-            id
-        };
-        Self { texture, origin: ctx.viewport_rect().min, extent: ctx.viewport_rect().size().max(Vec2::splat(1.)) }
-    }
-
     fn uv(self, at: Pos2) -> Pos2 {
-        let delta = at - self.origin;
-        pos2(delta.x / self.extent.x, delta.y / self.extent.y)
+        let q = (at - self.origin) / self.extent;
+        pos2(q.x, q.y)
     }
 }
 
-pub(super) fn active(p: &Pal) -> bool { p.glass && !p.glass_opaque }
-
-pub(crate) fn paint_glass_backdrop(painter: &egui::Painter, rect: Rect, p: &Pal) {
-    if !active(p) || !rect.is_finite() || !rect.is_positive() { return; }
-    let room = Room::new(painter.ctx(), p.dark);
-    painter.image(room.texture, rect, Rect::from_min_max(room.uv(rect.min), room.uv(rect.max)), Color32::WHITE);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum GlassMotion {
+    Shift,
+    #[default]
+    Lens,
+    Inertia,
 }
 
-pub(crate) fn paint_main_surface(painter: &egui::Painter, rect: Rect, p: &Pal, radius: u8) {
-    if active(p) {
-        pane(painter,p,rect,radius,0.19);
-    } else {
-        painter.rect_filled(rect, radius, p.card);
-        if !p.glass {
-            painter.rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+impl GlassMotion {
+    const KEYS: [&str; 3] = ["shift", "lens", "inertia"];
+
+    pub(super) fn from_key(key: &str) -> Self {
+        match key {
+            "shift" => Self::Shift,
+            "inertia" => Self::Inertia,
+            _ => Self::Lens,
         }
     }
 }
 
-pub(crate) fn paint_control_surface(painter: &egui::Painter, rect: Rect, p: &Pal, radius: u8) {
-    if active(p) {pane(painter,p,rect,radius,0.53);} else { paint_main_surface(painter, rect, p, radius); }
+pub(crate) fn glass_motion_picker(ui: &mut Ui, p: &Pal, key: &mut String) -> bool {
+    let mut index = GlassMotion::from_key(key) as usize;
+    let labels = ["Сдвиг", "Линза + инерция", "Инерция"];
+    ui.horizontal_wrapped(|ui| {
+        form_label(ui, p, "Движение стекла", 140., false);
+        if seg_fit(ui, p, "glass-motion", &labels, &mut index) {
+            *key = GlassMotion::KEYS[index].into();
+            return true;
+        }
+        false
+    }).inner
 }
 
-/// One layout pass, even when the height of the group is only known after
-/// the contents have been drawn. The reserved slot stays behind its children.
-pub(crate) fn glass_group<R>(ui:&mut Ui,p:&Pal,frame:egui::Frame,contents:impl FnOnce(&mut Ui)->R)->egui::InnerResponse<R>{
-    if !active(p){return frame.show(ui,contents);}
-    let slot=ui.painter().add(Shape::Noop);
-    let border=Stroke::new(frame.stroke.width,Color32::TRANSPARENT);
-    let out=frame.fill(Color32::TRANSPARENT).stroke(border).show(ui,contents);
-    let rect=out.response.rect;
-    if rect.is_finite() && rect.width().min(rect.height())>=9. && ui.is_rect_visible(rect) {
-        let lens=Lens{tint:0.23,..Lens::soft(rect,p,frame.corner_radius.nw as f32)};
-        ui.painter().set(slot,face_shapes(ui.painter(),p,lens,Light::default()));
-    }
-    out
-}
-
-pub(super) fn behind_input(ui:&Ui,p:&Pal,resp:&Response,slot:egui::layers::ShapeIdx) {
-    if !ui.is_rect_visible(resp.rect){return;}
-    let rect=resp.rect;
-    let focus=glide(ui,resp.id.with("focus"),f32::from(resp.has_focus()),0.13);
-    let lens=Lens{rect,radius:12.,fill:p.field,ink:p.text,tint:0.34+0.38*focus};
-    let mut light=Light::for_response(ui,resp);
-    light.wave=None;
-    ui.painter().set(slot,face_shapes(ui.painter(),p,lens,light));
-    if focus>0. {
-        ui.painter().rect_stroke(rect,12,Stroke::new(1.3,p.text.gamma_multiply(focus*0.65)),StrokeKind::Inside);
-    }
-}
-
-fn pane(painter:&egui::Painter,p:&Pal,rect:Rect,radius:u8,strength:f32) {
-    if !rect.is_finite() || rect.width().min(rect.height())<9. || !rect.intersects(painter.clip_rect()){return;}
-    let lens=Lens{tint:strength,..Lens::soft(rect,p,radius as f32)};
-    painter.add(face_shapes(painter,p,lens,Light::default()));
-}
-
-pub(crate) fn section_frame(p: &Pal) -> egui::Frame {
-    let f = card(p);
-    if p.glass {
-        // Preserve the stroke's one-point allocation but remove its visible line.
-        f.fill(if active(p) { p.card.gamma_multiply(0.18) } else { p.card }).stroke(Stroke::new(1., p.text.gamma_multiply(0.08)))
-    } else { f }
+pub(super) fn active(p: &Pal) -> bool {
+    p.glass
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Lens {
-    pub rect: Rect,
-    pub fill: Color32,
-    pub ink: Color32,
-    pub radius: f32,
-    pub tint: f32,
+pub(super) enum Face {
+    Wall,
+    Surface(f32),
+    Notice,
+    Field(f32),
+    Button,
+    Primary,
+    Choice(f32),
+    Switch(f32),
+    Check(f32),
+    Thumb,
+    Mascot,
+    Disabled,
 }
 
-impl Lens {
-    pub(super) fn soft(rect: Rect, p: &Pal, radius: f32) -> Self {
-        Self { rect, fill: p.soft, ink: p.text, radius, tint: 0.44 }
+impl Face {
+    fn shape(
+        self,
+        painter: &egui::Painter,
+        p: &Pal,
+        rect: Rect,
+        radius: f32,
+        optics: Optical,
+    ) -> Shape {
+        self.in_room(painter, p, rect, radius, optics, None)
     }
 
-    // Clear buttons transmit the parent surface, including its exact gradient.
-    // Keep small indicators and semantic status controls filled.
-    fn clear_center(self) -> bool {
-        self.fill==Color32::TRANSPARENT ||
-            (self.rect.height() >= 24. && self.fill.r() == self.fill.g() && self.fill.g() == self.fill.b())
-    }
-
-    fn compact(self) -> bool {
-        self.rect.width() <= 46. || self.rect.height() < 24.
-    }
-
-    fn depth(self) -> f32 {
-        let max=if self.compact() {2.35} else if self.rect.height()<=36. {4.7} else {6.6};
-        (self.radius * 0.79).min(max).min(self.rect.width().min(self.rect.height()) * 0.32)
-    }
-
-    // The alpha on the clear side of the bevel is constrained by the ink.
-    // The entire theme is bounded by these per-channel extrema. This includes
-    // custom accents close to WCAG's crossover, not only the eight presets.
-    fn face_alpha(self, dark: bool) -> f32 {
-        let bounds = room_bounds(dark);
-        let valid = |a| bounds.iter().all(|bg| contrast_ratio(self.ink, lerp(*bg, self.fill, a)) >= 4.65);
-        if valid(self.tint) { return self.tint; }
-        let (mut lo, mut hi) = (self.tint, 1.);
-        for _ in 0..5 {
-            let mid = (lo + hi) * 0.5;
-            if valid(mid) { hi = mid; } else { lo = mid; }
+    fn in_room(
+        self,
+        painter: &egui::Painter,
+        p: &Pal,
+        rect: Rect,
+        radius: f32,
+        mut optics: Optical,
+        preview: Option<Room>,
+    ) -> Shape {
+        if !active(p) {
+            let fill = match self {
+                Self::Wall => p.bg,
+                Self::Surface(_) | Self::Notice => p.card,
+                Self::Field(_) => p.field,
+                Self::Switch(t) => lerp(p.soft, p.sel, t),
+                Self::Check(t) => lerp(p.soft, p.sel, t),
+                Self::Mascot => p.logo,
+                Self::Thumb => lerp(p.card, p.text, 0.34),
+                Self::Primary => p.accent,
+                Self::Choice(t) => lerp(p.soft, p.sel, t),
+                Self::Disabled => p.stripe,
+                Self::Button => p.soft,
+            };
+            return Shape::rect_filled(rect, radius.round() as u8, fill);
         }
-        hi
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Light {
-    pointer: Option<Pos2>,
-    pressure: f32,
-    amount: f32,
-    motion: Option<Motion>,
-    wave: Option<Pulse>,
-}
-
-/// A finite burst driven by an actual pointer displacement. Redraws (including
-/// egui's extra layout passes) never prolong a parked or keyboard-only glint.
-#[derive(Clone, Copy)]
-struct Motion {
-    at: f64,
-    direction: Vec2,
-    strength: f32,
-}
-
-impl Motion {
-    const DECAY: f64 = 0.115;
-
-    fn sample(delta: Vec2, dt: f32, at: f64) -> Option<Self> {
-        let distance = delta.length();
-        if !distance.is_finite() || distance < 0.8 { return None; }
-        let speed = distance / dt.clamp(1. / 240., 1. / 30.);
-        let gain = ((speed - 35.) / 470.).clamp(0., 1.);
-        if gain == 0. { return None; }
-        Some(Self { at, direction: delta / distance, strength: gain * gain * (3. - 2. * gain) })
-    }
-
-    fn at_time(self, at: f64) -> Option<Self> {
-        let t = ((at - self.at) / Self::DECAY).clamp(0., 1.) as f32;
-        let remaining = (1. - t*t*(3.-2.*t)) * self.strength;
-        (remaining > 0.025).then_some(Self { strength: remaining, ..self })
-    }
-}
-
-impl Light {
-    fn for_response(ui: &Ui, resp: &Response) -> Self {
-        Self::for_key(ui,resp,resp.id)
-    }
-
-    fn for_key(ui:&Ui, resp:&Response, key:Id)->Self {
-        let allowed = ui_icons::Skin::load(ui.ctx()).hover(ui, true) && resp.enabled();
-        let id = key.with("neutral_lens");
-        let wave=Pulse::read(ui,resp,id,allowed);
-        if !allowed {
-            return Self::default();
-        }
-        let hovering = resp.hovered();
-        let motion_key = id.with("motion");
-        if !hovering {
-            ui.ctx().data_mut(|d| d.remove::<Motion>(motion_key));
-        }
-        let amount = ui.ctx().animate_bool_with_time(id, hovering, 0.12);
-        if amount <= 0. && wave.is_none() {
-            return Self::default();
-        }
-        let remembered = id.with("pos");
-        let pointer = if let Some(pos) = resp.hover_pos().filter(|_| hovering) {
-            ui.ctx().data_mut(|d| d.insert_temp(remembered, pos));
-            Some(pos)
+        let room = preview.unwrap_or_else(|| Room::new(painter.ctx(), p));
+        let (low, high) = p.glass_wall.tones(p.dark);
+        let sphere = if (rect.width() - rect.height()).abs() < 2. {
+            5
         } else {
-            ui.ctx().data(|d| d.get_temp::<Pos2>(remembered))
+            2
         };
-        let motion = if hovering && pointer.is_some() {
-            let (now, dt, delta) = ui.input(|i| (
-                i.time, i.stable_dt,
-                if i.pointer.has_pointer() && i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))) {
-                    i.pointer.delta()
-                } else { Vec2::ZERO },
-            ));
-            let motion = ui.ctx().data_mut(|data| {
-                let remembered = data.get_temp::<Motion>(motion_key);
-                if let Some(moved) = Motion::sample(delta, dt, now) {
-                    // The pointer travels along the edge; small reversals
-                    // naturally blend instead of swapping colours abruptly.
-                    let direction = remembered.filter(|m| now - m.at < Motion::DECAY)
-                        .map_or(moved.direction, |m| (m.direction * 0.27 + moved.direction * 0.73).normalized());
-                    let next = Motion { direction, ..moved };
-                    if !remembered.is_some_and(|m| m.at == now) {
-                        data.insert_temp(motion_key, next);
-                        return Some(next);
-                    }
-                }
-                let active = remembered.and_then(|m| m.at_time(now));
-                if active.is_none() { data.remove::<Motion>(motion_key); }
-                active
-            });
-            if motion.is_some() { ui.ctx().request_repaint(); }
-            motion
-        } else { None };
-        Self { pointer, pressure: super::press_depth(ui,resp), amount, motion, wave }
-    }
-}
-
-// Rounded-rect SDF iso-contours. A few literal samples along each flat edge
-// are enough: interpolation of UV (not CPU-side RGB) preserves fine details.
-const QUARTER: [(f32, f32); 7] = [
-    (0., -1.), (0.258819, -0.965926), (0.5, -0.8660254), (0.70710677, -0.70710677),
-    (0.8660254, -0.5), (0.965926, -0.258819), (1., 0.),
-];
-const EDGE: usize = 3;
-const SIDE: usize = QUARTER.len() + EDGE;
-const STEPS: usize = 4 * SIDE;
-
-fn contour(rect: Rect, r: f32) -> [(Pos2, Vec2); STEPS] {
-    let centers = [pos2(rect.right()-r, rect.top()+r), pos2(rect.right()-r, rect.bottom()-r),
-                   pos2(rect.left()+r, rect.bottom()-r), pos2(rect.left()+r, rect.top()+r)];
-    std::array::from_fn(|i| {
-        let (s, k) = (i / SIDE, i % SIDE);
-        let (x, y) = QUARTER[k.min(QUARTER.len()-1)];
-        let n = match s { 0 => vec2(x,y), 1 => vec2(-y,x), 2 => vec2(-x,-y), _ => vec2(y,-x) };
-        let t = (k + 1).saturating_sub(QUARTER.len()) as f32 / (EDGE + 1) as f32;
-        let c = centers[s].lerp(centers[(s+1)%4], t);
-        (c + n*r, n)
-    })
-}
-
-fn connect(mesh: &mut Mesh, rings: usize) {
-    let step = STEPS as u32;
-    for j in 0..rings-1 {
-        for k in 0..STEPS {
-            let a = (j*STEPS + k) as u32;
-            let b = (j*STEPS + (k+1)%STEPS) as u32;
-            mesh.add_triangle(a,b,a + step);
-            mesh.add_triangle(b,b + step,a + step);
+        // kind, contrast inside the control, contact shadow, opacity.
+        let (kind, contrast, shadow, alpha) = match self {
+            Self::Wall => (-1, 0., 0., 1.),
+            Self::Surface(strength) => (-2, strength, 0., 1.),
+            Self::Notice => (9, 0., if p.dark { 0.38 } else { 0.24 }, 1.),
+            Self::Field(t) => (0, t * 0.05, 0., 0.88),
+            Self::Button => (sphere, 0., if p.dark {0.26} else {0.12}, 1.),
+            Self::Primary => (sphere, 0.95, if p.dark {0.29} else {0.14}, 1.),
+            Self::Choice(t) => (7, t, 0., 1.),
+            Self::Switch(t) => (4, 0.158 * t, 0.09, 1.),
+            Self::Check(t) => (5, 0.024 + 0.19 * t, 0.08, 1.),
+            Self::Thumb => (6, 0.22, if p.dark {0.27} else {0.17}, 1.),
+            Self::Mascot => (8, 0., 0.22, 1.),
+            Self::Disabled => (0, 0., 0., 0.38),
+        };
+        // Pack a per-draw mode into the spare component. Switching it
+        // does not invalidate the wallpaper, GL program or contact springs.
+        optics.flow[3] = p.glass_motion as u8 as f32;
+        optics.motion[3] = match self {
+            Self::Primary => 0.24,
+            Self::Choice(t) => t * 0.44,
+            _ => 0.,
+        };
+        let grade = [low, f32::from(!p.dark), alpha * painter.opacity(), high];
+        let fallback = match self {
+            Self::Wall => p.bg,
+            Self::Surface(_) | Self::Notice => p.card,
+            Self::Field(_) => p.field,
+            Self::Mascot => p.logo,
+            Self::Primary | Self::Choice(1.) => p.sel,
+            Self::Thumb => lerp(p.card, p.text, 0.34),
+            _ => p.soft,
+        };
+        gpu::Pass {
+            room,
+            rect,
+            radius: radius.min(rect.width().min(rect.height()) * 0.5),
+            optics,
+            kind,
+            grade,
+            selected: contrast,
+            shadow,
         }
+        .shape(fallback)
     }
-    let center = mesh.vertices.len() as u32 - 1;
-    let start = ((rings-1)*STEPS) as u32;
-    for k in 0..step {
-        mesh.add_triangle(start + k, start + (k+1)%step, center);
-    }
-}
-
-fn tint(c: Color32, alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha.clamp(0.,1.)*255.).round() as u8)
-}
-
-// Retain settled meshes for exactly as long as a visible control uses
-// them. Both meshes are Arc-backed. Moving light bypasses the cache.
-#[derive(Clone, Copy)]
-struct Still {
-    room: Room,
-    dark: bool,
-    lens: Lens,
-    scale: f32,
-}
-
-impl std::hash::Hash for Still {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        let l = self.lens;
-        self.room.texture.hash(h);
-        self.dark.hash(h);
-        l.fill.hash(h);
-        l.ink.hash(h);
-        [self.room.origin.x, self.room.origin.y, self.room.extent.x, self.room.extent.y, l.rect.min.x, l.rect.min.y,
-         l.rect.max.x, l.rect.max.y, l.radius, l.tint, self.scale].map(f32::to_bits).hash(h);
+    fn control(self, ui: &Ui, p: &Pal, r: Rect, resp: Option<&Response>) -> Shape {
+        let optics = resp.map_or_else(Optical::default, |x| Optical::read(ui, x, r));
+        let radius = match self {
+            Self::Check(_) => r.height() * 0.5,
+            Self::Field(_) => 10.,
+            Self::Choice(_) if r.height() > 40. => 12.,
+            _ => r.height() * 0.5,
+        };
+        self.shape(ui.painter(), p, r, radius, optics)
     }
 }
-
-#[derive(Default)]
-struct MakeStill;
-
-impl egui::cache::ComputerMut<Still, Shape> for MakeStill {
-    fn compute(&mut self, key: Still) -> Shape {
-        render_face(key, Light::default())
-    }
+fn visible(painter: &egui::Painter, r: Rect) -> bool {
+    r.is_finite() && r.width().min(r.height()) >= 4. && r.intersects(painter.clip_rect())
 }
-
-fn face_shapes(painter: &egui::Painter, p: &Pal, lens: Lens, light: Light) -> Shape {
-    let room = Room::new(painter.ctx(), p.dark);
-    let key = Still { room, dark:p.dark, lens, scale:painter.pixels_per_point() };
-    if light.pointer.is_some() || light.pressure != 0. || light.wave.is_some() {
-        return render_face(key, light);
-    }
-    type Cache = egui::cache::FrameCache<Shape, MakeStill>;
-    painter.ctx().memory_mut(|m| m.caches.cache::<Cache>().get(key).clone())
-}
-
-/// Only the face is material. The caller still owns allocation, content,
-/// keyboard focus, click semantics and the native fallback for every theme.
-pub(super) fn rail(ui:&Ui,p:&Pal,lens:Lens,id:Id,resp:&Response) {
-    if !ui.is_rect_visible(lens.rect) {return;}
-    if !active(p) {
-        ui.painter().rect_filled(lens.rect,16,p.soft);
-        return;
-    }
-    // A single light is shared across tab boundaries, including the fade-out.
-    let light=Light::for_key(ui,resp,id.with("rail"));
-    ui.painter().add(face_shapes(ui.painter(),p,lens,light));
-}
-
-pub(super) fn paint(ui: &Ui, p: &Pal, lens: Lens, response: Option<&Response>) -> bool {
-    if !active(p) || lens.rect.width().min(lens.rect.height()) < 9. || !lens.rect.is_finite() { return false; }
-    if ui.is_rect_visible(lens.rect) {
-        let light = response.map_or_else(Light::default, |r| Light::for_response(ui, r));
-        ui.painter().add(face_shapes(ui.painter(), p, lens, light));
+/// Fastik shares the active wallpaper and its crop with the nearby controls.
+/// His silhouette, poses, eyes and props are still drawn by the mascot.
+pub(crate) fn paint_glass_mascot(
+    painter: &egui::Painter, p: &Pal, rect: Rect, radius: f32,
+) -> bool {
+    if !active(p) { return false; }
+    if rect.is_positive() && rect.is_finite() && rect.intersects(painter.clip_rect()) {
+        painter.add(Face::Mascot.shape(painter,p,rect,radius,Optical::default()));
     }
     true
 }
 
-/// The diagram remains part of the ordinary clip-mode control, not the lens.
-pub(crate) fn choice_face(ui:&Ui, p:&Pal, resp:&Response, rect:Rect, fill:Color32,
-                        foreground:Color32, selection:f32) -> Color32 {
-    let ink=if p.glass { legible_ink(foreground,fill) } else { foreground };
-    let lens=Lens {rect, fill, ink, radius:11., tint:0.44+0.29*selection};
-    if !paint(ui,p,lens,Some(resp)) {
-        ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    }
-    super::inset(ui,p,rect,9,super::press_depth(ui,resp));
-    if p.glass && selection > 0.01 {
-        let painter=ui.painter();
-
-        let c=rect.left_center()+vec2(4.5,0.);
-        painter.rect_filled(Rect::from_center_size(c,vec2(2.4,18.*selection)),2,p.text);
-    }
-    if resp.has_focus() && !resp.hovered() {
-        ui.painter().rect_stroke(rect.shrink(2.),9,Stroke::new(1.5,ink),StrokeKind::Inside);
-    }
-    ink
+pub(super) fn paint_sample_mascot(
+    painter: &egui::Painter, p: &Pal, rect: Rect, radius: f32, area: Rect,
+) -> bool {
+    if !active(p) { return false; }
+    let room = Room::cover(area, &p.glass_wall.small(painter.ctx(), p.dark));
+    painter.add(Face::Mascot.in_room(painter, p, rect, radius, Optical::default(), Some(room)));
+    true
 }
 
-#[cfg(test)]
-mod tests;
-
-pub(crate) fn light_action(ui: &Ui, p: &Pal, resp: &Response, radius: f32) -> bool {
-    if !active(p) { return false; }
-    let h = ui.ctx().animate_bool_with_time(resp.id.with("edge"), resp.hovered(), 0.14);
-    let lens = Lens { tint: 0.46 + 0.43*h, ..Lens::soft(resp.rect, p, radius) };
-    let drawn = paint(ui, p, lens, Some(resp));
-    if drawn && resp.has_focus() && !resp.hovered() {
-        ui.painter().rect_stroke(resp.rect.shrink(2.), radius as u8, Stroke::new(1.5,p.text),StrokeKind::Inside);
+pub(crate) fn paint_glass_backdrop(painter: &egui::Painter, r: Rect, p: &Pal) {
+    if active(p) && visible(painter, r) {
+        painter.add(Face::Wall.shape(painter, p, r, 0., Optical::default()));
     }
-    drawn
+}
+pub(crate) fn paint_main_surface(painter: &egui::Painter, r: Rect, p: &Pal, radius: u8) {
+    if !visible(painter, r) {
+        return;
+    }
+    if active(p) {
+        painter.add(Face::Surface(0.42).shape(painter, p, r, radius as f32, Optical::default()));
+    } else {
+        painter.rect_filled(r, radius, p.card);
+        if !p.glass {
+            painter.rect_stroke(r, radius, Stroke::new(1., p.border), StrokeKind::Inside);
+        }
+    }
+}
+pub(crate) fn paint_control_surface(painter: &egui::Painter, r: Rect, p: &Pal, radius: u8) {
+    if !active(p) {
+        paint_main_surface(painter, r, p, radius);
+        return;
+    }
+    if visible(painter, r) {
+        painter.add(Face::Surface(0.14).shape(painter, p, r, radius as f32, Optical::default()));
+    }
+}
+
+/// The selected time interval belongs to the canvas. Restrict its optics to
+/// visible pixels even with an hours-long source at frame-level zoom.
+pub(crate) fn glass_interval(painter:&egui::Painter, p:&Pal, rail:Rect, kept:Rect) {
+    if !visible(painter,rail) { return; }
+    painter.add(Face::Field(0.).shape(painter,p,rail,6.,Optical::default()));
+    let cut=rail.intersect(kept);
+    if cut.width()>0.5 {
+        painter.add(Face::Choice(1.).shape(painter,p,cut,5.,Optical::default()));
+    }
+}
+
+/// Shared small glass plate for media segments and folder flaps. Clip
+/// before allocating callbacks: long timelines may have thousands of marks.
+pub(crate) fn glass_piece(
+    paint: &egui::Painter, p: &Pal, area: Rect, radius: f32, emphasis: f32, tint: Option<Color32>,
+) {
+    let r = area.intersect(paint.clip_rect());
+    if !r.is_positive() || !r.is_finite() { return; }
+    let level = emphasis.clamp(0., 1.);
+    let radius = radius.min(r.width().min(r.height()) * 0.5);
+    if r.width() > 5. && r.height() > 5. {
+        paint.add(Face::Choice(level).shape(paint, p, r, radius, Optical::default()));
+    } else {
+        paint.rect_filled(r, radius, p.text.gamma_multiply(0.17 + 0.18 * level));
+    }
+    if let Some(color) = tint {
+        let color = if p.dark {color} else {lerp(color, p.text, 0.18)};
+        paint.rect_filled(r, radius, color.gamma_multiply(0.13 + 0.10 * level));
+    }
+}
+
+/// Keep the pan hit area fixed at the full control height. The thin rail
+/// and its grabber share the editor's optics and the playhead stays on top.
+pub(crate) fn glass_pan(ui: &Ui, p: &Pal, pan: &Response, rail: Rect, thumb: Option<Rect>) {
+    if !ui.is_rect_visible(rail) { return; }
+    let paint = ui.painter();
+    paint.add(Face::Field(0.).shape(paint, p, rail, 5., Optical::default()));
+    let Some(hit) = thumb else {return};
+    let optics = Optical::read(ui, pan, hit);
+    let touch = (optics.motion[0] + optics.motion[1]).clamp(0., 1.);
+    let r = hit.expand2(vec2(0., 0.75 * touch));
+    paint.add(Face::Choice(0.74 + 0.26 * touch).shape(paint, p, r, 7., optics));
+    let ink = p.text.gamma_multiply(0.66 + 0.24 * touch);
+    for dx in [-1.6, 1.6] {
+        let c = r.center() + vec2(dx, 0.);
+        paint.line_segment([c - vec2(0., 2.6), c + vec2(0., 2.6)], Stroke::new(1.2, ink));
+    }
+}
+
+pub(crate) fn glass_group<R>(
+    ui: &mut Ui,
+    p: &Pal,
+    frame: egui::Frame,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    framed(ui, p, frame, Face::Surface(0.28), contents)
+}
+
+pub(super) fn notification<R>(
+    ui: &mut Ui,
+    p: &Pal,
+    frame: egui::Frame,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    framed(ui, p, frame, Face::Notice, contents)
+}
+
+fn framed<R>(
+    ui: &mut Ui,
+    p: &Pal,
+    frame: egui::Frame,
+    face: Face,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    if !active(p) {
+        return frame.show(ui, contents);
+    }
+    let slot = ui.painter().add(Shape::Noop);
+    let border = Stroke::new(frame.stroke.width, Color32::TRANSPARENT);
+    // Keep the frame geometry for layout and input. Only the optical pass
+    // should own the shadow, rim and fill of a floating notification.
+    let mut glass_frame = frame.fill(Color32::TRANSPARENT).stroke(border);
+    if matches!(face, Face::Notice) {
+        glass_frame = glass_frame.shadow(egui::Shadow::NONE);
+    }
+    let out = glass_frame.show(ui, contents);
+    let rect = out.response.rect;
+    if visible(ui.painter(), rect) {
+        ui.painter().set(
+            slot,
+            face.shape(
+                ui.painter(),
+                p,
+                rect,
+                frame.corner_radius.nw as f32,
+                if matches!(face, Face::Notice) {
+                    Optical::read(ui, &out.response, rect)
+                } else {
+                    Optical::default()
+                },
+            ),
+        );
+    }
+    out
+}
+
+/// Keep the optically active area fixed around a scrolling edit, including
+/// its margins. The focus id and caret remain those of the native TextEdit.
+pub(crate) fn input_group(
+    ui: &mut Ui,
+    p: &Pal,
+    frame: egui::Frame,
+    contents: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
+    if !active(p) {
+        return frame.show(ui, contents).inner;
+    }
+    let slot = ui.painter().add(Shape::Noop);
+    let border = Stroke::new(frame.stroke.width, Color32::TRANSPARENT);
+    let out = frame.fill(Color32::TRANSPARENT).stroke(border).show(ui, contents);
+    let mut surface = out.inner.clone();
+    surface.rect = out.response.rect;
+    behind_input(ui, p, &surface, slot);
+    out.inner
+}
+
+pub(super) fn behind_input(ui: &Ui, p: &Pal, resp: &Response, slot: egui::layers::ShapeIdx) {
+    let r = resp.rect;
+    if !visible(ui.painter(), r) {
+        return;
+    }
+    let on = motion::travel(
+        ui,
+        resp.id.with("caret-line"),
+        f32::from(resp.has_focus()),
+        29.,
+        0.92,
+    )
+    .clamp(0., 1.);
+    let surface = if resp.enabled() {
+        Face::Field(on)
+    } else {
+        Face::Disabled
+    };
+    ui.painter()
+        .set(slot, surface.control(ui, p, r, Some(resp)));
+    if on > 0.005 {
+        let start = pos2(r.left() + 11., r.bottom() - 2.);
+        let width = (r.width() - 22.).max(0.) * on;
+        ui.painter().line_segment(
+            [start, start + vec2(width, 0.)],
+            Stroke::new(1.4, p.text.gamma_multiply(0.7 * on)),
+        );
+    }
+}
+pub(crate) fn section_frame(p: &Pal) -> egui::Frame {
+    let frame = card(p);
+    if active(p) {
+        frame
+            .fill(p.text.gamma_multiply(0.034))
+            .stroke(Stroke::new(frame.stroke.width, Color32::TRANSPARENT))
+    } else {
+        frame
+    }
+}
+
+pub(super) fn paint(ui: &Ui, p: &Pal, r: Rect, face: Face, resp: Option<&Response>) -> bool {
+    if !p.glass || !r.is_finite() || r.width().min(r.height()) < 6. {
+        return false;
+    }
+    if ui.is_rect_visible(r) {
+        ui.painter().add(face.control(ui, p, r, resp));
+    }
+    true
+}
+pub(crate) fn choice_face(ui: &Ui, p: &Pal, resp: &Response, r: Rect, on: bool) -> Color32 {
+    if p.glass {
+        let t =
+            motion::travel(ui, resp.id.with("picked-mode"), f32::from(on), 28., 0.87).clamp(0., 1.);
+        let optic = Optical::read(ui, resp, r);
+        let hit = r.shrink(1.1 * optic.motion[1]);
+        ui.painter()
+            .add(Face::Choice(t).shape(ui.painter(), p, hit, 14., optic));
+        focus(ui, p, resp, hit);
+        p.text
+    } else {
+        let h = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+        let s = ui.ctx().animate_bool_with_time(resp.id.with("s"), on, 0.13);
+        let base = lerp(p.soft, p.soft_hover, h);
+        let fill = lerp(base, p.accent, s);
+        let ink = lerp(p.text, p.on_accent, s);
+        ui.painter().rect_filled(r, 9, fill);
+        super::inset(ui, p, r, 9, super::press_depth(ui, resp));
+        if resp.has_focus() && !resp.hovered() {
+            ui.painter()
+                .rect_stroke(r.shrink(2.), 9, Stroke::new(1.5, ink), StrokeKind::Inside);
+        }
+        ink
+    }
+}
+pub(crate) fn light_action(ui: &Ui, p: &Pal, resp: &Response, radius: f32) -> bool {
+    if !p.glass {
+        return false;
+    }
+    if !ui.is_rect_visible(resp.rect) {
+        return true;
+    }
+    let r = button_rect(ui, p, resp, resp.rect);
+    let face = if resp.enabled() {
+        Face::Button
+    } else {
+        Face::Disabled
+    };
+    ui.painter()
+        .add(face.shape(ui.painter(), p, r, radius, Optical::read(ui, resp, r)));
+    focus(ui, p, resp, r);
+    true
 }

@@ -153,7 +153,7 @@ pub fn context_bounds(audio: Option<&[f64]>, ev: usize, pre: u64, post: u64, ext
 
 pub const AUDIO_ONLY_EXPLANATION: &str = "Вся оценка — только за звук.";
 
-fn sound_only_reason(details: String) -> String {
+pub(crate) fn sound_only_reason(details: String) -> String {
     format!("{AUDIO_ONLY_EXPLANATION} {details}")
 }
 
@@ -305,7 +305,7 @@ pub fn audio_threshold(sens: u32) -> f64 {
 }
 
 /// Громкость отдельной секунды относительно соседнего звучащего фона.
-fn loud_over(audio: &[f64], length: usize) -> Vec<f64> {
+pub(crate) fn loud_over(audio: &[f64], length: usize) -> Vec<f64> {
     let len = audio.len().min(length);
     let mut over = vec![0.0; length];
     let audible = |level: f64| level.is_finite() && level > -80.0;
@@ -451,6 +451,40 @@ pub fn find_movie_moments(
     top_n: usize,
     margins: (u64, u64, bool),
 ) -> Vec<(i32, usize, String)> {
+    movie_rank(length,cuts,audio,sens,min_score,top_n,margins,None)
+}
+
+use crate::moments::{Weights,track::Track};
+
+fn extra_peaks(candidates:&mut Vec<Candidate>,track:&Track,w:&Weights,min_score:i32){
+    for (second,p) in track.points.iter().enumerate(){
+        if p.events.vocal()<22 && !p.events.isolated_laugh() && p.events.applause<35 && p.marks==0 && p.clips==0 && !p.command{continue;}
+        let mut signal=track.recorded(second);
+        let mut score=signal.rate(w);
+        // An explosion in the surrounding window must not veto an isolated
+        // laugh. Credit only its own level (capped below the volume trigger),
+        // never the density, speech or loudness from neighbouring seconds.
+        let laugh = p.events.isolated_laugh();
+        if w.neural && w.vocal > 0 && (p.events.clear_reaction() || laugh) {
+            let single=crate::moments::Signals {
+                db: if laugh { f64::from(p.db).clamp(0., 16.) } else { 0. },
+                events:p.events, repeats:p.repeats, ..Default::default()
+            };
+            let own=single.rate(w);
+            if own>score {
+                signal=single;
+                score=own;
+            }
+        }
+        if score>=min_score.max(1){
+            candidates.push(Candidate{score,second,strength:p.events.vocal() as f64+p.marks as f64,
+                why:signal.reason(),audio_check:None});
+        }
+    }
+}
+
+pub fn movie_rank(length:usize,cuts:&[u32],audio:&[f64],sens:u32,min_score:i32,top_n:usize,
+    margins:(u64,u64,bool),activity:Option<(&Track,&Weights)>)->Vec<(i32,usize,String)>{
     if length < 4 || top_n == 0 {
         return Vec::new();
     }
@@ -480,25 +514,37 @@ pub fn find_movie_moments(
         let cut_points = 40.0 * clamp((pace - 1.0) / 1.5);
         let bonus = if audio_points >= 15.0 && cut_points >= 10.0 { 20.0 } else { 0.0 };
         let points = match (has_audio, has_cuts) {
-            (true, false) => audio_points * (100.0 / 60.0),
+            (true, false) => audio_points,
             (false, true) => cut_points * (100.0 / 40.0),
             _ => audio_points + cut_points + bonus,
         };
-        let score = (points.round() as i32).clamp(0, 100);
+        let mut score = (points.round() as i32).clamp(0, 100);
+        let mut detail=String::new();
+        if let Some((track,w))=activity {
+            let evidence=track.recorded(t);
+            let sound=evidence.rate(w);
+            if has_audio {
+                score=sound.max((cut_points+bonus.min(sound as f64/2.0)).round() as i32)
+                    .saturating_add(if cut_hit && sound>20 {10}else{0}).min(100);
+                detail=evidence.reason();
+            }
+        }
         if score >= min_score {
             let why = format!(
                 "звук громче обычного на {db:.0} дБ: {audio_points:.0} из 60; склейки чаще обычного в {pace:.1} раза: {cut_points:.0} из 40; звук и монтаж совпали: {bonus:.0} из 20"
             );
+            let why=if detail.is_empty(){why}else{format!("{detail} · частота склеек ×{pace:.1}")};
             candidates.push(Candidate { score, second: t, strength: db + pace, why, audio_check: None });
         }
     }
 
+    if let Some((track,w))=activity{extra_peaks(&mut candidates,track,w,min_score);}
     let mut picked = select_moments(candidates, Some(audio), length, top_n, margins);
     picked.sort_by_key(|pick| pick.second);
     picked.into_iter().map(|p| (p.score, p.second, p.why)).collect()
 }
 
-fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<f64>) {
     let messages = counts_prefix(counts, length);
     let reactions = counts_prefix(reacts, length);
     let typical = median(&count_signals(counts, length));
@@ -512,7 +558,8 @@ fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<
         let lo = t.saturating_sub(3);
         let hi = (t + 4).min(length);
         let cur = messages[hi] - messages[lo];
-        if cur < 5.0 {
+        let reactions_here = reactions[hi] - reactions[lo];
+        if cur < 5.0 && (cur < 3.0 || reactions_here < 2.0) {
             continue;
         }
         let base_lo = lo.saturating_sub(90);
@@ -520,9 +567,9 @@ fn chat_signal(counts: &[u32], reacts: &[u32], length: usize) -> (Vec<f64>, Vec<
         let other_count = background[lo] - background[base_lo] + background[base_hi] - background[hi];
         let other_len = lo - base_lo + base_hi - hi;
         let rate = if other_len == 0 { typical } else { other_count / other_len as f64 };
-        let usual = (rate.max(typical * 0.5) * (hi - lo) as f64).max(1.5);
+        let usual = (rate.max(typical * 0.5) * (hi - lo) as f64).max(if cur<5.0 {1.0}else{1.5});
         ratio[t] = cur / usual;
-        share[t] = clamp((reactions[hi] - reactions[lo]) / cur);
+        share[t] = clamp(reactions_here / cur);
     }
     (ratio, share)
 }
@@ -553,7 +600,7 @@ pub fn find_vod_moments(
     top_n: usize,
     margins: (u64, u64, bool),
 ) -> Vec<(i32, usize, String, Option<VodAudioCheck>)> {
-    rank_recording(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins, true)
+    rank_recording(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins, true,None)
 }
 
 /// YouTube's chat signal is motion in a selected image region, not distinct
@@ -568,11 +615,11 @@ pub fn find_youtube_moments(
     top_n: usize,
     margins: (u64, u64, bool),
 ) -> Vec<(i32, usize, String)> {
-    rank_recording(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins, false)
+    rank_recording(length, chat_counts, chat_reacts, audio, sens, min_score, top_n, margins, false,None)
         .into_iter().map(|(score, sec, why, _)| (score, sec, why)).collect()
 }
 
-fn rank_recording(
+pub fn rank_recording(
     length: usize,
     chat_counts: Option<&[u32]>,
     chat_reacts: Option<&[u32]>,
@@ -582,6 +629,7 @@ fn rank_recording(
     top_n: usize,
     margins: (u64, u64, bool),
     twitch_vod: bool,
+    activity:Option<(&Track,&Weights)>,
 ) -> Vec<(i32, usize, String, Option<VodAudioCheck>)> {
     if top_n == 0 || length < 4 {
         return Vec::new();
@@ -591,7 +639,7 @@ fn rank_recording(
     let samples = audio.unwrap_or_default();
     let has_chat = counts.iter().take(length).any(|&count| count > 0);
     let has_audio = samples.iter().take(length).any(|&db| db.is_finite() && db > -55.0);
-    if !has_chat && !has_audio {
+    if !has_chat && !has_audio && activity.is_none() {
         return Vec::new();
     }
     let counts = count_signals(counts, length);
@@ -647,6 +695,19 @@ fn rank_recording(
                 _ => continue,
             }
         };
+        let (score,why)=if let Some((track,w))=activity {
+            let evidence=track.recorded(event);
+            if !twitch_vod && chat_strength>=rthr && audio_check.is_none() && sound_only_details(&why).is_none(){
+                // A region of moving pixels carries no viewer identities.
+                let visual=(score as f64*w.chat as f64/100.).round().min(85.) as i32;
+                let audio=evidence.rate(w);
+                (visual.max(audio),format!("Движение в области чата ×{chat_strength:.1} · {}",evidence.reason()))
+            }else{
+                let reason=evidence.reason();
+                let only_sound=evidence.users==0 && evidence.events.labels().is_empty() && evidence.marks==0 && evidence.clips==0;
+                (evidence.rate(w),if only_sound{sound_only_reason(reason)}else{reason})
+            }
+        }else{(score,why)};
         if score >= min_score {
             candidates.push(Candidate {
                 score,
@@ -657,6 +718,7 @@ fn rank_recording(
             });
         }
     }
+    if let Some((track,w))=activity{extra_peaks(&mut candidates,track,w,min_score);}
     select_moments(candidates, audio, length, top_n, margins)
         .into_iter().map(|p| (p.score, p.second, p.why, p.audio_check)).collect()
 }
@@ -669,6 +731,74 @@ mod moment_tests {
         let mut seconds: Vec<_> = moments.iter().map(|m| m.1).collect();
         seconds.sort_unstable();
         seconds
+    }
+
+    #[test]
+    fn recording_separates_a_clear_reaction_from_a_nearby_blast() {
+        use crate::moments::{Events, Signals};
+        let weights=Weights{neural:true,..Default::default()};
+        let vocal=Events { laugh:60,..Default::default() };
+        let blast=Events { effects:95,..Default::default() };
+        let floor=Signals {events:vocal,..Default::default()}.rate(&weights);
+        let mut ev=vec![Events::default();60];
+        ev[24]=vocal;
+        ev[25]=blast;
+        let rank=|ev:&[Events],w:&Weights|{
+            let track=Track::build(60,&[],ev,None);
+            rank_recording(60,None,None,None,3,45,10,(10,10,true),true,Some((&track,w)))
+        };
+        let picked=rank(&ev,&weights);
+        assert_eq!(picked.len(),1);
+        assert_eq!((picked[0].0,picked[0].1),(floor,24));
+        assert!(picked[0].2.contains("смех"));
+        assert!(!picked[0].2.contains("эффекты"));
+        assert!(rank(&ev,&Weights{vocal:0,..weights}).is_empty());
+        ev[24].merge(blast);
+        assert!(rank(&ev,&weights).is_empty(),"mixed and ambiguous at the same second");
+        ev[24]=blast;
+        assert!(rank(&ev,&weights).is_empty());
+    }
+
+    #[test]
+    fn an_isolated_breath_by_a_game_sound_cannot_borrow_a_voice() {
+        let mut track=Track::build(60,&[],&[],None);
+        track.points[19].events.speech=70;
+        track.points[20].events.gasp=27;
+        track.points[21].events.effects=48;
+        assert_eq!(track.recorded(20).events.gasp,0);
+        assert_eq!(track.points[20].events.gasp,27);
+        track.points[20].events.speech=50;
+        assert_eq!(track.recorded(20).events.gasp,27);
+        track.points[20].events.speech=0;
+        track.points[21].events.gasp=24;
+        assert_eq!(track.recorded(20).events.gasp,27);
+        track.points[21].events.gasp=0;
+        track.points[20].events.gasp=65;
+        assert_eq!(track.recorded(20).events.gasp,65);
+    }
+
+    #[test]
+    fn speech_and_laughter_must_coincide_for_a_quiet_laugh_to_gain_support() {
+        use crate::moments::Events;
+        let weights = Weights { neural:true, ..Default::default() };
+        let mut track=Track::build(60,&[],&[],None);
+        track.points[20].events=Events{laugh:22, speech:95, ..Default::default()};
+        track.points[20].db=20.;
+        track.points[21].events.noise=90;
+        let has_peak=|track:&Track,w:&Weights| {
+            let mut candidates=Vec::new();
+            extra_peaks(&mut candidates,track,w,45);
+            candidates.iter().any(|c| c.second==20 && c.why.contains("смех"))
+        };
+        assert!(has_peak(&track,&weights));
+        assert!(!has_peak(&track,&Weights{vocal:0,..weights}));
+        assert!(!has_peak(&track,&Weights{neural:false,..weights}));
+        track.points[20].events.effects=70;
+        assert!(!has_peak(&track,&weights));
+        track.points[20].events.effects=0;
+        track.points[20].events.speech=0;
+        track.points[21].events.speech=95;
+        assert!(!has_peak(&track,&weights));
     }
 
     #[test]

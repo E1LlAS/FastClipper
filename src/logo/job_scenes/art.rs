@@ -18,14 +18,14 @@ pub(super) fn draw_scene(painter:&Painter,r:Rect,body:Silhouette,p:&Pal,scene:Sc
             let rise = smooth(elapsed / 0.26);
             let release = smooth((elapsed-3.54)/0.36);
             let cover = rise*(1.-release);
-            activities::helper(painter,c,size*0.46,0.,cover,p.helper);
+            activities::helper(painter,c,size*0.46,0.,cover,p);
             // The same square palm glides over the assistant's eyes.
             let palm = x(0.48+0.295*cover,0.50-0.23*cover);
             motion::palm(painter, body, p, palm, size * 0.30);
         }
         Scene::Screening => {
             let bob = pulse*0.021;
-            activities::helper(painter,x(0.80,0.22+bob),size*0.425,-0.75,0.,p.helper);
+            activities::helper(painter,x(0.80,0.22+bob),size*0.425,-0.75,0.,p);
             let c = x(0.22,0.73-0.21*arrive);
             let screen = Rect::from_center_size(c,vec2(0.70,0.45)*size);
             painter.rect_filled(screen,3.,ink);

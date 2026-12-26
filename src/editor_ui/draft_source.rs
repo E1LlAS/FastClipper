@@ -9,13 +9,13 @@ use std::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct SourceId {
+pub(crate) struct SourceId {
     sha256: [u8;32],
     bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct FileState {
+pub(super) struct FileState {
     bytes:u64,
     modified:SystemTime,
     created:Option<SystemTime>,
@@ -24,7 +24,7 @@ struct FileState {
     change:(i64,i64),
 }
 impl FileState {
-    fn of(file:&File)->io::Result<Self> {
+    pub(super) fn of(file:&File)->io::Result<Self> {
         let m=file.metadata()?;
         if !m.is_file() || m.len()==0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData,"непустой видеофайл не найден"));
@@ -66,7 +66,10 @@ struct Proof {
     id:SourceId,
     state:FileState,
 }
-pub(super) fn lock_source(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool)->Result<File,String>{
+pub(crate) fn lock_source(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool)->Result<File,String>{
+    lock_source_tracked(path,expected,stop,&|_|{})
+}
+pub(crate) fn lock_source_tracked(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool,advance:&dyn Fn(f64))->Result<File,String>{
     let message="Исходник изменился или недоступен. Черновик сохранён. Открой проект заново.".to_owned();
     let mut options=std::fs::OpenOptions::new();
     options.read(true);
@@ -75,12 +78,15 @@ pub(super) fn lock_source(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool
         options.share_mode(1);
     }
     let file=options.open(path).map_err(|_|message.clone())?;
-    let proof=Proof::read(path,stop).map_err(|_|message.clone())?;
+    let proof=Proof::read_with(path,stop,advance).map_err(|_|message.clone())?;
     if Some(&proof.id)!=expected || FileState::of(&file).ok()!=Some(proof.state) {return Err(message);}
     Ok(file)
 }
 impl Proof {
     fn read(path:&Path,stop:&AtomicBool)->io::Result<Self> {
+        Self::read_with(path,stop,&|_|{})
+    }
+    fn read_with(path:&Path,stop:&AtomicBool,advance:&dyn Fn(f64))->io::Result<Self> {
         let cancelled=||io::Error::new(io::ErrorKind::Interrupted,"проверка отменена");
         if stop.load(Ordering::Acquire) { return Err(cancelled()); }
         #[cfg(windows)]
@@ -103,6 +109,7 @@ impl Proof {
             seen=seen.checked_add(n as u64).ok_or_else(||io::Error::other("слишком большой исходник"))?;
             if seen>before.bytes {return Err(io::Error::other("исходник изменился во время проверки"));}
             hasher.update(&buffer[..n]);
+            advance(seen as f64 / before.bytes.max(1) as f64);
         }
         if stop.load(Ordering::Acquire) {return Err(cancelled());}
         let proof=Self{id:SourceId{sha256:hasher.finalize().into(),bytes:seen},state:before};
@@ -141,7 +148,7 @@ impl PreparedMedia {
     pub(crate) fn path(&self)->&str { &self.opened.path }
     pub(crate) fn was_chosen(&self)->bool { self.chosen }
     pub(crate) fn duration(&self)->f64 { self.opened.dur }
-    pub(super) fn source(&self)->&SourceId { &self.proof.id }
+    pub(crate) fn source(&self)->&SourceId { &self.proof.id }
     pub(super) fn is_current(&self)->bool { self.proof.is_current(Path::new(self.path())) }
 
     pub(crate) fn use_as_clean_project(&mut self) {

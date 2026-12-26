@@ -62,7 +62,9 @@ impl App {
                     }
                     if !selected.is_empty() && !all {
                         let mid = check.rect.left_center() + vec2(9., 0.);
-                        ui.painter().line_segment([mid - vec2(4.,0.), mid + vec2(4.,0.)], Stroke::new(2., p.text));
+                        let t = w::symbol_phase(ui, check.id.with("partial"), check.hovered() || check.has_focus());
+                        let arm = vec2(4. - 1.5 * t * t * (3. - 2. * t), 0.);
+                        ui.painter().line_segment([mid - arm, mid + arm], Stroke::new(2., p.text));
                     }
                 });
                 ui.separator();

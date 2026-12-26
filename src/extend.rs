@@ -129,6 +129,7 @@ fn recut(
         (range.start, range.length()),
         "Новые границы",
         true,
+        old.source_audio_track(),
         &|stage, p| e.progress(stage, p),
     )?;
     let mut clip=old.clone();
@@ -249,8 +250,10 @@ impl Dialog {
             match result {
                 Ok(c) => {
                     let message = format!("Копия сохранена · {}", fmt_offset(c.duration));
-                    e.add_clip(c);
-                    e.emit(Event::Say(message));
+                    match e.add_clip(c) {
+                        Ok(_) => e.emit(Event::Say(message)),
+                        Err(error)=> {e.log(&error);e.emit(Event::Say(error));}
+                    }
                 }
                 Err(err) if !e.stopped() => {
                     e.log(&err);
@@ -399,6 +402,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "FC_TEST_VOICE isolated local recording"]
+    fn analysis_voice_restores_and_extends_twice() {
+        let path = std::env::var("FC_TEST_VOICE").unwrap();
+        assert!(std::env::var_os("FC_PROFILE_DIR").is_some() && crate::ff::ffmpeg().is_some());
+        let index = crate::ff::editor_info(&path).2.iter().position(|v| v.title.contains("Микрофон")).unwrap();
+        let dir = crate::live::SessionDir::new("voice-recut").unwrap();
+        let cfg = Config { out_dir: dir.0.to_string_lossy().into_owned(), format: "horizontal".into(), gpu_encode: false, ..Default::default() };
+        let e = engine(&cfg);
+        let mut c = sample();
+        c.rest.insert("source_path".into(), path.into());
+        c.rest.insert("source_offset".into(), 23.into());
+        c.rest.insert("recording_duration".into(), 36.into());
+        c.remember_source_audio(Some(index));
+        let first = crate::history::restore_voice_fixture(&e, c).unwrap();
+        let second = recut(&e, &first, &cfg, Range { start: 22., end: 26. }, Some(36.)).unwrap();
+        let third = recut(&e, &second, &cfg, Range { start: 21., end: 27. }, Some(36.)).unwrap();
+        for cut in [first, second, third] {
+            assert_eq!(cut.source_audio_track(), Some(index));
+            assert_eq!(crate::ff::editor_info(&cut.src).2.len(), 1);
+            let levels = crate::ff::levels_on_track(&cut.src, None, None, Some(0), None, |_| {});
+            assert!(levels.iter().any(|&v| v > -40.));
+            eprintln!("source={index} output=0 length={} levels={levels:?}", cut.duration);
+        }
+    }
+
+    #[test]
     fn keeps_subsecond_offsets_and_never_extends_beyond_footage() {
         let (_, span) = original(&sample()).unwrap();
         assert_eq!(
@@ -454,12 +483,10 @@ mod tests {
         d.after = 30.0;
         for width in [460.0, 1024.0] {
             d.before = 0.0;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 560.0));
             let frame = |d: &mut Dialog, events| {
                 let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 560.0),
-                    )),
+                    screen_rect: Some(screen),
                     events,
                     ..Default::default()
                 };
@@ -512,10 +539,20 @@ mod tests {
                     );
                 }
             };
-            let plus = w::icon_parts("+").0.unwrap().to_string();
-            let pos = texts.iter().find(|(t, _)| t == &plus).unwrap().1;
+            let plus = w::test_button_rects(&ctx, "+");
+            assert_eq!(plus.len(), 2, "stepper buttons at {width}: {plus:?}");
+            let plus_in_row = |label: &str| {
+                let y = texts.iter().find(|(t, _)| t == label).unwrap().1.y;
+                plus.iter()
+                    .find(|r| screen.contains_rect(**r) && r.y_range().contains(y))
+                    .unwrap_or_else(|| panic!("missing + for {label} at {width}: {plus:?}"))
+                    .center()
+            };
+            let pos = plus_in_row("Добавить в начало");
+            assert!(pos.y < plus_in_row("Добавить в конец").y);
             click(&mut d, pos);
             assert_eq!(d.before, 1.0);
+            assert_eq!(d.after, 3.25);
             let texts = frame(&mut d, vec![]);
             let number = texts.iter().find(|(t, _)| t == "1.00 с").unwrap().1;
             click(&mut d, number);

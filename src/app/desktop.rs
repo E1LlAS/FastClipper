@@ -72,6 +72,7 @@ pub(crate) struct Desktop {
     folders: Vec<Folder>,
 }
 impl Desktop {
+    pub(super) fn drop_parent(&self) -> u64 { self.current }
     pub fn empty(&self) -> bool {
         self.folders.is_empty() && self.root.is_empty() && self.trash.is_empty() && self.favorite.is_empty() && self.colors.is_empty() && self.slots.is_empty() && self.current == 0
     }
@@ -442,8 +443,11 @@ impl State {
                     ui.ctx().request_repaint();
                 } else {
                     let paint = ui.painter_at(bounds);
-                    paint.rect_filled(band, 2, p.accent.gamma_multiply(0.13));
-                    paint.rect_stroke(band, 2, Stroke::new(1.,p.accent), StrokeKind::Inside);
+                    let (wash, edge) = if p.glass {
+                        (cards::neutral(p, 0.045), p.text)
+                    } else { (p.accent.gamma_multiply(0.13), p.accent) };
+                    paint.rect_filled(band, 2, wash);
+                    paint.rect_stroke(band, 2, Stroke::new(1.,edge), StrokeKind::Inside);
                 }
             }
         }
@@ -624,7 +628,44 @@ fn desktop_hover_decodes_smooth_local_clip_and_respects_cancellation() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn desktop_imports(paths: impl IntoIterator<Item=std::path::PathBuf>) -> Vec<Clip> {
+// Hover and release take exactly the same route. Probe extensions only;
+// expensive filesystem checks and stream probing stay on the import worker.
+impl State {
+    pub(super) fn plan_drop(&self, files: &mut Vec<std::path::PathBuf>) -> Result<usize, String> {
+        if self.smart != Smart::Normal {
+            return Err("Для импорта открой обычную папку на рабочем столе.".into());
+        }
+        if self.imports.is_some() {
+            return Err("Дождись завершения импорта на рабочий стол.".into());
+        }
+        let total = files.len();
+        files.retain(|file| crate::cinema::import::supported(file));
+        if files.is_empty() {
+            return Err("Перетащи видео из Проводника.".into());
+        }
+        Ok(total - files.len())
+    }
+}
+
+#[test]
+fn desktop_drag_is_consistent_for_mixed_files_busy_and_smart_folders() {
+    let mut desk = State::default();
+    let mut paths = vec!["a.mp4".into(), "сноска.txt".into(), "b.mkv".into()];
+    assert_eq!(desk.plan_drop(&mut paths), Ok(1));
+    assert_eq!(paths, [std::path::PathBuf::from("a.mp4"), std::path::PathBuf::from("b.mkv")]);
+    assert!(desk.plan_drop(&mut vec!["сноска.txt".into()]).is_err());
+    for view in [Smart::Favorite, Smart::Streamer, Smart::Score, Smart::Date] {
+        desk.smart = view;
+        assert!(desk.plan_drop(&mut paths).is_err());
+    }
+    desk.smart = Smart::Normal;
+    desk.imports = Some(std::sync::mpsc::channel().1);
+    assert!(desk.plan_drop(&mut paths).is_err());
+    desk.imports = None;
+    assert_eq!(desk.plan_drop(&mut paths), Ok(0));
+}
+
+pub(super) fn desktop_imports(paths: impl IntoIterator<Item=std::path::PathBuf>) -> Vec<Clip> {
     paths.into_iter().filter_map(|path| {
         if !path.is_file() || !crate::cinema::import::supported(&path) { return None; }
         let title = path.file_stem()?.to_string_lossy().into_owned();
@@ -696,9 +737,46 @@ const DESKTOP_COLORS: [(&str, Color32); 4] = [
     ("Синяя", Color32::from_rgb(104,158,240)),
     ("Жёлтая", Color32::from_rgb(220,179,73)),
 ];
+// A single drawing at both desktop scales. The hinge stays fixed when
+// the lip opens; the two sheets are also the occupied-folder indicator.
+fn glass_folder(ui: &Ui, p: &Pal, area: Rect, filled: bool, open: f32) {
+    let paint = ui.painter_at(area);
+    let at = |x: f32, y: f32| area.min + vec2(area.width() * x / 96., area.height() * y / 72.);
+    let back = p.text.gamma_multiply(if p.dark {0.18} else {0.23});
+    paint.add(egui::Shape::convex_polygon(
+        vec![
+            at(5., 20.), at(5., 12.), at(5.5, 9.5), at(7., 7.), at(10., 6.),
+            at(30., 6.), at(34., 6.5), at(37., 8.), at(50., 17.),
+        ],
+        back, Stroke::NONE,
+    ));
+    paint.rect_filled(Rect::from_min_max(at(5., 13.), at(91., 62.)), 6, back);
+    if filled {
+        let lift = open * 5.;
+        let rear = Rect::from_min_max(at(14., 16. - lift), at(79., 52.));
+        let front = Rect::from_min_max(at(10., 20. - lift), at(86., 56.));
+        paint.rect_filled(rear, 4, Color32::from_gray(197));
+        paint.rect_filled(front, 4, Color32::from_gray(248));
+    }
+
+    // The pocket uses the same refracting material as other glass controls.
+    // The two sheets lift independently and remain behind the front panel.
+    let top = 23. + 8. * open;
+    let pocket = Rect::from_min_max(at(2., top), at(94., 67.));
+    w::glass_piece(&paint, p, pocket, area.height() * 0.135, 0.34 + 0.42 * open, None);
+
+}
+
 fn folder_icon(ui: &Ui, p:&Pal, r: Rect, filled: bool) {
+    let over = ui.rect_contains_pointer(r) && !ui.ctx().egui_is_using_pointer();
+    let t = w::symbol_phase(ui, ui.scope_id().with("empty-folder"), over);
+    let open = t * t * (3. - 2. * t);
+    if p.glass {
+        glass_folder(ui, p, r, filled, open);
+        return;
+    }
     let paint = ui.painter();
-    let front=if p.glass {w::lerp(p.bg,p.text,0.57)}else{p.accent};
+    let front=p.accent;
     let ink=w::lerp(front,p.bg,0.29);
     paint.rect_filled(
         r.shrink2(vec2(2., 0.)).with_max_x(r.center().x - 4.),
@@ -714,12 +792,12 @@ fn folder_icon(ui: &Ui, p:&Pal, r: Rect, filled: bool) {
         );
     }
     paint.rect_filled(
-        r.with_min_y(r.top() + 16.),
+        r.with_min_y(r.top() + 16. + 8. * open),
         8,
         w::lerp(front,p.text,0.38),
     );
     paint.rect_filled(
-        r.with_min_y(r.top() + 18.),
+        r.with_min_y(r.top() + 18. + 8. * open),
         8,
         front,
     );
@@ -727,6 +805,12 @@ fn folder_icon(ui: &Ui, p:&Pal, r: Rect, filled: bool) {
 /// A tile's resting and hovered folder use the same icon slot; the large illustration
 /// is reserved for the non-interactive empty state. The content mark is independent.
 fn folder_tile_icon(ui: &Ui, p: &Pal, area: Rect, filled: bool, id: Id, hovered: bool) {
+    if p.glass {
+        let t = w::symbol_phase(ui, id.with("folder_hinge"), hovered);
+        let open = t * t * (3. - 2. * t);
+        glass_folder(ui, p, area.shrink(5.), filled, open);
+        return;
+    }
     let surface = if hovered { p.soft } else { p.bg };
     let tint = w::accent_glyph_between(p, p.text, p.bg, p.soft, surface, false);
     w::icon_hover_for(ui, area.center(), '\u{e24a}', 54., tint, id, hovered);
@@ -757,7 +841,9 @@ fn truncate(ui: &Ui, t: &str, width: f32) -> String {
 }
 fn desktop_tile_access(ui: &Ui, p: &Pal, r: &egui::Response, label: &str) {
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), label));
-    if r.has_focus() {
+    if p.glass && r.has_focus() && !r.hovered() {
+        ui.painter().hline(r.rect.shrink(6.).x_range(), r.rect.bottom() - 2., Stroke::new(1.5, p.text));
+    } else if !p.glass && r.has_focus() {
         ui.painter().rect_stroke(r.rect.shrink(2.0), 12, Stroke::new(2.0, p.text), StrokeKind::Inside);
     }
 }
@@ -814,7 +900,7 @@ impl App {
                     if d.trash.is_empty() { ui.label("Корзина пуста"); }
                     let mut restore = None;
                     let clips = self.store.lock().unwrap();
-                    egui::ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                    w::modal_scroll((ui.ctx().content_rect().height()-165.).clamp(64.,280.)).id_salt("desktop_trash").show(ui, |ui| {
                         for (index, entry) in d.trash.iter().enumerate().rev() {
                             let title = match entry {
                                 Trash::Tree{folders,..} => folders.iter().find(|f| !folders.iter().any(|p| p.id==f.parent))
@@ -850,7 +936,7 @@ impl App {
                     let mut targets=vec![0];
                     targets.extend(d.folders.iter().map(|f|f.id));
                     let mut dest=None;
-                    egui::ScrollArea::vertical().max_height(280.).show(ui,|ui|{
+                    w::modal_scroll((ui.ctx().content_rect().height()-165.).clamp(64.,280.)).id_salt("desktop_targets").show(ui,|ui|{
                         for k in targets{
                             if *moving && (k==d.current||items.iter().any(|i|matches!(i,Item::Folder(id) if d.path(k).contains(id)))){continue}
                             let path=d.breadcrumb(k);
@@ -885,7 +971,7 @@ impl App {
                         }
                     }else{
                         for c in store.clips.iter().chain(self.editor.recording_drafts()){
-                            rows.push((Item::Video(c.id.clone()),format!("{} · {}  {}  {}",clip_name(c),crate::kick::slug(&c.login),fmt_len(c.duration.round()),c.created)));
+                            rows.push((Item::Video(c.id.clone()),format!("{} · {}  {}  {}",clip_name(c),crate::kick::slug(&c.login),super::media_duration(c.duration),c.created)));
                         }
                     }
                     drop(store);
@@ -897,19 +983,19 @@ impl App {
                         self.go_tab(0,self.now());
                         cancel=true;
                     }
-                    egui::ScrollArea::vertical().id_salt(("pin",*kind,query.as_str())).max_height(285.).show_rows(ui,w::CTL_H,rows.len(),|ui,range|{
+                    w::modal_scroll((ui.ctx().content_rect().height()-230.).clamp(64.,285.)).id_salt(("pin",*kind,query.as_str())).show_rows(ui,w::CTL_H,rows.len(),|ui,range|{
                         for i in range{
                             let (key,title)=&rows[i];
                             let mut on=selected.contains(key);
                             let changed=ui.horizontal(|ui|{
-                                let changed=w::check(ui,p,&mut on,&truncate(ui,title,if *kind==0{270.}else{360.})).on_hover_text(title).changed();
+                                let check=w::check(ui,p,&mut on,&truncate(ui,title,if *kind==0{270.}else{360.})).on_hover_text(title);
                                 if let Item::Channel(k)=key && let Some(sites)=badges.get(k){
                                     for site in sites{
-                                        let (r,_)=ui.allocate_exact_size(vec2(20.,20.),Sense::hover());
-                                        w::paint_platform(ui,r,site);
+                                        let (r,mark)=ui.allocate_exact_size(vec2(20.,20.),Sense::hover());
+                                        w::paint_platform_hover(ui,r,site,mark.id,mark.hovered() || check.hovered() || check.has_focus());
                                     }
                                 }
-                                changed
+                                check.changed()
                             }).inner;
                             if changed{
                                 if on{selected.push(key.clone())}else{selected.retain(|v|v!=key)}
@@ -939,41 +1025,44 @@ impl App {
         }
     }
 
+    pub(super) fn start_checked_desktop_import(&mut self,ui:&Ui,parent:u64,drops:Vec<std::path::PathBuf>) {
+        if self.tab!=DESKTOP_TAB || self.desk.smart!=Smart::Normal || self.desk.imports.is_some()
+            || !self.cfg(|c| c.desktop.current==parent && (parent==0 || c.desktop.folder(parent).is_some())) {
+            self.say_hint("Папка изменилась или занята. Перетащи видео ещё раз.");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        self.desk.imports = Some(rx);
+        self.eng.start(move |engine| {
+            let mut seen=HashSet::new();
+            let rows=desktop_imports(drops.into_iter().take_while(|_| !engine.stopped())
+                .filter(|file|seen.insert(crate::store::path_key(file))));
+            if engine.stopped(){
+                let _=tx.send((parent,Err(std::io::ErrorKind::Interrupted.into())));
+                ctx.request_repaint();
+                return;
+            }
+            let keys=crate::store::ImportKeys::for_batch(&engine.store,&rows);
+            let (result,new_ids)={
+                let mut store=engine.store.lock().unwrap();
+                let previous=store.clips.len();
+                let result=store.import_batch(rows,&keys);
+                let added=store.clips.len().saturating_sub(previous);
+                let ids=store.clips[..added].iter().filter(|c|crate::review::eligible(c)).map(|c|c.id.clone()).collect();
+                (result,ids)
+            };
+            engine.reviews.submit(&engine.store,new_ids);
+            let _ = tx.send((parent, result));
+            ctx.request_repaint();
+        });
+    }
+
     pub(super) fn tab_desktop(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         self.desk.preview.expire(now);
         let (mut d, people) = self.cfg(|c| (c.desktop.clone(), c.streamers.clone()));
         if d.folder(d.current).is_none() {
             d.current = 0;
-        }
-        let drops = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files).into_iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
-        if !drops.is_empty() {
-            if self.desk.smart != Smart::Normal || self.desk.imports.is_some() {
-                self.say_hint("Открой обычную папку и дождись текущего импорта");
-            } else {
-                let parent = d.current;
-                let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = ui.ctx().clone();
-                self.desk.imports = Some(rx);
-                self.eng.start(move |engine| {
-                    let rows=desktop_imports(drops.into_iter().take_while(|_| !engine.stopped()));
-                    if engine.stopped(){
-                        let _=tx.send((parent,Err(std::io::ErrorKind::Interrupted.into())));
-                        ctx.request_repaint();
-                        return;
-                    }
-                    let (result,new_ids)={
-                        let mut store=engine.store.lock().unwrap();
-                        let previous=store.clips.len();
-                        let result=store.import_batch(rows);
-                        let added=store.clips.len().saturating_sub(previous);
-                        let ids=store.clips[..added].iter().filter(|c|crate::review::eligible(c)).map(|c|c.id.clone()).collect();
-                        (result,ids)
-                    };
-                    engine.reviews.submit(&engine.store,new_ids);
-                    let _ = tx.send((parent, result));
-                    ctx.request_repaint();
-                });
-            }
         }
         if let Some(rx) = &self.desk.imports {
             match rx.try_recv() {
@@ -1360,22 +1449,31 @@ impl App {
                     if focus_slot == Some(*slot) && r.enabled() { r.request_focus(); }
                     r.dnd_set_drag_payload(item.clone());
                     let drop = r.dnd_hover_payload::<Item>().is_some_and(|v| *v != *item);
-                    if r.hovered() || drop || r.dragged() {
-                        ui.painter().rect_filled(
-                            tile,
-                            12,
-                            if drop {
-                                p.accent.gamma_multiply(0.25)
-                            } else {
-                                p.soft
-                            },
-                        );
-                    }
                     let selected = self.desk.marquee.as_ref().map_or(&self.desk.selection,|m| &m.live).contains(item);
-                    if selected {
-                        ui.painter().rect_filled(tile,12,p.accent.gamma_multiply(0.14));
-                        ui.painter().rect_stroke(tile,12,Stroke::new(1.5,p.accent),StrokeKind::Inside);
-                    }
+                    let secondary = if p.glass {
+                        let picked = w::glass_progress(ui, id.with("tile-picked"), selected || drop);
+                        let hover = w::glass_progress(ui, id.with("tile-hover"), r.hovered() || r.dragged());
+                        let ink = cards::library_ink(p, picked, hover);
+                        if picked > 0. || hover > 0. {
+                            ui.painter().rect_filled(tile, 8, ink.wash);
+                        }
+                        if selected {
+                            cards::tick(ui, &r, tile.min + vec2(12., 8.), p.text);
+                        }
+                        if drop {
+                            ui.painter().hline(tile.shrink(8.).x_range(), tile.bottom() - 3., Stroke::new(2., p.text));
+                        }
+                        ink.secondary
+                    } else {
+                        if r.hovered() || drop || r.dragged() {
+                            ui.painter().rect_filled(tile, 12, if drop { p.accent.gamma_multiply(0.25) } else { p.soft });
+                        }
+                        if selected {
+                            ui.painter().rect_filled(tile,12,p.accent.gamma_multiply(0.14));
+                            ui.painter().rect_stroke(tile,12,Stroke::new(1.5,p.accent),StrokeKind::Inside);
+                        }
+                        p.muted
+                    };
                     let toggle = r.clicked_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.command || i.modifiers.shift);
                     if toggle {
                         if selected { self.desk.selection.retain(|k|k!=item); }
@@ -1404,7 +1502,7 @@ impl App {
                                 Rect::from_center_size(media.center(), vec2(89., 66.)),
                                 count > 0,
                                 r.id,
-                                r.enabled() && r.hovered() && !drop && !r.dragged(),
+                                r.enabled() && !r.dragged() && (if drop { p.glass } else { r.hovered() || r.has_focus() }),
                             );
                             sub = if count == 0 {
                                 "Пусто".into()
@@ -1456,10 +1554,15 @@ impl App {
                                     }
                                 }
                                 if let Some(i) = d.colors.get(key).and_then(|i| DESKTOP_COLORS.get(*i as usize)) {
-                                    ui.painter().circle_filled(tile.left_top()+vec2(12.,12.), 4., i.1);
+                                    let at = if p.glass { vec2(27., 8.) } else { vec2(12., 8.) };
+                                    ui.painter().circle_filled(tile.left_top() + at, 4., i.1);
                                 }
                                 if d.favorite.contains(key) {
-                                    ui.painter().text(tile.left_top()+vec2(22.,9.), Align2::LEFT_TOP, "★", w::f(w::T_HINT), p.accent);
+                                    let (x, ink) = if p.glass { (42., p.text) } else {
+                                        (27., w::accent_glyph_between(p, p.text, p.bg, p.soft, p.soft, false))
+                                    };
+                                    w::icon_hover_for(ui, tile.min + vec2(x, 8.), '\u{e0ea}', 14., ink,
+                                        r.id.with("bookmark"), !r.dragged() && (r.hovered() || r.has_focus()));
                                 }
                                 r.clone().on_hover_ui(|ui| { ui.label(clip_name(c)); self.desk.preview.show(ui,c,now); });
                                 if !self.thumbs.contains_key(key)
@@ -1473,11 +1576,11 @@ impl App {
                                     self.want_thumb(c);
                                 }
                                 title = clip_name(c);
-                                sub = fmt_len(c.duration.round());
+                                sub = super::media_duration(c.duration);
                                 let group = smart.group(c);
                                 if !group.is_empty() { sub = format!("{group} · {sub}"); }
-                                ui.painter().rect_filled(media, 8, Color32::BLACK);
                                 if let Some(Thumb::Ready(t)) = self.thumbs.get(key) {
+                                    ui.painter().rect_filled(media, 8, Color32::BLACK);
                                     let sz = t.size_vec2();
                                     let target = Rect::from_center_size(
                                         media.center(),
@@ -1487,8 +1590,11 @@ impl App {
                                         .corner_radius(6)
                                         .paint_at(ui, target);
                                 } else {
-                                    w::icon_hover_for(ui, media.center(), '\u{e3d0}', 24., p.muted, r.id,
-                                        r.enabled() && r.hovered() && !r.dragged());
+                                    let backing = if p.glass { cards::neutral(p, 0.065) } else { Color32::BLACK };
+                                    ui.painter().rect_filled(media, 8, backing);
+                                    let icon_ink = if p.glass { p.text } else { p.muted };
+                                    w::icon_hover_for(ui, media.center(), '\u{e3d0}', 24., icon_ink, r.id,
+                                        r.enabled() && (r.hovered() || r.has_focus()) && !r.dragged());
                                 }
                                 let (open, pointer) = desktop_video_activate(ui,p,&r,&title);
                                 if open || (pointer && !toggle && (r.double_clicked() || self.desk.selection.is_empty())) {
@@ -1515,7 +1621,8 @@ impl App {
                                     .iter()
                                     .any(|v| live.get(&v.login).is_some_and(|x| x.live));
                                 let center = media.center() - vec2(0., 12.);
-                                ui.painter().circle_filled(center, 26., p.soft_hover);
+                                let avatar = if p.glass { cards::neutral(p, 0.08) } else { p.soft_hover };
+                                ui.painter().circle_filled(center, 26., avatar);
                                 ui.painter().text(
                                     center,
                                     Align2::CENTER_CENTER,
@@ -1530,7 +1637,7 @@ impl App {
                                     if active { p.live } else { p.idle },
                                 );
                                 for (i, v) in rows.iter().enumerate() {
-                                    w::paint_platform(
+                                    w::paint_platform_hover(
                                         ui,
                                         Rect::from_center_size(
                                             media.center()
@@ -1541,6 +1648,8 @@ impl App {
                                             vec2(20., 20.),
                                         ),
                                         crate::kick::site(&v.login),
+                                        r.id.with(("platform", i)),
+                                        !r.dragged() && (r.hovered() || r.has_focus()),
                                     );
                                 }
                                 sub = if active {
@@ -1571,8 +1680,12 @@ impl App {
                         ));
                         let pos = mouse + vec2(16., 12.);
                         let panel = Rect::from_min_size(pos, vec2(146., 42.));
-                        ghost.rect_filled(panel, 9, p.soft_hover);
-                        ghost.rect_stroke(panel, 9, Stroke::new(1., p.accent), StrokeKind::Inside);
+                        if p.glass {
+                            w::paint_control_surface(&ghost, panel, p, 8);
+                        } else {
+                            ghost.rect_filled(panel, 9, p.soft_hover);
+                            ghost.rect_stroke(panel, 9, Stroke::new(1., p.accent), StrokeKind::Inside);
+                        }
                         ghost.text(
                             panel.center(),
                             Align2::CENTER_CENTER,
@@ -1599,7 +1712,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         sub,
                         w::f(w::T_HINT),
-                        p.muted,
+                        secondary,
                     );
                     if let Some(t) = tip {
                         r.clone().on_hover_text(t);
@@ -1611,8 +1724,9 @@ impl App {
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, more.enabled(), "Ещё действия"));
                     if r.hovered() || more.hovered() || more.has_focus() {
-                        let tint = w::accent_glyph_between(p, p.text, p.bg, p.soft, p.soft, false);
-                        w::icon_hover_for(ui, rect.center(), '\u{e1fe}', 15., tint, more.id, more.enabled() && more.hovered());
+                        let tint = if p.glass { p.text } else { w::accent_glyph_between(p, p.text, p.bg, p.soft, p.soft, false) };
+                        let at = if p.glass { rect.center() - vec2(0., 5.) } else { rect.center() };
+                        w::icon_hover_for(ui, at, '\u{e1fe}', 15., tint, more.id, more.enabled() && (more.hovered() || more.has_focus()));
                     }
                     let mut actions = |ui: &mut Ui| {
                         if let Item::Folder(k) = item {
@@ -1720,8 +1834,8 @@ impl App {
                     let dst = (offset.y / step.y) as usize * cols + (offset.x / step.x) as usize;
                     ui.painter().rect_stroke(
                         grid(dst),
-                        12,
-                        Stroke::new(1.5, p.accent),
+                        if p.glass { 8 } else { 12 },
+                        Stroke::new(1.5, if p.glass { p.text } else { p.accent }),
                         StrokeKind::Inside,
                     );
                     if ui.input(|i| i.pointer.any_released()) {
@@ -1766,6 +1880,11 @@ impl App {
 }
 
 impl App {
+    pub(super) fn first_link_step(&mut self) {
+        self.picker.cancel_lookup();
+        self.desk.step = StartStep::Clip;
+    }
+
     pub(super) fn first_home(&self) -> bool {
         if self.tab != 0
             || self.desk.start
@@ -1789,7 +1908,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt("first_source").auto_shrink([false,true]).show(&mut panel, |ui| {
             w::title(ui, p, if streamer { "За кем следить?" } else { "Скачать клип по ссылке" }, w::T_TITLE);
             if streamer {
-                w::wrap(ui, p, "FastClipper будет искать моменты в эфире и сохранять их в «Клипы».", w::T_TEXT, true);
+                w::wrap(ui, p, "Введи ник и выбери площадку или вставь ссылку на канал.", w::T_TEXT, true);
             }
             ui.add_space(w::GAP_S);
             if streamer {
@@ -1833,25 +1952,37 @@ impl App {
             let tile=Rect::from_min_size(pos2(left+size*i as f32+6.,top+81.),vec2(size-12.,148.));
             let hit=ui.interact(tile,ui.make_persistent_id(("begin",i)),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             hit.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,hit.enabled(),*label));
-            let hover=ui.ctx().animate_bool_with_time(hit.id.with("edge"),hit.hovered(),0.12);
+            let hover = if p.glass {
+                w::glass_progress(ui, hit.id.with("source-arrow"), hit.hovered())
+            } else {
+                ui.ctx().animate_bool_with_time(hit.id.with("edge"),hit.hovered(),0.12)
+            };
             let paint=ui.painter();
             if !w::light_action(ui,p,&hit,18.) {
                 paint.rect_filled(tile,18,w::lerp(p.soft,p.soft_hover,hover));
             }
-            let border=if hit.has_focus(){1.}else{0.12+0.52*hover};
-            paint.rect_stroke(tile,18,Stroke::new(if hit.has_focus(){2.}else{1.},ink.gamma_multiply(border)),StrokeKind::Inside);
-            let point=tile.min+vec2(34.,35.);
-            if let Some(ch)=w::icon_for(icon) {
-                w::icon_hover_for(ui,point,ch,28.,ink,hit.id,hit.hovered());
+            if !p.glass {
+                let border=if hit.has_focus(){1.}else{0.12+0.52*hover};
+                paint.rect_stroke(tile,18,Stroke::new(if hit.has_focus(){2.}else{1.},ink.gamma_multiply(border)),StrokeKind::Inside);
             }
-            let arrow=tile.right_top()+vec2(-27.,26.);
+            // Move the entire group together. Keep the two baselines and
+            // the hit target independent of the lens's changing thickness.
+            let face = w::painted_rect(ui, p, &hit, tile);
+            let content = tile.translate(face.center() - tile.center());
+            let point=content.min+vec2(34.,35.);
+            if let Some(ch)=w::icon_for(icon) {
+                w::icon_hover_for(ui,point,ch,28.,ink,hit.id,hit.hovered() || hit.has_focus());
+            }
+            let t=w::symbol_phase(ui,hit.id.with("source-arrow"),hit.hovered() || hit.has_focus());
+            let step=3.6*t*t*(3.-2.*t);
+            let arrow=content.right_top()+vec2(-27.+step,26.-step);
             let pen=Stroke::new(1.5,w::lerp(p.muted,ink,hover));
-            for start in [vec2(-10.,10.),vec2(-10.,0.),vec2(0.,10.)] {
+            for start in [vec2(-10.-step,10.+step),vec2(-10.,0.),vec2(0.,10.)] {
                 paint.line_segment([arrow+start,arrow],pen);
             }
-            let x=tile.left()+20.;
-            paint.text(pos2(x,tile.bottom()-53.),Align2::LEFT_CENTER,label,w::fb(17.),p.text);
-            paint.text(pos2(x,tile.bottom()-27.),Align2::LEFT_CENTER,sub,w::f(w::T_TEXT),p.muted);
+            let x=content.left()+20.;
+            paint.text(pos2(x,content.bottom()-53.),Align2::LEFT_CENTER,label,w::fb(17.),p.text);
+            paint.text(pos2(x,content.bottom()-27.),Align2::LEFT_CENTER,sub,w::f(w::T_TEXT),p.muted);
             if hit.clicked() {
                 match i {
                     0 => {
@@ -1871,12 +2002,12 @@ impl App {
             .interact(link, ui.make_persistent_id("first_link"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,"Добавить клип по ссылке"));
-        if resp.has_focus(){ui.painter().rect_stroke(link.expand(2.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
+        if !p.glass && resp.has_focus(){ui.painter().rect_stroke(link.expand(2.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
         if !w::light_action(ui, p, &resp, 16.) {
             ui.painter().rect_filled(link, 8, if resp.hovered() { p.soft_hover } else { p.soft });
         }
         ui.painter().text(
-            link.center(),
+            w::painted_rect(ui, p, &resp, link).center(),
             Align2::CENTER_CENTER,
             "Добавить клип по ссылке",
             w::fb(w::T_TEXT),
@@ -1983,7 +2114,7 @@ mod tests {
         let sample = |time, hovered| {
             let mut offset = egui::Vec2::ZERO;
             ctx.run_ui(egui::RawInput {time:Some(time),..Default::default()},|ui|{
-                let id = Id::new("occupied-folder");
+                let id = Id::unique("occupied-folder");
                 let area = Rect::from_min_size(ui.cursor().min,vec2(89.,66.));
                 folder_tile_icon(ui,&w::palette("dark"),area,true,id,hovered);
                 offset = w::folder_mark_offset(ui,id,hovered);
@@ -2013,7 +2144,7 @@ mod tests {
                     let area=Rect::from_min_size(ui.cursor().min,vec2(440.,400.));
                     let bg=desk.select_area(ui,&p,area,&layout,grid);
                     bg.context_menu(|ui|{menu=true;ui.label("Создать папку");});
-                    for (_,i) in &layout {ui.interact(grid(*i),Id::new(i),Sense::click_and_drag());}
+                    for (_,i) in &layout {ui.interact(grid(*i),Id::unique(i),Sense::click_and_drag());}
                 });
             }).textures_delta.clear();
             (desk.selection.len(),desk.marquee.is_some(),menu)

@@ -182,7 +182,7 @@ impl EditorUi {
             ui.set_width((bounds.width()-64.).clamp(200.,380.));
             w::title(ui,p,if choosing {"Режиссёр"} else {"Отчёт режиссёра"},w::T_HEAD);
             ui.add_space(8.);
-            egui::ScrollArea::vertical().max_height((bounds.height()-160.).max(90.)).show(ui,|ui|{
+            w::modal_scroll((bounds.height()-160.).max(90.)).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=7.;
                 if choosing {
                     let opts=&mut self.director.choices;
@@ -510,7 +510,7 @@ mod tests {
         let file=std::env::temp_dir().join(format!("fc-director-source-{:x}",rand::random::<u64>()));
         std::fs::write(&file,b"synthetic source").unwrap();
         ed.e.path=file.to_string_lossy().into_owned();
-        ed.e.words.push(subs::Word{t0:5.0,t1:5.5,text:"Фраза".into()});
+        ed.e.words.push(subs::Word{alignment: None, t0:5.0,t1:5.5,text:"Фраза".into()});
         ed.e.speech_origin=SpeechOrigin::capture(&ed.e);
         ed.hist_base=ed.e.clone();
         ed.hist_stamp=stamp(&ed.e);
@@ -543,7 +543,7 @@ mod tests {
         let file=std::env::temp_dir().join(format!("fc-director-source-{:x}",rand::random::<u64>()));
         std::fs::write(&file,b"synthetic source").unwrap();
         ed.e.path=file.to_string_lossy().into_owned();
-        ed.e.words.push(subs::Word{t0:5.0,t1:5.5,text:"Фраза".into()});
+        ed.e.words.push(subs::Word{alignment: None, t0:5.0,t1:5.5,text:"Фраза".into()});
         ed.e.speech_origin=SpeechOrigin::capture(&ed.e);
         ed.hist_base=ed.e.clone();
         ed.hist_stamp=stamp(&ed.e);
@@ -663,3 +663,9 @@ mod tests {
         assert_eq!(audio_suggestions("noise",20.),(vec![],None));
     }
 }
+
+#[cfg(test)]
+mod media_output_qa;
+
+#[cfg(test)]
+mod real_flow_qa;

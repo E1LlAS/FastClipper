@@ -180,7 +180,7 @@ impl WindowsHost {
         let addr = listener.local_addr().map_err(|_| FAILED)?;
         let runtime = root.join("runtime");
         let mut cmd = Command::new(runtime.join("ollama.exe"));
-        ff::hide(&mut cmd);
+        ff::ai_priority(&mut cmd);
         for (k, _) in std::env::vars_os() {
             let key = k.to_string_lossy().to_ascii_uppercase();
             if key.starts_with("OLLAMA_") || key.starts_with("GGML_") || key.ends_with("_PROXY") {

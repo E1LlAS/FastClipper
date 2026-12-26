@@ -293,9 +293,7 @@ impl App {
                 .on_hover_text("Открыть видео с компьютера")
                 .clicked();
             if text {
-                clear = w::button(ui, p, "✕", Kind::Soft)
-                    .on_hover_text("Очистить поле и закрыть результаты")
-                    .clicked();
+                clear = w::clear_button(ui, p, "Очистить поле и закрыть результаты").clicked();
             }
         });
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -380,22 +378,28 @@ impl App {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             input.vertical_centered(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(44., 44.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 22., p.accent);
-                let tint = w::accent_glyph_ink(p, p.on_accent, p.accent, true);
-                // Draw the visible silhouette around the same center as the disk.
-                let c=r.center();
-                let paint=ui.painter();
-                let stroke=egui::Stroke::new(1.7,tint);
-                let body=Rect::from_center_size(c+vec2(0.,3.5),vec2(18.,11.));
-                paint.rect_stroke(body,2,stroke,egui::StrokeKind::Middle);
-                let a=c+vec2(-9.,-5.);
-                let b=c+vec2(8.,-9.);
-                let offset=vec2(0.7,3.3);
-                paint.add(egui::Shape::closed_line(vec![a,b,b+offset,a+offset],stroke));
-                for x in [0.2,0.5,0.8] {
-                    let top=a+(b-a)*x;
-                    paint.line_segment([top,top+offset+vec2(2.,-0.45)],stroke);
+                let (r, mark) = ui.allocate_exact_size(vec2(44., 44.), Sense::hover());
+                if p.glass {
+                    w::icon_hover_for(ui, r.center(), '\u{e8c2}', 34., p.muted, mark.id, mark.hovered());
+                } else {
+                    ui.painter().circle_filled(r.center(), 22., p.accent);
+                    let tint = w::accent_glyph_ink(p, p.on_accent, p.accent, true);
+                    let c=r.center();
+                    let paint=ui.painter();
+                    let stroke=egui::Stroke::new(1.7,tint);
+                    let body=Rect::from_center_size(c+vec2(0.,3.5),vec2(18.,11.));
+                    paint.rect_stroke(body,2,stroke,egui::StrokeKind::Middle);
+                    let t = w::symbol_phase(ui, mark.id.with("slate"), mark.hovered());
+                    let arm = egui::emath::Rot2::from_angle(-0.41 * (4. * t * (1. - t)).powi(2));
+                    let hinge = c + vec2(-8.3, -1.7);
+                    let offset = arm * vec2(0.7, 3.3);
+                    let a = hinge - offset;
+                    let b = a + arm * vec2(17., -4.);
+                    paint.add(egui::Shape::closed_line(vec![a,b,b+offset,a+offset],stroke));
+                    for x in [0.2,0.5,0.8] {
+                        let top=a+(b-a)*x;
+                        paint.line_segment([top,top+offset+arm*vec2(2.,-0.45)],stroke);
+                    }
                 }
                 w::title(ui, p, "Из какого видео сделать клип?", w::T_TITLE);
             });

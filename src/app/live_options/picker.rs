@@ -44,7 +44,8 @@ pub(super) fn buttons(
         if !lock && hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        resp.on_hover_text(if lock {
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, !lock && ui.is_enabled(),active,site));
+        let resp = resp.on_hover_text(if lock {
             "Уже в карточке"
         } else if active {
             "Снять выбор"
@@ -62,48 +63,56 @@ pub(super) fn buttons(
         } else {
             w::lerp(p.field, brand, if hovered { 0.29 } else { 0.13 })
         };
-        let color = if !active {
+        let color = if p.glass || !active {
             p.text
         } else if i == 1 {
             Color32::BLACK
         } else {
             Color32::WHITE
         };
-        painter.rect_filled(r, 9, fill);
+        if p.glass {
+            if lock { w::glass_piece(painter, p, r, 13., if active {0.72} else {0.14}, None); }
+            else { w::choice_face(ui, p, &resp, r, active); }
+        } else {
+            painter.rect_filled(r, 9, fill);
+        }
         if errors[i].is_some() {
-            painter.rect_stroke(r, 9, Stroke::new(2., p.danger), StrokeKind::Inside);
+            painter.rect_stroke(r, if p.glass {14} else {9}, Stroke::new(1.5, p.danger), StrokeKind::Inside);
             painter.circle_filled(r.right_top() + vec2(-4., 4.), 7., p.danger);
             painter.text(
                 r.right_top() + vec2(-4., 4.),
                 Align2::CENTER_CENTER,
                 "!",
                 w::fb(11.),
-                Color32::WHITE,
+                if p.glass {p.bg} else {Color32::WHITE},
             );
         }
         let label = painter.layout_no_wrap(site.to_string(), w::fb(12.), color);
         let x = r.center().x - (25. + label.size().x) / 2.;
         let icon = Rect::from_min_size(pos2(x, r.center().y - 10.), vec2(20., 20.));
-        if active && i == 2 {
+        if !p.glass && active && i == 2 {
             painter.rect_filled(
                 icon.expand2(vec2(1., -2.)),
                 5,
                 Color32::from_rgb(146, 0, 20),
             );
         }
-        w::paint_platform(ui, icon, site);
+        w::paint_platform_hover(ui, icon, site, resp.id, !lock && (hovered || resp.has_focus()));
         painter.galley(
             pos2(x + 25., r.center().y - label.size().y / 2.),
             label,
             color,
         );
-        if active && errors[i].is_none() {
+        if active && errors[i].is_none() && (!p.glass || lock) {
             let c = r.right_top() + vec2(-5., 5.);
             painter.circle_filled(c, 6., color);
-            for (a, b) in [((-3., 0.), (-1., 2.)), ((-1., 2.), (3., -2.))] {
+            let t = w::symbol_phase(ui, resp.id.with("site-check"), !lock && (hovered || resp.has_focus()));
+            let nudge = 4. * t * (1. - t);
+            let elbow = (-1., 2. + 0.9 * nudge);
+            for (a, b) in [((-3., 0.), elbow), (elbow, (3., -2. - nudge))] {
                 painter.line_segment(
                     [c + vec2(a.0, a.1), c + vec2(b.0, b.1)],
-                    Stroke::new(1.5, brand),
+                    Stroke::new(1.5, if p.glass {p.bg} else {brand}),
                 );
             }
         }
@@ -170,6 +179,7 @@ impl Picker {
             submit = ready && !busy && b.clicked();
             b.on_hover_text("Выбери одну или несколько площадок для этого ника");
         });
+        crate::app::catalog_ui::winter_field_edge(ui, p, &r);
         if r.changed() {
             self.pending = None;
             self.errors = [None; 3];
@@ -349,9 +359,14 @@ impl App {
         let (old, first) = self.cfg(|c| (c.streamer_sort, c.live_first));
         let (mut mode, mut live) = (old.min(9), first);
         ui.horizontal(|ui|{
-            w::label(ui,p,"Стримеры",w::T_TEXT,true);
+            if self.compact_streamers_open {
+                w::label(ui, p, "Сортировка", w::T_TEXT, true);
+            } else {
+                w::title(ui, p, "Стримеры", w::T_TITLE);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                egui::ComboBox::from_id_salt("sort_streamers").width(166.).height(480.).selected_text(names[mode as usize]).show_combo(ui,|ui|{
+                let width = ui.available_width().clamp(118., 166.);
+                egui::ComboBox::from_id_salt("sort_streamers").width(width).height(480.).selected_text(names[mode as usize]).show_combo(ui,|ui|{
                     ui.spacing_mut().interact_size.y = 27.;
                     ui.spacing_mut().item_spacing.y = 3.;
                     for i in [0,1,2,3,4,6,5,7,8,9] {

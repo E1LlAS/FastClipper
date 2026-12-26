@@ -112,7 +112,7 @@ pub(super) fn scrub(ui: &mut Ui, p: &Pal, times: &mut (f64, f64), total: f64) {
             *a = start.min((total - length).max(0.0));
             *b = (*a + length).min(total);
         }
-        w::label(ui, p, fmt_len(total.round()), w::T_HINT, true);
+        w::label(ui, p, crate::app::media_duration(total), w::T_HINT, true);
     });
 }
 

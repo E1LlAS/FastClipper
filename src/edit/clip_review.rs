@@ -312,7 +312,7 @@ fn thumbnail_hashes(file: &str, duration: f64, output: &Path, stop: &AtomicBool)
     if stop.load(Ordering::Relaxed) || !Path::new(file).is_file() || !(1.0..=180.).contains(&duration) { return None; }
     let out = output.to_str()?;
     let rate = (SAMPLE_FRAMES as f64 + 0.1) / duration;
-    let r = crate::ff::run_stoppable(
+    let r = crate::ff::run_video_analysis(
         &["-protocol_whitelist", "file", "-threads", "1", "-i", file, "-an", "-sn",
           "-vf", &format!("fps={rate:.8},scale=9:8:flags=area,format=rgb24"),
           "-frames:v", &SAMPLE_FRAMES.to_string(), "-c:v", "rawvideo", "-threads", "1", "-f", "rawvideo", out],
@@ -415,7 +415,7 @@ fn visual_fingerprint_reencodes_rgb_frame_properties() {
 pub(crate) const MAX_SEMANTIC_PHRASES: usize = 240;
 // BGE-M3 may score antonyms/negated phrases highly. Keep model suggestions
 // conservative and union them with contextual text matches for recall.
-const SEMANTIC_MIN_SCORE: f64 = 0.70;
+pub(crate) const SEMANTIC_MIN_SCORE: f64 = 0.70;
 
 fn cosine(a: &[f64], b: &[f64]) -> Option<f64> {
     if a.len() != b.len() || a.is_empty() || a.len() > 4096 { return None; }
@@ -560,8 +560,9 @@ pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<
         if began.elapsed() >= Duration::from_secs(120) {
             return Err("Локальная модель не успела проверить все фразы.".into());
         }
+        let _ai = crate::performance::acquire_ai_while(&||began.elapsed()<Duration::from_secs(120))?;
         let mut response = http.post("http://127.0.0.1:11434/api/embed")
-            .send_json(&serde_json::json!({"model":"bge-m3:latest", "input":batch}))
+            .send_json(&serde_json::json!({"model":"bge-m3:latest", "input":batch, "keep_alive":0, "options":crate::performance::ollama_options()}))
             .map_err(|_| "Локальный поиск не ответил. Проверь Ollama и bge-m3. Поиск по словам доступен.")?;
         let text = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
             .map_err(|_| "Не удалось прочитать ответ локальной модели.")?;
@@ -573,7 +574,7 @@ pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<
     Ok(combine_search(query, phrases, nearest))
 }
 
-fn combine_search(query: &str, phrases: &[String], nearest: Vec<usize>) -> Vec<usize> {
+pub(crate) fn combine_search(query: &str, phrases: &[String], nearest: Vec<usize>) -> Vec<usize> {
     let mut result: Vec<usize> = phrases.iter().enumerate()
         .filter_map(|(i, phrase)| subtitle_matches(query, phrase).then_some(i)).collect();
     let q=sentence_tokens(query);

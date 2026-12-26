@@ -100,7 +100,9 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
             true,
         );
     }
-    if !(live.use_chat || live.use_audio || live.command) {
+    live.viewer.controls(ui,p);
+    live.weights.controls(ui,p);
+    if !(live.use_chat || live.use_audio || live.command || live.viewer.enabled) {
         w::wrap(
             ui,
             p,
@@ -376,7 +378,7 @@ impl App {
             ui.set_width((area.x-64.).clamp(280.,560.));
             ui.add(egui::Label::new(egui::RichText::new(&title).font(w::fb(w::T_TITLE)).color(p.text)).truncate()).on_hover_text(&title);
             ui.add_space(w::GAP_S);
-            egui::ScrollArea::vertical().max_height((area.y-174.).max(105.)).auto_shrink([false,true]).show(ui,|ui|{
+            w::modal_scroll((area.y-174.).max(105.)).auto_shrink([false,true]).show(ui,|ui|{
                 ui.set_width((ui.available_width()-12.).max(240.));
                 if d.channels.len()==1 {
                     let mut all = self.cfg(|c|c.streamers.clone());

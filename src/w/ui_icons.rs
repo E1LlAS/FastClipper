@@ -1,67 +1,96 @@
 //! Stable icon geometry with app-owned, semantic pointer transitions. Accent changes only ink.
-use egui::{Color32, Context, Id, Pos2, Rect, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Context, Id, Pos2, Ui};
 
-// Storage, on-air, appearance, neural networks, application.
-const SETTINGS_BASE: [u16; 5] = [0xe248, 0xe0f2, 0xe6c8, 0xe74e, 0xe5da];
-const SETTINGS_HOVER: [u16; 5] = [0xe248, 0xebaa, 0xe6f0, 0xe762, 0xe5da];
+/// Studio groups use +/− as disclosure markers. Do not reinterpret a
+/// numeric adjustment or a name beginning with a sign as a group.
+pub(super) fn disclosure(label: &str) -> Option<(bool, &str)> {
+    let (open, title) = if let Some(title) = label.strip_prefix("+  ") {
+        (false, title)
+    } else {
+        (true, label.strip_prefix("−  ")?)
+    };
+    let plain = title.strip_suffix(" · в клипе").unwrap_or(title);
+    matches!(plain, "Личные данные" | "Следить за человеком" | "Удалить фон" | "Разделить аудио")
+        .then_some((open, title))
+}
 
-// App-owned glyphs used by navigation, editor tools, buttons and cards. Alternates
-// have the same meaning; status, platform, and unsafe action states stay invariant.
-const COMMON: &[(u16, u16)] = &[
-    (0xe792, 0xe8c0), // recordings
-    (0xe8c2, 0xe792), // video
-    (0xe24a, 0xe25a), // folder
-    (0xe256, 0xe260), // open folder
-    (0xe19a, 0xe1a0), // history / clock
-    (0xe48a, 0xe6ee), // text
-    (0xe1a8, 0xe1a4), // captions
-    (0xe472, 0xe474), // picture lighting
-    (0xe3d4, 0xe3d6), // adding
-    (0xe08a, 0xe014), // undo
-    (0xe08c, 0xe016), // redo
-    (0xe464, 0xe296), // items grid
-    (0xe4d6, 0xe68e), // viewers
-    (0xe182, 0xe184), // labeled apply / check
-    (0xe06c, 0xe06a), // go / start
-    (0xe5de, 0xe5dc), // external source / link
-    (0xe20c, 0xe20a), // download
-    (0xe746, 0xe184), // select all
-    (0xe3d0, 0xe3d2), // play when used as a button label
-    (0xe0ea, 0xe0e8), // template / bookmark
-    (0xe196, 0xe198), // clipboard
-    (0xe946, 0xe956), // connection
-    (0xe1d6, 0xe47a), // target
-    (0xe50a, 0xe1d6), // center
-    (0xe2e6, 0xe2e2), // join
-    (0xe1ca, 0xe1cc), // copy
-    (0xe6ee, 0xe48a), // fonts
-    (0xe2ca, 0xe834), // images
-    (0xe08e, 0xe030), // move up
-    (0xe03e, 0xe028), // move down
-    (0xeae2, 0xe1fc), // drag grips
-    (0xe138, 0xe120), // left chevron
-    (0xe13a, 0xe12a), // right chevron
-    (0xe136, 0xe11e), // down chevron
-    (0xe13c, 0xe124), // up chevron
-    (0xe1fe, 0xe204), // horizontal ellipsis, always three dots
-    (0xe2ce, 0xe3e8), // explanatory icon, not status
-    (0xe3e8, 0xe3e9), // help
-    (0xe4f6, 0xe4f8), // close
-    (0xe32a, 0xe32c), // minus
-    (0xe4c2, 0xe4c4), // profile
-];
+/// Keep the action's name on the button even when its visible content is
+/// a single symbol. A full label from the caller always takes precedence.
+pub(super) fn button_name(label: &str, kind: super::Kind) -> &str {
+    match label {
+        "✕" | "×" | "\u{e4f6}" if kind == super::Kind::Ghost => "Удалить",
+        "✕" | "×" | "\u{e4f6}" => "Убрать",
+        "‹" | "\u{e138}" => "Назад",
+        "›" | "\u{e13a}" => "Дальше",
+        "←" => "Предыдущая область",
+        "→" => "Следующая область",
+        "‹ Пик" => "Предыдущий пик",
+        "Пик ›" => "Следующий пик",
+        "Вид" => "Вид редактора",
+        "▸" => "К фразе",
+        "↑" | "\u{e08e}" => "Переместить вверх",
+        "↓" | "\u{e03e}" => "Переместить вниз",
+        "+" => "Увеличить",
+        "−" | "\u{e32a}" => "Уменьшить",
+        "\u{e3d4}" => "Добавить",
+        "\u{e270}" => "Настройки",
+        "\u{e1fe}" => "Ещё действия",
+        "\u{e3d0}" => "Воспроизвести",
+        "\u{e39e}" => "Пауза",
+        "\u{e1ca}" => "Скопировать",
+        "\u{e4a6}" => "Удалить",
+        "\u{e136}" => "Развернуть",
+        "\u{e13c}" => "Свернуть",
+        _ => label,
+    }
+}
+
+/// A shared optical axis for single-line captions. The text box includes
+/// leading, while the full ink bounds change with descenders (e.g. «История»).
+/// Sample the actual cap and lowercase glyphs at this font's current DPI.
+/// egui caches the same two-letter galley across controls and frames.
+pub(crate) fn label_top(p: &egui::Painter, line: &egui::Galley, y: f32) -> f32 {
+    let fallback = || y - if line.mesh_bounds.is_positive() && line.mesh_bounds.is_finite() {
+        line.mesh_bounds.center().y
+    } else {
+        line.size().y * 0.5
+    };
+    let [row] = line.rows.as_slice() else { return fallback() };
+    let Some(first) = row.glyphs.first() else { return fallback() };
+    let Some(section) = line.job.sections.first() else { return fallback() };
+    let sample = p.layout_no_wrap("Нн".into(), section.format.font_id.clone(), Color32::WHITE);
+    let Some(probe) = sample.rows.first() else { return fallback() };
+    let [cap, lower] = probe.glyphs.as_slice() else { return fallback() };
+    if cap.uv_rect.size.y <= 0. || lower.uv_rect.size.y <= 0. { return fallback(); }
+    let scale = p.pixels_per_point();
+    let mid = |top: f32, height: f32| (top * scale).round() / scale + height * 0.5;
+    let cap_mid = mid(cap.uv_rect.offset.y, cap.uv_rect.size.y);
+    let lower_mid = mid(lower.uv_rect.offset.y, lower.uv_rect.size.y);
+    let axis = row.pos.y + first.pos.y + (cap_mid + lower_mid) * 0.5;
+    y - axis
+}
+
+/// Optical correction for the bundled font's narrow and wide outliers.
+/// The button still reserves the same slot at every scale and state.
+pub(super) fn optical_size(glyph: char, size: f32) -> f32 {
+    let extra = match glyph {
+        '\u{e48a}' | '\u{eae2}' => 2., // narrow T and drag grip
+        '\u{e2f2}' | '\u{eadc}' | '\u{ebe0}' | '\u{e8c0}' => 1., // lists and film reel
+        '\u{e4d6}' => -1., // two heads span almost the full em
+        _ => return size,
+    };
+    size + extra * (size / 17.).min(1.) * ((26. - size) * 0.25).clamp(0., 1.)
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Skin {
     pub(super) calm: bool,
-    pub(super) route: bool,
 }
 
 impl Skin {
     pub(super) fn from_cfg(cfg: &crate::store::Config) -> Self {
         Self {
             calm: cfg.logo_calm,
-            route: false,
         }
     }
 
@@ -72,23 +101,7 @@ impl Skin {
     }
 
     pub(super) fn load(ctx: &Context) -> Self {
-        ctx.data(|d| Self {
-            route:d.get_temp::<bool>(Id::unique("fc_fixed_route_icon_slots")).unwrap_or_default(),
-            ..d.get_temp(Self::key()).unwrap_or_default()
-        })
-    }
-
-    pub(super) fn fixed_route_region<R>(ui:&mut Ui,draw:impl FnOnce(&mut Ui)->R)->R {
-        let ctx=ui.ctx().clone();
-        let key=Id::unique("fc_fixed_route_icon_slots");
-        let previous=ctx.data_mut(|d|{
-            let previous=d.get_temp::<bool>(key).unwrap_or_default();
-            d.insert_temp(key,true);
-            previous
-        });
-        let result=draw(ui);
-        ctx.data_mut(|d|d.insert_temp(key,previous));
-        result
+        ctx.data(|d| d.get_temp(Self::key()).unwrap_or_default())
     }
 
     pub(super) fn with_hover_policy<R>(ui: &mut Ui, static_icons: bool, draw: impl FnOnce(&mut Ui) -> R) -> R {
@@ -105,157 +118,175 @@ impl Skin {
     }
 
     pub(super) fn hover(self, ui: &Ui, hovered: bool) -> bool {
-        hovered && !self.calm && ui.is_enabled() && ui.style().animation_time > 0.0
-            && ui.input(|i| i.focused)
+        hovered && !self.calm && ui.is_enabled() && super::motion(ui)
             && !ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("fc_static_icon_region")).unwrap_or_default())
     }
 
-    pub(super) fn glyph(self, base: char, hovered: bool, clips: bool) -> char {
-        let n = base as u32;
-        let Ok(n) = u16::try_from(n) else { return base };
-        // One semantic exception: cutting actions retain scissors; the Clips
-        // navigation label represents a finished video while hovered.
-        if n == 0xeae0 {
-            return if clips && hovered { rune(0xe8c2) } else { base };
-        }
-        // History uses a gentle local emphasis, not an unrelated glyph swap.
-        if !hovered { return base; }
-        if n == 0xe19a {
-            return if self.route {rune(0xe1a0)} else {base};
-        }
-        if let Some(col) = SETTINGS_BASE.iter().position(|&key| n == key) {
-            return rune(SETTINGS_HOVER[col]);
-        }
-        COMMON.iter().find(|row| row.0 == n).map_or(base, |&(_, glyph)| rune(glyph))
-    }
-
-    /// VKUI's official MIT gear_outline_24. The white alpha is generated from
-    /// the pinned SVG: same geometry, any theme ink, no SVG parser/network at runtime.
-    pub(super) fn gear(ui: &Ui, at: Pos2, size: f32, ink: Color32, progress: f32) -> bool {
-        use egui::{ColorImage, TextureHandle, TextureOptions, pos2};
-        use egui::epaint::Mesh;
-        let key = Id::unique("fc_vkui_gear_outline_24");
-        let texture = if let Some(tex) = ui.ctx().data(|d| d.get_temp::<TextureHandle>(key)) {
-            tex
-        } else {
-            let Ok(decoded) = image::load_from_memory_with_format(
-                include_bytes!("../../assets/VKUI-gear-outline-24.png"), image::ImageFormat::Png
-            ) else { return false; };
-            let pixels = decoded.to_rgba8();
-            let img = ColorImage::from_rgba_unmultiplied(
-                [pixels.width() as usize, pixels.height() as usize], pixels.as_raw()
-            );
-            let tex = ui.ctx().load_texture("VKUI gear outline", img, TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
-            tex
-        };
-        let rect = Rect::from_center_size(at, vec2(size,size));
-        let mut mesh = Mesh::with_texture(texture.id());
-        mesh.add_rect_with_uv(rect, Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), ink);
-        if progress != 0.0 {
-            mesh.rotate(egui::emath::Rot2::from_angle(progress * std::f32::consts::PI), at);
-        }
-        ui.painter().add(egui::Shape::mesh(mesh));
-        true
-    }
-
-    /// The folder family uses one optical envelope, not four unrelated font
-    /// outlines. Opening/closing the flap never changes the top tab, bottom
-    /// baseline, or hit target, on both navigation rows and Desktop tiles.
-    pub(super) fn folder(ui: &Ui, at: Pos2, size: f32, ink: Color32, glyph: char) {
-        let (tab, flap, seam) = match glyph {
-            '\u{e25a}' => (-0.12, 0.06, 0.14),
-            '\u{e256}' => (-0.04, 0.12, 0.03),
-            '\u{e260}' => (-0.19, 0.08, 0.23),
-            _ => (-0.13, 0.0, 0.0),
-        };
-        let v = |x, y| at + vec2(x, y) * size;
-        let pen = Stroke::new((size * 0.080).clamp(0.9, 2.4), ink);
-        let body = if flap == 0.0 {
-            vec![v(-0.45,0.27), v(-0.45,-0.27), v(-0.38,-0.34), v(tab,-0.34),
-                 v(tab+0.07,-0.22), v(0.38,-0.22), v(0.45,-0.15), v(0.45,0.27),
-                 v(0.38,0.34), v(-0.38,0.34)]
-        } else {
-            vec![v(-0.45,0.24), v(-0.45,-0.27), v(-0.38,-0.34), v(tab,-0.34),
-                 v(tab+0.07,-0.22), v(0.32,-0.22), v(0.37,-0.16), v(0.37,-0.04),
-                 v(0.45,-0.04), v(0.45,0.02), v(0.36-flap,0.31),
-                 v(0.30-flap,0.34), v(-0.37,0.34)]
-        };
-        ui.painter().add(egui::Shape::closed_line(body, pen));
-        if flap != 0.0 {
-            ui.painter().add(egui::Shape::line(vec![v(-0.39,0.16), v(-0.27+flap,-0.04),
-                v(seam,-0.04-flap/3.0), v(0.37,-0.04)], pen));
-        }
-    }
-
     pub(super) fn help_outline(self, ui: &Ui, at: Pos2, size: f32, ink: Color32) {
-        // The help outline is fixed; the question/check detail uses its own hover transition.
-        let q = size / 17.0;
-        let p = |x: f32, y: f32| pos2(at.x + x * q, at.y + y * q);
-        let turn = 1.7;
-        let tail = -3.8;
-        let points = [
-            p(-7.0 + turn,-6.0), p(7.0 - turn,-6.0), p(7.0,-6.0+turn),
-            p(7.0,3.8-turn), p(7.0-turn,3.8), p(tail+1.4,3.8),
-            p(tail,6.8), p(tail-1.6,3.8), p(-7.0+turn,3.8),
-            p(-7.0,3.8-turn), p(-7.0,-6.0+turn),
-        ];
-        let stroke = Stroke::new((q * 1.3).max(0.9), ink);
-        ui.painter().add(egui::Shape::closed_line(points.to_vec(), stroke));
+        super::symbols::help_outline(ui.painter(), at, size, ink);
     }
 
-    pub(super) fn help_mark(self, ui: &Ui, at: Pos2, size: f32, ink: Color32, checked: bool) {
-        let q = size / 17.0;
-        let p = |x: f32, y: f32| pos2(at.x + x * q, at.y + y * q);
-        let stroke = Stroke::new((q * 1.3).max(0.9), ink);
-        if checked {
-            ui.painter().add(egui::Shape::line(vec![p(-3.2,-0.5),p(-1.0,1.3),p(3.2,-3.0)],stroke));
-        } else {
-            ui.painter().add(egui::Shape::line(vec![
-                p(-2.0,-2.5), p(-1.2,-3.4), p(1.3,-3.4),
-                p(2.1,-2.5), p(1.4,-1.3), p(0.0,-0.6), p(0.0,0.2),
-            ],stroke));
-            ui.painter().circle_filled(p(0.0,1.75),0.65*q,ink);
-        }
+    pub(super) fn help_mark(self, ui: &Ui, at: Pos2, size: f32, ink: Color32, phase: f32) {
+        super::symbols::help_mark(ui.painter(), at, size, ink, phase);
     }
-}
-
-/// Ordinary shortcuts with no unambiguous substitute. Do not recruit warning,
-/// stop, delete/clear, ordered handles, system markers, or external brands.
-pub(super) fn subtle_fallback(base: char) -> bool {
-    matches!(base, '\u{e19a}' | '\u{e6a2}' | '\u{e220}') // history, find moments, follow/view
-}
-
-fn rune(n: u16) -> char {
-    char::from_u32(u32::from(n)).expect("bundled icon code point")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::w::{self, Kind};
     use ab_glyph::{Font, FontRef};
+    use egui::{Rect, pos2};
 
     #[test]
-    fn stable_shapes_use_bundled_glyphs_and_keep_their_pointer_transitions() {
+    fn icon_actions_are_animated_in_every_material_without_glyph_swaps() {
+        let ctx = Context::default();
         let font = FontRef::try_from_slice(include_bytes!("../../assets/Phosphor.ttf")).unwrap();
-        for n in COMMON.iter().flat_map(|&(base, hover)| [base, hover])
-            .chain(SETTINGS_BASE).chain(SETTINGS_HOVER)
-        {
-            assert_ne!(font.glyph_id(rune(n)).0, 0, "missing bundled PUA U+{n:X}");
+        let labels = [
+            "Клипы", "Записи", "Рабочий стол", "Видео", "Редактор", "История",
+            "Карточки", "Список", "Выбрать все", "Применить шаблон", "Режиссёр", "Найти моменты",
+            "Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео", "Картинка", "Размытие",
+            "Сохранение", "Эфир", "Внешний вид", "Нейросети", "Программа", "Нагрузка",
+            "Хранилище", "OBS Studio", "Горячие клавиши", "Подключить", "Отключить", "Настройки",
+        ];
+        let base = labels.map(|label| w::icon_for(label).unwrap());
+        for (i, glyph) in base.iter().copied().enumerate() {
+            assert_ne!(font.glyph_id(glyph).0, 0, "{}", labels[i]);
+            assert!(!base[..i].contains(&glyph), "{}", labels[i]);
         }
-        let skin = Skin::default();
-        let neural = super::super::icon_for("Нейросети").unwrap();
-        assert_eq!(skin.glyph(neural, false, false), rune(0xe74e));
-        assert_eq!(skin.glyph(neural, true, false), rune(0xe762));
-        for (base, hover) in SETTINGS_BASE.into_iter().zip(SETTINGS_HOVER) {
-            assert_eq!(skin.glyph(rune(base), false, false), rune(base));
-            assert_eq!(skin.glyph(rune(base), true, false), rune(hover));
+        for theme in ["glass_dark", "light", "glass_light", "dark", "ny", "ny_dark", "oled"] {
+            let p = w::palette(theme);
+            w::apply_style(&ctx, &p);
+            w::sync_icon_skin(&ctx, &crate::store::Config::default());
+            ctx.run_ui(Default::default(),|ui| {
+                for &c in &base {
+                    for phase in [0.,0.35,1.] {
+                        let at=pos2(32.,32.);
+                        let ink=Color32::WHITE;
+                        let drawn=w::symbols::paint(ui.painter(),at,17.,ink,c,phase);
+                        assert!(drawn,"{theme}: {c:?}");
+                    }
+                }
+            }).textures_delta.clear();
         }
-        assert_eq!(skin.glyph(rune(0xeae0), false, true), rune(0xeae0));
-        assert_eq!(skin.glyph(rune(0xeae0), true, true), rune(0xe8c2));
-        assert_eq!(skin.glyph(rune(0xeae0), true, false), rune(0xeae0));
-        assert_eq!(skin.glyph(rune(0xe5ce), true, false), rune(0xe5ce)); // Twitch remains a brand
-        assert_eq!(skin.glyph(rune(0xe19a), true, false), rune(0xe19a)); // History uses emphasis only.
+    }
+
+    #[test]
+    fn unrelated_actions_do_not_share_symbols_in_the_same_view() {
+        let font = FontRef::try_from_slice(include_bytes!("../../assets/Phosphor.ttf")).unwrap();
+        for row in [
+            ["Продолжить монтаж","Смотреть","Продолжить проект"],
+            ["Очередь","Расшифровки","Журнал"],
+            ["Рабочий стол","В папке","Папка"],
+            ["К монтажу","В окно","Вид"],
+        ] {
+            let codes = row.map(|label| w::icon_for(label).unwrap());
+            for (i,c) in codes.iter().enumerate() {
+                assert_ne!(font.glyph_id(*c).0,0,"{}",row[i]);
+                assert!(!codes[..i].contains(c),"{}",row[i]);
+            }
+        }
+        assert_eq!(w::icon_for("Продолжить"), w::icon_for("Смотреть"));
+        assert_eq!(w::icon_for("Рабочий стол"),Some('\u{e560}'));
+        assert_eq!(w::icon_for("Редактор"),Some('\u{e3b4}'));
+    }
+
+    #[test]
+    fn compact_buttons_keep_spoken_actions_instead_of_symbols() {
+        for label in ["✕", "×", "‹", "›", "‹ Пик", "Пик ›", "▸", "←", "→", "↑", "↓", "+", "−"] {
+            assert_ne!(button_name(label, Kind::Soft), label);
+        }
+        for action in ["Выбрать все", "Показать в папке", "На стол", "Скопировать описание"] {
+            assert_eq!(button_name(action, Kind::Soft), action);
+        }
+        assert_eq!(button_name("✕", Kind::Ghost), "Удалить");
+        assert_ne!(button_name("‹", Kind::Soft), button_name("›", Kind::Soft));
+    }
+
+    #[test]
+    fn editor_groups_and_audio_actions_fit_their_original_rows() {
+        let ctx = Context::default();
+        w::setup_fonts(&ctx);
+        let font = FontRef::try_from_slice(include_bytes!("../../assets/Phosphor.ttf")).unwrap();
+        let actions = ["Убрать звук", "Вернуть звук", "Запикать", "Добавить аудио", "Настроить аудио"];
+        for action in actions {
+            assert_ne!(font.glyph_id(w::icon_for(action).unwrap()).0, 0, "{action}");
+            assert_eq!(button_name(action, Kind::Soft), action);
+        }
+        assert_ne!(w::icon_for("Сохранить как шаблон"), w::icon_for("Применить шаблон"));
+        assert_eq!(disclosure("+  2 с"), None);
+        assert_eq!(disclosure("−"), None);
+        let title = "Следить за человеком · в клипе";
+        assert_eq!(w::icon_parts(&format!("+  {title}")), (Some('\u{e13a}'), title));
+        assert_eq!(w::icon_parts(&format!("−  {title}")), (Some('\u{e136}'), title));
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+            let mut widths = [0.; 3];
+            ctx.run_ui(raw, |ui| {
+                let width = |name: &str| w::button_width(ui, name);
+                widths[0] = width("Убрать звук") + width("Запикать") + width("Настроить аудио")
+                    + 2. * ui.spacing().item_spacing.x;
+                widths[1] = width(&format!("+  {title}"));
+                widths[2] = width(&format!("−  {title}"));
+            }).textures_delta.clear();
+            assert!(widths[0] <= 440., "audio at {scale}: {widths:?}");
+            assert!(widths[1] <= 270., "group at {scale}: {widths:?}");
+            assert_eq!(widths[1], widths[2]);
+        }
+    }
+
+    #[test]
+    fn small_icons_and_labels_keep_their_centres_at_windows_scales() {
+        let ctx = Context::default();
+        w::setup_fonts(&ctx);
+        let at = pos2(170., 44.);
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut baseline_px = None;
+            for label in ["Клипы", "Записи", "Рабочий стол", "Видео", "Редактор", "История",
+                          "Список", "Карточки", "Найти моменты", "Режиссёр"] {
+                let mut raw = egui::RawInput::default();
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                let mut reference = 0.;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    // Measure independent rasterized glyphs, without including
+                    // accents and tails specific to each caption.
+                    let middle = |s: &str| {
+                        let g = ui.painter().layout_no_wrap(s.into(), w::fb(w::T_TEXT), Color32::WHITE);
+                        g.mesh_bounds.center().y - g.rows[0].glyphs[0].pos.y
+                    };
+                    reference = (middle("Н") + middle("н")) * 0.5;
+                    w::paint_content_with_icon(
+                        ui, at, label, w::fb(w::T_TEXT), Color32::WHITE, Color32::WHITE, None,
+                    );
+                });
+                out.textures_delta.clear();
+                assert!((out.pixels_per_point - scale).abs() < 0.001);
+                let visible = |s: &str| out.shapes.iter().find_map(|part| match &part.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == s => Some(t.visual_bounding_rect()),
+                    _ => None,
+                }).unwrap();
+                let icon = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Circle(_) | egui::Shape::LineSegment{..} | egui::Shape::Path(_)
+                        => Some(s.shape.visual_bounding_rect()),
+                    _ => None,
+                }).fold(Rect::NOTHING,Rect::union);
+                let text = visible(label);
+                assert!(icon.width() > 5. && icon.height() > 5., "{label} {scale}");
+                assert!(text.left() - icon.right() >= 4., "{label} {scale}");
+                let baseline = out.shapes.iter().find_map(|part| match &part.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => {
+                        let row = &t.galley.rows[0];
+                        Some(t.pos.y + row.pos.y + row.glyphs[0].pos.y)
+                    }
+                    _ => None,
+                }).unwrap();
+                let px = (baseline * scale).round();
+                assert_eq!(*baseline_px.get_or_insert(px), px, "{label} {scale}");
+                assert!((px + reference * scale - at.y * scale).abs() <= 0.51, "{label} {scale}");
+                assert!((icon.center().y - at.y).abs() < 0.75, "{label} {scale}");
+            }
+        }
     }
 
     #[test]
@@ -263,7 +294,7 @@ mod tests {
         let tones = [("", ""), ("azure", "529ef4"), ("fuchsia", "d76abe"),
             ("indigo", "1d49a7"), ("spectrum", "ffc000"), ("mono", "000000"),
             ("scarlet", "f10200"), ("honey", "e6cb57"), ("lime", "bcce61"), ("", "15aa86")];
-        for theme in ["dark", "light", "glass_light", "glass_dark"] {
+        for theme in ["dark", "light", "glass_light", "glass_dark", "ny", "ny_dark", "oled"] {
             for calm in [false, true] {
                 let mut cfg = crate::store::Config { theme: theme.into(), logo_calm: calm, ..Default::default() };
                 let expected = Skin::from_cfg(&cfg);
@@ -272,13 +303,7 @@ mod tests {
                     cfg.accent = value.into();
                     let actual = Skin::from_cfg(&cfg);
                     assert!(actual == expected, "{theme} {id} {value}");
-                    for base in COMMON.iter().map(|x| x.0).chain(SETTINGS_BASE).chain([0xeae0,0xe210]) {
-                        for hovered in [false, true] {
-                            for clips in [false, true] {
-                                assert_eq!(actual.glyph(rune(base), hovered, clips), expected.glyph(rune(base), hovered, clips));
-                            }
-                        }
-                    }
+                    assert_eq!(actual.calm,calm);
                 }
             }
         }

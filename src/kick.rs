@@ -304,7 +304,7 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
 // ---------- живой чат ----------
 
 /// Чтение чата эфира в отдельном потоке. on_message вызывается на каждое сообщение.
-pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, online:std::sync::Arc<AtomicBool>, on_message: impl Fn(&str, &str) + Send + 'static) {
+pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, online:std::sync::Arc<AtomicBool>, on_message: impl Fn(&str, &str, bool) + Send + 'static) {
     std::thread::spawn(move || {
         // (номер канала, номер комнаты чата)
         let mut ids = (0u64, 0u64);
@@ -419,22 +419,29 @@ fn ws_take(buf: &mut Vec<u8>) -> Option<(u8, bool, Vec<u8>)> {
 }
 
 /// Автор и текст сообщения чата из одной строки сервера. Смайлики Kick «[emote:123:имя]» превращаются в «имя».
-fn chat_message(line: &str) -> Option<(String, String)> {
+fn chat_message(line: &str, room: u64) -> Option<(String, String, bool)> {
     let v: Value = serde_json::from_str(line).ok()?;
+    if v["push"]["channel"] != format!("chatrooms.{room}.v2") { return None; }
     let ev = &v["push"]["pub"]["data"];
-    if !s(ev, "event").ends_with("ChatMessageEvent") {
+    if s(ev, "event").rsplit('\\').next() != Some("ChatMessageEvent") {
         return None;
     }
     let d: Value = serde_json::from_str(ev["data"].as_str()?).ok()?;
     let text = s(&d, "content");
-    let text = regex::Regex::new(r"\[emote:\d+:([^\]]*)\]").unwrap().replace_all(&text, "$1 ").trim().to_string();
+    static EMOTES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // An emote name must not manufacture a leading !command.
+    let text = EMOTES.get_or_init(||regex::Regex::new(r"\[emote:\d+:([^\]]*)\]").unwrap())
+        .replace_all(&text, |caps:&regex::Captures<'_>| format!("{} ",caps[1].trim_start().trim_start_matches('!')))
+        .trim().to_string();
     let sender = &d["sender"];
     let id = n(sender, "id");
     let author = if id != 0 { id.to_string() } else { s(sender, "username") };
-    (!text.is_empty()).then_some((author, text))
+    let moderator=sender["identity"]["badges"].as_array().is_some_and(|badges|
+        badges.iter().any(|b|matches!(b["type"].as_str(),Some("moderator"|"broadcaster"))));
+    (!text.is_empty()).then_some((author, text, moderator))
 }
 
-fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str, &str)) -> std::io::Result<()> {
+fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str, &str, bool)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
     if crate::proxy::configured() {
         return Err(bad("чат Kick не поддерживает прокси; прямое соединение отключено"));
@@ -497,9 +504,9 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, 
                             }
                             if line.trim() == "{}" {
                                 ws_send(&mut tls, 1, b"{}")?;
-                            } else if let Some((author, m)) = chat_message(line) {
+                            } else if let Some((author, m, moderator)) = chat_message(line,room) {
                                 online.store(true,Ordering::Release);
-                                on_message(&author, &m);
+                                on_message(&author, &m, moderator);
                             }
                         }
                     }
@@ -580,13 +587,15 @@ mod tests {
     #[test]
     fn chat_message_text() {
         let line = r#"{"push":{"channel":"chatrooms.1.v2","pub":{"data":{"event":"App\\Events\\ChatMessageEvent","data":"{\"content\":\"gg [emote:37226:KEKW] wp\"}"}}}}"#;
-        assert_eq!(chat_message(line), Some((String::new(), "gg KEKW  wp".into())));
+        assert_eq!(chat_message(line,1), Some((String::new(), "gg KEKW  wp".into(), false)));
+        assert!(chat_message(line,2).is_none());
+        assert!(!chat_message(&line.replace("gg [emote:37226:KEKW]","[emote:1:!clip]"),1).unwrap().1.starts_with('!'));
         let named = line.replace(r#"\"content\""#, r#"\"sender\":{\"username\":\"abc\"},\"content\""#);
-        assert_eq!(chat_message(&named).unwrap().0, "abc");
+        assert_eq!(chat_message(&named,1).unwrap().0, "abc");
         let identified = named.replace(r#"\"username\""#, r#"\"id\":42,\"username\""#);
-        assert_eq!(chat_message(&identified).unwrap().0, "42");
-        assert_eq!(chat_message("{}"), None);
-        assert_eq!(chat_message(r#"{"push":{"pub":{"data":{"event":"Other","data":"{}"}}}}"#), None);
+        assert_eq!(chat_message(&identified,1).unwrap().0, "42");
+        assert_eq!(chat_message("{}",1), None);
+        assert_eq!(chat_message(r#"{"push":{"pub":{"data":{"event":"Other","data":"{}"}}}}"#,1), None);
     }
 
     #[test]

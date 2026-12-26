@@ -61,7 +61,7 @@ struct Covers {
     jobs: HashMap<String, Job<egui::ColorImage>>,
 }
 impl Covers {
-    fn show(&mut self, ui: &Ui, p: &Pal, t: &Title, r: Rect) {
+    fn show(&mut self, ui: &Ui, p: &Pal, t: &Title, r: Rect, owner: &egui::Response) {
         if !ui.is_rect_visible(r) {
             return;
         }
@@ -72,13 +72,16 @@ impl Covers {
             return;
         }
         let paint = ui.painter();
-        paint.rect_filled(r, 10, p.soft);
-        w::icon(
+        let surface = if p.glass { cards::neutral(p, 0.065) } else { p.soft };
+        paint.rect_filled(r, 10, surface);
+        w::icon_hover_for(
             ui,
             r.center(),
             '\u{e8c2}',
             (r.width() * 0.22).min(42.),
             p.muted,
+            owner.id.with(("poster", &t.id)),
+            owner.hovered() || owner.has_focus(),
         );
         if !self.textures.contains_key(&t.id)
             && self.jobs.len() < 4
@@ -364,9 +367,7 @@ impl State {
                 let busy = self.search_job.is_some();
                 go = w::button(ui, p, if busy { "Ищу…" } else { "Найти" }, Kind::Accent).clicked();
                 if can_clear {
-                    clear = w::button(ui, p, "✕", Kind::Soft)
-                        .on_hover_text("Очистить поиск")
-                        .clicked();
+                    clear = w::clear_button(ui, p, "Очистить поиск").clicked();
                 }
             },
         );
@@ -431,7 +432,7 @@ impl State {
                 w::empty(
                     ui,
                     p,
-                    '\u{e721}',
+                    '\u{e30c}',
                     "Ничего не нашлось",
                     "Попробуй оригинальное название или вставь ссылку на карточку.",
                 );
@@ -901,9 +902,8 @@ impl State {
             );
         }
         ui.add_space(w::GAP_S);
-        egui::ScrollArea::vertical()
+        w::modal_scroll(190.)
             .id_salt("batch")
-            .max_height(190.)
             .show_rows(ui, 25., batch.files.len(), |ui, range| {
                 for (n, file) in &batch.files[range] {
                     ui.horizontal(|ui| {
@@ -1025,7 +1025,7 @@ impl State {
                     Some(("Нет подписанных глав заставки или титров в открытом видео.", "Открыть выбор источника"))
                 };
                 if missing.is_none() {
-                    ui.checkbox(&mut self.skip_chapters, "Пропуск заставок и титров")
+                    w::check(ui,p,&mut self.skip_chapters, "Пропуск заставок и титров")
                         .on_hover_text("Только при просмотре. Границы отрывка и экспорт не меняются.");
                 } else {
                     sheet |= w::feature_button_help(ui, p, "Пропуск заставок и титров", Kind::Soft, missing).1;
@@ -1137,10 +1137,8 @@ impl State {
                 });
                 ui.add_space(w::GAP_S);
                 let space = (area.y - 145.).max(130.);
-                egui::ScrollArea::vertical()
+                w::modal_scroll(space)
                     .id_salt(("sources", &t.id))
-                    .min_scrolled_height(space.min(385.))
-                    .max_height(space)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width() - 3.);
                         self.source_panel(ui, p, &mut ed.shelf, &mut t, eng);

@@ -69,6 +69,32 @@ fn items(tab: usize) -> &'static [Item] {
     [GIFS, TWITCH, STICKERS][tab]
 }
 
+fn source_link(ui: &mut egui::Ui, label: &str, url: impl ToString) -> egui::Response {
+    let font = w::f(w::T_HINT);
+    // Keep the native link's name, text selection and wrap point. Only its
+    // original arrow is transparent, leaving exactly its advance for the vector.
+    let mut job = egui::text::LayoutJob::default();
+    for run in [
+        RichText::new(format!("{label} ")).font(font.clone()),
+        RichText::new("\u{2197}").font(font.clone()).color(egui::Color32::TRANSPARENT),
+    ] {
+        run.append_to(&mut job, ui.style(), egui::FontSelection::Default, ui.text_valign());
+    }
+    let link = ui.hyperlink_to(job, url);
+    // In horizontal_wrapped the cursor ends on the last line even if the
+    // link's bounding rectangle spans more than one line.
+    let row = ui.cursor();
+    let right = row.left() - ui.spacing().item_spacing.x;
+    let ink = ui.visuals().hyperlink_color;
+    let line = ui.painter().layout_no_wrap("Нн".into(), font.clone(), ink);
+    let y = row.center().y - line.size().y * 0.5 - w::label_top(ui.painter(), &line, 0.);
+    let advance = ui.fonts_mut(|f| f.glyph_width(&font, '\u{2197}'));
+    let size = (advance + 1.5).clamp(10., w::T_HINT);
+    let center = egui::pos2(right - advance.max(size) * 0.5, y);
+    w::icon_hover_for(ui, center, '\u{e5de}', size, ink, link.id, link.hovered() || link.has_focus());
+    link
+}
+
 impl Item {
     fn url(self, tab: usize, thumb: bool) -> String {
         let file = if thumb && !self.thumb.is_empty() { self.thumb } else { self.file };
@@ -105,6 +131,12 @@ pub struct ReadyMedia {
     pub aspect: f64,
     pub duration: Option<f64>,
     pub name: String,
+}
+
+pub(crate) fn prepare_local(path:&Path)->Result<ReadyMedia,String>{
+    let name=path.file_stem().unwrap_or_default().to_string_lossy();
+    let bytes=read_bounded(BufReader::new(fs::File::open(path).map_err(|e|e.to_string())?))?;
+    prepare(&cache(),&bytes,&name,None)
 }
 
 enum Thumbnail {
@@ -160,11 +192,7 @@ impl Library {
     }
 
     pub fn import_file(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.start_import(ctx, move || {
-            let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-            let bytes = read_bounded(BufReader::new(fs::File::open(&path).map_err(|e| e.to_string())?))?;
-            prepare(&cache(), &bytes, &name, None)
-        });
+        self.start_import(ctx, move || prepare_local(&path));
     }
 
     fn add_online(&mut self, ctx: &egui::Context, item: Entry) {
@@ -378,7 +406,7 @@ impl Library {
                             self.query="Giphy stickers".into(); launch=Some(1);
                         }
                         w::label(ui,p,"Поиск в Openverse",w::T_HINT,true);
-                        ui.hyperlink_to(RichText::new("Искать на GIPHY ↗").font(w::f(w::T_HINT)),catalog::giphy(&self.query))
+                        source_link(ui,"Искать на GIPHY",catalog::giphy(&self.query))
                             .on_hover_text("Открыть запрос в браузере. Для своего файла нажми «Импорт файла…».");
                     });
                 }
@@ -462,15 +490,19 @@ impl Library {
                 }
                 ui.add_space(w::GAP_S);
                 ui.horizontal_wrapped(|ui|{
-                    let source=if self.results.is_some() {if self.tab==2 {"Открыть набор ↗"} else {"Оригинал ↗"}}
+                    let source=if self.results.is_some() {if self.tab==2 {"Открыть набор"} else {"Оригинал"}}
                         else {["Wikimedia Commons","Twitch","Примеры Telegram · MIT"][self.tab]};
                     if let Some(item)=&self.selected {
-                        ui.hyperlink_to(RichText::new(source).font(w::f(w::T_HINT)),&item.source);
+                        if self.results.is_some() {
+                            source_link(ui,source,&item.source);
+                        } else {
+                            ui.hyperlink_to(RichText::new(source).font(w::f(w::T_HINT)),&item.source);
+                        }
                         if !item.credit.is_empty(){
                             ui.add(egui::Label::new(RichText::new(&item.info).font(w::f(w::T_HINT)).color(p.muted)).truncate()).on_hover_text(&item.credit);
                         }
                     } else if let Some(page)=&self.results {
-                        ui.hyperlink_to(RichText::new(if self.tab==0 {"Openverse ↗"} else {source}).font(w::f(w::T_HINT)),&page.source);
+                        source_link(ui,if self.tab==0 {"Openverse"} else {source},&page.source);
                     } else {w::label(ui,p,source,w::T_HINT,true);}
                     if matches.iter().any(|item|matches!(self.thumbs.get(&item.id),Some(Thumbnail::Failed|Thumbnail::Gone)))
                         && w::button(ui,p,"Обновить превью",Kind::Ghost).clicked() {
@@ -846,6 +878,65 @@ fn encode_mov(dir: &Path, input: Vec<OsString>, image_frames: bool) -> Result<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_links_keep_native_rect_focus_and_enter() {
+        // A bare egui context collects the platform command without dispatching it.
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let url = "https://example.invalid/source?item=17&lang=ru";
+        for scale in [1., 1.25, 1.5] {
+            for width in [245., 562.] {
+                for label in ["Искать на GIPHY", "Открыть набор", "Оригинал", "Openverse"] {
+                    let frame = |vector: bool, enter: Option<bool>| {
+                        let mut raw = egui::RawInput::default();
+                        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                        if let Some(pressed) = enter {
+                            raw.events.push(egui::Event::Key {
+                                key: egui::Key::Enter, physical_key: None, pressed,
+                                repeat: false, modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                        let mut response = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            ui.set_width(width);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(180.);
+                                let link = if vector {
+                                    source_link(ui, label, url)
+                                } else {
+                                    ui.hyperlink_to(RichText::new(format!("{label} \u{2197}")).font(w::f(w::T_HINT)), url)
+                                };
+                                if vector && enter.is_none() { link.request_focus(); }
+                                response = Some(link);
+                            });
+                        });
+                        out.textures_delta.clear();
+                        let urls: Vec<_> = out.platform_output.commands.into_iter().filter_map(|command| {
+                            if let egui::OutputCommand::OpenUrl(open) = command {
+                                Some((open.url, open.new_tab))
+                            } else { None }
+                        }).collect();
+                        if enter == Some(true) {
+                            assert_eq!(urls, [(url.to_string(), false)]);
+                        } else {
+                            assert!(urls.is_empty());
+                        }
+                        response.unwrap()
+                    };
+                    let old = frame(false, None);
+                    for enter in [None, Some(true), Some(false)] {
+                        let link = frame(true, enter);
+                        assert_eq!(old.id, link.id);
+                        assert_eq!(old.rect, link.rect, "{label}, {width}, {scale}");
+                        assert_eq!(old.interact_rect, link.interact_rect);
+                        assert_eq!(old.sense, link.sense);
+                        assert!(link.has_focus());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore="Публичные каталоги Telegram и Openverse, локальные FFmpeg и FFprobe"]

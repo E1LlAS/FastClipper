@@ -30,15 +30,18 @@ pub(super) fn plan(size: (u32, u32), duration: f64, graph: &str, progress: &Prog
     if !ff::GPU_ON.load(Ordering::Relaxed) || progress.cancelled() {
         return Plan::default();
     }
-    if duration < 30. || !graph.contains("[soft") {
+    if !crate::performance::filters() || duration < 30. || !graph.contains("[soft") {
         return Plan {
             opencl: false,
             encoder: true,
         };
     }
-    static PLANS: std::sync::LazyLock<Mutex<HashMap<(u32, u32), Plan>>> =
+    static PLANS: std::sync::LazyLock<Mutex<HashMap<(u32, u32), (u64, u32, Plan)>>> =
         std::sync::LazyLock::new(Default::default);
-    if let Some(plan) = PLANS.lock().unwrap().get(&size) {
+    let epoch = ff::gpu_epoch();
+    let threads = crate::performance::threads();
+    if let Some((last, count, plan)) = PLANS.lock().unwrap().get(&size)
+        && *last == epoch && *count == threads {
         return *plan;
     }
     // Give hardware enough work to amortize device creation. Limit
@@ -84,8 +87,8 @@ pub(super) fn plan(size: (u32, u32), duration: f64, graph: &str, progress: &Prog
         opencl: faster(true),
         encoder: faster(false),
     };
-    if !progress.cancelled() {
-        PLANS.lock().unwrap().insert(size, plan);
+    if !progress.cancelled() && ff::gpu_epoch() == epoch {
+        PLANS.lock().unwrap().insert(size, (epoch, threads, plan));
     }
     plan
 }

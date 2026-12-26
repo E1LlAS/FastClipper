@@ -367,7 +367,7 @@ mod tests {
         editor.e.ranges.push(crate::edit::Range{t0:0.3,t1:0.9,cut:false,beep:crate::censor::DEFAULT, sound: Default::default()});
         editor.export_test();
         let rendered=loop {
-            if let Event::Edited(result)=rx.recv_timeout(Duration::from_secs(60)).unwrap(){
+            if let Event::Edited {result,..}=rx.recv_timeout(Duration::from_secs(60)).unwrap(){
                 break result.unwrap().clip;
             }
         };

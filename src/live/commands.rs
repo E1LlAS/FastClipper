@@ -276,6 +276,7 @@ mod tests {
         s.split_whitespace()
             .enumerate()
             .map(|(i, w)| Word {
+                alignment: None,
                 t0: i as f64 * 0.24,
                 t1: i as f64 * 0.24 + 0.20,
                 text: w.into(),

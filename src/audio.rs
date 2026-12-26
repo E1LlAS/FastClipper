@@ -211,7 +211,8 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
     }
     let mut args: Vec<std::ffi::OsString> = if looped { vec!["-stream_loop".into(), "-1".into()] } else { vec![] };
     if let Some(path) = path {
-        args.extend([std::ffi::OsString::from("-ss"), format!("{from:.6}").into(), "-t".into(), format!("{:.6}", dur.max(0.1)).into(), "-i".into(), path.into()]);
+        if from > 0.0000005 { args.extend([std::ffi::OsString::from("-ss"), format!("{from:.6}").into()]); }
+        args.extend([std::ffi::OsString::from("-t"), format!("{:.6}", dur.max(0.1)).into(), "-i".into(), path.into()]);
         if let Some(n) = track { args.extend([std::ffi::OsString::from("-map"), format!("0:a:{n}").into()]); }
     } else {
         args.extend(["-f", "lavfi", "-i", &format!("anullsrc=r={rate}:cl=stereo:d={dur:.6}")].map(std::ffi::OsString::from));

@@ -393,7 +393,7 @@ mod tests {
     fn peaks_require_contrast_and_do_not_cluster() {
         assert_eq!(accent_times(&[-31.,-32.,-15.,-31.,-16.,-30.,-30.,-30.,-13.,-31.]),vec![2.,8.]);
         assert!(accent_times(&[-21.;12]).is_empty());
-        let words=[crate::subs::Word { t0:54.1,t1:54.8,text:"Ого".into() }];
+        let words=[crate::subs::Word { alignment: None, t0:54.1,t1:54.8,text:"Ого".into() }];
         assert_eq!(accent_times_with_words(&[-31.,-32.,-15.,-31.,-19.,-30.,-30.,-30.,-13.,-31.],50.,&words),vec![4.,8.]);
     }
     #[test]

@@ -288,7 +288,9 @@ fn explicit_local_family_is_selected_only_for_ui() {
     if !dir.join("arial.ttf").is_file() { return; }
     let (d,label)=definitions(&dir,"arial");
     assert_eq!(label,"Arial");
+    assert_eq!(d.families[&FontFamily::Proportional][0],"icons");
     assert_eq!(d.families[&FontFamily::Proportional][1],"selected_regular");
+    assert_eq!(d.families[&FontFamily::Name("bold".into())][0],"icons");
     assert_eq!(d.families[&FontFamily::Name("bold".into())][1],"selected_bold");
     let ctx=egui::Context::default();
     setup(&ctx,"arial");

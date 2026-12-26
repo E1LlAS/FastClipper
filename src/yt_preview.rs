@@ -236,7 +236,7 @@ impl Preview {
         self.selected = Some(id.clone());
         self.rows.push(YtVideo {
             id: id.clone(), title: "Тестовая запись трансляции — проверка нарезки и таймкодов в FastClipper".into(),
-            channel: "FastClipper".into(), length: 60, views: 15400, url: url.clone(), live: false,
+            channel: "FastClipper".into(), length: 60, views: 15400, url: url.clone(), live: false, date:String::new(),
         });
         if let Ok(img) = image::open(crate::store::app_dir().join("preview-test.jpg")) {
             let img = img.to_rgb8();
@@ -266,7 +266,8 @@ fn video_card(ui: &mut Ui, p: &Pal, v: &YtVideo, cover: Option<&egui::TextureHan
         egui::Image::new((tex.id(), thumb.size())).corner_radius(CornerRadius::same(7)).paint_at(ui, thumb);
     } else {
         painter.rect_filled(thumb, CornerRadius::same(7), p.field);
-        w::icon(ui, thumb.center(), '\u{e4fc}', 26.0, p.muted);
+        w::icon_hover_for(ui, thumb.center(), '\u{e4fc}', 26.0, p.muted, resp.id,
+            resp.enabled() && (resp.hovered() || resp.has_focus()));
     }
     if v.live || v.length > 0 {
         let time = if v.live { "В ЭФИРЕ".to_owned() } else { fmt_len(v.length as f64) };
@@ -312,13 +313,14 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
         else if clip.why.is_empty() { clip.title.clone() } else { format!("{} баллов  ·  {}", clip.score, clip.why) };
     let shown = fit_text(painter, &name, w::f(w::T_TEXT), r.width()-300.0, false);
     painter.text(pos2(r.left()+144.0, y), Align2::LEFT_CENTER, shown, w::f(w::T_TEXT), p.text);
-    painter.text(pos2(r.right()-51.0, y), Align2::RIGHT_CENTER, format!("Длина {}", fmt_len(clip.duration.round())), w::f(w::T_TEXT), p.muted);
+    painter.text(pos2(r.right()-51.0, y), Align2::RIGHT_CENTER, format!("Длина {}", crate::app::media_duration(clip.duration)), w::f(w::T_TEXT), p.muted);
     let tint = if resp.enabled() {
         w::accent_glyph_between(p, p.muted, base_fill, p.soft_hover, row_fill, false)
     } else { p.muted };
-    w::icon(ui, pos2(r.right()-20.0, y), '\u{e3b4}', 16.0, tint);
+    w::icon_hover_for(ui, pos2(r.right()-20.0, y), '\u{e3b4}', 16.0, tint, resp.id,
+        resp.enabled() && (resp.hovered() || resp.has_focus()));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{}\nНачало {}  ·  Длина {}", clip.title, time, fmt_len(clip.duration.round()))).clicked()
+        .on_hover_text(format!("{}\nНачало {}  ·  Длина {}", clip.title, time, crate::app::media_duration(clip.duration))).clicked()
 }
 
 #[cfg(test)]

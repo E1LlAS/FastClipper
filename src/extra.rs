@@ -237,6 +237,7 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
 
 #[derive(Clone, Debug, Default)]
 pub struct YtVideo {
+    pub date: String,
     pub id: String,
     pub title: String,
     pub channel: String,
@@ -249,6 +250,8 @@ pub struct YtVideo {
 fn yv(e: &Value) -> YtVideo {
     let id = e["id"].as_str().unwrap_or("").to_string();
     YtVideo {
+        date: ["release_date","upload_date"].iter().find_map(|k|e[*k].as_str().and_then(|d|
+            chrono::NaiveDate::parse_from_str(d,"%Y%m%d").ok())).map(|d|d.to_string()).unwrap_or_default(),
         title: e["title"].as_str().unwrap_or("").into(),
         channel: e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or("").into(),
         length: e["duration"].as_f64().unwrap_or(0.0) as u64,

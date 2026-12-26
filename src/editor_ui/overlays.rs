@@ -90,6 +90,7 @@ impl EditorUi {
             Layer::Text(i) => self.select_text(i),
             Layer::Blur(_) => {
                 self.e.layer = Some(layer);
+                self.studio.private_edit=false;
                 self.tool = BLUR_TOOL;
                 if self.tracks_expanded { self.tracks_preview = 1; }
             }
@@ -209,6 +210,7 @@ impl EditorUi {
 
     pub(super) fn tool_blurs(&mut self, ui: &mut Ui, p: &Pal) {
         self.auto_blur_ui(ui,p);
+        ui.push_id("studio-privacy",|ui|self.studio_privacy(ui,p));
         let mut selected = match self.e.layer {
             Some(Layer::Blur(i)) if i < self.e.blurs.len() => Some(i),
             _ => None,
@@ -252,6 +254,7 @@ impl EditorUi {
             });
             w::check(ui,p,&mut self.e.blurs[i].feather,"Мягкие края");
             self.overlay_times(ui,p,Layer::Blur(i));
+            self.animate_controls(ui,p,edit::studio::keys::Target::Blur(i));
         }
     }
 
@@ -345,7 +348,7 @@ impl EditorUi {
     }
 }
 
-fn region_part(b:Rect, pos:Pos2) -> Option<Part> {
+pub(super) fn region_part(b:Rect, pos:Pos2) -> Option<Part> {
     if !b.expand(7.).contains(pos) { return None; }
     let near = |x:f32,a:f32,b:f32| {
         let radius = ((b-a)*0.25).clamp(1.,7.);
@@ -361,7 +364,7 @@ fn region_part(b:Rect, pos:Pos2) -> Option<Part> {
     }
 }
 
-fn region_drag(mut b:Rect, part:Part, delta:Vec2, canvas:Rect) -> Rect {
+pub(super) fn region_drag(mut b:Rect, part:Part, delta:Vec2, canvas:Rect) -> Rect {
     if part == Part::Body {
         let shift = |v:f32,lo:f32,hi:f32| v.clamp(lo,hi.max(lo));
         return b.translate(vec2(shift(delta.x,canvas.left()-b.left(),canvas.right()-b.right()),

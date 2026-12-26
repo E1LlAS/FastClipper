@@ -160,6 +160,46 @@ impl Covers {
     }
 }
 impl App {
+    // Reuse thumbnail textures from the isolated FC_TEST profile. Do not query
+    // a real channel or load a remote cover for the designer screenshot tour.
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_local_recordings(&mut self, rows: bool) {
+        self.vod_login = self.cfg(|c| {
+            c.streamers.iter().find(|s| !crate::youtube_live::is(&s.login))
+                .map(|s| s.login.clone()).unwrap_or_default()
+        });
+        self.vods_for = self.vod_login.clone();
+        self.vods_loading = false;
+        self.vods_failed = false;
+        self.vod_rows = rows;
+        self.vod_sel = None;
+        self.vod_covers = Covers::default();
+        self.vods.clear();
+        self.go_tab(2, self.now());
+        if self.vod_login.is_empty() {
+            return;
+        }
+        for (i, c) in self.visible(0).into_iter().take(7).enumerate() {
+            let id = (200_000_000 + i).to_string();
+            if let Some(super::Thumb::Ready(texture)) = self.thumbs.get(&c.id) {
+                self.vod_covers.entries.insert(id.clone(), Entry::Ready(texture.clone()));
+            }
+            self.vods.push(twitch::Vod {
+                id,
+                title: c.title,
+                length: 4600 + 891 * i as u64,
+                date: format!("2026-12-{}T20:20:00Z", 24 - i),
+                views: 1729 + 256 * i as u64,
+                game: ["Just Chatting", "Minecraft", "Counter-Strike 2"][i % 3].into(),
+                login: self.vod_login.clone(),
+                ..Default::default()
+            });
+        }
+        if rows {
+            self.vod_sel = self.vods.first().map(|v| v.id.clone());
+        }
+    }
+
     pub(super) fn recordings_grid(&mut self, ui: &mut Ui, p: &Pal, h: f32) -> bool {
         self.vod_covers.poll(ui.ctx());
         let mut open = false;
@@ -170,7 +210,7 @@ impl App {
             h,
             |ui, i, rect| {
                 let v = &self.vods[i];
-                let date = v.date.chars().take(10).collect::<String>();
+                let date = super::catalog_ui::date_label(&v.date);
                 let meta = if v.game.is_empty() {
                     date
                 } else {
@@ -186,6 +226,8 @@ impl App {
                     title,
                     meta: &meta,
                     score: None,
+                    viewer_mark: false,
+                    multi_select: false,
                     duration: v.length as f64,
                     selected: self.vod_sel.as_ref() == Some(&v.id),
                     cover: self.vod_covers.get(ui.ctx(), v),

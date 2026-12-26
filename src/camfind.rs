@@ -25,15 +25,20 @@ impl Finder {
             cpu:None,
         }
     }
-    fn find(&mut self, gray:&[u8],w:usize,h:usize)->Vec<Face>{
+    fn find(&mut self, gray:&[u8],w:usize,h:usize,current:&dyn Fn()->bool)->Vec<Face>{
+        if !current() || !crate::store::neural(){return vec![];}
         #[cfg(windows)]
-        if let Some(engine)=&self.gpu {
-            match engine.faces(gray,w,h) {
-                Ok(faces)=>return faces,
-                Err(err)=>{
+        if let Some(engine)=&mut self.gpu {
+            match engine.faces(gray,w,h,current) {
+                Ok(faces)=>{
+                    if engine.device()=="CPU" {GPU_FALLBACK.store(true,std::sync::atomic::Ordering::Relaxed);}
+                    return faces;
+                }
+                Err(_) if !current() || !crate::store::neural()=>return vec![],
+                Err(_)=>{
                     self.gpu=None;
                     GPU_FALLBACK.store(true,std::sync::atomic::Ordering::Relaxed);
-                    crate::diagnostics::record(format_args!("Вебка | сбой DirectX {:?}, дальше CPU",err.code()));
+                    crate::diagnostics::record(format_args!("Вебка | UltraFace недоступен, подключаю SeetaFace на CPU"));
                 }
             }
         }
@@ -49,6 +54,23 @@ impl Finder {
 }
 
 pub(crate) use scan::scan_frames;
+
+/// Reuse the installed UltraFace/Seeta detector on already decoded frames.
+/// Report normalized coordinates in the supplied crop, without mutations
+/// to the pre-existing webcam layout analysis.
+pub(crate) struct FaceFinder(Finder);
+impl FaceFinder {
+    pub(crate) fn new()->Self{Self(Finder::new())}
+    pub(crate) fn device(&self)->&'static str{
+        #[cfg(windows)]
+        if let Some(ref engine)=self.0.gpu{return engine.device();}
+        "CPU"
+    }
+    pub(crate) fn boxes(&mut self,gray:&[u8],w:usize,h:usize,stop:&std::sync::atomic::AtomicBool)->Vec<Rect4>{
+        if w<20 || h<20 || w.checked_mul(h)!=Some(gray.len()){return vec![]}
+        self.0.find(gray,w,h,&||!stop.load(std::sync::atomic::Ordering::Relaxed)).into_iter().map(|b|b.rect().map(|v|v.clamp(0.,1.))).collect()
+    }
+}
 
 /// Выбираем самое большое окно нужной пропорции без пересечения с
 /// исходной вебкой. Даже если для вывода вебку подрезали, в исходнике
@@ -254,7 +276,7 @@ fn grab(path: &str, t: f64, w: usize, h: usize) -> Option<Vec<u8>> {
 /// or the existing layout detector. A missing or ambiguous face is not a cut.
 pub(crate) fn track_window(path: &str, times: &[f64], bounds: Rect4, stop: &std::sync::atomic::AtomicBool) -> Vec<(f64, Option<Rect4>)> {
     use std::sync::atomic::Ordering;
-    if !crate::store::neural() {return vec![];}
+    let Ok(_ai) = crate::performance::acquire_ai(stop) else {return vec![];};
     let mut model=Finder::new();
     let [x0,y0,x1,y1] = bounds;
     let (left,top,right,bottom) = ((x0*FW as f64) as usize,(y0*FH as f64) as usize,
@@ -277,7 +299,7 @@ pub(crate) fn track_window(path: &str, times: &[f64], bounds: Rect4, stop: &std:
                 .map(|p| ((299*p[0] as u32 + 587*p[1] as u32 + 114*p[2] as u32) / 1000) as u8));
         }
         let mut candidates = Vec::new();
-        for f in model.find(&pixels,width,height) {
+        for f in model.find(&pixels,width,height,&||!stop.load(Ordering::Relaxed)) {
             let [l,t,r,b]=f.rect();
             let r=[(left as f64+l*width as f64)/FW as f64,(top as f64+t*height as f64)/FH as f64,
                 (left as f64+r*width as f64)/FW as f64,(top as f64+b*height as f64)/FH as f64];
@@ -348,18 +370,19 @@ pub fn analyze(path: &str, dur: f64) -> Layout {
 
 pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout {
     if !crate::store::neural() || !current() || !dur.is_finite() || dur <= 0. { return Layout::Unknown; }
+    let Ok(_ai) = crate::performance::acquire_ai_while(&current) else {return Layout::Unknown;};
     let mut det=Finder::new();
     let mut gray: Vec<Vec<f32>> = vec![];
     let mut faces: Vec<Face> = vec![];
     for k in 0..N {
-        if !current() { return Layout::Unknown; }
+        if !current() || !crate::store::neural() { return Layout::Unknown; }
         let t = dur * (0.05 + 0.9 * k as f64 / (N - 1) as f64);
         let Some(big) = grab(path, t, FW, FH) else { continue };
-        if !current() { return Layout::Unknown; }
+        if !current() || !crate::store::neural() { return Layout::Unknown; }
         let fi = gray.len();
         // лица на крупном кадре
         let g8: Vec<u8> = big.chunks_exact(3).map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8).collect();
-        faces.extend(det.find(&g8,FW,FH).into_iter().map(|f| Face{frame:fi,..f}));
+        faces.extend(det.find(&g8,FW,FH,&current).into_iter().map(|f| Face{frame:fi,..f}));
         // яркость для краёв: уменьшаем до 640x360 усреднением
         let mut g = vec![0f32; W * H];
         for y in 0..H {
@@ -376,7 +399,7 @@ pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout
         }
         gray.push(g);
     }
-    if !current() { return Layout::Unknown; }
+    if !current() || !crate::store::neural() { return Layout::Unknown; }
     with_player(detect(&gray, &faces), &gray)
 }
 
@@ -642,14 +665,28 @@ fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
     }
     // Устойчивую вебку не отменяют крупные лица из игры или второго окна.
     // Статичная аватарка на фоне полноценного крупного плана — исключение.
-    if let Some((half, _, [l, _, r, _], fi)) = best {
-        // Линии на полках и стенах позади крупного лица могут составить
-        // прямоугольник. У крупного плана по центру нет врезки у края.
-        let (x, y) = tracks[fi].face.center();
-        if half && tracks[fi].face.h > H as f32 * 0.22 && r-l > W * 45 / 100
-            && (x - W as f32*0.5).abs() < W as f32*0.18
-            && (y - H as f32*0.5).abs() < H as f32*0.22 {
-            return Layout::Full;
+    if let Some((half, _, bounds @ [l, top, r, bottom], fi)) = best {
+        // Полки, узор и края картины за ведущим могут сложиться в ложное
+        // окно. Проверяем покрытие сторон до уточнения краёв, пока маски
+        // и координаты ещё принадлежат одному и тому же прямоугольнику.
+        let face = tracks[fi].face;
+        let (x, y) = face.center();
+        if half && face.h > H as f32 * 0.22
+            && (x - W as f32 * 0.5).abs() < W as f32 * 0.18
+            && (y - H as f32 * 0.5).abs() < H as f32 * 0.22
+        {
+            // Реальную боковую врезку, двух ведущих и окно с хотя бы
+            // одной чёткой внутренней границей эта отсечка не затрагивает.
+            let weak_portrait = (bottom - top) * 100 > H * 65
+                && l > 0 && r < W - 1
+                && (x - (l + r) as f32 * 0.5).abs() > (r - l) as f32 * 0.15
+                && vcov(l, top, bottom).max(vcov(r, top, bottom)) < 0.70
+                && (top == 0 || hcov(top, l, r) < 0.70)
+                && (bottom == H - 1 || hcov(bottom, l, r) < 0.70)
+                && people_in(&tracks, fi, n, bounds).w <= face.w * 1.5;
+            if r - l > W * 45 / 100 || weak_portrait {
+                return Layout::Full;
+            }
         }
         if (!half || tracks[fi].movement < 0.22) && tracks.iter().any(|t|
             t.face.h > H as f32*0.20 && t.count*2 >= n && t.movement>0.55) {
@@ -800,6 +837,41 @@ mod tests {
     fn assert_separate(cam: Rect4, game: Rect4) {
         assert!(game[0] >= cam[2] || game[2] <= cam[0] || game[1] >= cam[3] || game[3] <= cam[1],
             "Камера {cam:?} попала в игру {game:?}");
+    }
+
+    #[test]
+    fn closeup_ignores_broken_background_lines_but_keeps_camera_edges() {
+        // A textured background covers 60% of each possible seam. A true
+        // inset with the same proportions also has a clean horizontal edge.
+        for (center, crisp, second, full) in [
+            (305., false, false, true),
+            (305., true,  false, false),
+            (244., false, false, false),
+            (305., false, true,  false),
+        ] {
+            let mut background = vec![40.; W * H];
+            for y in 0..264 {
+                if y % 5 < 3 {
+                    background[y * W + 105] = 90.;
+                    background[y * W + 382] = 90.;
+                }
+            }
+            for x in 105..=382 {
+                if crisp || x % 5 < 3 { background[264 * W + x] = 90.; }
+            }
+            let mut faces = Vec::new();
+            for frame in 0..N {
+                let shift = (frame % 3) as f32 - 1.;
+                faces.push(Face { frame, x: center - 54. + shift, y: 76., w: 108., h: 108. });
+                if second {
+                    faces.push(Face { frame, x: 127. + shift, y: 78., w: 100., h: 100. });
+                }
+            }
+            let layout = detect(&vec![background; N], &faces);
+            let case = format!("center={center} crisp={crisp} second={second} {layout:?}");
+            if full { assert_eq!(layout, Layout::Full, "{case}"); }
+            else { assert!(matches!(layout, Layout::Split { .. }), "{case}"); }
+        }
     }
 
     #[test]

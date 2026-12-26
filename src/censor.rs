@@ -5,6 +5,8 @@ use std::io::{self, Write};
 
 mod lexicon;
 use lexicon::explicit;
+mod alignment;
+pub(crate) use alignment::{Alignment, align};
 
 pub const DEFAULT: f32 = 0.45;
 
@@ -21,12 +23,18 @@ pub fn suggested(words: &[Word], start: f64, end: f64, existing: &[Range]) -> Ve
             continue;
         }
         let last = match lexicon::joined_end(&words[i..]) {
-            Some(t) => t,
+            Some(t) => words[i..].iter().take(5).find(|part| part.t1 == t).unwrap_or(w),
             None if (explicit(&w.text) && !lexicon::neutral_split(words,i))
-                || crate::user_words::matches(&w.text) => w.t1,
+                || crate::user_words::matches(&w.text) => w,
             None => continue,
         };
-        if last > start { speech.push(((w.t0 - start).max(0.0), (last - start).min(span))); }
+        let (from,to) = alignment::bounds(w,last);
+        // The aligned release may precede the caption end. Do not propose
+        // a second signal for a tail already assigned to the next word.
+        let core_end = last.t1.min(to);
+        if core_end > start {
+            speech.push(((w.t0 - start).max(0.0), (core_end - start).min(span), from-start, to-start));
+        }
     }
     if speech.is_empty() { return vec![]; }
     speech.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -45,18 +53,19 @@ pub fn suggested(words: &[Word], start: f64, end: f64, existing: &[Range]) -> Ve
         if right - left + EPS >= MIN {
             while first < speech.len() && speech[first].1 <= left + EPS { first += 1; }
             let base = out.len();
-            for &(a, b) in &speech[first..] {
+            for &(a, b, from, to) in &speech[first..] {
                 if a >= right - EPS { break; }
                 if b <= left + EPS { continue; }
                 // Запас применяем только к слышимой части слова, иначе у уже
                 // заглушённого слова появятся два лишних сигнала на краях.
-                let mut t0 = (a - 0.055).max(left);
-                let mut t1 = (b + 0.075).min(right);
+                let mut t0 = from.max(left);
+                let mut t1 = to.min(right);
                 if t1 - t0 < MIN {
                     t1 = (t0 + MIN).min(right);
                     t0 = (t1 - MIN).max(left);
                 }
                 if let Some(r) = out[base..].last_mut().filter(|r| r.t1 + 0.04 >= t0) {
+                    r.t0 = r.t0.min(t0);
                     r.t1 = r.t1.max(t1);
                 } else {
                     out.push(Range { t0, t1, cut: false, beep: DEFAULT, sound: Default::default() });
@@ -75,7 +84,7 @@ mod recognition_tests {
     fn words(parts: &[&str], step: f64) -> Vec<Word> {
         parts.iter().enumerate().map(|(i,part)| {
             let t0 = 10.1 + i as f64 * step;
-            Word { text: part.to_string(), t0, t1: t0 + 0.1 }
+            Word { alignment: None, text: part.to_string(), t0, t1: t0 + 0.1 }
         }).collect()
     }
 
@@ -396,7 +405,7 @@ mod tests {
     fn word_intervals_are_relative_and_repeat_safe() {
         for s in ["учёба","команда","страхуй","проект","рубля","прибор","песня","зебра"] { assert!(!explicit(s),"{s}"); }
         for s in ["БЛЯТЬ!","нахуя","охуеть","пиздец","ёбаный","заебал","shit..."] { assert!(explicit(s),"{s}"); }
-        let words = vec![Word {text:"блять".into(), t0:12.0, t1:12.4}, Word {text:"сука".into(), t0:12.5, t1:12.8}];
+        let words = vec![Word {alignment: None, text:"блять".into(), t0:12.0, t1:12.4}, Word {alignment: None, text:"сука".into(), t0:12.5, t1:12.8}];
         let r = suggested(&words,10.0,12.7,&[]);
         assert_eq!(r.len(),1);
         assert!(r[0].t0 < 2.0 && (r[0].t1-2.7).abs() < 0.0001);
@@ -408,7 +417,7 @@ mod tests {
 
     #[test]
     fn suggestions_cover_only_audible_parts_of_partially_edited_words() {
-        let words = [Word { text: "shit".into(), t0: 12.0, t1: 13.0 }];
+        let words = [Word { alignment: None, text: "shit".into(), t0: 12.0, t1: 13.0 }];
         // Ручные правки даны вперемешку. Две из них пересекаются.
         let edits = [
             Range { t0: 2.8, t1: 3.2, cut: false, beep: 0.17, sound: Default::default() },
@@ -432,9 +441,9 @@ mod tests {
     #[test]
     fn suggestions_keep_manual_gaps_and_trim_boundaries() {
         let words = [
-            Word { text: "shit".into(), t0: 10.45, t1: 11.2 },
-            Word { text: "fuck".into(), t0: 9.8, t1: 10.7 },
-            Word { text: "shit".into(), t0: 10.45, t1: 11.2 },
+            Word { alignment: None, text: "shit".into(), t0: 10.45, t1: 11.2 },
+            Word { alignment: None, text: "fuck".into(), t0: 9.8, t1: 10.7 },
+            Word { alignment: None, text: "shit".into(), t0: 10.45, t1: 11.2 },
         ];
         let edits = [
             Range { t0: -0.5, t1: 0.1, cut: true, beep: 0.0, sound: Default::default() },
@@ -452,7 +461,7 @@ mod tests {
 
     #[test]
     fn suggestions_keep_minimum_duration_without_overwriting_manual_audio() {
-        let word = [Word {text: "shit".into(), t0: 0.15, t1: 0.96}];
+        let word = [Word {alignment: None, text: "shit".into(), t0: 0.15, t1: 0.96}];
         let edits = [
             Range {t0: 0.0, t1: 0.4, cut: true, beep: 0.0, sound: Default::default()},
             Range {t0: 0.45, t1: 0.8, cut: false, beep: 0.0, sound: Default::default()},
@@ -476,7 +485,7 @@ mod tests {
         e.mode="frame".into();
         e.a=0.5; e.b=4.5;
         e.ranges=vec![Range { t0:1.0,t1:1.7,cut:false,beep:DEFAULT, sound: Default::default() },Range {t0:2.0,t1:2.5,cut:false,beep:0.0, sound: Default::default()}];
-        let word = [Word { text: "shit".into(), t0: 2.35, t1: 2.85 }];
+        let word = [Word { alignment: None, text: "shit".into(), t0: 2.35, t1: 2.85 }];
         let add = suggested(&word, e.a, e.b, &e.ranges);
         assert_eq!(add.len(), 1);
         assert_eq!(add[0].t1, 2.0);

@@ -28,7 +28,7 @@ pub(crate) fn is_pack(name: &str) -> bool {
     matches!(name, QWEN | SPEECH)
 }
 pub(crate) fn dir(tools: &Path, name: &str) -> PathBuf {
-    tools.with_file_name("models").join(name)
+    crate::storage::for_tools(tools).join(name)
 }
 pub(super) fn path(name: &str) -> PathBuf {
     dir(&store::tools_dir(), name)
@@ -230,14 +230,10 @@ fn clear_qwen_cache(root: &Path, entries: &[(&str, u64, &str)]) {
         if !portable::regular(&file).is_ok_and(|m| m.is_file() && m.len() == size) {
             continue;
         }
-        let Ok(owner) = store::OwnedMedia::inspect(&file) else {
-            continue;
-        };
-        if fs::read(&file).is_ok_and(|data| format!("{:x}", Sha256::digest(data)) == hash)
-            && owner.still_owned().unwrap_or(false)
-        {
-            let _ = fs::remove_file(&owner.path);
-        }
+        let _ = store::remove_matching(&file, |p| {
+            portable::regular(p).is_ok_and(|m| m.is_file() && m.len() == size)
+                && fs::read(p).is_ok_and(|data| format!("{:x}", Sha256::digest(data)) == hash)
+        });
     }
     // Never recurse into an unknown folder or delete user-added files.
     for folder in [&cache, &models, root] {
@@ -330,28 +326,44 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     fs::rename(&stage, &dst).map_err(|_| FILE_ERROR)?;
     Ok(())
 }
-pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
-    let d = dir(tools, name);
+/// Read-only verification of the private, pinned distribution. Never read or
+/// launch a system installation to identify a local model version.
+pub(crate) fn verify_installed(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
+    verify_at(&dir(tools, name), name, stop)
+}
+
+fn verify_at(d: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     if !is_pack(name)
         || !portable::regular(d.parent().ok_or(FILE_ERROR)?)?.is_dir()
-        || !portable::regular(&d)?.is_dir()
+        || !portable::regular(d)?.is_dir()
         || !portable::regular(&d.join(MARKER))?.is_file()
+        || portable::regular(&d.join(MARKER))?.len() != name.len() as u64
         || fs::read(d.join(MARKER)).ok().as_deref() != Some(name.as_bytes())
     {
         return Err("Не найден установленный FastClipper комплект.".into());
     }
-    portable::verify(&d, list(name), stop)?;
+    portable::verify(d, list(name), stop)?;
+    check(stop)
+}
+pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
+    let d = dir(tools, name);
+    if !is_pack(name) {
+        return Err("Не найден установленный FastClipper комплект.".into());
+    }
     check(stop)?;
-    // Remove only signed-off files from this profile. Shared Ollama or user files are never targets.
+    // Hold each model file and its marker before validating the complete set.
+    // The marker is last. Unknown files and shared runtimes are never listed.
+    let mut files = Vec::new();
     let mut dirs = std::collections::BTreeSet::new();
     for (p, _, _) in pins(name) {
         let f = d.join(p);
-        fs::remove_file(&f).map_err(|_| "Файл занят. Останови обработку и повтори удаление.")?;
         for parent in f.ancestors().skip(1).take_while(|p| *p != d) {
             dirs.insert(parent.to_owned());
         }
+        files.push(f);
     }
-    fs::remove_file(d.join(MARKER)).map_err(|_| FILE_ERROR)?;
+    files.push(d.join(MARKER));
+    store::remove_verified_group(&files, || verify_at(&d, name, stop))?;
     for folder in dirs.into_iter().rev() {
         let _ = fs::remove_dir(folder);
     }

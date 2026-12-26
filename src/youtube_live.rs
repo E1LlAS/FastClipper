@@ -433,20 +433,23 @@ fn chat_cursor(renderer: &Value) -> Option<(&str, u64)> {
     })
 }
 
-fn chat_message(action: &Value) -> Option<(&str, &str, String)> {
+fn chat_message(action: &Value) -> Option<(&str, &str, String, bool)> {
     let item = action.pointer("/addChatItemAction/item")?;
     let row = item.get("liveChatTextMessageRenderer")
         .or_else(|| item.get("liveChatPaidMessageRenderer"))
         .or_else(|| item.get("liveChatMembershipItemRenderer"))?;
     let id = nonempty(&row["id"])?;
-    let author = nonempty(&row["authorExternalChannelId"])
-        .or_else(|| nonempty(&row["authorName"]["simpleText"]))
-        .or_else(|| nonempty(&row["authorName"]["runs"][0]["text"]))
-        .unwrap_or_default();
+    // Public display names are mutable and may be shared by unrelated accounts.
+    // Keep anonymous messages for activity but don't let a display name cast a vote.
+    let author = nonempty(&row["authorExternalChannelId"]).unwrap_or_default();
     let message: String = row["message"]["runs"].as_array()?.iter()
         .filter_map(|run| run["text"].as_str().or_else(|| run.pointer("/emoji/shortcuts/0").and_then(Value::as_str)))
         .collect();
-    (!message.trim().is_empty()).then_some((id, author, message))
+    let moderator=row["authorBadges"].as_array().is_some_and(|badges| badges.iter().any(|badge|{
+        matches!(badge.pointer("/liveChatAuthorBadgeRenderer/icon/iconType").and_then(Value::as_str),
+            Some("MODERATOR"|"OWNER"))
+    }));
+    (!message.trim().is_empty()).then_some((id, author, message, moderator))
 }
 
 fn wait_chat(stop: &AtomicBool, millis: u64) {
@@ -458,7 +461,7 @@ fn wait_chat(stop: &AtomicBool, millis: u64) {
     }
 }
 
-pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &str)) -> R<()> {
+pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &str, bool)) -> R<()> {
     if stop.load(Ordering::Relaxed) { return Ok(()); }
     let Some(status) = status(login)? else { return Ok(()); };
     if !status.user.live || !video_id(&status.user.id) || stop.load(Ordering::Relaxed) { return Ok(()); }
@@ -495,11 +498,11 @@ pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &st
             return Ok(());
         };
         if let Some(actions) = chat["actions"].as_array() {
-            for (id, author, message) in actions.iter().filter_map(chat_message) {
+            for (id, author, message, moderator) in actions.iter().filter_map(chat_message) {
                 if stop.load(Ordering::Relaxed) { return Ok(()); }
                 if !seen.insert(id.to_string()) { continue; }
                 order.push_back(id.to_string());
-                if !skip_history { on_message(author, &message); }
+                if !skip_history { on_message(author, &message, moderator); }
                 if order.len() > 2_048 {
                     if let Some(old) = order.pop_front() { seen.remove(&old); }
                 }
@@ -513,7 +516,7 @@ pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &st
     Ok(())
 }
 
-pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str, &str) + Send + 'static) {
+pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str, &str, bool) + Send + 'static) {
     std::thread::spawn(move || {
         // A temporary network error shouldn't disable chat for the remainder of an active stream.
         // Leave the loop after normal completion or an access restriction.
@@ -638,7 +641,7 @@ https://test.googlevideo.com/720.m3u8
             "id": "message-1", "authorName": {"simpleText": "secret username"},
             "message": {"runs": [{"text": "клип"}, {"emoji": {"shortcuts": ["🥳"]}}]}
         }}}});
-        assert_eq!(chat_message(&action), Some(("message-1", "secret username", "клип🥳".into())));
+        assert_eq!(chat_message(&action), Some(("message-1", "", "клип🥳".into(),false)));
         let mut identified = action.clone();
         identified["addChatItemAction"]["item"]["liveChatTextMessageRenderer"]["authorExternalChannelId"] = json!("UC122");
         assert_eq!(chat_message(&identified).unwrap().1, "UC122");

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod text_layout;
+mod caption_timing;
 mod blur_sequence;
 mod acceleration;
 pub(crate) mod audio_tools;
@@ -18,6 +19,8 @@ mod scenes;
 mod placement;
 pub(crate) mod speech_trim;
 pub(crate) mod camera_motion;
+pub(crate) mod studio;
+use studio::keys::{Target as AnimationTarget, Param as AnimationParam};
 use scenes::FrameScene;
 
 pub const SDVG_H: u32 = 640;
@@ -679,6 +682,12 @@ impl Look {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Preset {
+    #[serde(default,skip_serializing_if="studio::Studio::empty")]
+    pub(crate) studio: studio::Studio,
+    pub output: crate::export_queue::Options,
+    pub template_duration: f64,
+    pub template_music: Option<Music>,
+    pub template_voice: bool,
     pub name: String,
     pub mode: String,
     pub shape: FrameShape,
@@ -702,6 +711,30 @@ pub struct Preset {
     pub banners: Vec<Banner>,
     pub volume: f32,
     pub look: Look,
+}
+
+impl Preset {
+    /// Detection results are bound to their source. A legacy preset can have
+    /// detections interleaved with authored regions, including animated ones.
+    pub(crate) fn retain_manual_regions(&mut self) {
+        let mut next = 0;
+        let map: Vec<_> = self.blurs.iter().map(|area| {
+            if area.auto { None } else {
+                let index = next;
+                next += 1;
+                Some(index)
+            }
+        }).collect();
+        self.blurs.retain(|area| !area.auto);
+        self.track_order.retain_mut(|track| {
+            if let VideoTrack::Blur(i) = track {
+                let Some(Some(index)) = map.get(*i) else { return false };
+                *i = *index;
+            }
+            true
+        });
+        self.studio.remap_blurs(&map);
+    }
 }
 
 /// Файл пресетов: список и какой ставить каждому новому клипу.
@@ -809,6 +842,12 @@ pub enum Src {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Edit {
+    /// Source seconds in the untrimmed project. Not rendered or applied to other clips.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub(crate) markers: Vec<f64>,
+    #[serde(default,skip_serializing_if="studio::Studio::empty")]
+    pub(crate) studio: studio::Studio,
+    pub output: crate::export_queue::Options,
     #[serde(skip_serializing_if="Option::is_none")]
     pub(crate) reel: Option<crate::editor_ui::sequence::Reel>,
     pub path: String,
@@ -870,6 +909,9 @@ pub struct Edit {
 impl Default for Edit {
     fn default() -> Self {
         let mut e = Self {
+            output: Default::default(),
+            studio: Default::default(),
+            markers:vec![],
             reel:None,
             path: String::new(),
             dur: 0.0,
@@ -1121,10 +1163,9 @@ impl Edit {
                 self.mode = "fill".into();
                 self.fill_x = 0.5;
             }
-            Layout::Unknown => {
-                self.mode = "split".into();
-                self.default_rects();
-            }
+            // No evidence of a webcam. Never manufacture a second view of a
+            // random corner or overwrite a user's existing composition.
+            Layout::Unknown => {}
             Layout::Split { cam, face, player } => {
                 let [mut x0, mut y0, mut x1, mut y1] = *cam;
                 let asp = (x1 - x0) * w / ((y1 - y0) * h).max(1.0);
@@ -1186,6 +1227,7 @@ impl Edit {
         let y=0.2*index.saturating_sub(1) as f64;
         let (name,rect)=if game.is_some(){("Камера",[0.64,y,1.,y+0.36])}else{("Игра",[0.,0.,1.,1.])};
         let weight=if n<2 {50.}else{100./(n as f64+2.)};
+        self.studio.insert_frame(index);
         self.rects.insert(index,FrameRect{placement:None,name:name.into(),rect,weight,free:false,shape:FrameShape::Rect});
         self.name_cameras();
         self.active=index;
@@ -1196,6 +1238,7 @@ impl Edit {
 
     pub fn remove_rect(&mut self) -> bool {
         if self.rects.len()<=1 || self.active>=self.rects.len(){return false;}
+        self.studio.remove_object(AnimationTarget::Frame(self.active));
         self.rects.remove(self.active);
         self.active=self.active.min(self.rects.len()-1);
         self.name_cameras();
@@ -1289,7 +1332,12 @@ impl Edit {
 
     /// Пресет из того, как сейчас настроен клип: вид, рамки, СДВГ, субтитры, надписи, баннеры, громкость.
     pub fn to_preset(&self, name: &str) -> Preset {
-        Preset {
+        let mut preset = Preset {
+            output: self.output,
+            studio: self.studio_preset(),
+            template_duration: self.span(),
+            template_music: self.music.clone(),
+            template_voice: self.improve_audio,
             name: name.trim().to_string(),
             mode: self.mode.clone(),
             shape: self.shape,
@@ -1309,12 +1357,43 @@ impl Edit {
             banners: self.banners.clone(),
             volume: self.volume,
             look: self.look.clone(),
-        }
+        };
+        preset.retain_manual_regions();
+        preset
     }
 
     /// Ставит пресет на этот клип. Возвращает, чего не нашлось (удалённые баннеры, стоки, шрифты).
     pub fn apply_preset(&mut self, p: &Preset) -> Vec<String> {
+        self.apply_preset_with_audio(p, true)
+    }
+
+    pub(crate) fn apply_preset_with_audio(&mut self, p: &Preset, audio: bool) -> Vec<String> {
+        let missing = self.apply_preset_settings(p, audio);
+        // Batch jobs can verify legacy presets before building the export.
+        // Interactive previews get current track metadata from their decoder.
+        for banner in &mut self.banners {
+            if banner.video { banner.sound = ff::probe(&banner.path).2; }
+        }
+        missing
+    }
+
+    pub(crate) fn apply_preset_in_editor(&mut self, p: &Preset) -> Vec<String> {
+        self.apply_preset_settings(p, true)
+    }
+
+    fn apply_preset_settings(&mut self, p: &Preset, audio: bool) -> Vec<String> {
+        use studio::keys::Target;
+        let cleaned;
+        let p = if p.blurs.iter().any(|area| area.auto) {
+            cleaned = {
+                let mut copy = p.clone();
+                copy.retain_manual_regions();
+                copy
+            };
+            &cleaned
+        } else { p };
         let mut miss = vec![];
+        self.output = p.output;
         let vertical = self.mode == "frame" && self.size.1 > self.size.0;
         if !(vertical && p.mode != "frame") || matches!(p.mode.as_str(),"fill"|"wide") {
             self.mode = p.mode.clone();
@@ -1353,7 +1432,25 @@ impl Edit {
             }
         }
         self.texts = p.texts.clone();
-        self.blurs = p.blurs.clone();
+        // Preserve the destination clip's detections and associated curves.
+        // Rechecking is required after a template can change frame geometry.
+        let mut own_regions = Vec::new();
+        let mut own_map = vec![None; self.blurs.len()];
+        for (i, mut area) in self.blurs.drain(..).enumerate() {
+            if area.auto {
+                own_map[i] = Some(p.blurs.len() + own_regions.len());
+                area.review = true;
+                own_regions.push(area);
+            }
+        }
+        let own_keys: Vec<_> = self.studio.tracks.iter().filter_map(|t| {
+            let Target::Blur(i) = t.target else { return None };
+            let mut curve = t.clone();
+            curve.target = Target::Blur((*own_map.get(i)?)?);
+            Some(curve)
+        }).collect();
+        self.blurs.clone_from(&p.blurs);
+        self.visual_coverage = None;
         self.look = p.look.clone();
         for t in &mut self.texts {
             if !fonts.contains(&t.font) {
@@ -1369,9 +1466,12 @@ impl Edit {
             indices[i] = Some(self.banners.len());
             let mut b = source.clone();
             b.t = b.t.min((span - 0.5).max(0.0));
-            b.sound = b.video && ff::probe(&b.path).2;
+            b.sound &= b.video;
             self.banners.push(b);
         }
+        self.load_studio_keys(p,&indices);
+        self.blurs.extend(own_regions);
+        self.studio.tracks.extend(own_keys);
         self.track_order = p.track_order.iter().filter_map(|&track| match track {
             VideoTrack::Banner(i) => indices.get(i).copied().flatten().map(VideoTrack::Banner),
             other => Some(other),
@@ -1379,7 +1479,24 @@ impl Edit {
         if self.banners.len() < p.banners.len() {
             miss.push("часть медиа".into());
         }
-        self.volume = if p.volume > 0.0 { p.volume } else { 1.0 };
+        if audio {
+            // Before 1.1 zero also represented a missing setting. New templates
+            // serialize their duration and can explicitly request mute.
+            self.volume = if p.template_duration <= 0. && p.volume <= 0. {
+                1.
+            } else {
+                p.volume.clamp(0., 3.)
+            };
+            if p.template_duration > 0. {
+                self.improve_audio = p.template_voice;
+                match p.template_music.as_ref() {
+                    Some(track) if !Path::new(&track.path).is_file() => {
+                        miss.push("аудиодорожка шаблона".into());
+                    }
+                    track => self.music = track.cloned(),
+                }
+            }
+        }
         self.layer = None;
         self.refit();
         miss.dedup();
@@ -1412,12 +1529,13 @@ impl Edit {
     /// The rendered preview follows source time without writing back into
     /// the selectable, editable camera keyframes.
     pub fn regions_at(&self, w:f32, h:f32, source_at:f64) -> Vec<([f32;4], Src)> {
-        if self.mode == "split" {
+        let regions=if self.mode == "split" {
             let rects=self.preview_scene(source_at);
             self.regions_for(w,h,&rects)
         } else {
             self.regions(w,h)
-        }
+        };
+        if self.studio.needs_frames(){self.studio_regions(w,h,source_at,regions)}else{regions}
     }
 
     fn regions_for(&self, w:f32, h:f32, rects:&[FrameRect]) -> Vec<([f32;4], Src)> {
@@ -1430,7 +1548,18 @@ impl Edit {
             let src = if self.stock.is_some() { Src::Stock(self.stock_uv(w, y1 - y0)) } else { Src::Black };
             out.push(([0.0, y0, w, y1], src));
         }
-        let f = |r: Rect4| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
+        let f = |r: Rect4| {
+            // A fractional source pixel can be many pixels on the portrait
+            // canvas. Sample the exact crop used by FFmpeg, leaving the pan
+            // control, full-frame sources and animated split regions intact.
+            if self.mode == "fill" && r != [0., 0., 1., 1.] {
+                let [x, y, cw, ch] = self.crop_pixels(r);
+                let (w, h) = (self.size.0.max(2) as f32, self.size.1.max(2) as f32);
+                [x as f32 / w, y as f32 / h, (x + cw) as f32 / w, (y + ch) as f32 / h]
+            } else {
+                r.map(|v| v as f32)
+            }
+        };
         if let Some(((cw,ch),crop,[x,y,right,bottom]))=self.single_layout(){
             let (sx,sy)=(w/cw as f32,mh/ch as f32);
             let bg=if matches!(self.mode.as_str(),"fit"|"wide"){Src::Blur}
@@ -1558,10 +1687,11 @@ impl Edit {
         let mut seq: Vec<(String, i64)> = vec![];
         for f in 0..frames {
             let tt = f as f64 / 30.0;
-            let states: Vec<Option<TextSt>> = texts.iter().zip(&windows).map(|(t, window)| {
+            let states: Vec<Option<TextSt>> = texts.iter().zip(&windows).enumerate().map(|(k,(t, window))| {
                 let (start,end) = (*window)?;
                 if tt + 1e-8 < start || tt + 1e-8 >= end { return None; }
-                t.state((tt - start).max(0.) + (-t.at).max(0.), end - start + (-t.at).max(0.))
+                let elapsed=(tt-start).max(0.)+(-t.at).max(0.);
+                t.state(elapsed,end-start+(-t.at).max(0.)).map(|st|self.studio.label(tracks[k],elapsed,st))
             }).collect();
             let key: Vec<Option<(i32, i32, i32, i32, i32)>> = states.iter().map(|s| s.map(|x| x.key())).collect();
             let path = match files.get(&key) {
@@ -1603,7 +1733,7 @@ impl Edit {
     }
 
     pub fn sub_at(&self, pos: f64) -> Option<&Phrase> {
-        self.subs.iter().find(|x| x.t0 <= pos && pos < x.t1)
+        self.sub_index_at(pos).map(|i| &self.subs[i])
     }
 
     pub fn sub_strip_h(&self, w: u32) -> u32 {
@@ -1629,7 +1759,7 @@ impl Edit {
             return -1;
         }
         let total: usize = words.iter().map(|w| w.chars().count() + 1).sum();
-        let dur = (p.t1 - p.t0).max(0.05);
+        let dur = (p.t1 - p.t0).max(f64::EPSILON);
         let mut acc = 0.0;
         for (i, w) in words.iter().enumerate() {
             acc += (w.chars().count() + 1) as f64 / total as f64 * dur;
@@ -1646,6 +1776,11 @@ impl Edit {
         let word = if sub_words_anim(anim) { self.sub_word(p, u.unwrap_or(0.0).max(0.0)) } else { -1 };
         let rest = SubSt { scale: 1.0, alpha: 1.0, drop: 0.0, word, dx: 0.0, chars: -1 };
         let Some(u) = u else { return rest };
+        // An entrance effect can hide the entire cue if only one or two
+        // samples exist. Keep word highlighting on its original clock.
+        if p.t1 - p.t0 <= 2. / 30. && !sub_live_anim(anim) {
+            return rest;
+        }
         if anim == "Печатается" {
             let n = self.sub_text(p).chars().count();
             let dur = (p.t1 - p.t0).max(0.2);
@@ -1874,10 +2009,22 @@ impl Edit {
         (cw,ch)
     }
 
-    fn px(&self, r: Rect4) -> String {
-        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+    fn crop_pixels(&self, r: Rect4) -> [u32; 4] {
+        let (w, h) = self.size;
         let (cw,ch) = self.crop_size(r);
-        format!("crop={cw}:{ch}:{}:{}", (r[0] * w) as u32, (r[1] * h) as u32)
+        let x = (r[0] * w as f64) as u32;
+        let y = (r[1] * h as f64) as u32;
+        if self.mode == "fill" {
+            // Make the 4:2:0 alignment explicit even on RGB/4:4:4 input.
+            [x.min(w.saturating_sub(cw)) & !1, y.min(h.saturating_sub(ch)) & !1, cw, ch]
+        } else {
+            [x, y, cw, ch]
+        }
+    }
+
+    fn px(&self, r: Rect4) -> String {
+        let [x, y, cw, ch] = self.crop_pixels(r);
+        format!("crop={cw}:{ch}:{x}:{y}")
     }
 
     /// Цепочка фильтров ffmpeg и дополнительные входы (после клипа) в том же порядке.
@@ -1886,10 +2033,24 @@ impl Edit {
         self.try_graph(work, imgs).unwrap()
     }
 
-    fn try_graph(&self, work: &Path, banner_imgs: &[Option<String>]) -> Result<(String, Vec<String>, String), String> {
+    #[cfg(test)]
+    pub(crate) fn try_graph(&self, work: &Path, banner_imgs: &[Option<String>]) -> Result<(String, Vec<String>, String), String> {
+        self.try_graph_studio(work,banner_imgs,&std::sync::atomic::AtomicBool::new(false),&|_|{})
+    }
+
+    pub(crate) fn try_graph_studio(&self,work:&Path,banner_imgs:&[Option<String>],stop:&std::sync::atomic::AtomicBool,step:&dyn Fn(String))
+        -> Result<(String,Vec<String>,String),String>{
+        self.graph_layers(banner_imgs,studio::render::Export{work,stop,step,frames:&|_,_|{}},None)
+    }
+
+    fn graph_layers(&self,banner_imgs:&[Option<String>],studio:studio::render::Export<'_>, progress:Option<&Progress>) -> Result<(String, Vec<String>, String), String> {
+        let work=studio.work;
+        studio::check(studio.stop)?;
+        let camera=if self.studio.needs_frames(){Some(studio.camera(self)?)}else{None};
         let mh = self.main_h();
         let mut inputs: Vec<String> = vec![];
-        let mut chain = if let Some((canvas,crop,bounds))=self.single_layout() {
+        let mut chain = if camera.is_some(){"[0:v]null[m]".to_string()}
+            else if let Some((canvas,crop,bounds))=self.single_layout() {
             self.placed_graph(canvas,crop,bounds)
         } else {match self.mode.as_str() {
             mode if mode != "split" && self.shape != FrameShape::Rect => {
@@ -1924,7 +2085,7 @@ impl Edit {
         if !cuts.is_empty() {
             chain = format!("[0:v]fps=30,select='not({})',setpts=N/(30*TB)[cv];{}", between(&cuts), chain.replace("[0:v]", "[cv]"));
         }
-        if let Some(cf) = self.look.color_filter() {
+        if camera.is_none() && let Some(cf) = self.look.color_filter() {
             chain = format!("[0:v]{cf}[cc];{}", chain.replace("[0:v]", "[cc]"));
         }
         // После обрезки может остаться меньше 40 мс закрытого слова.
@@ -1970,6 +2131,11 @@ impl Edit {
             inputs.extend(["-stream_loop".into(), "-1".into(), "-t".into(), format!("{:.6}", self.span() + 0.1), "-i".into(), stock.clone()]);
             cur = "ms".into();
         }
+        if let Some(path)=camera{
+            let idx=1+inputs.iter().filter(|v|*v=="-i").count();
+            inputs.extend(["-i".into(),path.to_string_lossy().to_string()]);
+            chain=chain.replace("[0:v]",&format!("[{idx}:v]"));
+        }
         let (ow, oh) = self.out_size();
         let span = self.span();
         let span_out = span - self.cut_total();
@@ -2008,7 +2174,7 @@ impl Edit {
             }
         }
         // громкость клипа: тот же множитель, что слышен при просмотре
-        if self.has_audio && (self.volume - 1.0).abs() > 0.01 {
+        if self.has_audio && (self.volume - 1.0).abs() > 0.01 && self.studio.track(AnimationTarget::Sound,AnimationParam::Volume).is_none() {
             let src = if amap == "0:a?" { "[0:a]".to_string() } else { amap.clone() };
             chain += &format!(";{src}volume={:.2}[avol]", self.volume.clamp(0.0, 3.0));
             amap = "[avol]".into();
@@ -2022,10 +2188,10 @@ impl Edit {
             match track {
                 VideoTrack::Blur(i) => {
                     let area = &self.blurs[i];
-                    if self.blurs.len()>16 && area.feather && area.strength==100. && ow>=64 && oh>=64 {
+                    if self.blurs.len()>16 && area.feather && area.strength==100. && ow>=64 && oh>=64 && self.studio.track(AnimationTarget::Blur(i),AnimationParam::Strength).is_none() {
                         let mut group=vec![i];
                         while let Some(&VideoTrack::Blur(j))=tracks.peek(){
-                            if !self.blurs[j].feather || self.blurs[j].strength!=100. {break}
+                            if !self.blurs[j].feather || self.blurs[j].strength!=100. || self.studio.track(AnimationTarget::Blur(j),AnimationParam::Strength).is_some() {break}
                             group.push(j);
                             tracks.next();
                         }
@@ -2044,9 +2210,8 @@ impl Edit {
                     let (start,end) = (late_all(a),late_all(b));
                     if end <= start { continue; }
                     let (w,h) = (right-x,bottom-y);
-                    let radius = area.radius(ow,oh);
-                    let chroma = radius / 2;
                     let active = format!("gte(t,{start:.9}-0.0000001)*lt(t,{end:.9}-0.0000001)");
+                    let blur=self.blur_filter(i,start,end,&active);
                     let mask = if pad > 0 {
                         let [l,t,r,d] = area.pixel_rect(ow,oh).unwrap();
                         let dx = format!("max(0,max({}-X-0.5,X+0.5-{}))",l-x,r-x);
@@ -2056,7 +2221,7 @@ impl Edit {
                     } else {String::new()};
                     chain += &format!(
                         ";[{cur}]split=2[base{i}][roi{i}];[roi{i}]crop={w}:{h}:{x}:{y},\
-                         boxblur=luma_radius={radius}:luma_power=2:chroma_radius={chroma}:chroma_power=2:enable='{active}'{mask}[patch{i}];\
+                         {blur}{mask}[patch{i}];\
                          [base{i}][patch{i}]overlay=x={x}:y={y}:enable='{active}':eof_action=pass[blurred{i}]"
                     );
                     cur = format!("blurred{i}");
@@ -2107,6 +2272,8 @@ impl Edit {
                         "Проявляется" | "Выскакивает" | "Без анимации" => (format!("{x}"), format!("{y}")),
                         _ => (format!("{x}"), format!("{y}+({oh}-{y})*(1-{out})")),
                     };
+                    let slide=(anim=="Выезжает сбоку",matches!(anim,"Выезжает сверху"|"Выезжает снизу"),out.as_str());
+                    let (xe,ye)=self.studio.banner_expr(k,t0,(ow,oh),xe,ye,slide);
                     let fades_in = anim == "Проявляется" || (anim == "Выскакивает" && pop_list.is_none());
                     let mut fade = if fades_in { format!(",fade=t=in:st={t0:.9}:d={SLIDE}:alpha=1") } else { String::new() };
                     if bn.out == "Растворяется" || (same_out && fades_in) {
@@ -2142,7 +2309,16 @@ impl Edit {
                 VideoTrack::Subs => {
                     // субтитры: готовые картинки одной дорожкой
                     if !self.subs.is_empty() {
-                        if let Some(list) = self.sub_frames(work, ow, total, &late_all)? {
+                        if let Some(meter) = progress { meter.begin(Stage::Captions); }
+                        let list = self.sub_frames(work, ow, total, &late_all, &|done, count| {
+                            studio::check(studio.stop)?;
+                            if let Some(meter) = progress { meter.frames(done, count); }
+                            Ok(())
+                        })?;
+                        if let Some(meter) = progress {
+                            meter.begin(if self.studio.privacy.areas.is_empty() { Stage::Prepare } else { Stage::Assemble });
+                        }
+                        if let Some(list) = list {
                             let sh = self.sub_strip_h(ow) as i64;
                             let sy = ((self.sub.y * oh as f64) as i64 - sh / 2).clamp(0, (oh as i64 - sh).max(0));
                             let idx = 1 + count_inputs(&inputs);
@@ -2200,6 +2376,7 @@ impl Edit {
                 amap = "[amu]".into();
             }
         }
+        studio.privacy(self,total,&mut chain,&mut inputs,&mut cur)?;
         if (self.speed - 1.0).abs() > 0.001 {
             chain += &format!(";[{cur}]settb=AVTB,setpts=(PTS-STARTPTS)/{:.4}[speedv]", self.speed);
             cur = "speedv".into();
@@ -2209,7 +2386,9 @@ impl Edit {
                 amap = "[speeda]".into();
             }
         }
-        chain += &format!(";[{cur}]fps=30,format=yuv420p[v]");
+        // Align the output grid to the clip clock. Otherwise a fractional
+        // source frame after -ss can shift an entire recovered section.
+        chain += &format!(";[{cur}]fps=30:start_time=0,format=yuv420p[v]");
         // Здесь уже собраны все ветки, включая музыку, ускорение и цензуру.
         // Выбор относится только к исходному файлу, индекс 0.
         if let Some(track) = self.audio_track.filter(|_| self.has_audio) {
@@ -2225,28 +2404,28 @@ impl Edit {
                 amap = "[cleanvoice]".into();
             }
         }
+        self.studio_audio(&mut chain,&mut amap)?;
         Ok((chain, inputs, amap))
     }
 
     /// Субтитры для ffmpeg: картинки состояний и список «какая картинка сколько кадров идёт».
-    fn sub_frames(&self, work: &Path, ow: u32, total: f64, late: &dyn Fn(f64) -> f64) -> Result<Option<PathBuf>, String> {
-        let span = self.span();
-        let mut items: Vec<(i64, i64, &Phrase)> = self
-            .subs
-            .iter()
-            .filter_map(|p| {
-                let (r0, r1) = ((p.t0 - self.a).max(0.0), (p.t1 - self.a).min(span));
-                (r1 - r0 >= 0.05).then(|| ((late(r0) * 30.0).round() as i64, (late(r1) * 30.0).round() as i64, p))
-            })
-            .collect();
+    fn sub_frames(&self, work: &Path, ow: u32, total: f64, late: &dyn Fn(f64) -> f64,
+                  report: &dyn Fn(u32, u32) -> Result<(), String>) -> Result<Option<PathBuf>, String> {
+        let frames = (total * 30.0).round().max(1.0) as i64;
+        let items = self.caption_runs(total, frames, late);
         if items.is_empty() {
             return Ok(None);
         }
         if paint::available().is_empty() { return Err("Не найден шрифт для субтитров.".into()); }
-        items.sort_by_key(|x| x.0);
-        let frames = (total * 30.0).round().max(1.0) as i64;
+        let (cuts, pauses) = (self.cuts(), self.mapped_pauses());
         let mut seq: Vec<(String, i64)> = vec![];
-        let mut files: Vec<((usize, (i32, i32, i32, i32, i32, i32)), String)> = vec![];
+        // Each phrase has a small set of distinct animation states. Keep only
+        // those in the active phrase instead of scanning all prior frames.
+        let mut files = std::collections::HashMap::<_, String>::new();
+        let mut next_file = 0usize;
+        let count = items.iter().map(|run| run.end - run.start).sum::<i64>().min(i64::from(u32::MAX)) as u32;
+        let mut rendered = 0u32;
+        report(0, count)?;
         let empty = work.join("sub_empty.png");
         RgbaImage::new(ow, self.sub_strip_h(ow)).save(&empty).map_err(|e| format!("Не удалось подготовить слой субтитров: {e}"))?;
         let put = |seq: &mut Vec<(String, i64)>, p: &str, n: i64| {
@@ -2258,41 +2437,47 @@ impl Edit {
             }
         };
         let mut cur = 0i64;
-        for k in 0..items.len() {
-            let (f0, f1, p) = items[k];
-            let f0 = f0.max(cur);
-            let lim = if k + 1 < items.len() { items[k + 1].0 } else { frames };
-            let f1 = f1.min(frames).min(lim);
-            if f1 <= f0 {
-                continue;
-            }
+        for caption_timing::Run { start: f0, end: f1, index: pi } in items {
             put(&mut seq, &empty.to_string_lossy(), f0 - cur);
-            let pi = self.subs.iter().position(|x| std::ptr::eq(x, p)).unwrap_or(0);
+            let p = &self.subs[pi];
+            files.clear();
             for f in f0..f1 {
-                let st = self.sub_state(p, Some((f - f0) as f64 / 30.0));
-                let key = (pi, st.key());
-                let path = match files.iter().find(|x| x.0 == key) {
-                    Some(x) => x.1.clone(),
-                    None => {
-                        let path = work.join(format!("sub{}.png", files.len()));
+                // Resume a covered cue at its original age, including across
+                // a trim, a cut or a frozen video frame during a banner.
+                let source = studio::render::original_time(f as f64 / 30., self.a, &cuts, &pauses);
+                let mut st = self.sub_state(p, Some((source - p.t0).max(0.)));
+                if f1 - f0 == 1 && (st.alpha == 0. || st.chars == 0) {
+                    st = self.sub_state(p, None);
+                }
+                let path = match files.entry(st.key()) {
+                    std::collections::hash_map::Entry::Occupied(x) => x.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(x) => {
+                        let path = work.join(format!("sub{next_file}.png"));
+                        next_file += 1;
                         self.sub_image(p, ow, st).save(&path).map_err(|e| format!("Не удалось сохранить кадр субтитров: {e}"))?;
-                        let s = path.to_string_lossy().to_string();
-                        files.push((key, s.clone()));
-                        s
+                        x.insert(path.to_string_lossy().into_owned())
                     }
                 };
-                put(&mut seq, &path, 1);
+                put(&mut seq, path, 1);
+                rendered = rendered.saturating_add(1);
+                report(rendered, count)?;
             }
             cur = f1;
         }
         put(&mut seq, &empty.to_string_lossy(), frames - cur);
         let list = work.join("subs.txt");
         let mut text = String::from("ffconcat version 1.0\n");
+        // PNG streams otherwise default to 25 fps. Derive durations from
+        // absolute frame boundaries so single-frame cues cannot drift away.
+        let (mut count, mut prev_us) = (0_i64, 0_i64);
         for (p, n) in &seq {
             let name = Path::new(p).file_name().ok_or("Нет имени кадра субтитров")?.to_string_lossy().to_string();
-            text += &format!("file '{name}'\nduration {:.5}\n", *n as f64 / 30.0);
+            count += *n;
+            let us = (count * 1_000_000 + 15) / 30;
+            text += &format!("file '{name}'\noption framerate 30\nduration {:.6}\n", (us-prev_us) as f64 / 1e6);
+            prev_us = us;
         }
-        text += &format!("file '{}'\n", Path::new(&seq.last().ok_or("Не удалось собрать кадры субтитров")?.0).file_name().ok_or("Нет имени последнего кадра субтитров")?.to_string_lossy());
+        text += &format!("file '{}'\noption framerate 30\n", Path::new(&seq.last().ok_or("Не удалось собрать кадры субтитров")?.0).file_name().ok_or("Нет имени последнего кадра субтитров")?.to_string_lossy());
         std::fs::write(&list, text).map_err(|e| format!("Не удалось записать список кадров субтитров. {}", crate::store::disk_hint(&e)))?;
         Ok(Some(list))
     }
@@ -2351,12 +2536,14 @@ impl Edit {
             let inputs = std::iter::once(self.path.as_str())
                 .chain(self.music.iter().map(|m| m.path.as_str()))
                 .chain(self.banners.iter().map(|b| b.path.as_str()))
+                .chain(self.studio.cutouts.iter().filter_map(|c|c.external()))
                 .chain(self.stock.as_deref());
-            if inputs.into_iter().any(|src| Path::new(src).canonicalize().is_ok_and(|p| p == existing)) {
+            if inputs.into_iter().any(|src| Path::new(src).canonicalize().is_ok_and(|p| p == existing))
+                || self.studio_assets().iter().any(|src|src.canonicalize().is_ok_and(|p|p==existing)) {
                 return Err("нельзя сохранить клип поверх исходника. Выбери другое имя.".into());
             }
         }
-        self.publish_export(out, step, true, &Progress::default())
+        self.publish_export(out, step, true, &Progress::default(), None)
     }
 
     pub fn export_new(&self, out: &Path, step: &dyn Fn(String)) -> Result<f64, String> {
@@ -2364,10 +2551,45 @@ impl Edit {
     }
 
     pub fn export_tracked(&self, out:&Path, step:&dyn Fn(String), progress:&Progress) -> Result<f64,String> {
-        self.publish_export(out,step,false,progress)
+        self.publish_export(out,step,false,progress,None)
     }
 
-    fn publish_export(&self, out: &Path, step: &dyn Fn(String), replace: bool, progress:&Progress) -> Result<f64, String> {
+    /// Expected timeline, independent of the streams found in the output.
+    /// Music on a silent source is padded to the end by graph_layers. A video
+    /// overlay with sound is allowed to end before the main picture.
+    pub(crate) fn export_audio_end(&self,duration:f64)->Option<f64> {
+        let speed=bounded_speed(self.speed);
+        if self.has_audio || self.music.as_ref().is_some_and(|m|
+            m.vol>0.005 && self.mapped_time(m.at)<duration*speed-0.1) {
+            return Some(duration);
+        }
+        self.banners.iter().enumerate()
+            .filter(|(_,b)|b.video && b.sound && b.vol>0.01 && b.t<self.span() && !self.cut_inside(b.t))
+            .map(|(i,b)| {
+                let length=if b.max>0. {b.d.min(b.max)} else {b.d};
+                ((self.cm(b.t)+self.shift(i)+length)/speed).min(duration)
+            })
+            .filter(|t|*t>0.)
+            .max_by(f64::total_cmp)
+    }
+
+    fn publish_export(&self, out: &Path, step: &dyn Fn(String), replace: bool, progress:&Progress,
+        fragments:Option<&crate::export_queue::fragments::Workspace>) -> Result<f64, String> {
+        let (pending,duration)=self.verified_export(out,step,progress,fragments,None)?;
+        if replace {
+            std::fs::rename(pending.path(), out)
+        } else {
+            pending.publish_new(out)
+        }.map_err(|e|format!("не удалось записать готовое видео. {}", crate::store::disk_hint(&e)))?;
+        crate::logo::job_scenes::screening(out);
+        Ok(duration)
+    }
+
+    /// Keep the verified file private until its new name and identity are
+    /// recorded by the queue. Direct exports publish it immediately.
+    pub(crate) fn verified_export(&self, out:&Path, step:&dyn Fn(String), progress:&Progress,
+        fragments:Option<&crate::export_queue::fragments::Workspace>,
+        attempt:Option<crate::export_queue::staging::Attempt<'_>>) -> Result<(crate::store::PendingFile,f64), String> {
         crate::diagnostics::record(format_args!("Подготовка | вход={:?} выход={:?} длина={:.2}с улучшение={}", self.size, self.out_size(), self.out_dur(), self.look.sharp));
         progress.check()?;
         use crate::store::{disk_hint, PendingFile};
@@ -2389,34 +2611,35 @@ impl Edit {
         }
         let (pending, handle) = PendingFile::create(out, ext)
             .map_err(|e|format!("не удалось создать файл в папке экспорта. {}", disk_hint(&e)))?;
+        if let Some(job)=attempt {
+            job.track(&pending,&handle).map_err(|error|
+                format!("Не удалось записать журнал экспорта. {}",disk_hint(&error)))?;
+        }
         drop(handle);
-        let duration = self.render_to(pending.path(), step,progress)?;
+        let duration = if let Some(workspace) = fragments {
+            crate::export_queue::fragments::render(self,pending.path(),workspace,progress)?
+        } else { self.render_to(pending.path(), step,progress)? };
         progress.begin(Stage::Verify);
         progress.check()?;
         let tmp = pending.path().to_string_lossy();
         let actual = ff::export_duration(&tmp,&progress.stop);
         progress.check()?;
-        if !actual.is_finite() || actual <= 0.0 || actual + 0.5_f64.max(duration * 0.005) < duration {
-            return Err("экспорт оборвался до конца ролика. Проверь свободное место и повтори.".into());
+        if !crate::export_queue::fragments::duration_matches(duration,actual) {
+            return Err("Длительность видео не совпала с монтажом. Проверь исходник и свободное место.".into());
         }
         let readable=ff::decodes_export_edges(&tmp,actual,&progress.stop);
         progress.check()?;
         if !readable {
             return Err("Не удалось прочитать начало или конец сохранённого видео. Неполный файл не опубликован.".into());
         }
+        crate::export_queue::fragments::verify(pending.path(),duration,fragments.is_some(),self.export_audio_end(duration),progress)?;
         progress.begin(Stage::Publish);
         progress.check()?;
-        if replace {
-            std::fs::rename(pending.path(), out)
-        } else {
-            pending.publish_new(out)
-        }.map_err(|e|format!("не удалось записать готовое видео. {}", disk_hint(&e)))?;
-        crate::logo::job_scenes::screening(out);
-        Ok(duration)
+        Ok((pending,duration))
     }
 
     /// FFmpeg запускается с -y, поэтому ему передаётся только наш временный файл.
-    fn render_to(&self, out: &Path, step: &dyn Fn(String),progress:&Progress) -> Result<f64, String> {
+    pub(crate) fn render_to(&self, out: &Path, step: &dyn Fn(String),progress:&Progress) -> Result<f64, String> {
         progress.check()?;
         if self.span() - self.cut_total() < 0.5 {
             return Err("вырезано почти всё. Убери или укороти вырезанные куски.".into());
@@ -2426,6 +2649,7 @@ impl Edit {
             corrected.speed = bounded_speed(self.speed);
             return corrected.render_to(out, step,progress);
         }
+        if self.src_ss.is_none() && let Some(mix)=&self.studio.mix {mix.validate(self)?;}
         if self.look.sharp {
             // сначала отрезок вдвое чётче, потом обычная сборка из него: рамки заданы долями кадра и не съезжают
             let work = std::env::temp_dir().join(format!("fc_up_{:08x}", rand::random::<u32>()));
@@ -2447,30 +2671,57 @@ impl Edit {
         // картинки баннеров: у видео-баннера своя дорожка, у картинки — сам файл
         let imgs: Vec<Option<String>> = self.banners.iter().map(|b| Some(b.path.clone())).collect();
         crate::diagnostics::record(format_args!("Сборка фильтров редактора"));
-        let (graph, inputs, amap) = self.try_graph(&work, &imgs).inspect_err(|_| {
+        let extra=self.studio.needs_frames()||!self.studio.privacy.areas.is_empty();
+        progress.begin(if extra {Stage::Assemble} else {Stage::Prepare});
+        let report=|i:usize,n:usize|progress.frames(i.min(u32::MAX as usize) as u32,n.min(u32::MAX as usize) as u32);
+        let studio=studio::render::Export{work:&work,stop:&progress.stop,step,frames:&report};
+        let (mut graph, inputs, amap) = self.graph_layers(&imgs,studio,Some(progress)).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&work);
         })?;
-        let dur = self.out_dur();
+        let fragment = progress.fragment();
+        let dur = fragment.map(|part| part.frames as f64 / 30.).unwrap_or_else(||self.out_dur());
+        let target = self.output.size(self.out_size());
+        if let Some(part) = fragment {
+            // Keep at least one second of preroll before the fps filter. Only
+            // the planned half-open frame interval is written to the fragment.
+            graph += &format!(";[v]trim=start_frame={}:end_frame={},setpts=N/(30*TB)[slice]",part.preroll,part.preroll+part.frames);
+        }
+        let video = if fragment.is_some() { "[slice]" } else { "[v]" };
+        let video = if target != self.out_size() {
+            graph += &format!(";{video}scale={}:{}:flags=lanczos,setsar=1[resized]",target.0,target.1);
+            "[resized]"
+        } else { video };
         let gf = work.join("graph.txt");
         if let Err(e) = std::fs::write(&gf, &graph) {
             let _ = std::fs::remove_dir_all(&work);
             return Err(crate::store::disk_hint(&e));
         }
-        let mut head: Vec<String> = vec!["-filter_complex_threads".into(), "2".into(), "-threads:v".into(), "2".into(),
-            "-ss".into(), format!("{:.6}", self.src_ss.unwrap_or(self.a)), "-t".into(), format!("{:.6}", self.span()), "-i".into(), self.path.clone()];
+        let workers=crate::performance::threads().clamp(1,4).to_string();
+        let mut head: Vec<String> = vec!["-filter_complex_threads".into(), workers.clone(), "-threads:v".into(), workers];
+        let seek=self.src_ss.unwrap_or(self.a);
+        // A zero input seek discards the AAC priming packet on some MP4 files.
+        if seek > 0.0000005 { head.extend(["-ss".into(),format!("{seek:.6}")]); }
+        head.extend(["-t".into(),format!("{:.6}",self.span()),"-i".into(),self.path.clone()]);
         head.extend(inputs);
-        let selected = ff::compat_export_encoder(self.out_size(), &progress.stop);
+        let selected = if progress.gpu_allowed() { ff::compat_export_encoder(target, &progress.stop) } else { None };
         let (mut alternate, compatibility_args) = match selected {
             Some((exe, args)) => (Some(exe), Some(args)),
             None => (None, None),
         };
         let tail_for = |gpu: bool| -> (Vec<String>, bool) {
             let (v, used) = if let Some(args) = compatibility_args.as_ref().filter(|_| gpu) {
-                (args.clone(), true)
-            } else { ff::video_args(18, false, gpu) };
-            let mut t: Vec<String> = ["-map", "[v]", "-map", &amap, "-t", &format!("{dur:.6}")].iter().map(|s| s.to_string()).collect();
+                let mut args = args.clone();
+                if let Some(q) = args.iter().position(|v| v == "-cq") {
+                    args[q+1] = self.output.quality.crf().to_string();
+                }
+                (args, true)
+            } else { ff::video_args(self.output.quality.crf(), false, gpu && progress.gpu_allowed()) };
+            let mut t = ["-map", video].map(String::from).to_vec();
+            if fragment.is_none() {
+                t.extend(["-map", &amap, "-c:a", "aac", "-b:a", "192k"].map(String::from));
+            } else { t.push("-an".into()); }
+            t.extend(["-t".to_string(),format!("{dur:.6}")]);
             t.extend(v);
-            t.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
             if !out.extension().is_some_and(|ext| ext=="mkv") {
                 t.extend(["-movflags", "+faststart"].map(String::from));
             }
@@ -2479,7 +2730,8 @@ impl Edit {
         };
         crate::diagnostics::record(format_args!("Выбор ускорения и кодировщика"));
         // The compatibility binary's OpenCL filters are not assumed to be available.
-        let plan = if alternate.is_some() { acceleration::Plan { opencl: false, encoder: true } }
+        let plan = if !progress.gpu_allowed() { acceleration::Plan::default() }
+            else if alternate.is_some() { acceleration::Plan { opencl: false, encoder: true } }
             else { acceleration::plan(self.out_size(),dur,&graph,progress) };
         let (mut tail, mut on_gpu) = tail_for(plan.encoder);
         let mut opencl=plan.opencl;
@@ -2523,6 +2775,7 @@ impl Edit {
                 crate::diagnostics::record(format_args!("Ошибка аппаратного экспорта, повтор на CPU"));
                 step("Аппаратный кодировщик не запустился. Сохраняю на процессоре…".into());
                 on_gpu = false;
+                progress.allow_gpu(false);
                 alternate = None;
                 tail = tail_for(false).0;
                 let mut args = head.clone();
@@ -2568,7 +2821,7 @@ fn detect_export_allocation_failure() {
     assert!(!ff::memory_error(Some(1), b"No space left on device"));
 }
 
-fn graph_option_unsupported(option: &str, stderr: &[u8]) -> bool {
+pub(crate) fn graph_option_unsupported(option: &str, stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
     let name = option.trim_start_matches('-');
     text.lines().any(|line| {
@@ -2608,6 +2861,40 @@ fn export_error(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod range_tests {
     use super::*;
+
+    #[test]
+    fn fill_preview_and_export_share_pixel_bounds_without_moving_the_pan_control() {
+        let mut e = Edit { size:(320,180), fill_x:0.63, shape:FrameShape::Rounded, ..Default::default() };
+        let uv = [150. / 320., 0., 250. / 320., 1.];
+        for placed in [false,true] {
+            e.set_placement(0, placed.then_some([0.5,0.5,0.9]));
+            let regions = e.regions_at(720.,1280.,0.);
+            assert!(regions.iter().any(|(_,s)| matches!(s,Src::Frame(r) if *r==uv)));
+            assert!(regions.iter().any(|(_,s)| matches!(s,Src::Mirror(r) if *r==uv)));
+            assert_eq!(e.px(e.fill_rect()),"crop=100:180:150:0");
+            assert_eq!(e.fill_x,0.63);
+        }
+        e.fill_x=0.632; // 151.615 px is the same chroma-aligned sample as 150.975.
+        assert_eq!(e.px(e.fill_rect()),"crop=100:180:150:0");
+        e.fill_x=0.635;
+        assert_eq!(e.px(e.fill_rect()),"crop=100:180:152:0");
+        e.set_placement(0,None);
+        e.shape=FrameShape::Rect;
+        for (mode,size,canvas) in [
+            ("wide",(320,180),(1920,1080)),
+            ("wide",(1920,1080),(1920,1080)),
+            ("frame",(640,360),(640,360)),
+            ("fill",(360,640),(1080,1920)),
+        ] {
+            e.mode=mode.into();
+            e.size=size;
+            assert_eq!(e.out_size(),canvas);
+            let (w,h)=(canvas.0 as f32,canvas.1 as f32);
+            let regions=e.regions_at(w,h,0.);
+            assert!(regions.iter().any(|(dst,s)| *dst==[0.,0.,w,h]
+                && matches!(s,Src::Frame(r) if *r==[0.,0.,1.,1.])));
+        }
+    }
 
     #[test]
     #[ignore = "тест выбора аудиодорожки в реальном FFmpeg"]
@@ -3260,6 +3547,25 @@ mod range_tests {
         let (actual,_,audio) = ff::probe(&out.to_string_lossy());
         println!("composite: {duration:.3} s, actual {actual:.3} s, audio {audio}");
         assert!(audio && (duration-2.0).abs()<0.001 && (actual-duration).abs()<0.04);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn caption_generation_reports_real_visible_frames_and_accepts_cancellation() {
+        let dir = std::env::temp_dir().join(format!("fc_caption_meter_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut edit = Edit { a: 3., b: 4., dur: 6., ..Default::default() };
+        for (t0,t1) in [(0.,1.5),(2.5,3.8),(3.5,3.9),(5.,6.)] {
+            edit.subs.push(crate::subs::Phrase{ t0, t1, text:"Кадр".into() });
+        }
+        let log = std::cell::RefCell::new(Vec::new());
+        let observer = |done,total| { log.borrow_mut().push((done,total)); Ok(()) };
+        let list = edit.sub_frames(&dir, 180, 1., &|t|t, &observer).unwrap().unwrap();
+        assert!(list.exists());
+        assert_eq!(log.into_inner(), (0..=27).map(|i|(i,27)).collect::<Vec<_>>());
+        let cancel = |done,_| if done == 2 { Err("stop".into()) } else { Ok(()) };
+        let err=edit.sub_frames(&dir, 180, 1., &|t|t, &cancel).unwrap_err();
+        assert_eq!(err, "stop");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

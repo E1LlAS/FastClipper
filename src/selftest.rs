@@ -2,21 +2,39 @@
 //! Каждый шаг либо меняет состояние, либо снимает экран, но не оба сразу: снимок берётся со следующего кадра.
 use crate::app::App;
 
+#[cfg(debug_assertions)]
+mod designer;
+#[cfg(all(debug_assertions, test))]
+mod mascot;
+#[cfg(debug_assertions)]
+mod interaction;
+
 pub struct Test {
     pub dir: std::path::PathBuf,
     pub step: usize,
     pub wait_until: f64,
+    editor_wait_started: Option<f64>,
     pub log: Vec<String>,
     pub t0: std::time::Instant,
     pub emoji: bool,                                 // FC_EMOJI: вместо тура снимаем кадры эмодзи
     pub got: std::sync::Arc<std::sync::atomic::AtomicUsize>, // сколько снимков уже записано
     pub asked: usize,
     pub input: Vec<egui::Event>,
+    pub viewport: Option<(egui::Vec2,f32)>,
+    #[cfg(debug_assertions)]
+    pending:Option<interaction::Input>,
 }
 
 impl Test {
     pub fn new(dir: String) -> Self {
-        Self { dir: dir.into(), step: 0, wait_until: 0.0, log: vec![], t0: std::time::Instant::now(), emoji: std::env::var_os("FC_EMOJI").is_some(), got: Default::default(), asked: 0, input: vec![] }
+        let viewport = std::env::var("FC_TEST_METRICS").ok().and_then(|spec| {
+            let (size,dpi)=spec.split_once('@')?;
+            let (x,y)=size.split_once('x')?;
+            let size=egui::vec2(x.parse().ok()?,y.parse().ok()?);
+            let scale=dpi.parse::<f32>().ok()?/100.;
+            ((680.0..=3840.0).contains(&size.x) && (380.0..=2160.0).contains(&size.y) && (1.0..=2.0).contains(&scale)).then_some((size,scale))
+        });
+        Self { viewport, dir: dir.into(), step: 0, wait_until: 0.0, editor_wait_started: None, log: vec![], t0: std::time::Instant::now(), emoji: std::env::var_os("FC_EMOJI").is_some(), got: Default::default(), asked: 0, input: vec![], #[cfg(debug_assertions)] pending:None }
     }
 }
 
@@ -30,15 +48,32 @@ fn shot(ctx: &egui::Context, dir: &std::path::Path, name: &str) {
     })));
 }
 
+pub(crate) fn track_format_picker(ctx:&egui::Context,at:egui::Pos2){
+    static TESTING:std::sync::LazyLock<bool>=std::sync::LazyLock::new(||std::env::var_os("FC_TEST").is_some());
+    if *TESTING {ctx.data_mut(|d|d.insert_temp(egui::Id::unique("test-export-button"),at));}
+}
+
 enum S {
     Wait(f64),
     Shot(&'static str),
     Type(&'static str),
+    #[cfg(debug_assertions)]
+    Paste(&'static str),
+    #[cfg(debug_assertions)]
+    Input(interaction::Input),
+    #[cfg(debug_assertions)]
+    WaitInput,
     Do(fn(&mut App, &egui::Context, &mut Vec<String>)),
     WaitExport,
+    WaitBatch,
     Pointer(f32,f32,Option<bool>),
+    Tracked(&'static str, Option<bool>),
+    SnowTap,
+    SnowMove(f32, Option<bool>),
+    Sweep(f32, Option<bool>),
     WaitCam,
     WaitCinema,
+    WaitEditor,
 }
 
 // Реальный путь открытия и применения фонового результата. Фиксированная
@@ -57,12 +92,17 @@ const CLIP_THUMBS_PLAN: &[S] = &[
 
 const START_PLAN: &[S] = &[
     S::Wait(0.7), S::Shot("start"),
+    S::Wait(5.), S::Pointer(445.,410.,None), S::Wait(0.35), S::Shot("source-hover"),
+    S::Pointer(750.,90.,None), S::Wait(0.64), S::Shot("source-rest"),
+    S::Pointer(1280.,27.,None), S::Wait(0.045), S::Shot("gear-spin"), S::Wait(0.6), S::Shot("gear-hover"),
+    S::Pointer(412.,27.,None), S::Wait(0.32), S::Shot("clips-hover"),
+    S::Pointer(494.,27.,None), S::Wait(0.32), S::Shot("recordings-hover"),
     S::Pointer(445.,410.,Some(true)), S::Pointer(445.,410.,Some(false)),
     S::Wait(0.5), S::Shot("add-channel"),
     S::Type("Example"), S::Wait(0.45), S::Shot("nickname"), S::Wait(0.4)
 ];
 const LINK_PLAN: &[S] = &[
-    S::Wait(0.7), S::Pointer(685.,523.,Some(true)), S::Pointer(685.,523.,Some(false)),
+    S::Wait(0.7), S::Pointer(685.,543.,Some(true)), S::Pointer(685.,543.,Some(false)),
     S::Wait(0.5), S::Shot("add-link"),
     S::Type("example.org"), S::Wait(0.4), S::Shot("link-text"), S::Wait(0.4)
 ];
@@ -71,13 +111,90 @@ const SETUP_PLAN: &[S] = &[
     S::Do(|a,ctx,_| { a.test_onboarding(true); ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.))); }),
     S::Wait(0.9), S::Shot("welcome-more"), S::Wait(0.4)
 ];
+const WINTER_PLAN:&[S]=&[
+    S::Wait(0.25), S::Shot("first"), S::Wait(6.2), S::Shot("surface"),
+    // Gather most for the base. Lift the smaller balls clear of the snow
+    // before carrying them across the ledge, so they don't keep growing.
+    S::Pointer(367.,108.,None), S::Pointer(367.,108.,Some(true)),
+    S::Pointer(433.,108.,None), S::Pointer(515.,108.,None), S::Pointer(575.,108.,None),
+    S::Pointer(575.,108.,Some(false)), S::Wait(0.4), S::Shot("ball"),
+    S::Do(|_,ctx,log| log.push(format!("base: {:?}",crate::w::winter::test_figure(ctx)))),
+    S::Pointer(823.,108.,None), S::Pointer(823.,108.,Some(true)),
+    S::Pointer(777.,108.,None), S::Pointer(735.,108.,None), S::Pointer(732.,76.,None),
+    S::Pointer(575.,76.,None), S::Pointer(575.,76.,Some(false)), S::Wait(0.5), S::Shot("snowman"),
+    S::Do(|_,ctx,log|log.push(format!("pair: {:?}",crate::w::winter::test_figure(ctx)))),
+    S::Pointer(956.,108.,None), S::Pointer(956.,108.,Some(true)),
+    S::Pointer(915.,108.,None), S::Pointer(913.,65.,None), S::Pointer(575.,65.,None),
+    S::Pointer(575.,65.,Some(false)), S::Wait(0.45), S::Shot("scarf"),
+    S::Do(|_,ctx,log|log.push(format!("tower: {:?}",crate::w::winter::test_figure(ctx)))),
+    S::SnowMove(0.,Some(true)), S::SnowMove(75.,None), S::SnowMove(180.,None),
+    S::SnowMove(180.,Some(false)),S::Wait(0.55),S::Shot("moved"),
+    S::Wait(0.45), S::SnowTap, S::SnowTap, S::SnowTap, S::Wait(0.045), S::Shot("powder"),
+    S::Wait(0.75), S::Do(|_,ctx,log|{
+        log.push(format!("after taps: {:?}",crate::w::winter::test_figure(ctx)));
+    }), S::Shot("broken"),S::Wait(4.),S::Shot("refill"),
+    S::Do(|a,_,_|a.go_tab(2,a.now())),S::Wait(0.4),S::Shot("recordings"),
+    S::Sweep(0.04,None), S::Sweep(0.04,Some(true)),
+    S::Sweep(0.09,None), S::Sweep(0.14,None), S::Sweep(0.19,None), S::Sweep(0.24,None),
+    S::Sweep(0.29,None), S::Sweep(0.34,None), S::Sweep(0.39,None), S::Sweep(0.44,None),
+    S::Sweep(0.49,None), S::Sweep(0.54,None), S::Sweep(0.59,None), S::Sweep(0.64,None),
+    S::Sweep(0.69,None), S::Sweep(0.74,None), S::Sweep(0.79,None), S::Sweep(0.84,None),
+    S::Sweep(0.89,None), S::Sweep(0.94,None), S::Sweep(0.94,Some(false)), S::Wait(0.75),
+    S::Do(|a,ctx,log|{
+        log.push(format!("long roll: {:?} y={}",crate::w::winter::test_figure(ctx),a.test_snow_line()));
+    }),S::Shot("giant"),S::Wait(0.38)
+];
+const METRICS_PLAN:&[S]=&[
+    S::Wait(0.65),
+    S::Do(|a,c,log| {
+        let v=c.content_rect().size();
+        let k=c.pixels_per_point();
+        log.push(format!("px={}x{} logical={:.1}x{:.1} scale={:.4} clips={}",(v.x*k).round(),(v.y*k).round(),v.x,v.y,k,a.test_visible()));
+    }), S::Shot("clips"),
+    S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.42), S::Shot("appearance"),
+    S::Do(|a,_,_|a.test_open_first(a.now())), S::Wait(0.92), S::WaitEditor, S::Shot("editor"),S::Wait(0.22),
+];
+// Exercise a real press, reversal, hold and outside release on both types of glass.
+const GLASS_HOLD_PLAN: &[S] = &[
+    S::Wait(0.65), S::Shot("clips"),
+    S::Wait(1.7), S::Shot("wall-ready"),
+    S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.72), S::Shot("appearance"),
+    S::Pointer(73.0,242.0,None), S::Wait(0.64), S::Shot("nav-left"),
+    S::Pointer(166.0,242.0,None), S::Wait(0.64), S::Shot("nav-right"),
+    S::Pointer(73.0,242.0,None), S::Wait(0.64), S::Pointer(73.0,242.0,Some(true)), S::Wait(0.24), S::Shot("nav-held-left"),
+    S::Pointer(75.0,242.0,None), S::Pointer(77.0,242.0,None), S::Pointer(82.0,242.0,None), S::Pointer(93.0,242.0,None), S::Pointer(110.0,242.0,None), S::Pointer(166.0,242.0,None), S::Wait(0.045), S::Shot("nav-travel"),
+    S::Wait(0.7), S::Shot("nav-held-right"), S::Wait(0.62), S::Shot("nav-still-held"),
+    S::Pointer(73.0,242.0,None), S::Wait(0.045), S::Shot("nav-reverse"),
+    S::Wait(0.6), S::Shot("nav-held-back"),
+    S::Pointer(680.,92.,None), S::Pointer(680.,92.,Some(false)), S::Wait(1.2), S::Shot("nav-out"),
+    S::Pointer(1245.0,27.0,None), S::Wait(0.64), S::Shot("top-left"),
+    S::Pointer(1325.0,27.0,None), S::Wait(0.64), S::Shot("top-right"),
+    S::Pointer(1245.0,27.0,None), S::Wait(0.64), S::Pointer(1245.0,27.0,Some(true)), S::Wait(0.24), S::Shot("top-held-left"),
+    S::Pointer(1247.0,27.0,None), S::Pointer(1249.0,27.0,None), S::Pointer(1254.0,27.0,None), S::Pointer(1265.0,27.0,None), S::Pointer(1282.0,27.0,None), S::Pointer(1325.0,27.0,None), S::Wait(0.045), S::Shot("top-travel"),
+    S::Wait(0.7), S::Shot("top-held-right"), S::Wait(0.62), S::Shot("top-still-held"),
+    S::Pointer(1245.0,27.0,None), S::Wait(0.045), S::Shot("top-reverse"),
+    S::Wait(0.6), S::Shot("top-held-back"),
+    S::Pointer(680.,92.,None), S::Pointer(680.,92.,Some(false)), S::Wait(1.2), S::Shot("top-out"),
+    S::Wait(0.36),
+];
 const GLASS_PLAN: &[S] = &[
     S::Wait(0.65), S::Shot("clips"),
+    S::Wait(1.7), S::Shot("wall-ready"),
+    S::Pointer(1257.,94.,None), S::Wait(0.26), S::Shot("near"),
+    S::Pointer(1257.,94.,Some(true)), S::Wait(0.11), S::Shot("down"),
+    S::Pointer(917.,304.,Some(false)), S::Wait(0.86), S::Shot("out"),
     S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.65), S::Shot("appearance"),
     S::Pointer(444.,240.,None), S::Wait(0.2),
     S::Pointer(462.,240.,None), S::Pointer(478.,240.,None), S::Pointer(493.,240.,None),
     S::Shot("reflection"), S::Wait(0.36), S::Shot("settled"),
     S::Pointer(680.,92.,None),S::Wait(0.3), S::Shot("rest"),S::Wait(0.3),
+    S::Pointer(73.,242.,None), S::Wait(0.44), S::Shot("glass-left"),
+    S::Pointer(166.,242.,None), S::Wait(0.06), S::Shot("glass-travel"),
+    S::Wait(0.44), S::Shot("glass-right"),
+    S::Pointer(680.,92.,None), S::Wait(0.55), S::Shot("glass-return"),
+    S::Do(|a,_,_|a.test_toast(3)), S::Wait(0.45), S::Shot("notice-obs"),
+    S::Do(|a,_,_|a.test_toast(1)), S::Wait(0.45), S::Shot("notice-ok"),
+    S::Do(|a,_,_|a.test_toast(2)), S::Wait(0.45), S::Shot("notice-error"), S::Wait(0.15),
 ];
 
 const COPY_PLAN: &[S] = &[
@@ -136,7 +253,7 @@ const VIDEO_PLAN: &[S] = &[
     S::Do(|a,ctx,_|a.test_video_input("X:/Видео/Нет такого ролика.mp4",true,ctx)), S::Wait(0.45), S::Shot("missing"),
     S::Do(|a,ctx,_|a.test_video_file(ctx)), S::Wait(0.7), S::Shot("import"),
     S::Do(|a,ctx,_|{a.test_close_recording(); a.test_video_input("",false,ctx); a.test_edit_video();}),
-    S::Wait(1.7), S::Shot("editor"),
+    S::Wait(1.7), S::WaitEditor, S::Shot("editor"),
     S::Do(|a,_,_|a.editor.want_clips=true), S::Wait(0.7),S::Shot("return"),
     S::Do(|a,ctx,log|{
         log.push(a.test_history(9));
@@ -307,9 +424,9 @@ const CENSOR_PLAN: &[S] = &[
     S::Do(|a,ctx,_|{
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.,840.)));
         a.editor.e.words=vec![
-            crate::subs::Word {t0:1.4,t1:1.8,text:"хуйня".into()},
-            crate::subs::Word {t0:2.2,t1:2.7,text:"орбита".into()},
-            crate::subs::Word {t0:3.1,t1:3.7,text:"сюрприз".into()},
+            crate::subs::Word {alignment: None, t0:1.4,t1:1.8,text:"хуйня".into()},
+            crate::subs::Word {alignment: None, t0:2.2,t1:2.7,text:"орбита".into()},
+            crate::subs::Word {alignment: None, t0:3.1,t1:3.7,text:"сюрприз".into()},
         ];
         a.editor.e.speech_origin=crate::editor_ui::SpeechOrigin::capture(&a.editor.e);
         a.editor.seek_test(3.0);
@@ -416,8 +533,9 @@ const PLAN: &[S] = &[
             log.push(f);
         }
         log.push(a.editor.sub_drag_test());
-        a.editor.seek_test(2.6);
     }),
+    S::WaitEditor,
+    S::Do(|a,_,_|a.editor.seek_test(2.6)),
     S::Wait(1.5),
     S::Shot("07_editor_split"),
     S::Wait(0.2),
@@ -613,14 +731,14 @@ const LIBRARY: &[S] = &[
         a.editor.e.mode="split".into();
         a.editor.e.default_rects();
     }),
-    S::Wait(0.6), S::Shot("frames"), S::Wait(0.2),
-    S::Pointer(1284.,88.,None), S::Wait(0.15),
-    S::Pointer(1284.,88.,Some(true)), S::Wait(0.04), S::Pointer(1284.,88.,Some(false)),
+    S::Wait(2.4), S::Shot("frames"), S::Wait(0.2),
+    S::Tracked("test-export-button", None), S::Wait(0.15),
+    S::Tracked("test-export-button", Some(true)), S::Wait(0.04), S::Tracked("test-export-button", Some(false)),
     S::Wait(0.3), S::Shot("clicked"), S::Wait(0.18),
     S::Do(|_,ctx,log|{
         let id=egui::Id::unique("export_container_picker");
         log.push(format!("format picker by click: {}",egui::Popup::is_id_open(ctx,id)));
-        egui::Popup::open_id(ctx,id);
+        // The next screenshot must reflect the actual click, including failures.
     }),
     S::Wait(0.4), S::Shot("formats"), S::Wait(0.18),
 ];
@@ -665,6 +783,32 @@ const SURVEY: &[S] = &[
     S::Do(|a,_,_| a.editor.survey_test(9)), S::Wait(0.45), S::Shot("director"), S::Wait(0.12),
     S::Do(|a,_,_| a.editor.survey_test(10)), S::Wait(0.45), S::Shot("publish"), S::Wait(0.12),
     S::Do(|a,_,_| a.editor.survey_test(11)), S::Wait(0.45), S::Shot("tracks"), S::Wait(0.12),
+];
+
+const EXPORT_QUEUE_PLAN:&[S]=&[
+    S::Do(|a,ctx,log|{
+        let size=match std::env::var("FC_TEST_EXPORT_QUEUE").as_deref(){
+            Ok("narrow")=>egui::vec2(920.,610.),
+            Ok("wide")=>egui::vec2(1480.,900.),
+            _=>egui::vec2(1100.,680.),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        a.go_tab(1,a.now());
+        a.editor.test_batch_stage(0,log);
+    }),
+    S::Wait(1.6),S::Shot("01-preflight"),S::Wait(0.3),
+    S::Do(|a,_,log|a.editor.test_batch_stage(1,log)),
+    S::Wait(0.6),S::Shot("02-template"),S::Wait(0.25),
+    S::Do(|a,_,log|a.editor.test_batch_stage(2,log)),
+    S::WaitBatch,S::Wait(0.55),S::Shot("03-preview"),S::Wait(0.25),
+    S::Do(|a,_,log|a.editor.test_batch_stage(3,log)),
+    S::WaitBatch,S::Wait(0.2),
+    S::Do(|a,_,log|{a.editor.test_batch_stage(4,log);a.test_export_panel(true);}),
+    S::Wait(0.7),S::Shot("04-paused"),S::Wait(0.2),
+    S::Do(|a,_,log|a.editor.test_batch_stage(5,log)),
+    S::Wait(0.8),S::Shot("05-progress"),S::WaitExport,S::Wait(0.7),S::Shot("06-complete"),S::Wait(0.3),
+    S::Do(|a,_,log|{a.editor.test_batch_stage(6,log);a.test_export_panel(false);}),
+    S::Wait(0.4),S::Shot("07-editor"),S::Wait(0.3),
 ];
 
 const EXPORT_PROGRESS_PLAN: &[S] = &[
@@ -844,6 +988,18 @@ const PREVIEW_PLAN: &[S] = &[
     S::Wait(0.8),
 ];
 
+const ACTIVITY_PLAN: &[S] = &[
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,760.)));
+        a.test_activity(0);
+    }),
+    S::Wait(4.),S::Shot("activity_map"),
+    S::Do(|a,_,_|a.test_activity(2)),S::Wait(0.9),S::Shot("activity_index"),
+    S::Do(|a,_,_|a.test_activity(1)),S::Wait(0.6),S::Shot("activity_search"),
+    S::Do(|a,_,_|a.test_activity(3)),S::Wait(0.8),S::Shot("activity_marks"),
+    S::Wait(0.6),
+];
+
 const RECORDING_PLAN: &[S] = &[
     S::Do(|a, ctx, _| {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.0, 680.0)));
@@ -880,10 +1036,17 @@ const RECORDING_PLAN: &[S] = &[
         a.editor.tool_top_test(2);
     }),
     S::Wait(1.0),
+    S::WaitEditor,
     S::Shot("recording_editor"),
     S::Do(|a, _, log| {
         if std::env::var_os("FC_TEST_RECORDING_MEDIA").is_some() {
             log.push(a.editor.add_banner_test().unwrap_or_default());
+        }
+    }),
+    S::WaitEditor,
+    S::Do(|a, _, _| {
+        if std::env::var_os("FC_TEST_RECORDING_MEDIA").is_some() {
+            a.editor.seek_test(0.0);
             a.editor.play_test(0.0);
         }
     }),
@@ -924,8 +1087,12 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let plan = if std::env::var_os("FC_TEST_LIBRARY").is_some() { LIBRARY }
+    let plan = if t.viewport.is_some(){METRICS_PLAN}
+        else if std::env::var_os("FC_TEST_ACTIVITY").is_some(){ACTIVITY_PLAN}
+        else if std::env::var_os("FC_TEST_WINTER").is_some(){WINTER_PLAN}
+        else if std::env::var_os("FC_TEST_LIBRARY").is_some() { LIBRARY }
         else if std::env::var_os("FC_TEST_CLIP_THUMBS").is_some() { CLIP_THUMBS_PLAN }
+        else if std::env::var("FC_TEST_GLASS").as_deref()==Ok("hold") { GLASS_HOLD_PLAN }
         else if std::env::var_os("FC_TEST_GLASS").is_some() { GLASS_PLAN }
         else if std::env::var_os("FC_TEST_START").is_some() { START_PLAN }
         else if std::env::var_os("FC_TEST_CINEMA").is_some() && std::env::var_os("FC_TEST_CINEMA_REMOTE").is_some() { CINEMA_ONLINE }
@@ -949,9 +1116,18 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         else if std::env::var_os("FC_TEST_HISTORY").is_some() { HISTORY_PLAN }
         else if std::env::var_os("FC_TEST_PREVIEW").is_some() { PREVIEW_PLAN }
         else if std::env::var_os("FC_TEST_SURVEY").is_some() { SURVEY }
+        else if std::env::var_os("FC_TEST_EXPORT_QUEUE").is_some() { EXPORT_QUEUE_PLAN }
         else if std::env::var_os("FC_TEST_EXPORT_PROGRESS").is_some() { EXPORT_PROGRESS_PLAN }
         else if std::env::var_os("FC_TEST_DRAFTS").is_some() { DRAFT_PLAN }
         else if std::env::var_os("FC_TEST_RECORDING").is_some() { RECORDING_PLAN } else { PLAN };
+    #[cfg(debug_assertions)]
+    let plan = if std::env::var_os("FC_TEST_DESIGNER").is_some() { designer::PLAN } else { plan };
+    #[cfg(debug_assertions)]
+    let plan=if std::env::var_os("FC_TEST_INTERACTION").is_some(){interaction::PLAN}else{plan};
+    #[cfg(debug_assertions)]
+    let plan = if std::env::var_os("FC_TEST_OBS_FIRST").is_some() { designer::OBS_FIRST } else { plan };
+    #[cfg(debug_assertions)]
+    let plan = if std::env::var_os("FC_TEST_OBS_DOCK").is_some() { designer::OBS_DOCK } else { plan };
     let Some(s) = plan.get(t.step) else {
         let _ = std::fs::write(t.dir.join("log.txt"), t.log.join("\n"));
         return true;
@@ -960,12 +1136,61 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         S::Wait(sec) => t.wait_until = now + sec,
         S::Shot(name) => shot(ctx, &t.dir, name),
         S::Type(text) => t.input.push(egui::Event::Text((*text).to_owned())),
+        #[cfg(debug_assertions)]
+        S::Paste(text) => t.input.push(egui::Event::Paste((*text).to_owned())),
+        #[cfg(debug_assertions)]
+        S::Input(input)=>t.pending=Some(*input),
+        #[cfg(debug_assertions)]
+        S::WaitInput=>{
+            if app.test_io_pending() && now<145. {t.wait_until=now+0.07;return false;}
+        }
         S::Do(f) => f(app, ctx, &mut t.log),
-        S::Pointer(x,y,button) => {
-            let pos = egui::pos2(*x,*y);
+        S::Pointer(_,_,button) | S::Tracked(_, button) => {
+            let pos=if let S::Pointer(x,y,_) = s {egui::pos2(*x,*y)}else{
+                let S::Tracked(target, _) = s else { unreachable!() };
+                ctx.data(|d|d.get_temp::<egui::Pos2>(egui::Id::unique(*target))).unwrap_or_else(||{
+                    t.log.push(format!("{target} not laid out"));
+                    egui::pos2(-200.,-200.)
+                })
+            };
             t.input.push(egui::Event::PointerMoved(pos));
             if let Some(pressed) = *button {
                 t.input.push(egui::Event::PointerButton { pos, button:egui::PointerButton::Primary, pressed, modifiers:Default::default() });
+            }
+        }
+        S::SnowMove(dx, button) => {
+            if *button == Some(true) && let Some((pos,_,_)) = crate::w::winter::test_figure(ctx) {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("snow_origin"),pos));
+            }
+            if let Some(origin)=ctx.data(|d|d.get_temp::<egui::Pos2>(egui::Id::unique("snow_origin"))) {
+                let pos=origin + egui::vec2(*dx, 0.);
+                t.input.push(egui::Event::PointerMoved(pos));
+                if let Some(pressed) = *button {
+                    t.input.push(egui::Event::PointerButton {
+                        pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+                    });
+                }
+            }
+        }
+        S::SnowTap => {
+            let item = crate::w::winter::test_figure(ctx);
+            t.log.push(format!("tap: {item:?}"));
+            if let Some((pos, _, _)) = item {
+                t.input.push(egui::Event::PointerMoved(pos));
+                for pressed in [true,false] {
+                    t.input.push(egui::Event::PointerButton {
+                        pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+                    });
+                }
+            }
+        }
+        S::Sweep(x,button) => {
+            let pos = egui::pos2(ctx.content_rect().width() * x, app.test_snow_line() - 3.);
+            t.input.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = *button {
+                t.input.push(egui::Event::PointerButton {
+                    pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+                });
             }
         }
         S::WaitCam if app.editor.cam_pending_test() => {
@@ -976,14 +1201,28 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
             t.log.push("Автопоиск не завершился за отведённое время".into());
         }
         S::WaitCam => {}
+        S::WaitEditor => {
+            let elapsed = now - *t.editor_wait_started.get_or_insert(now);
+            let (ready, pending) = app.editor.preview_test_state();
+            if !ready && pending && elapsed < 25. {
+                t.wait_until = now + 0.05;
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return false;
+            }
+            t.editor_wait_started = None;
+            t.log.push(format!("editor_frame_ready={ready} pending={pending} extra_wait={elapsed:.3}s overlays={} audio_tracks={}", app.editor.e.banners.len(), app.editor.voices.len()));
+        }
         S::WaitCinema => {
             if app.test_cinema_waiting() && now<120. {
                 t.wait_until=now+0.12;
                 return false;
             }
         }
+        S::WaitBatch=>{
+            if app.editor.batch_running() {t.wait_until=now+0.15;return false;}
+        }
         S::WaitExport => {
-            if app.editor.is_exporting() {
+            if app.editor.is_exporting() || app.eng.exports.is_busy() {
                 t.wait_until = now + 0.3;
                 return false;
             }

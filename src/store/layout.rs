@@ -314,10 +314,8 @@ pub fn migrate_clips(profile: &Path, root: &Path, clips: &mut Vec<Clip>) -> io::
         let path = Path::new(&old.path);
         if let Ok(relative) = path.strip_prefix(path_key_base.as_path())
             && !refs.contains(&relative.to_string_lossy().to_lowercase().replace('\\', "/"))
-            && new.still_owned().unwrap_or(false)
-            && old.still_owned().unwrap_or(false)
         {
-            let _ = fs::remove_file(path);
+            let _ = super::unlink::retire_link(&old, &new);
         }
     }
     Ok(())

@@ -169,46 +169,80 @@ impl Edit {
         }
     }
     pub(super) fn preset_scenes(&self) -> Vec<FrameScene> {
-        if self.scenes.is_empty() {
+        self.scene_window(self.a, self.b)
+    }
+
+    fn scene_window(&self, left:f64, right:f64) -> Vec<FrameScene> {
+        if self.scenes.is_empty() || right <= left {
             return vec![];
         }
-        let first = self.scene_at(self.a);
+        let first = self.scene_at(left);
         let mut result: Vec<_> = self.scenes
             .iter()
             .enumerate()
             .skip(first)
-            .take_while(|(_, s)| s.at < self.b)
+            .take_while(|(_, s)| s.at < right)
             .map(|(i, s)| FrameScene {
-                at: (s.at - self.a).max(0.),
+                at: (s.at - left).max(0.),
                 rects: if i == first && self.tween_at(i).is_some() {
-                    self.preview_scene(self.a).into_owned()
+                    self.preview_scene(left).into_owned()
                 } else {
                     self.scene_rects(i).to_vec()
                 },
                 camera_tween: s.camera_tween.map(|mut marker| {
                     marker.start = if i==first {
-                        Some((marker.start.unwrap_or(s.at).max(s.at)-self.a).max(0.))
+                        Some((marker.start.unwrap_or(s.at).max(s.at)-left).max(0.))
                     } else {
-                        marker.start.map(|at| (at-self.a).max(0.))
+                        marker.start.map(|at| (at-left).max(0.))
                     };
                     marker
                 }),
             })
             .collect();
-        // Keep a trimmed tween's final visible crop in a preset without
+        // Preserve the last visible sample of a trimmed ramp without
         // importing hidden hand-set scenes lying beyond the range.
         if let Some(last) = result.last_mut()
-            && let Some(tween) = self.tween_at(self.scene_at((self.b-1e-6).max(self.a)))
-            && tween.start < self.b && tween.end >= self.b
+            && let Some(tween) = self.tween_at(self.scene_at((right-1e-6).max(left)))
+            && tween.start < right && tween.end >= right
         {
-            let at = (self.b-self.a-1./30.).max(0.);
+            let at = (right-left-1./30.).max(0.);
             if at - last.at > 1./30. {
-                result.push(FrameScene { at,rects:self.preview_scene(self.a+at).into_owned(),camera_tween:None });
+                result.push(FrameScene { at,rects:self.preview_scene(left+at).into_owned(),camera_tween:None });
             } else {
                 last.camera_tween = None;
             }
         }
+        // The next clip may come from a different shot. A dangling camera
+        // marker must never interpolate into it, even if its geometry fits.
+        if let Some(last) = result.last_mut() {
+            last.camera_tween = None;
+        }
         result
+    }
+
+    /// Rebase the camera for each surviving shot, including duplicates.
+    /// The frame at the end of one shot holds throughout an inserted video.
+    pub(crate) fn remap_scenes(&mut self, spans:&[(f64,f64,f64)]) {
+        if self.scenes.is_empty() { return; }
+        self.save_scene();
+        let mut scenes = Vec::new();
+        for &(from,to,dst) in spans {
+            for mut shot in self.scene_window(self.a+from, self.a+to) {
+                shot.at += dst;
+                if let Some(tween) = &mut shot.camera_tween
+                    && let Some(start) = &mut tween.start {
+                    *start += dst;
+                }
+                scenes.push(shot);
+            }
+        }
+        if let Some(first) = scenes.first_mut() {
+            first.at = 0.;
+            self.rects.clone_from(&first.rects);
+            self.active = self.active.min(self.rects.len().saturating_sub(1));
+        }
+        self.scenes = scenes;
+        self.scene = 0;
     }
 
     pub(super) fn load_scenes(&mut self, saved: &[FrameScene]) {

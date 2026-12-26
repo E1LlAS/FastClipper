@@ -12,6 +12,7 @@ use std::time::Duration;
 const PORT: u16 = 11434;
 const INSTRUCTIONS: &str = include_str!("rating.txt");
 const OFFLINE: &str = "Ollama не отвечает. Запусти её и проверь снова.";
+const START_FAILED: &str = "Ollama не смогла запустить модель. Проверь свободную память.";
 const MISSING: &str = "Установи Qwen3‑VL 2B Instruct в «Настройки → Нейросети».";
 fn agent(seconds: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -77,7 +78,7 @@ pub(super) fn request(s: &Sample, gpu: bool) -> Value {
     let mut body = json!({
         "model":MODEL, "system":INSTRUCTIONS,"prompt":prompt,
         "images":[crate::kick::b64(&s.jpeg)],"format":schema,
-        "stream":false,"keep_alive":"2m",
+        "stream":false,"keep_alive":0,
         "options":{"temperature":0,"seed":42,"num_ctx":4096,"num_predict":210}
     });
     if !gpu {
@@ -96,7 +97,7 @@ pub(super) fn speech_request(s: &Sample, gpu: bool) -> Value {
     let mut body = json!({
         "model":MODEL, "system":include_str!("speech.txt"),
         "prompt":format!("Слова из клипа: {}",json!(s.spoken)),"format":schema,
-        "stream":false,"keep_alive":"2m",
+        "stream":false,"keep_alive":0,
         "options":{"temperature":0,"seed":42,"repeat_penalty":1.09,"num_ctx":4096,"num_predict":185}
     });
     if !gpu {
@@ -126,12 +127,21 @@ impl Local {
         gpu: bool,
         stop: &AtomicBool,
     ) -> Result<Review, String> {
-        let visual = self.infer(request(sample, gpu), sample.count, false, stop);
+        let mut gpu = gpu && crate::store::neural_gpu();
+        let mut run = |speech: bool| {
+            let make = |gpu| if speech {speech_request(sample,gpu)} else {request(sample,gpu)};
+            let result = self.infer(make(gpu),sample.count,speech,stop);
+            if gpu && result.as_ref().is_err_and(|e| e == START_FAILED) && !stop.load(Ordering::Acquire) {
+                gpu = false;
+                return self.infer(make(false),sample.count,speech,stop);
+            }
+            result
+        };
+        let visual = run(false);
         if stop.load(Ordering::Acquire) || sample.spoken.is_empty() {
             return visual;
         }
-        let speech = self
-            .infer(speech_request(sample, gpu), sample.count, true, stop)
+        let speech = run(true)
             .map(|mut r| {
                 super::speech::guard(&sample.spoken, &mut r);
                 r
@@ -156,10 +166,17 @@ impl Local {
         }
         // A non-responsive external service cannot hold up a Stop or a queue restart.
         // This thread owns no file, store, process or queue handle.
+        let ai = crate::performance::acquire_ai(stop)?;
+        let slot = ai.0.clone();
+        let mut body = body;
+        body["options"]["num_thread"] = crate::performance::ai_threads().into();
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("fc-model-response".into())
             .spawn(move || {
+                // Stop can return before the local HTTP server responds.
+                // Keep its slot reserved until this request actually finishes.
+                let _slot = slot;
                 let _ = tx.send(self.post(body, frames, speech));
             })
             .map_err(|_| "Не удалось отправить запрос локальной модели.")?;
@@ -182,9 +199,7 @@ impl Local {
             .send_json(body)
             .map_err(|e| match e {
                 ureq::Error::StatusCode(404) => MISSING,
-                ureq::Error::StatusCode(500 | 503) => {
-                    "Ollama не смогла запустить модель. Проверь свободную память."
-                }
+                ureq::Error::StatusCode(500 | 503) => START_FAILED,
                 _ => "Ollama не завершила разбор. Проверь подключение в «Нейросетях».",
             })?;
         let value: Value = response
@@ -219,6 +234,7 @@ pub(crate) struct Installer {
     rx: Option<mpsc::Receiver<Availability>>,
 }
 impl Installer {
+    pub(crate) fn running(&self)->bool{ self.rx.is_some() }
     pub fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
