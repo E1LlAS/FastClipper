@@ -1,21 +1,53 @@
 <h1 align="center"><img src="docs/img/logo.png" width="44" height="44" align="absmiddle" alt="Фастик">&nbsp;FastClipper</h1>
-<p align="center">Сам находит моменты для клипов<br>на Twitch, Kick и YouTube.</p>
+<p align="center"><strong>Сам нарезает клипы с прямых эфиров на Twitch, Kick и YouTube.</strong><br>
+Фастик ищет всплески в чате и скачки громкости. Клипы сохраняются на компьютере.</p>
 <p align="center">
   <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe"><img src="docs/img/windows.svg" width="176" height="40" align="absmiddle" alt="Скачать для Windows"></a>&nbsp;&nbsp;<a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.zip">ZIP</a>&nbsp;·&nbsp;<a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
+<p align="center"><sub>Windows x64 · <a href="https://learn.microsoft.com/ru-ru/cpp/windows/latest-supported-vc-redist?view=msvc-170">Visual C++ v14</a> · <a href="docs/guide.md">FFmpeg и FFprobe</a></sub></p>
 
-<p align="center"><sub>Windows x64 · <a href="https://learn.microsoft.com/ru-ru/cpp/windows/latest-supported-vc-redist?view=msvc-170">Microsoft Visual C++ v14</a> · <a href="docs/guide.md">Настройка FFmpeg и FFprobe</a></sub></p>
+![Клипы с трёх эфиров в FastClipper. На карточках видны стример, длительность и оценка момента.](docs/img/live-clips.webp)
 
-<p align="center"><a href="docs/img/fastclipper-hero.gif"><img src="docs/img/fastclipper-hero.gif" width="704" alt="Фастик находит фразу в записи и собирает вертикальный клип с вебкой и игрой"></a></p>
+## Как включить автонарезку
 
-<h3 align="center">Монтаж клипа 9:16</h3>
-<p align="center"><a href="docs/img/editor-lizok.png"><img src="docs/img/editor-lizok-preview.jpg" width="760" alt="Вертикальный клип lizok_ssk в редакторе FastClipper"></a></p>
+1. Запусти **FastClipper.exe**, выбери папку для клипов и нажми **«Начать»**.
+2. Выбери **«Следить за эфиром»**, вставь ссылку на канал и нажми **«Добавить»**. Оставь программу открытой. Для локальных клипов вход в Twitch не нужен.
+3. Найденные моменты появятся в разделе **«Клипы» → «Исходные»**. Двойной щелчок по карточке откроет редактор.
 
-<h3 align="center">Автосубтитры</h3>
-<p align="center"><a href="docs/img/captions-evelone.png"><img src="docs/img/captions-evelone-preview.jpg" width="760" alt="Субтитры в клипе Evelone и настройка времени фраз"></a></p>
+По умолчанию Фастик сохраняет **10 секунд до всплеска и 10 секунд после**. Оба интервала можно изменить в разделе **«Настройки» → «Эфир»**. Если клипов слишком много, повысь там же минимальную оценку.
 
-<h3 align="center">Клипы со стримов</h3>
-<p align="center"><a href="docs/img/library.png"><img src="docs/img/library-preview.jpg" width="760" alt="Библиотека клипов и оценки моментов на стримах"></a></p>
+<details>
+<summary><strong>Как сохранить момент по команде или через OBS</strong></summary>
+
+- **Голосом.** Установи модель речи в разделе «Нейросети» и включи «Сохранять по голосу в эфире». Услышав в трансляции «Клип!», Фастик сохранит момент даже при низкой оценке.
+- **Из чата.** Включи «Отмечать моменты по командам зрителей» и задай, сколько зрителей должны написать `!клип`. Фастик может поставить метку на шкале или сразу создать клип.
+- **Через OBS Studio.** [Подключи буфер повтора](docs/guide.md), чтобы сохранять последние 30–120 секунд даже без прямого эфира.
+
+![Настройки эфира с отдельными интервалами для обычного момента и голосовой команды](docs/img/live-settings.webp)
+
+</details>
+
+## Если эфир уже закончился
+
+Выбери трансляцию в разделе **«Записи»** и нажми **«Разобрать запись…»** или перетащи свой файл в окно. В режиме **«Лучшие моменты»** задай максимальное число клипов и нажми **«Найти моменты»**.
+
+Помнишь фразу? **«Поиск по тексту»** найдёт её в расшифровке. Чтобы найти момент по реакции, нажми **«Тепловая карта»**. Выбери пик, проверь границы и нажми **«Создать клип»**.
+
+![Тепловая карта записи с пиками громкости и выделенным отрезком для клипа](docs/img/activity-map.webp)
+
+## Вебка и игра в одном кадре
+
+Выбери **9:16 → «Вебка + игра»**. Выдели камеру и игру отдельными рамками. Справа видно, как они будут выглядеть в вертикальном ролике. Чтобы добавить другой фрагмент на ту же дорожку, выбери **«Монтаж» → «Вставить видео»**.
+
+![Кадр стрима слева и вертикальный клип справа. Камера занимает верхние 38 процентов, игра — остальную часть.](docs/img/vertical-editor.webp)
+
+## Субтитры и экспорт
+
+Установи модель речи в разделе **«Нейросети»** и нажми **«Субтитры» → «Распознать речь»**. Проверь текст и время каждой фразы, затем нажми **«Экспорт MP4»**. Пока ролик сохраняется, можно монтировать следующий. Для серии клипов примени один шаблон и отправь их в очередь.
+
+![Правка текста и времени субтитров с предпросмотром вертикального клипа](docs/img/auto-captions.webp)
+
+<sub>Снимки сделаны в <a href="https://github.com/E1LlAS/FastClipper/releases/tag/v1.1.0">FastClipper 1.1.0</a>. На первом экране — тема Liquid Glass с фоном «Прилив». Названия, оценки и субтитры заданы вручную. Тепловая карта построена по тестовой звуковой дорожке.</sub>
 
 ---
 
