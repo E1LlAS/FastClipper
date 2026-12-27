@@ -89,13 +89,23 @@ fn text_enter_edits_without_duplicate() {
     assert!(ed.e.texts[0].text.contains('!'));
 }
 
+// Use the visible lane itself: an empty subtitle track has no screen row.
+fn lane_y(ed: &EditorUi, kind: Lane, index: usize) -> f32 {
+    let area = Rect::from_min_size(Pos2::ZERO, vec2(516., ed.line_h()));
+    ed.video_rows(area).iter()
+        .find(|row| row.kind == kind && row.index == Some(index))
+        .expect("expected a visible track")
+        .rect.center().y
+}
+
 #[test]
 fn move_resize_overlay_zoom_trim_and_undo() {
     let mut ed = editor();
     ed.add_blur([0.,0.,0.4,0.6]);
     ed.commit_step();
     let draw = |ed:&mut EditorUi,ui:&mut Ui| ed.timeline(ui,&w::palette("dark"),516.);
-    for (layer,y) in [(Layer::Text(0),86.),(Layer::Blur(0),150.)] {
+    for (layer,kind) in [(Layer::Text(0),Lane::Text),(Layer::Blur(0),Lane::Blur)] {
+        let y = lane_y(&ed,kind,0);
         assert_eq!(ed.timing(layer).unwrap().bounds(10.),(1.,4.));
         let p = |t:f32|pos2(8.+50.*t,y);
         for (from,to,want) in [(2.,5.,(4.,7.)),(7.,8.5,(4.,8.5)),(4.,2.,(2.,8.5)),(5.,9.5,(3.5,10.))] {
@@ -173,11 +183,14 @@ fn track_grip_reorders_without_retiming_and_restores() {
     use edit::VideoTrack::*;
     let mut ed = editor();
     ed.e.banners.push(ed.bn_next.clone());
+    ed.e.subs.push(subs::Phrase{t0:1.,t1:4.,text:"Фраза".into()});
     ed.add_blur([0.,0.,0.4,0.6]);
     ed.commit_step();
     let draw = |ed:&mut EditorUi,ui:&mut Ui| ed.timeline_panel(ui,&w::palette("dark"),516.);
     assert_eq!(ed.e.video_tracks(),[Banner(0),Text(0),Subs,Blur(0)]);
-    drag(&mut ed,draw,pos2(10.,86.),pos2(10.,50.));
+    let first = lane_y(&ed,Lane::Banner,0) - 6.;
+    let text_y = lane_y(&ed,Lane::Text,0);
+    drag(&mut ed,draw,pos2(10.,text_y),pos2(10.,first));
     let order = [Text(0),Banner(0),Subs,Blur(0)];
     assert_eq!(ed.e.video_tracks(),order);
     assert_eq!(ed.e.texts[0].at,1.);
@@ -190,13 +203,31 @@ fn track_grip_reorders_without_retiming_and_restores() {
     assert_eq!(ed.e.video_tracks(),[Banner(0),Text(0),Subs,Blur(0)]);
     ed.redo_step();
     assert_eq!(ed.e.video_tracks(),order);
-    drag(&mut ed,draw,pos2(10.,150.),pos2(10.,48.));
+    let blur_y = lane_y(&ed,Lane::Blur,0);
+    drag(&mut ed,draw,pos2(10.,blur_y),pos2(10.,first));
     assert_eq!(ed.e.video_tracks(),[Blur(0),Text(0),Banner(0),Subs]);
     ed.e.texts.push(ed.e.texts[0].clone());
     ed.e.track_order.insert(0,Text(1));
     ed.select_text(0);
     ed.delete_selected();
     assert_eq!(ed.e.video_tracks(),[Text(0),Blur(0),Banner(0),Subs]);
+}
+
+#[test]
+fn dragging_blur_above_text_keeps_an_empty_subtitle_slot() {
+    use edit::VideoTrack::*;
+    let mut ed = editor();
+    ed.e.banners.push(ed.bn_next.clone());
+    ed.add_blur([0.,0.,0.4,0.6]);
+    assert!(ed.e.subs.is_empty());
+    let first = lane_y(&ed,Lane::Banner,0) - 6.;
+    let blur_y = lane_y(&ed,Lane::Blur,0);
+    let draw = |ed:&mut EditorUi,ui:&mut Ui| ed.timeline_panel(ui,&w::palette("dark"),516.);
+    drag(&mut ed,draw,pos2(10.,blur_y),pos2(10.,first));
+    assert_eq!(ed.e.video_tracks(),[Blur(0),Banner(0),Subs,Text(0)]);
+    ed.e.subs.push(subs::Phrase{t0:1.,t1:4.,text:"Фраза".into()});
+    let area = Rect::from_min_size(Pos2::ZERO,vec2(516.,ed.line_h()));
+    assert!(matches!(ed.video_rows(area)[2].kind,Lane::Sub));
 }
 
 #[test]
@@ -493,7 +524,7 @@ fn click_scene_then_remove_game_and_merge() {
     let ctx=ed.ctx.clone();
     let mut draw=|events:Vec<Event>| {
         let input=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(342.,500.))),events,..Default::default()};
-        let mut output=ctx.run_ui(input,|ui|ed.frame_controls(ui,&w::palette("dark")));
+        let mut output=ctx.run_ui(input,|ui|ed.framing_controls(ui,&w::palette("dark")));
         output.textures_delta.clear();
         output.shapes.into_iter().filter_map(|s|match s.shape{
             egui::Shape::Text(t)=>Some((t.galley.text().to_owned(),t.visual_bounding_rect().center())),
