@@ -1,6 +1,7 @@
 //! Background exports. The coordinator is the sole writer of the durable
 //! queue. Rendering workers own immutable snapshots, never an editor or UI.
 mod forecast;
+mod paired;
 pub(crate) mod fragments;
 mod render;
 pub(crate) mod staging;
@@ -73,6 +74,8 @@ pub(crate) struct Request {
     pub directory: PathBuf,
     pub stamp: String,
     pub gpu: bool,
+    #[serde(default)]
+    pub paired: bool,
 }
 
 impl Request {

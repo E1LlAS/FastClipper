@@ -95,10 +95,11 @@ impl Cutout {
 const MAGIC: &[u8; 8] = b"FCMASK03";
 const HEADER: u64 = 24;
 fn crop_at(e: &Edit, slot: usize, at: f64) -> Option<Rect4> {
-    let base = match e.mode.as_str() {
+    let index = e.scene_at(at);
+    let base = match e.mode_at_scene(index) {
         "split" => e.preview_scene(at).get(slot)?.rect,
-        "fill" => e.fill_rect(),
-        _ => e.crop.unwrap_or(WHOLE),
+        "fill" | "crop" => e.scene_geometry(index).as_ref().unwrap_or(e).fill_rect(),
+        _ => e.crop_at(at).unwrap_or(WHOLE),
     };
     let crop = e.studio.frame_crop(slot, at, base);
     rect_valid(crop).then_some(crop)
@@ -172,6 +173,7 @@ fn cache_key(e: &Edit, slot: usize, from: f64, to: f64, opts: &Options) -> Resul
         .filter(|p| p.slot == slot)
         .collect::<Vec<_>>();
     let settings = (opts.quality, opts.softness, opts.temporal, opts.threshold);
+    let (mode,_,crop,fill_x,_,_)=e.stable_framing();
     let rects = if e.scenes.is_empty() {
         Some(&e.rects)
     } else {
@@ -183,7 +185,7 @@ fn cache_key(e: &Edit, slot: usize, from: f64, to: f64, opts: &Options) -> Resul
             "portrait3:{}:{slot}:{from:.9}:{to:.9}:{:?}",
             Model::Portrait.digest(),
             (
-                settings, &e.mode, e.crop, e.fill_x, &e.scenes, rects, tracks, follows
+                settings, mode, crop, fill_x, &e.scenes, rects, tracks, follows
             )
         ),
     )

@@ -2,6 +2,8 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+mod inline;
+
 const RATE: f64 = 30.;
 fn frame(t: f64) -> u64 {
     (t * RATE).round() as u64
@@ -310,6 +312,7 @@ fn remap(e: &mut Edit, line: &Line) {
     timed!(e.ranges, 0.);
     let source_start = e.a;
     timed!(e.subs, source_start);
+    timed!(e.caption_marks, source_start);
     let span = e.span();
     macro_rules! regions {
         ($items:expr) => {{
@@ -381,6 +384,7 @@ enum Done {
     Built(Box<Edit>),
 }
 struct Job {
+    label: &'static str,
     rx: Receiver<Result<Done, String>>,
     stop: Arc<AtomicBool>,
     percent: Arc<std::sync::atomic::AtomicU32>,
@@ -404,6 +408,7 @@ pub(super) struct Board {
     shown: Option<(usize, u64)>,
     grab: Option<(Line, bool, f32)>,
     zoom: f32,
+    muted: bool,
 }
 impl Drop for Board {
     fn drop(&mut self) {
@@ -422,6 +427,7 @@ impl Board {
     // Returns true only for a clean, idle board. A second Escape cancels the
     // question; accepting a destructive action requires its own button.
     pub(super) fn request_close(&mut self) -> bool {
+        self.pause();
         if self.job.is_some() || self.grab.is_some() {
             self.note = "Сначала заверши действие на дорожке или останови обработку.".into();
             self.confirm_discard = false;
@@ -461,6 +467,7 @@ impl Board {
     fn worker(
         &mut self,
         ctx: egui::Context,
+        label: &'static str,
         work: impl FnOnce(&AtomicBool, &std::sync::atomic::AtomicU32) -> Result<Done, String>
         + Send
         + 'static,
@@ -469,6 +476,7 @@ impl Board {
         let stop = Arc::new(AtomicBool::new(false));
         let percent = Arc::new(std::sync::atomic::AtomicU32::new(0));
         self.job = Some(Job {
+            label,
             rx,
             stop: stop.clone(),
             percent: percent.clone(),
@@ -481,12 +489,14 @@ impl Board {
     }
     pub(super) fn insert_files(&mut self,ctx:egui::Context,files:Vec<PathBuf>)->Result<(),String>{
         if self.job.is_some(){return Err("Дождись завершения текущей вставки.".into())}
+        if self.grab.is_some(){return Err("Сначала отпусти край фрагмента.".into())}
         if self.confirm_discard{return Err("Сначала вернись к монтажу дорожки.".into())}
         self.files(ctx,files);
         Ok(())
     }
     fn files(&mut self, ctx: egui::Context, files: Vec<PathBuf>) {
-        self.worker(ctx, move |stop, pct| {
+        self.pause();
+        self.worker(ctx, "Вставляю", move |stop, pct| {
             let mut result = vec![];
             for (i, file) in files.iter().enumerate() {
                 let m = PreparedMedia::read(&file.to_string_lossy(), true, stop)?;
@@ -500,73 +510,32 @@ impl Board {
             Ok(Done::Insert(result))
         });
     }
-    fn preview(&mut self, ui: &mut Ui, p: &Pal) {
-        let i = self.line.selection;
-        let part = &self.line.parts[i];
-        let at = part.start + (self.line.cursor - self.line.start(i)).min(part.len - 1);
-        if self.shown != Some((i, at)) {
-            if self.player.path != part.path {
-                self.texture = None;
-                self.player.open(&part.path, part.size);
-            }
-            self.player.seek(sec(at));
-            self.shown = Some((i, at));
-        }
-        if let Some(f) = self.player.poll() {
-            let im = ColorImage::from_rgb([f.w, f.h], &f.rgb);
-            self.texture = Some(ui.ctx().load_texture(
-                "sequence_preview",
-                im,
-                TextureOptions::LINEAR,
-            ));
-        }
-        if self.player.pending_frame() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(32));
-        }
-        let h = (ui.ctx().content_rect().height() * 0.30).clamp(96., 310.);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-        ui.painter().rect_filled(r, 9, Color32::BLACK);
-        if let Some(t) = &self.texture {
-            let s = t.size_vec2();
-            let sz = s * (r.width() / s.x).min(r.height() / s.y);
-            ui.painter().image(
-                t.id(),
-                Rect::from_center_size(r.center(), sz),
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
-        }
-        ui.horizontal(|ui| {
-            w::title(
-                ui,
-                p,
-                format!(
-                    "{} / {}",
-                    w::time_label(sec(self.line.cursor), 2),
-                    w::time_label(sec(self.line.total()), 2)
-                ),
-                w::T_TEXT,
-            );
-            ui.label(egui::RichText::new(format!("{} · {}", i + 1, part.name())).color(p.muted))
-                .on_hover_text(&part.path);
-        });
-    }
     fn strip(&mut self, ui: &mut Ui, p: &Pal) {
         let width = ui.available_width() * self.zoom;
         egui::ScrollArea::horizontal()
             .id_salt("splice")
-            .max_height(72.)
+            .max_height(84.)
             .show(ui, |ui| {
-                let (r, resp) = ui.allocate_exact_size(vec2(width, 60.), Sense::click_and_drag());
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 72.), Sense::click_and_drag());
+                if resp.is_pointer_button_down_on() {self.pause();}
                 let paint = ui.painter_at(r);
                 let k = r.width() / self.line.total() as f32;
                 let x = |n: u64| r.left() + k * n as f32;
+                let seconds=sec(self.line.total());
+                let step=[0.1,0.2,0.5,1.,2.,5.,10.,15.,30.,60.,120.,300.,600.,1800.,3600.].into_iter()
+                    .find(|dt|dt/seconds*width as f64>=68.).unwrap_or(3600.);
+                for n in 0..=(seconds/step) as usize {
+                    let t=step*n as f64;
+                    let at=x(frame(t));
+                    if at+60.<=r.right() {
+                        paint.text(pos2(at,r.top()),Align2::LEFT_TOP,t_fmt(t),w::f(11.),p.muted);
+                    }
+                }
                 let mut pos = 0;
                 let mut edge = None;
                 for (i, part) in self.line.parts.iter().enumerate() {
                     let b = Rect::from_min_max(
-                        pos2(x(pos), r.top() + 7.),
+                        pos2(x(pos), r.top() + 19.),
                         pos2(x(pos + part.len), r.bottom() - 5.),
                     );
                     pos += part.len;
@@ -574,7 +543,7 @@ impl Board {
                         continue;
                     }
                     let selected = i == self.line.selection;
-                    let fg = if selected { p.on_accent } else { p.text };
+                    let fg = if selected && !p.glass { p.on_accent } else { p.text };
                     if p.glass {
                         let surface = b.shrink2(vec2(b.width().min(2.) * 0.45, 0.));
                         let hot = resp.hover_pos().is_some_and(|pt| b.contains(pt));
@@ -612,7 +581,7 @@ impl Board {
                                 1,
                                 fg,
                             );
-                            if resp.hover_pos().is_some_and(|pt| (pt.x - hx).abs() < 5.) {
+                            if resp.hover_pos().is_some_and(|pt| pt.y>=b.top() && (pt.x - hx).abs() < 5.) {
                                 edge = Some(left);
                             }
                         }
@@ -671,169 +640,29 @@ impl Board {
                 }
             });
     }
-    fn controls(&mut self, ui: &mut Ui, p: &Pal, edit: &Edit, apply: bool, keys:&crate::bindings::Bindings) -> bool {
-        if let Some(job) = &self.job {
-            ui.add(
-                egui::ProgressBar::new(job.percent.load(Ordering::Relaxed) as f32 / 100.)
-                    .show_percentage(),
-            );
-            if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
-                job.stop.store(true, Ordering::Release);
-            }
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(80));
-            return false;
-        }
-        self.preview(ui, p);
-        self.strip(ui, p);
-        let i = self.line.selection;
-        let last = self.line.parts.len() - 1;
-        let offset = self.line.cursor - self.line.start(i);
-        let part = self.line.parts[i].clone();
-        let action=if ui.ctx().text_edit_focused() || egui::Popup::is_any_open(ui.ctx()) {None}
-            else {ui.input_mut(|input|{
-                let mut action=None;
-                input.events.retain(|e|{
-                    if action.is_none() && let Some(a)=keys.resolve(e){action=Some(a);return false}
-                    true
-                });
-                action
-            })};
-        let undo=action==Some(KeyAction::Undo);
-        let redo=action==Some(KeyAction::Redo);
-        let del=action==Some(KeyAction::Remove);
-        let split=action==Some(KeyAction::Split);
-        let step=match action{
-            Some(KeyAction::Back)=>-1,Some(KeyAction::Forward)=>1,
-            Some(KeyAction::Back5)=>-150,Some(KeyAction::Forward5)=>150,_=>0i32,
-        };
-        if action==Some(KeyAction::Duplicate) {
-            self.change(|line|{
-                let idx=line.selection+1;
-                line.parts.insert(idx,line.parts[line.selection].clone());
-                line.select(idx);
-            });
-            return false;
-        }
-        let mut files = None;
-        ui.horizontal_wrapped(|ui| {
-            if w::button(ui, p, "Вставить видео", Kind::Accent)
-                .on_hover_text("Вставка в позицию курсора со сдвигом правой части")
-                .clicked()
-            {
-                files = rfd::FileDialog::new()
-                    .add_filter("Видео", edit::VID_EXT)
-                    .pick_files();
-            }
-            let can = offset > 0 && offset < part.len;
-            if (btn_if(ui, p, "Разделить", Kind::Soft, can)
-                .on_hover_text(keys.hint(KeyAction::Split,"Разделить"))
-                .clicked()
-                || split)
-                && can
-            {
-                self.change(|l| {
-                    l.split();
-                });
-            }
-            if w::button(ui, p, "Дублировать", Kind::Soft).clicked() {
-                self.change(|l| {
-                    l.parts.insert(i + 1, part.clone());
-                    l.select(i + 1);
-                });
-            }
-            if (btn_if(ui, p, "Удалить", Kind::Ghost, last > 0).clicked() || del) && last > 0
-            {
-                self.change(Line::remove);
-            }
-            if btn_if(ui, p, "Отменить", Kind::Soft, !self.undo.is_empty()).clicked() || undo
-            {
-                self.history(false);
-            }
-            if btn_if(ui, p, "Вернуть", Kind::Soft, !self.redo.is_empty()).clicked() || redo
-            {
-                self.history(true);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if w::button(ui, p, "В начало", Kind::Soft).clicked() {
-                self.line.seek(0);
-            }
-            if w::button(ui, p, "В конец", Kind::Soft).clicked() {
-                self.line.seek(self.line.total());
-            }
-            if w::button(ui, p, "‹", Kind::Soft)
-                .on_hover_text("На кадр назад")
-                .clicked()
-                || step < 0
-            {
-                self.line.seek(self.line.cursor.saturating_sub(u64::from(step.unsigned_abs().max(1))));
-            }
-            if w::button(ui, p, "›", Kind::Soft)
-                .on_hover_text("На кадр вперёд")
-                .clicked()
-                || step > 0
-            {
-                self.line.seek(self.line.cursor + u64::from(step.unsigned_abs().max(1)));
-            }
-            if w::button(ui, p, "−", Kind::Soft).clicked() {
-                self.zoom = (self.zoom / 2.).max(1.);
-            }
-            if w::button(ui, p, "+", Kind::Soft).clicked() {
-                self.zoom = (self.zoom * 2.).min(64.);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if btn_if(ui, p, "Левее", Kind::Soft, i > 0).clicked() {
-                self.change(|l| l.reorder(i - 1));
-            }
-            if btn_if(ui, p, "Правее", Kind::Soft, i < last).clicked() {
-                self.change(|l| l.reorder(i + 1));
-            }
-            if btn_if(
-                ui,
-                p,
-                "Начало здесь",
-                Kind::Soft,
-                offset > 0 && offset < part.len,
-            )
-            .clicked()
-            {
-                self.change(|l| l.trim(true, part.start + offset));
-            }
-            if btn_if(ui, p, "Конец здесь", Kind::Soft, offset + 1 < part.len).clicked() {
-                self.change(|l| l.trim(false, part.start + offset + 1));
-            }
-        });
-        w::wrap(
-            ui,
-            p,
-            "Тяни края фрагмента для обрезки. Курсор прилипает к стыкам. Alt отключает привязку. Сборка — 30 кадр/с.",
-            w::T_HINT,
-            true,
-        );
-        if !self.note.is_empty() {
-            ui.colored_label(p.danger, &self.note);
-        }
-
-        if let Some(list) = files {
-            self.files(ui.ctx().clone(), list);
-        } else if apply {
-            let e = edit.clone();
-            let line = self.line.clone();
-            let dir = store::app_dir().join("timeline");
-            self.worker(ui.ctx().clone(), move |stop, progress| {
-                assemble(e, line, &dir, stop, progress).map(|e| Done::Built(Box::new(e)))
-            });
-        }
-        false
+    pub(super) fn suspend(&mut self) {
+        self.player.stop();
+        self.shown=None;
     }
 }
 
 impl EditorUi {
+    pub(crate) fn can_leave_board(&mut self)->bool {
+        if self.board.as_mut().is_some_and(|board| !board.request_close()) {
+            self.ctx.request_repaint();
+            return false;
+        }
+        self.board=None;
+        true
+    }
+
     pub(super) fn start_board(&mut self) {
+        self.start_board_at(self.player.now_pos());
+    }
+
+    fn start_board_at(&mut self,at:f64) {
         if self.board.is_some() {return;}
-        if self.exporting.is_some() {
+        if self.exporting.is_some() || self.export_check.is_some() {
             self.say("Дождись завершения экспорта.");
             return;
         }
@@ -841,12 +670,14 @@ impl EditorUi {
             self.say("Сначала открой видео.");
             return;
         };
-        let line = Line::new(&self.e, id, self.player.now_pos());
+        let line = Line::new(&self.e, id, at);
         if line.parts.is_empty() {
             self.say("Слишком короткий фрагмент.");
             return;
         }
         self.stop_player();
+        self.picking_bg=None;
+        self.ctx.request_repaint();
         self.commit_step();
         self.timeline_tools.open = None;
         self.board = Some(Board {
@@ -862,8 +693,53 @@ impl EditorUi {
             shown: None,
             grab: None,
             zoom: 1.,
+            muted: false,
         });
     }
+    pub(super) fn split_at(&mut self,at:f64) {
+        if self.line_drag.is_some() || self.track_drag.is_some() {return;}
+        self.start_board_at(at);
+        if let Some(board)=&mut self.board {board.split_here();}
+    }
+
+    pub(super) fn can_split_at(&self,at:f64)->bool {
+        let n=frame(at-self.e.a);
+        n>0 && n<frame(self.e.b).saturating_sub(frame(self.e.a))
+            && !boundaries(&self.e).any(|cut|frame(cut-self.e.a)==n)
+    }
+
+    pub(super) fn insert_at(&mut self,at:f64) {
+        if self.line_drag.is_some() || self.track_drag.is_some() {return;}
+        if self.watching(){self.toggle_play();}
+        // A cancelled file picker must leave the current project and selection intact.
+        if let Some(files)=rfd::FileDialog::new().add_filter("Видео",edit::VID_EXT).pick_files()
+            && !files.is_empty() {
+            self.start_board_at(at);
+            if let Some(board)=&mut self.board {board.files(self.ctx.clone(),files);}
+        }
+    }
+
+    pub(super) fn source_context(&mut self,ui:&mut Ui,p:&Pal,resp:&egui::Response,area:Rect,to_source:impl Fn(f32)->f64) {
+        let key=resp.id.with("source_context_seconds");
+        if resp.secondary_clicked() {
+            let at=resp.interact_pointer_pos().filter(|pt|area.contains(*pt)).map(|pt|to_source(pt.x));
+            ui.data_mut(|d|d.insert_temp(key,at));
+        }
+        let Some(at)=ui.data(|d|d.get_temp::<Option<f64>>(key)).flatten() else{return};
+        if self.line_drag.is_some() || self.track_drag.is_some() || self.track_selection.suspended {return;}
+        egui::Popup::context_menu(resp).id(key.with("menu")).show(|menu|{
+            w::label(menu,p,format!("Основная дорожка · {}",t_fmt(at)),w::T_HINT,true);
+            let split=self.can_split_at(at);
+            if w::button_dim(menu,p,"Разделить",Kind::Soft,split,false)
+                .on_disabled_hover_text("Выбери точку внутри фрагмента.").clicked() && split {
+                self.split_at(at);menu.close();
+            }
+            if w::button(menu,p,"Вставить видео",Kind::Soft).clicked() {
+                menu.close();self.insert_at(at);
+            }
+        });
+    }
+
     pub(super) fn show_board(&mut self, ui: &mut Ui, p: &Pal) {
         let Some(mut board) = self.board.take() else {
             return;
@@ -885,6 +761,7 @@ impl EditorUi {
                         self.redo.clear();
                         self.seek_preview(sec(board.line.cursor).min((self.e.b - 0.04).max(0.)));
                         self.remember_draft(true);
+                        ui.ctx().request_repaint();
                         self.say(if separated{"Монтаж применён. Для новой дорожки повтори разделение звука. Ctrl+Z вернёт предыдущую."}
                             else{"Монтаж применён. Ctrl+Z вернёт исходную дорожку."});
                         return;
@@ -894,62 +771,11 @@ impl EditorUi {
                 }
             }
         }
-        let bounds = ui.ctx().content_rect();
-        let mut close = false;
-        let mut discard = false;
-        egui::Modal::new(egui::Id::unique("single_track_editor"))
-            .frame(w::card(p).inner_margin(16))
-            .show(ui.ctx(), |ui| {
-                ui.set_width((bounds.width() - 52.).clamp(240., 846.));
-                let mut apply = false;
-                ui.horizontal(|ui| {
-                    w::title(ui, p, "Основная дорожка", w::T_HEAD);
-                    if board.job.is_none() {
-                        apply = btn_if(ui, p, "Применить", Kind::Accent, board.dirty() && board.grab.is_none()).clicked();
-                        if apply { board.confirm_discard = false; }
-                    }
-                    if board.confirm_discard {return;}
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn_if(ui, p, "Закрыть", Kind::Soft, board.job.is_none())
-                            .on_hover_text("Закрыть монтаж дорожки")
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                    });
-                });
-                w::modal_scroll((bounds.height() - 110.).max(90.))
-                    .show(ui, |ui| {
-                        if board.confirm_discard {
-                            w::wrap(ui, p, "Закрыть дорожку без сохранения? Изменения после открытия дорожки будут потеряны.", w::T_TEXT, false);
-                            ui.horizontal_wrapped(|ui| {
-                                if w::button(ui, p, "Продолжить монтаж", Kind::Soft).clicked() {
-                                    board.confirm_discard = false;
-                                }
-                                let close = w::button(ui, p, "Закрыть без сохранения", Kind::Ghost);
-                                #[cfg(debug_assertions)]
-                                if std::env::var_os("FC_TEST_INTERACTION").is_some() {
-                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-discard-track"),close.rect.center()));
-                                }
-                                discard = close.clicked();
-                            });
-                        } else {
-                            board.controls(ui, p, &self.e, apply,&self.keys);
-                            if board.job.is_some() && !board.note.is_empty() {
-                                w::wrap(ui, p, &board.note, w::T_TEXT, false);
-                            }
-                        }
-                    });
-            })
-            .inner;
-        let esc = !egui::Popup::is_any_open(ui.ctx()) &&
-            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if esc && board.confirm_discard {
-            board.confirm_discard = false;
-        } else if close || esc {
-            discard = board.request_close();
-        }
+        let mut full=false;
+        let discard=ui.push_id("splice_inline",|ui|board.controls(ui,p,&self.e,&self.keys,&mut full)).inner;
+        if full {self.toggle_cinema();}
         if !discard { self.board = Some(board); }
+        else {ui.ctx().request_repaint();}
     }
 }
 impl Board {
@@ -1135,6 +961,23 @@ mod tests {
     }
 
     #[test]
+    fn caption_censor_tracks_trim_and_duplicated_parts() {
+        let (mut edit,mut line)=caption_fixture();
+        edit.ranges=vec![crate::edit::Range{t0:9.,t1:10.,cut:false,beep:0.5,sound:Default::default()}];
+        edit.remember_caption_word(crate::subs::Word{t0:12.,t1:13.,text:"third".into(),alignment:None});
+        line.split();
+        line.parts.push(line.parts[1].clone());
+        remap(&mut edit,&line);
+        for at in [9.5,17.5] {
+            let cue=edit.sub_at(at).unwrap();
+            assert_eq!(cue.text,"third");
+            assert_eq!(edit.caption_text(cue),"*****");
+        }
+        assert_eq!(edit.ranges.len(),2);
+        assert_eq!(edit.caption_marks.len(),2);
+    }
+
+    #[test]
     fn trimmed_reel_preserves_source_subtitles_when_second_half_is_duplicated() {
         let (mut edit, mut line) = caption_fixture();
         edit.ranges = vec![crate::edit::Range{ t0: 1.5, t1: 2., cut:true, beep:0., sound:Default::default() }];
@@ -1205,7 +1048,7 @@ mod tests {
         assert!(!b.dirty() && b.request_close());
         let (_tx,rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        b.job = Some(Job{rx,stop:stop.clone(),percent:Default::default()});
+        b.job = Some(Job{label:"Собираю",rx,stop:stop.clone(),percent:Default::default()});
         assert!(!ed.prepare_close() && ed.background_jobs_active());
         assert!(!stop.load(Ordering::Acquire));
         let b = ed.board.as_mut().unwrap();

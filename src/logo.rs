@@ -2312,7 +2312,7 @@ impl State {
             for s in [-1.0_f32, 1.0] {
                 let (hp, on_top) = self.hand(s);
                 if !on_top {
-                    paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), None);
+                    paint_hand(pnt, pal, body.center() + hp * size, size, bg, hp.x.abs(), None);
                 }
             }
             // сердечко уже уносят за спину: оно позади тела
@@ -2538,7 +2538,7 @@ impl State {
             for s in [-1.0_f32, 1.0] {
                 let (hp, on_top) = self.hand(s);
                 if on_top {
-                    paint_hand(pnt, body.center() + hp * size, size, bg, hp.x.abs(), Some(silhouette));
+                    paint_hand(pnt, pal, body.center() + hp * size, size, bg, hp.x.abs(), Some(silhouette));
                 }
             }
         }
@@ -2993,7 +2993,8 @@ fn hand_overlap(hand: Silhouette, body: Silhouette, width: f32) -> Vec<Pos2> {
     points
 }
 
-fn hand_fill(pnt: &Painter, rect: Rect, radius: u8, bg: Color32, body: Option<Silhouette>, size: f32) {
+fn hand_fill(pnt: &Painter, pal: &Pal, rect: Rect, radius: u8, bg: Color32, body: Option<Silhouette>, size: f32) {
+    if crate::w::paint_glass_mascot(pnt, pal, rect, radius as f32) { return; }
     if let Some(body) = body {
         let points = hand_overlap((rect, radius), body, (size * 0.013).clamp(0.55, 1.15));
         if points.len() >= 3 {
@@ -3004,13 +3005,13 @@ fn hand_fill(pnt: &Painter, rect: Rect, radius: u8, bg: Color32, body: Option<Si
     pnt.rect_filled(rect, CornerRadius::same(radius), fill);
 }
 
-fn paint_hand(pnt: &Painter, c: Pos2, size: f32, bg: Color32, ax: f32, body: Option<Silhouette>) {
+fn paint_hand(pnt: &Painter, pal: &Pal, c: Pos2, size: f32, bg: Color32, ax: f32, body: Option<Silhouette>) {
     let k = smooth((ax - 0.25) / 0.35);
     let r = Rect::from_center_size(c, vec2(lerp(0.15, 0.2, k), lerp(0.19, 0.3, k)) * size);
     // по целым пикселям: иначе края размыты, а тёмная кайма выглядела как свечение
     let r = Rect::from_min_max(pos2(r.min.x.round(), r.min.y.round()), pos2(r.max.x.round(), r.max.y.round()));
     let cr = CornerRadius::same((size * lerp(0.045, 0.07, k)).round().max(2.0) as u8);
-    hand_fill(pnt, r, cr.nw, bg, body, size);
+    hand_fill(pnt, pal, r, cr.nw, bg, body, size);
 }
 
 const PAPER: Color32 = Color32::from_rgb(0xea, 0xee, 0xf9);

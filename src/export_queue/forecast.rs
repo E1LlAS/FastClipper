@@ -39,7 +39,7 @@ impl Spec {
             encoder:encoder.into(),hardware,
             sharp:e.look.sharp, audio:e.has_audio || e.music.is_some() || e.banners.iter().any(|b|b.sound),
             intermediate,
-            complex:!e.studio.empty() || e.has_sdvg() || e.mode=="split" || !e.blurs.is_empty() || !e.banners.is_empty() || !e.subs.is_empty() || !e.texts.is_empty(),
+            complex:!e.studio.empty() || e.has_sdvg() || e.mode=="split" || (e.portrait_canvas() && !e.scenes.is_empty()) || !e.blurs.is_empty() || !e.banners.is_empty() || !e.subs.is_empty() || !e.texts.is_empty(),
             segmented:fragments::eligible(e),
         }
     }

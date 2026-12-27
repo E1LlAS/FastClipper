@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const MAX_SECONDS: usize = 7 * 86400;
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub accepted: Vec<u32>,
     pub responses: Vec<u32>,
@@ -16,6 +17,26 @@ pub struct Chat {
     covered: Vec<bool>,
 }
 impl Chat {
+    // Only aggregate counters cross a restart. No names, chat text or cursors.
+    pub(crate) fn valid_range(&self, n: usize) -> bool {
+        self.accepted.len() == n && self.responses.len() == n && self.messages.len() == n
+            && self.unique.len() == n && self.covered.len() == n
+            && (0..n).all(|i| self.responses[i] <= self.accepted[i] && self.accepted[i] <= self.messages[i]
+                && self.messages[i] <= 1_000_000 && self.unique[i] <= 7_000_000)
+    }
+    pub(crate) fn has_gaps(&self) -> bool { self.covered.contains(&false) }
+    pub(crate) fn missing_range(n:usize) -> Self {
+        let mut data=Self::new(n);
+        data.covered.fill(false);
+        data
+    }
+    pub(crate) fn append_range(&mut self, next: Chat) {
+        self.accepted.extend(next.accepted);
+        self.responses.extend(next.responses);
+        self.messages.extend(next.messages);
+        self.unique.extend(next.unique);
+        self.covered.extend(next.covered);
+    }
     fn new(n: usize) -> Self {
         Self {
             accepted: vec![0; n],
@@ -84,12 +105,24 @@ pub fn chat(
     stop: &AtomicBool,
     step: impl Fn(f64) + Sync,
 ) -> Option<Chat> {
+    read_chat_range(id, login, 0, n, stop, step)
+}
+
+pub(crate) fn read_chat_range(
+    id: &str, login: &str, start: usize, n: usize, stop: &AtomicBool, step: impl Fn(f64) + Sync,
+) -> Option<Chat> {
+    if start.saturating_add(n) > MAX_SECONDS { return None; }
+    // Seed the seven-second activity and ten-second anti-spam windows from the
+    // preceding messages, then discard the overlap instead of counting twice.
+    let overlap = start.min(10);
+    let origin = start - overlap;
+    let n = n + overlap;
     if crate::kick::is_vod(id) || n == 0 || n > MAX_SECONDS {
         return None;
     }
     // Two explicit nulls indicate globally unavailable history. Empty pages
     // and transient errors say nothing about later intervals.
-    if [0, n as u64 / 2]
+    if [origin as u64, origin as u64 + n as u64 / 2]
         .into_iter()
         .all(|at| stop.load(Ordering::Acquire) || matches!(twitch::vod_chat_page(id, at), Ok(None)))
         || stop.load(Ordering::Acquire)
@@ -113,12 +146,12 @@ pub fn chat(
             return None;
         }
         let pages = extra::par_map(group, group.len().min(8), |&(a, b)| {
-            let range = twitch::vod_chat_range(id, a, b, stop);
+            let range = twitch::vod_chat_range(id, a + origin as u64, b + origin as u64, stop);
             let events = range
                 .messages
                 .into_iter()
                 .filter(|(_, _, m)| !score::contains_link(m))
-                .map(|(t, user, text)| (t as usize, user, score::is_reaction(&text, &emotes)))
+                .filter_map(|(t, user, text)| Some(((t as usize).checked_sub(origin)?, user, score::is_reaction(&text, &emotes))))
                 .collect::<Vec<_>>();
             step((done.fetch_add(1, Ordering::Relaxed) + 1) as f64 / ranges.len() as f64);
             (range.gaps, events)
@@ -126,7 +159,9 @@ pub fn chat(
         // par_map preserves stream order. Deduplication also spans adjacent pages.
         for (gaps, events) in pages {
             for (from, until) in gaps {
-                chat.covered[from as usize..until as usize].fill(false);
+                let from = (from as usize).saturating_sub(origin).min(n);
+                let until = (until as usize).saturating_sub(origin).min(n);
+                if from < until { chat.covered[from..until].fill(false); }
             }
             for (t, user, reaction) in events {
                 users.push(t, user, reaction, &mut chat);
@@ -134,6 +169,13 @@ pub fn chat(
         }
     }
     users.advance(n, &mut chat);
+    if overlap > 0 {
+        chat.accepted.drain(..overlap);
+        chat.responses.drain(..overlap);
+        chat.messages.drain(..overlap);
+        chat.unique.drain(..overlap);
+        chat.covered.drain(..overlap);
+    }
     (!stop.load(Ordering::Acquire) && chat.covered.iter().any(|&v| v)).then_some(chat)
 }
 

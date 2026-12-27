@@ -197,15 +197,32 @@ impl Model {
         stop: &AtomicBool,
         progress: &dyn Fn(usize),
     ) -> Result<(Vec<f64>, Vec<Events>), String> {
+        self.scan_range(src, track, None, stop, progress)
+    }
+    pub(crate) fn scan_range(
+        &mut self, src: &str, track: usize, range: Option<(usize, usize)>,
+        stop: &AtomicBool, progress: &dyn Fn(usize),
+    ) -> Result<(Vec<f64>, Vec<Events>), String> {
         let audio_map = format!("0:a:{track}");
         let mut args = Vec::new();
         if src.starts_with("https://") || src.starts_with("http://") {
             args.extend(["-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA]);
         }
+        let (start, duration);
+        if let Some((from, seconds)) = range {
+            start = from.to_string();
+            duration = seconds.to_string();
+            if from > 0 { args.extend(["-ss", start.as_str()]); }
+            args.extend(["-t", duration.as_str()]);
+        }
         args.extend([
             "-i", src, "-map", &audio_map, "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
         ]);
-        let mut child = ff::spawn_analysis(&args).map_err(|e| e.to_string())?;
+        let (mut child, report) = if src.starts_with("https://") || src.starts_with("http://") {
+            ff::spawn_vod_audio(&args).map(|(child, report)| (child, Some(report)))
+        } else {
+            ff::spawn_analysis(&args).map(|child| (child, None))
+        }.map_err(|e| e.to_string())?;
         let mut pipe = child.stdout.take().unwrap();
         let result = self.samples(&mut pipe, stop, progress);
         // A live watcher may wait indefinitely for the next HLS segment.
@@ -216,6 +233,11 @@ impl Model {
             let _ = child.kill();
         }
         let status = child.wait().map_err(|e| e.to_string())?;
+        if let Some(report) = report
+            && let Some(reason) = report.join().map_err(|_| "Не удалось проверить аудиопоток.")?
+        {
+            return Err(reason.into());
+        }
         if !status.success() && result.is_ok() {
             return Err("FFmpeg не смог прочитать звук для YAMNet.".into());
         }

@@ -1,33 +1,54 @@
-<h1 align="center"><img src="docs/img/logo.png" width="44" height="44" align="absmiddle" alt="Фастик">&nbsp;FastClipper</h1>
-<p align="center">Сам нарезает клипы с прямых эфиров<br>на Twitch, Kick и YouTube.</p>
 <p align="center">
-  <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe"><img src="docs/img/windows.svg" width="176" height="40" align="absmiddle" alt="Скачать для Windows"></a>&nbsp;&nbsp;<a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.zip">ZIP</a>&nbsp;·&nbsp;<a href="https://t.me/FastClipperApp">Telegram</a>
+  <a href="https://github.com/E1LlAS/FastClipper/releases/latest"><img src="docs/img/111/fastclipper.svg" width="100%" alt="FastClipper"></a>
 </p>
 
+<h3 align="center">Автонарезка стримов с&nbsp;Twitch,&nbsp;Kick&nbsp;и&nbsp;YouTube</h3>
+<p align="center">Фастик реагирует на чат, громкость эфира и&nbsp;голосовую команду&nbsp;«Клип!».</p>
+
 <p align="center">
+  <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe"><img src="docs/img/111/windows.svg" width="192" height="44" alt="Скачать FastClipper для Windows (EXE)"></a>&nbsp;&nbsp;<a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.zip"><img src="docs/img/111/zip.svg" width="76" height="44" alt="Скачать ZIP"></a>
+</p>
+<p align="center">
+  <a href="docs/guide.md">Как начать</a> · <a href="docs/CHANGELOG.md#111">Версия 1.1.1</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
+</p>
+
+<p>
   <a href="docs/img/live-clips.webp">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/img/live-clips.webp">
-      <img src="docs/img/library-demo.webp" width="704" alt="В FastClipper появляется новый клип с эфира. Выбор клипа и переход в редактор.">
+      <img src="docs/img/library-demo.webp" width="100%" alt="В библиотеке появляется новый клип с эфира. Двойной щелчок открывает его в редакторе.">
     </picture>
   </a>
 </p>
 
-<h3 align="center">Монтаж клипа 9:16</h3>
-<p align="center"><a href="docs/img/vertical-editor.webp"><img src="docs/img/vertical-editor.webp" width="760" alt="Редактор FastClipper. Вебка и игра из одного эфира собраны в вертикальный ролик."></a></p>
+<details>
+<summary><b>Как Фастик выбирает моменты</b></summary>
 
-<h3 align="center">Автосубтитры</h3>
-<p align="center"><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="760" alt="Распознанные фразы, настройка времени и предпросмотр субтитров."></a></p>
+<p>Выбери, на что Фастику реагировать и сколько секунд сохранить до и после события.</p>
 
-<h3 align="center">Тепловая карта записи</h3>
-<p align="center"><a href="docs/img/activity-map.webp"><img src="docs/img/activity-map.webp" width="760" alt="Пики громкости, границы фрагмента и кнопка создания клипа."></a></p>
+<p><a href="docs/img/live-settings.webp"><img src="docs/img/live-settings.webp" width="100%" alt="Настройки автоклипов. Реакция чата, громкость и голосовые команды."></a></p>
 
-<h3 align="center">Настройки автоклипов</h3>
-<p align="center"><a href="docs/img/live-settings.webp"><img src="docs/img/live-settings.webp" width="760" alt="Сохранение момента по реакции чата, громкости эфира и голосовой команде."></a></p>
+<p>На тепловой карте записи нажми на пик, чтобы посмотреть момент. Если включить отбор с Qwen, модель оценит фрагменты до сохранения. Дубли одного момента можно раскрыть кнопкой <b>«Все варианты»</b>.</p>
 
----
+<p><a href="docs/img/activity-map.webp"><img src="docs/img/activity-map.webp" width="100%" alt="Тепловая карта записи с пиками громкости и границами выделенного фрагмента."></a></p>
+
+</details>
+
+<h3>Один клип в двух форматах</h3>
+
+<p>Задай кадр для каждой сцены. При&nbsp;экспорте выбери <b>«Два&nbsp;файла&nbsp;·&nbsp;9:16&nbsp;и&nbsp;16:9»</b>.</p>
+
+<p><a href="docs/img/vertical-editor.webp"><img src="docs/img/vertical-editor.webp" width="100%" alt="Игра и вебка на исходном видео слева. Справа показан вертикальный клип 9:16."></a></p>
+
+<h3>Автосубтитры</h3>
+
+<p>Распознай речь. <b>Безопасные зоны</b> покажут, где кнопки Shorts, Reels или&nbsp;TikTok могут закрыть текст.</p>
+
+<p><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="100%" alt="Субтитры в вертикальном превью. Справа можно исправить реплику и время её показа."></a></p>
+
+<hr>
 
 <p align="center">
-  <sub><a href="docs/guide.md">Инструкция</a> · <a href="docs/build.md">Сборка</a> · <a href="https://github.com/E1LlAS/FastClipper/issues/new/choose">Поддержка</a> · <a href="LICENSE">Лицензия</a></sub><br>
+  <sub><a href="docs/guide.md">Руководство</a> · <a href="docs/build.md">Сборка</a> · <a href="https://github.com/E1LlAS/FastClipper/issues/new/choose">Поддержка</a> · <a href="LICENSE">Лицензия</a></sub><br>
   <sub>© 2026 <a href="https://github.com/E1LlAS">Elias</a> и <a href="https://github.com/modafinil7">modafinil7</a>. Все права защищены.</sub>
 </p>

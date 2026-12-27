@@ -163,16 +163,17 @@ impl Plan {
             Some(at) => edit.regions_at(w as f32,h as f32,at),
             None => edit.regions(w as f32,h as f32),
         };
+        let shape_at=|i| source_at.map_or_else(||edit.frame_shape(i),|at|edit.shape_at(i,at));
         for (box_,src) in regions {
             let mut dst = rect(box_);
-            let shape = if prepared{FrameShape::Rect}else{edit.frame_shape(index)};
+            let shape = if prepared{FrameShape::Rect}else{shape_at(index)};
             let (src,uv,shape) = match src {
                 Src::Black => continue,
                 Src::Stock(uv) => (Source::Stock,rect(uv),FrameShape::Rect),
-                Src::Backdrop(i,uv) => (Source::Background {mirror:true},rect(uv),edit.frame_shape(i)),
+                Src::Backdrop(i,uv) => (Source::Background {mirror:true},rect(uv),shape_at(i)),
                 Src::Mirror(uv) => (Source::Background {mirror:true},rect(uv),shape),
                 Src::Blur => (Source::Background {mirror:false},
-                    rect(edit.crop.unwrap_or([0.,0.,1.,1.]).map(|v|v as f32)),shape),
+                    rect(source_at.map_or(edit.crop,|at|edit.crop_at(at)).unwrap_or([0.,0.,1.,1.]).map(|v|v as f32)),shape),
                 Src::Frame(uv) => {
                     index += 1;
                     let mut uv = rect(uv);

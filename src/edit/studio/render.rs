@@ -44,7 +44,7 @@ impl Edit {
             }
         }
         let frames = self.preview_scene(at);
-        let behind = self.mode == "split"
+        let behind = self.mode_at_scene(self.scene_at(at)) == "split"
             && self.studio.cutouts.iter().any(|c| {
                 c.active(c.slot, at)
                     && c.options.bg == Background::Transparent
@@ -163,17 +163,7 @@ impl Scene {
         } else {
             0.
         };
-        let frames = e.preview_scene(at);
-        let frame_shape = |i| {
-            if e.mode == "split" {
-                frames
-                    .get(i)
-                    .map(|p: &super::super::FrameRect| p.shape)
-                    .unwrap_or_default()
-            } else {
-                e.shape
-            }
-        };
+        let frame_shape = |i| e.shape_at(i, at);
         let mut main = [0, size.1];
         if preview && e.has_sdvg() {
             let (l, r) = e.sdvg_box(h);
@@ -231,7 +221,7 @@ impl Scene {
                     {
                         continue;
                     }
-                    layer.uv = e.crop.unwrap_or(super::WHOLE).map(|v| v as f32);
+                    layer.uv = e.crop_at(at).unwrap_or(super::WHOLE).map(|v| v as f32);
                     layer.kind = Kind::Back(false);
                 }
                 Src::Frame(uv) => {
@@ -722,13 +712,13 @@ impl Export<'_> {
             let at = e.a + n as f64 / 30.;
             let scene = Scene::new(e, at, size, false);
             if e.look.color_on() || e.look.skin {
-                let skin = if e.mode == "split" {
+                let skin = if e.mode_at_scene(e.scene_at(at)) == "split" {
                     e.preview_scene(at)
                         .iter()
                         .find(|r| r.name.starts_with("Камера"))
                         .map(|r| r.rect)
                 } else {
-                    Some(e.skin_rect())
+                    Some(e.scene_geometry(e.scene_at(at)).as_ref().unwrap_or(e).skin_rect())
                 };
                 e.look.apply_rgb(w, h, &mut rgb, skin);
             }

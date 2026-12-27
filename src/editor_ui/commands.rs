@@ -38,7 +38,7 @@ impl EditorUi {
                 }
                 In=>self.mark_trim_here(true),
                 Out=>self.mark_trim_here(false),
-                Split=>{self.start_board();if let Some(b)=&mut self.board{b.split_here();}break}
+                Split=>{self.split_at(self.player.now_pos());break}
                 Marker=>self.toggle_marker(),
                 Remove=>{
                     if self.track_selection.many || (self.track_selection.owns_focus(ui)

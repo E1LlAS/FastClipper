@@ -14,7 +14,7 @@ fn aligned(center: f32, size: i32, canvas: i32) -> i32 {
 impl Edit {
     pub fn placement_slot(&self)->Option<usize>{
         match self.mode.as_str(){
-            "fill"=>Some(0),"fit"=>Some(1),"frame"=>Some(2),"wide"=>Some(3),_=>None,
+            "fill"=>Some(0),"fit"=>Some(1),"frame"|"crop"=>Some(2),"wide"=>Some(3),_=>None,
         }
     }
 
@@ -37,7 +37,7 @@ impl Edit {
         self.placement_slot()?;
         let [cx,cy,scale]=self.placement(0)?;
         let (w,h)=if self.has_sdvg(){(1080,self.main_h())}else{self.out_size()};
-        let crop=if self.mode=="fill"{self.fill_rect()}else{self.crop.unwrap_or([0.,0.,1.,1.])};
+        let crop=if matches!(self.mode.as_str(),"fill"|"crop"){self.fill_rect()}else{self.crop.unwrap_or([0.,0.,1.,1.])};
         let (mut fw,mut fh)=(w,h);
         if matches!(self.mode.as_str(),"fit"|"wide"){
             let (sw,sh)=self.crop_size(crop);

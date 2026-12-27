@@ -23,6 +23,8 @@ mod asset_preview;
 mod autosave;
 mod commands;
 mod view_modes;
+mod safe_zones;
+mod framing;
 use crate::bindings::Action as KeyAction;
 mod overlays;
 mod studio;
@@ -45,7 +47,7 @@ enum TimelineGroup { Audio, More }
 struct TimelineTools {
     open: Option<TimelineGroup>,
     restore: Option<TimelineGroup>,
-    keys: [Option<egui::Id>; 4],
+    keys: [Option<egui::Id>; 6],
 }
 
 const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео", "Картинка", "Размытие"];
@@ -367,7 +369,7 @@ struct CamJob {
     progress: Option<Arc<std::sync::atomic::AtomicUsize>>,
     path: String,
     result: std::sync::mpsc::Receiver<CamAnswer>,
-    requested: Option<String>,
+    requested: Option<(String, usize)>,
     active: Arc<AtomicBool>,
     file: Option<(u64, std::time::SystemTime)>,
 }
@@ -727,12 +729,17 @@ fn sample_scaled_banner_without_background() {
 /// Отпечаток всего, что человек правит в клипе. Пока он тот же, запоминать новый шаг для «Отменить» незачем.
 fn stamp(e: &Edit) -> String {
     let frames=if e.scenes.is_empty(){&e.rects[..]}else{&[]};
-    let mut stamp=format!("{:?}", ((e.a, e.b, &e.mode, e.shape, e.crop, e.fill_x, e.placements, frames, &e.scenes), (&e.texts, &e.banners, &e.blurs, &e.track_order), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume, e.speed), (&e.ranges, &e.music, e.improve_audio), &e.look));
+    let (mode,shape,crop,fill_x,placements,center)=e.stable_framing();
+    let mut stamp=format!("{:?}", ((e.a, e.b, mode, shape, crop, fill_x, placements, frames, &e.scenes), (&e.texts, &e.banners, &e.blurs, &e.track_order), (e.sdvg, e.sdvg_top, e.sdvg_h, e.sdvg_pan, &e.stock), (&e.subs, &e.sub, e.volume, e.speed), (&e.ranges, &e.music, e.improve_audio), &e.look));
+    if let Some(view)=&e.portrait {stamp.push_str(&format!("/portrait/{view:?}"));}
+    if e.scenes.is_empty() && let Some(rect)=e.alternate_crop {stamp.push_str(&format!("/other-crop/{rect:?}"));}
     if !e.markers.is_empty() {stamp.push_str(&format!("/markers/{:?}", e.markers));}
+    if e.mask_subtitles {stamp.push_str("/mask-subtitles");}
+    if !e.caption_marks.is_empty() {stamp.push_str(&format!("/caption-marks/{:?}",e.caption_marks));}
     if !e.studio.empty(){stamp.push_str(&format!("/studio/{:016x}",e.studio.fingerprint(false)));}
     if e.output!=Default::default(){stamp.push_str(&format!("/output/{:?}",e.output));}
     if e.reel.is_some(){stamp.push_str(&e.path);}
-    if e.center_stack {stamp.push_str("/center-stack");}
+    if center {stamp.push_str("/center-stack");}
     if let Some(n)=e.audio_track {stamp.push_str(&format!("/audio/{n}"));}
     stamp
 }
@@ -1608,6 +1615,63 @@ mod responsive_editor_tests {
     }
 
     #[test]
+    fn inline_board_has_one_view_local_history_and_safe_escape() {
+        let mut ed=test_editor();
+        ed.e.path.clear(); // Never address an actual decoder or a real file.
+        ed.active_source=Some(serde_json::from_value(serde_json::json!({"sha256":vec![0u8;32],"bytes":20})).unwrap());
+        ed.player.pos=4.;
+        ed.start_board();
+        let original=ed.undo.len();
+        let key=|key,modifiers|vec![Input::Key{key,physical_key:None,pressed:true,repeat:false,modifiers},
+                                    Input::Key{key,physical_key:None,pressed:false,repeat:false,modifiers}];
+        for width in [320.,460.,680.,780.,980.,1240.] {
+            let view=frame(&mut ed,width,vec![]);
+            for name in ["Выйти","Применить","Ещё","0:04.0 / 0:10.0"] {
+                assert!(locate(&view.shapes,name).is_some(),"missing {name} at {width}");
+            }
+            for name in ["Экспорт","Что получится","Результат"] {
+                assert!(locate(&view.shapes,name).is_none(),"stale {name} at {width}");
+            }
+            assert!(ed.ctx.memory(|m|m.top_modal_layer()).is_none());
+        }
+        frame(&mut ed,680.,key(egui::Key::S,Modifiers::NONE));
+        assert!(ed.background_jobs_active());
+        assert!(ed.export_request().is_none());
+        frame(&mut ed,680.,key(egui::Key::Z,Modifiers::CTRL));
+        assert!(!ed.background_jobs_active());
+        frame(&mut ed,680.,key(egui::Key::Y,Modifiers::CTRL));
+        assert!(ed.background_jobs_active());
+        assert!(!ed.can_leave_board());
+        let question=frame(&mut ed,680.,vec![]);
+        assert!(locate(&question.shapes,"Продолжить монтаж").is_some());
+        frame(&mut ed,680.,key(egui::Key::Escape,Modifiers::NONE));
+        assert!(ed.on_board());
+        let active=frame(&mut ed,680.,vec![]);
+        assert!(locate(&active.shapes,"Продолжить монтаж").is_none());
+        let at=locate(&active.shapes,"Выйти").unwrap();
+        click(&mut ed,680.,at);
+        let question=frame(&mut ed,680.,vec![]);
+        let close=locate(&question.shapes,"Закрыть без сохранения").unwrap();
+        click(&mut ed,680.,close);
+        assert!(!ed.on_board());
+        assert_eq!(ed.undo.len(),original);
+    }
+
+    #[test]
+    fn editor_transport_always_has_clock_but_only_changed_output_has_summary() {
+        let mut ed=test_editor();
+        for width in [460.,680.,960.,1240.] {
+            let view=frame(&mut ed,width,vec![]);
+            assert!(locate(&view.shapes,"0:00.0 / 0:10.0").is_some(),"no timer at {width}");
+            assert!(locate(&view.shapes,"Сейчас ").is_none());
+            assert!(locate(&view.shapes,"Итог ").is_none());
+        }
+        ed.e.speed=2.;
+        let view=frame(&mut ed,1240.,vec![]);
+        assert!(locate(&view.shapes,"Итог ").is_some());
+    }
+
+    #[test]
     fn narrow_editor_tabs_keep_clip_and_controls_accessible(){
         let mut ed=test_editor();
         let width=680.;
@@ -1630,7 +1694,12 @@ mod responsive_editor_tests {
         assert!(locate(&result.shapes,"Экспорт MP4").is_some());
         let wide=frame(&mut ed,1240.,vec![]);
         assert!(locate(&wide.shapes,"Что получится").is_some());
-        assert!(locate(&wide.shapes,"Развернуть дорожки").is_some());
+        assert!(locate(&wide.shapes,"Развернуть дорожки").is_none());
+        let view=locate(&wide.shapes,"Вид").expect("visible view menu");
+        click(&mut ed,1240.,view);
+        let menu=frame(&mut ed,1240.,vec![]);
+        assert!(locate(&menu.shapes,"Развернуть дорожки").is_some());
+        click(&mut ed,1240.,view);
         let narrow_again=frame(&mut ed,width,vec![]);
         assert!(locate(&narrow_again.shapes,"Монтаж").is_some());
         assert_eq!(ed.narrow_page,2);
@@ -2035,6 +2104,7 @@ impl EditorUi {
 
     /// Только остановить просмотр: перед удалением программы новый процесс запускать нельзя, файл останется занят.
     pub fn stop_player(&mut self) {
+        if let Some(board)=&mut self.board {board.suspend();}
         self.audio_ab = None;
         self.stock_play.reset();
         self.music_audio = None;
@@ -2457,6 +2527,7 @@ impl EditorUi {
     }
 
     pub fn leave(&mut self) {
+        if let Some(board)=&mut self.board {board.suspend();}
         self.collect_asset_results();
         self.previews.leave();
         self.clear_stock_frame();
@@ -2862,7 +2933,7 @@ impl EditorUi {
             let _=tx.send(answer);
             ctx.request_repaint();
         });
-        self.cam_job = Some(CamJob { progress, path:path.to_string(), result:rx, requested:manual.then(|| stamp(&self.e)), active, file });
+        self.cam_job = Some(CamJob { progress, path:path.to_string(), result:rx, requested:manual.then(|| (stamp(&self.e), self.e.scene)), active, file });
     }
 
     /// Пришёл ответ поиска вебки: ставим рамки, только если это тот же клип и его ещё не правили.
@@ -2886,7 +2957,7 @@ impl EditorUi {
             CamAnswer::Single(layout)=>layout,
             CamAnswer::Shots(result)=>{
                 self.e.save_scene();
-                if self.e.path!=path || manual!=Some(stamp(&self.e)) {
+                if self.e.path!=path || manual.as_ref().map(|(key,_)|key)!=Some(&stamp(&self.e)) {
                     self.say("Монтаж изменился. Оставил текущие сцены.");
                     return;
                 }
@@ -2912,7 +2983,7 @@ impl EditorUi {
         let current = stamp(&self.e);
         if self.e.path != path || manual.as_ref().map_or_else(
             || current != self.hist_stamp || !self.undo.is_empty(),
-            |requested| current != *requested,
+            |(requested,scene)| current != *requested || self.e.scene != *scene,
         ) {
             return;
         }
@@ -3373,6 +3444,7 @@ impl EditorUi {
                         }
                     }
                 }
+                self.restore_caption_marks();
                 None
             }
             _ => None,
@@ -3560,10 +3632,7 @@ impl EditorUi {
         {
             ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
-        if self.board.is_some(){
-            ui.add_enabled_ui(false,|ui|w::static_editor_icons(ui, |ui| self.show_inner(ui,p,true)));
-        }else{self.show_inner(ui,p,source_dialog);}
-        self.show_board(ui,p);
+        self.show_inner(ui,p,source_dialog);
         if ui.ctx().text_edit_focused() {self.screen.text_focus=ui.memory(|m|m.focused());}
     }
 
@@ -3591,6 +3660,11 @@ impl EditorUi {
         self.poll_studio();
         self.poll_director();
         self.poll_asset_previews();
+        if self.board.is_some() {
+            if source_dialog && let Some(board)=&mut self.board { board.suspend(); }
+            ui.add_enabled_ui(!source_dialog,|ui|self.show_board(ui,p));
+            return;
+        }
         self.pull_frame();
         self.sync_scene(self.player.now_pos());
         if self.player.pending_frame() { self.ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
@@ -3632,6 +3706,7 @@ impl EditorUi {
             }
             if !self.director.choosing && !self.director.reporting {self.hotkeys(ui);}
         }
+        if self.board.is_some() {self.show_board(ui,p);return;}
         if self.preview_only() {
             self.playback_view(ui,p);
             self.track_history(ui);
@@ -3750,8 +3825,8 @@ impl EditorUi {
         let width=stage.width();
         let summary=self.time_summary_height(&frame,p);
         let gap=if stage.height()<480. {4.} else {6.};
-        let track_h=tracks::visible_lane_height(stage.height(), self.line_h());
-        let combined=width>=720. && self.timeline_zoom<=1.001;
+        let track_h=tracks::visible_lane_height(stage.height(), self.line_h(), !self.e.subs.is_empty());
+        let combined=width>=720. && self.timeline_zoom<=1.001 && !self.audition_active();
         let rows=if combined {1.} else {2.};
         let budget=track_h+rows*w::CTL_H+summary+gap*7.+if self.timeline_zoom>1.001 {w::CTL_H}else{0.};
         let monitor=(stage.height()-budget-w::CTL_H).max(78.);
@@ -3986,38 +4061,24 @@ impl EditorUi {
                 }
             }
         }
-        if !narrow && self.large_preview.is_none() {
-            let view = if self.tracks_expanded { "Обычный вид" } else { "Развернуть дорожки" };
-            let tip = if self.tracks_expanded {
-                "Вернуться к обычному редактору · Esc"
-            } else {
-                "Дать шкале больше места для монтажа"
-            };
-            if w::button(ui,p,view,Kind::Soft).on_hover_text(tip).clicked() {
-                self.set_tracks_expanded(!self.tracks_expanded);
-            }
-            if self.tracks_expanded {
-                let label = if self.tracks_sidebar { "Скрыть панель" } else { "Показать панель" };
-                if w::button(ui,p,label,Kind::Soft).on_hover_text("Панель инструментов и настроек клипа").clicked() {
-                    self.tracks_sidebar = !self.tracks_sidebar;
-                }
-            }
+        match Self::history_buttons(ui,p,&self.keys,!self.undo.is_empty() || self.dirty,!self.redo.is_empty()) {
+            Some(KeyAction::Undo) => self.undo_step(),
+            Some(KeyAction::Redo) => self.redo_step(),
+            _ => {}
         }
-        let history_width = w::button_width(ui,"Отменить") + w::button_width(ui,"Вернуть")
-            + ui.spacing().item_spacing.x;
-        ui.allocate_ui_with_layout(vec2(history_width,w::CTL_H),egui::Layout::left_to_right(egui::Align::Center),|ui| {
-            let can_undo = !self.undo.is_empty() || self.dirty;
-            if btn_if(ui,p,"Отменить",Kind::Soft,can_undo)
-                .on_hover_text(self.keys.hint(KeyAction::Undo,"Отменить последнее действие")).clicked() && can_undo
-            {
-                self.undo_step();
-            }
-            if btn_if(ui,p,"Вернуть",Kind::Soft,!self.redo.is_empty())
-                .on_hover_text(self.keys.hint(KeyAction::Redo,"Вернуть отменённое действие")).clicked() && !self.redo.is_empty()
-            {
-                self.redo_step();
-            }
-        });
+    }
+
+    fn history_buttons(ui:&mut Ui,p:&Pal,keys:&crate::bindings::Bindings,undo:bool,redo:bool)->Option<KeyAction> {
+        let width=2.*(w::CTL_H+4.)+ui.spacing().item_spacing.x;
+        ui.allocate_ui_with_layout(vec2(width,w::CTL_H),egui::Layout::left_to_right(egui::Align::Center),|ui| {
+            let back=w::button_dim(ui,p,"Отменить",Kind::Soft,undo,true)
+                .on_hover_text(keys.hint(KeyAction::Undo,"Отменить последнее действие"));
+            let forward=w::button_dim(ui,p,"Вернуть",Kind::Soft,redo,true)
+                .on_hover_text(keys.hint(KeyAction::Redo,"Вернуть отменённое действие"));
+            if back.clicked() && undo {Some(KeyAction::Undo)}
+            else if forward.clicked() && redo {Some(KeyAction::Redo)}
+            else {None}
+        }).inner
     }
 
     fn narrow_layout(&mut self, ui: &mut Ui, p: &Pal, now: f64, full: Rect) {
@@ -4057,7 +4118,7 @@ impl EditorUi {
                         self.timeline_panel(ui,p,width);
                         self.timeline_pan(ui,p,width,false);
                         let summary_h=self.time_summary_height(ui,p);
-                        if pinned { self.time_summary(ui,p,width,summary_h); }
+                        if pinned { if summary_h>0. {self.time_summary(ui,p,width,summary_h);} }
                         else { self.video_actions(ui,p,width,summary_h); }
                         let preview_h=(height*0.45).clamp(72.,150.);
                         self.source_cell(ui,p,width,preview_h);
@@ -4341,9 +4402,19 @@ impl EditorUi {
         self.video_actions(ui, p, width, summary_h);
     }
 
+    fn output_length_changed(&self) -> bool {
+        let total=self.e.out_dur();
+        (self.e.span()-total).abs()>=0.05 || (self.e.dur-total).abs()>=0.05
+    }
+
     fn time_summary_height(&self, ui: &Ui, p: &Pal) -> f32 {
+        let extend=self.clip.as_ref().is_some_and(crate::extend::available);
+        let moment=self.clip.as_ref().and_then(Clip::moment_label).is_some();
+        let changed=self.output_length_changed();
+        if !extend && !moment && !changed {return 0.;}
         let line = ui.painter().layout_no_wrap("0:00".into(), w::f(w::T_HINT), p.muted).size().y.ceil();
-        (2.0 * line + 3.0).max(w::CTL_H)
+        let h=if moment && changed && ui.available_width()<460. {line*2.+3.} else {line+2.};
+        if extend {h.max(w::CTL_H)} else {h}
     }
 
     fn source_cell(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
@@ -4439,13 +4510,18 @@ impl EditorUi {
 
     fn video_transport_row(&mut self, ui: &mut Ui, p: &Pal, width: f32, combined_actions: bool) {
         let active=self.timeline_tools.open;
-        // в узкой колонке «Начало здесь» и «Конец здесь» сжимаются до иконок: ряд остаётся в одну строку
         ui.horizontal(|ui| {
-            let playing = self.watching();
-            if w::button_sized(ui, p, if playing { "Пауза" } else { "Смотреть" }, Kind::Accent, 110.0).on_hover_text(self.keys.hint(KeyAction::Play,"Смотреть или приостановить")).clicked() {
+            ui.spacing_mut().item_spacing.x=5.;
+            let play = if self.watching() { "Пауза" } else { "Смотреть" };
+            let button=if width<430. { w::button_compact(ui,p,play,Kind::Accent,true) }
+                else { w::button_sized(ui,p,play,Kind::Accent,110.) };
+            if button.on_hover_text(self.keys.hint(KeyAction::Play,"Смотреть или приостановить")).clicked() {
                 self.toggle_play();
             }
-            let icon_trim = width < 486.0 || (combined_actions && width < 990.0);
+            Self::transport_clock(ui,p,self.timeline_position(),self.timeline_length())
+                .on_hover_text(format!("Текущее положение и вся шкала\nОтрезок {} – {} · На выходе {}",
+                    t_fmt(self.e.a), t_fmt(self.e.b),t_fmt(self.e.out_dur())));
+            let icon_trim = ui.available_width() < if combined_actions { 875. } else { 418. };
             if w::button_compact(ui, p, "Начало здесь", Kind::Soft, icon_trim).on_hover_text("Клип начнётся здесь. Со шкалы: F6 → Shift + Home").clicked() {
                 self.mark_trim_here(true);
             }
@@ -4453,7 +4529,8 @@ impl EditorUi {
                 self.mark_trim_here(false);
             }
             if combined_actions {
-                ui.scope(|ui|self.video_action_buttons(ui,p,active));
+                let budget=ui.available_width()-2.*w::CTL_H-10.;
+                ui.scope(|ui|self.video_action_buttons_compact(ui,p,active,budget));
             }
             if ui.available_width() >= 72.0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4468,21 +4545,28 @@ impl EditorUi {
                     if self.timeline_zoom > 1.001 {
                         let time=self.timeline_position();
                         let room=self.timeline_length()/self.timeline_zoom;
-                        if (time < self.timeline_start || time > self.timeline_start + room)
+                        if ui.available_width()>=w::button_width(ui,"К курсору") && (time < self.timeline_start || time > self.timeline_start + room)
                             && w::button(ui,p,"К курсору",Kind::Soft).on_hover_text(
                                 if time < self.timeline_start { "Курсор левее видимой шкалы" } else { "Курсор правее видимой шкалы" }).clicked() {
                             self.timeline_start=(time-room/2.0).clamp(0.0,(self.timeline_length()-room).max(0.0));
                         }
                     }
-                    let clock=format!("{}  /  {}",t_fmt(self.timeline_position()),t_fmt(self.timeline_length()));
-                    if ui.available_width() >= ui.painter().layout_no_wrap(clock.clone(),w::fb(w::T_HINT),p.text).size().x+12.0 {
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new(clock).font(w::fb(w::T_HINT)).color(p.text)).on_hover_text("Текущее положение и вся шкала");
-                    }
                 });
             }
         });
         if combined_actions { self.video_action_modal(ui,p,active); }
+    }
+
+    fn transport_clock(ui:&mut Ui,p:&Pal,position:f64,total:f64)->egui::Response {
+        let end=t_fmt(total);
+        let label=format!("{} / {end}",t_fmt(position));
+        // Reserve a stable slot so crossing 1:00 or 10:00 never shifts the controls.
+        let sample=format!("{end} / {end}").replace(|c:char| c.is_ascii_digit(),"8");
+        let width=ui.painter().layout_no_wrap(sample,w::fb(w::T_HINT),p.text).size().x.ceil()+8.;
+        let (r,response)=ui.allocate_exact_size(vec2(width,w::CTL_H),Sense::hover());
+        ui.painter().text(r.center(),Align2::CENTER_CENTER,&label,w::fb(w::T_HINT),p.text);
+        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,response.enabled(),&label));
+        response
     }
 
     fn range_here(&self, cut: bool) -> Option<usize> {
@@ -4505,25 +4589,38 @@ impl EditorUi {
     }
 
     fn video_action_buttons(&mut self,ui:&mut Ui,p:&Pal,active:Option<TimelineGroup>) {
-        self.video_action_buttons_compact(ui,p,active,false,false,false);
+        self.video_action_buttons_compact(ui,p,active,ui.available_width());
     }
 
     fn video_action_buttons_compact(
-        &mut self,ui:&mut Ui,p:&Pal,active:Option<TimelineGroup>,compact_cut:bool,stable:bool,_compact_stop:bool,
+        &mut self,ui:&mut Ui,p:&Pal,active:Option<TimelineGroup>,budget:f32,
     ) {
         use TimelineGroup::{Audio,More};
         let focus_actions = active.is_none() && !ui.ctx().text_edit_focused()
             && ui.memory(|m|m.is_above_modal_layer(ui.layer_id()))
             && ui.input_mut(|input|input.focused && input.consume_key(egui::Modifiers::SHIFT,egui::Key::F6));
         let mut open = None;
-        if ui.available_width()>430. && w::button(ui,p,"Монтаж",Kind::Soft).on_hover_text(self.keys.hint(KeyAction::Split,"Разделить и вставить видео")).clicked(){self.start_board();}
         ui.spacing_mut().item_spacing.x = 5.0;
+        let budget=budget-if self.audition_active(){w::button_width(ui,"Стоп звука")+5.}else{0.};
+        let at=self.player.now_pos();
+        let enabled=self.can_split_at(at);
+        let split=w::button_dim(ui,p,"Разделить",Kind::Soft,enabled,budget<330.)
+            .on_hover_text(self.keys.hint(KeyAction::Split,"Разделить в точке курсора"))
+            .on_disabled_hover_text("Поставь курсор внутри фрагмента.");
+        self.timeline_tools.keys[4]=Some(split.id);
+        if split.clicked() && enabled {self.split_at(at);}
+        let add=w::button_compact(ui,p,"Вставить видео",Kind::Soft,budget<600.)
+            .on_hover_text("Вставить одно или несколько видео в точке курсора");
+        self.timeline_tools.keys[5]=Some(add.id);
+        if add.clicked(){self.insert_at(at);}
+        let small=budget<392.;
+        let compact_cut=budget<485.;
         let cut = self.range_here(true);
         let cut_label=if cut.is_some() {"Вернуть кусок"} else {"Вырезать кусок"};
         let cut_button=if compact_cut {w::button_compact(ui,p,cut_label,Kind::Soft,true)}
-            else if stable {w::button_exact(ui,p,cut_label,Kind::Soft,
+            else {w::button_exact(ui,p,cut_label,Kind::Soft,
                 w::button_width(ui,"Вернуть кусок").max(w::button_width(ui,"Вырезать кусок")))}
-            else {w::button(ui,p,cut_label,Kind::Soft)}            .on_hover_text(if cut.is_some() { "Вернуть вырезанный кусок в клип" }
+            .on_hover_text(if cut.is_some() { "Вернуть вырезанный кусок в клип" }
                 else { "Убрать картинку и звук на две секунды от курсора. Границы можно изменить на шкале.
 Фокус на панели действий: Shift+F6" });
         if focus_actions { cut_button.request_focus(); }
@@ -4541,7 +4638,7 @@ impl EditorUi {
                 else if running { "Идёт анализ. Открой, чтобы посмотреть или остановить." }
                 else { "Скорость, целые фразы, поиск пауз, источники и похожие клипы" }),
         ] {
-            let response = w::button(ui, p, label, Kind::Soft).on_hover_text(tip);
+            let response = w::button_compact(ui,p,label,Kind::Soft,small).on_hover_text(tip);
             if group==Audio { self.register_sound(response.rect.intersect(ui.clip_rect())); }
             self.timeline_tools.keys[i] = Some(response.id);
             if self.timeline_tools.restore == Some(group) {
@@ -4564,7 +4661,7 @@ impl EditorUi {
         }
         self.timeline_tools.keys[3] = None;
         let can_stop=self.audition_active() && active!=Some(Audio);
-        if stable || can_stop {
+        if can_stop {
             let stop=ui.add_enabled_ui(can_stop,|ui|w::button_dim(ui,p,"Стоп звука",Kind::Soft,can_stop,false)).inner;
             let stop=stop.on_hover_text("Стоп звука · остановить сравнение исходного и улучшенного звука");
             self.timeline_tools.keys[3]=can_stop.then_some(stop.id);
@@ -4957,52 +5054,32 @@ impl EditorUi {
         let resp = ui.interact(r, ui.scope_id().with("time_summary"), Sense::hover());
         let painter = ui.painter_at(r);
         let layout = |s: String| painter.layout_no_wrap(s, w::f(w::T_HINT), p.muted);
-        let now = t_fmt(self.timeline_position());
-        let range = format!("{} – {}", t_fmt(self.e.a), t_fmt(self.e.b));
-        let current = format!("Сейчас {now}  ·  Отрезок {range}");
-        let mut line = layout(current.clone());
-        if line.size().x > width { line = layout(format!("{now}  ·  {range}")); }
-        let (span, total) = (self.e.span(), self.e.out_dur());
-        let length = w::time_label(span, 1);
-        let output = w::time_label(total, 1);
-        let result=if (span-total).abs()>=0.05 {
-            format!("Итог {length} → {output}")
-        } else { format!("Длина {output}") };
-        let combined = layout(format!("{}  ·  {result}",line.text()));
-        if line.size().x > width { line = layout(format!("Сейчас {now}")); }
-        let inline = combined.size().x + 112. <= width;
-        let left_w = if inline {
-            let w = combined.size().x;
-            painter.galley(r.min,combined,p.muted);
-            w
-        } else {
-            painter.galley(r.min,line,p.muted);
-            let mut res = layout(result);
-            if res.size().x + 70.0 > width {
-            res=layout(output.clone());
-            }
-            let w = res.size().x;
-            painter.galley(pos2(r.left(), r.bottom()-res.size().y),res,p.muted);
-            w
-        };
-        let mut hint = format!("{current}\nДлина отрезка {length} · На выходе {output}");
+        let output = w::time_label(self.e.out_dur(), 1);
+        let mut hint = format!("Отрезок {} – {} · На выходе {output}",t_fmt(self.e.a),t_fmt(self.e.b));
         if self.e.cut_total() > 0.0 { hint += &format!("\nВырезано {}", w::time_label(self.e.cut_total(), 1)); }
         if self.e.stop_total() > 0.0 { hint += &format!("\nОстановки под медиа {}", w::time_label(self.e.stop_total(), 1)); }
-        if let Some(moment) = self.clip.as_ref().and_then(Clip::moment_label) {
+        let result=self.output_length_changed().then(||layout(format!("Итог {output}")));
+        let left_w=result.as_ref().map_or(0.,|g|g.size().x+12.);
+        let moment=self.clip.as_ref().and_then(Clip::moment_label);
+        let stacked=moment.is_some() && result.is_some() && width<275. && r.height()>=2.*layout(output).size().y;
+        if let Some(g)=result {
+            let y=if stacked {r.top()} else {r.center().y-g.size().y*0.5};
+            painter.galley(pos2(r.left(),y),g,p.muted);
+        }
+        if let Some(moment)=moment {
             hint += &format!("\n{moment}");
-            let avail = width - left_w - 6.0;
-            let base = moment.split(" · ").next().unwrap_or(&moment);
-            let short = base.replace("Момент в записи ", "В записи ").replace("Начало в записи ", "В записи ").replace("Момент эфира ", "В эфире ");
-            let time = base.split_whitespace().last().unwrap_or_default();
-            let text = [moment.as_str(), &short, time].into_iter().map(|s| layout(s.to_string())).find(|g| g.size().x <= avail);
-            if let Some(g) = text {
-                let top = if inline { r.top() } else { r.bottom()-g.size().y };
-                painter.galley(pos2(r.right()-g.size().x,top),g,p.muted);
+            let avail=if stacked {width} else {width-left_w};
+            let base=moment.split(" · ").next().unwrap_or(&moment);
+            let short=base.replace("Момент в записи ", "В записи ").replace("Начало в записи ", "В записи ").replace("Момент эфира ", "В эфире ");
+            let time=base.split_whitespace().last().unwrap_or_default();
+            if let Some(g)=[moment.as_str(),&short,time].into_iter().map(|s| layout(s.to_string())).find(|g|g.size().x<=avail) {
+                let x=if stacked || left_w==0. {r.left()} else {r.right()-g.size().x};
+                let y=if stacked {r.bottom()-g.size().y} else {r.center().y-g.size().y*0.5};
+                painter.galley(pos2(x,y),g,p.muted);
             }
         }
         resp.on_hover_text(hint);
     }
-
     fn set_tool(&mut self, t: usize, _now: f64) {
         self.output_options=false;
         if t==0 {self.e.layer=None;}
@@ -5179,6 +5256,7 @@ impl EditorUi {
         let mut frames: Vec<(usize, Rect, Option<String>, bool, bool, bool)> = vec![];
         match self.e.mode.as_str() {
             "fill" => frames.push((0, to(self.e.fill_rect()), None, true, false, false)),
+            "crop" => frames.push((0, to(self.e.fill_rect()), None, true, true, false)),
             "split" => {
                 let sh = self.e.shares();
                 for (i, fr) in self.e.rects.iter().enumerate() {
@@ -5328,7 +5406,7 @@ impl EditorUi {
                 }
                 // за стороны тянется только то, что режется свободно: рамка со свободной обрезкой и вырезанная область.
                 // Зона — вся сторона, по 7 точек в обе стороны от линии.
-                if !split || self.e.rects[i].free {
+                if self.e.mode != "crop" && (!split || self.e.rects[i].free) {
                     let (ex, ey) = (tx * 0.7, ty * 0.7);
                     let (in_x, in_y) = (x0 <= x && x <= x1, y0 <= y && y <= y1);
                     for (s, on) in [(x - x0).abs() <= ex && in_y, (x - x1).abs() <= ex && in_y, (y - y0).abs() <= ey && in_x, (y - y1).abs() <= ey && in_x].into_iter().enumerate() {
@@ -5366,8 +5444,8 @@ impl EditorUi {
                     if r[2] - r[0] > 0.04 && r[3] - r[1] > 0.04 {
                         self.e.set_rect(i, r);
                     }
-                } else if self.e.mode == "split" {
-                    let hh = self.e.heights(self.e.main_h())[i] as f64;
+                } else if matches!(self.e.mode.as_str(),"split"|"crop") {
+                    let hh = if self.e.mode=="crop" {self.e.main_h()}else{self.e.heights(self.e.main_h())[i]} as f64;
                     let r = self.e.anchored(a[0], a[1], x, y, 1080.0 / hh);
                     // якорь у края ролика, а тянут наружу: места нет, рамка схлопнулась бы в ноль
                     if r[2] - r[0] >= 0.04 && r[3] - r[1] > 0.0 {
@@ -5397,6 +5475,11 @@ impl EditorUi {
                 let r = [p0[0].min(x), p0[1].min(y), p0[0].max(x), p0[1].max(y)];
                 match self.e.mode.as_str() {
                     "fill" => self.e.fill_x = x,
+                    "crop" => {
+                        if r[2]-r[0] > 0.02 && r[3]-r[1] > 0.02 {
+                            self.e.crop=Some(self.e.portrait_crop(r));
+                        }
+                    }
                     "split" => {
                         if self.e.rects[self.e.active].free {
                             if r[2] - r[0] > 0.04 && r[3] - r[1] > 0.04 {
@@ -5419,7 +5502,7 @@ impl EditorUi {
     fn end_grab(&mut self) {
         if let Some(Grab::New(_)) = self.grab {
             if let Some(c) = self.e.crop {
-                if self.e.mode != "fill" && self.e.mode != "split" && (c[2] - c[0] < 0.08 || c[3] - c[1] < 0.08) {
+                if !matches!(self.e.mode.as_str(),"fill"|"split"|"crop") && (c[2] - c[0] < 0.08 || c[3] - c[1] < 0.08) {
                     self.e.crop = None;
                 }
             }
@@ -5463,6 +5546,13 @@ impl EditorUi {
 
     fn censor_transcript(&self)->Option<&[subs::Word]> {
         self.censor_evidence().map(|(_,words)|words)
+    }
+
+    fn restore_caption_marks(&mut self) {
+        if self.e.mask_subtitles && self.e.caption_marks.is_empty() && self.censor_transcript().is_some() {
+            let transcript = self.censor_words.as_ref().filter(|(o,_)|o.covers(&self.e)).map(|(_,words)|words.as_slice());
+            self.e.match_existing_beeps(transcript);
+        }
     }
 
     fn tag_speech_signals(&mut self,origin:&SpeechOrigin,ranges:&[edit::Range]) {
@@ -5548,7 +5638,8 @@ impl EditorUi {
         if let Some(origin)=self.censor_evidence().map(|(origin,_)|origin.clone()) {
             self.tag_speech_signals(&origin,&found.proposed);
         }
-        self.e.ranges.extend(found.proposed);
+        let transcript = self.censor_words.as_ref().filter(|(o,_)|o.covers(&self.e)).map(|(_,words)|words.as_slice());
+        self.e.add_speech_beeps(found.proposed, transcript);
         self.select_beep(first);
         self.seek_preview(at);
         self.zoom_timeline((self.timeline_length() / 12.0 / self.timeline_zoom).max(1.0), self.timeline_position(), Some(0.45));
@@ -5559,10 +5650,12 @@ impl EditorUi {
         let abs = self.player.now_pos().clamp(self.e.a, self.e.b);
         let span = self.e.span();
         let here = (abs - self.e.a).min((span - 0.1).max(0.0));
-        let (t0,t1) = self.words_for_censor().iter().find(|w| w.t0 <= abs && abs < w.t1)
+        let word = self.words_for_censor().iter().find(|w| w.t0 <= abs && abs < w.t1).cloned();
+        let (t0,t1) = word.as_ref()
             .map(|w| ((w.t0 - 0.055 - self.e.a).max(0.),(w.t1 + 0.075 - self.e.a).min(span)))
             .unwrap_or((here,(here+0.5).min(span)));
         self.e.ranges.push(edit::Range { t0, t1, cut:false, beep:censor::DEFAULT, sound:self.beep_sound });
+        if let Some(word) = word { self.e.remember_caption_word(word); }
         self.select_beep(self.e.ranges.len()-1);
     }
 
@@ -5986,7 +6079,7 @@ impl EditorUi {
                 let label = hot.and_then(|(kind,i,_)| {
                     let path = match kind {
                         Lane::Text => return Some(self.e.texts.get(i)?.text.clone()),
-                        Lane::Sub => return Some(self.e.subs.get(i)?.text.clone()),
+                        Lane::Sub => return Some(self.e.caption_text(self.e.subs.get(i)?).into_owned()),
                         Lane::Blur => return Some(format!("Размытие · область {}", i+1)),
                         Lane::Banner => &self.e.banners.get(i)?.path,
                         Lane::Music => &self.e.music.as_ref()?.path,
@@ -6072,9 +6165,6 @@ impl EditorUi {
             if on || hovered(row.kind,i) { grips(&lane_pnt,rect,ends,l,rr,p.text); }
             self.track_selection.outline(&lane_pnt,rect,p,track_selection::Track::row(row,&self.e).object(i));
         }
-        if self.e.subs.is_empty() {
-            lane_pnt.text(lane_s.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "субтитры", w::f(11.0), p.muted);
-        }
         // баннеры
         for (i, bn) in self.e.banners.iter().enumerate() {
             let lane_b = row_rect(Lane::Banner,Some(i));
@@ -6110,7 +6200,7 @@ impl EditorUi {
                 lane_pnt.rect_filled(sr, CornerRadius::same(5), if on { p.ok } else { w::lerp(p.ok.gamma_multiply(0.55), p.ok, if hot { 0.4 } else { 0.0 }) });
                 if !on && p.dark { Color32::from_gray(241) } else { Color32::from_rgb(10, 30, 20) }
             };
-            lane_label(&lane_pnt,sr,&ph.text,ink);
+            if lane_pnt.clip_rect().intersects(sr) { lane_label(&lane_pnt,sr,&self.e.caption_text(ph),ink); }
             if on {
                 lane_pnt.rect_stroke(sr, CornerRadius::same(5), Stroke::new(1.5, p.text), StrokeKind::Outside);
             }
@@ -6442,6 +6532,7 @@ impl EditorUi {
             self.scrub=None;
             self.seek_preview(time);
         }
+        self.source_context(ui,p,&ruler_resp,ruler_rect.union(track),tt);
     }
 
     fn seek_soft(&mut self, t: f64, final_frame: bool) {
@@ -6507,98 +6598,19 @@ impl EditorUi {
         if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("camera_mode_help"))).unwrap_or(false) {
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
-        // ScrollArea supplies infinite layout height. Size optional guidance
-        // from the visible inspector so it cannot introduce a tiny scroll bar.
         let panel_h=ui.clip_rect().height();
-        let short_panel=panel_h<520.;
         ui.spacing_mut().item_spacing.y=if panel_h<475. {3.}else if panel_h<565. {4.}else{6.};
-        let mut format=match self.e.mode.as_str(){"wide"=>1,"frame"=>2,_=>0};
-        let mut changed=false;
-        ui.horizontal_wrapped(|ui|{
-            ui.label(egui::RichText::new("Вид клипа").font(w::fb(w::T_TEXT)).color(p.muted))
-                .on_hover_text(edit::hint(&self.e.mode));
-            changed=w::seg_padded(ui,p,"canvas_aspect",&["9:16","16:9","По рамке"],&mut format,9.);
-        });
-        if changed {
-            self.commit_step();
-            self.e.mode=match format{1=>"wide",2=>"frame",_=>"fit"}.into();
-            self.make_blur();
-            self.commit_step();
-            if !self.e.blurs.is_empty(){self.say("Проверь положение размытия после смены формата.");}
-        }
-        if self.e.mode!="wide" {
-        let available=ui.available_width();
-    let columns=if available>=219. {2} else {1};
-    let cw=((available-8.*(columns-1) as f32)/columns as f32).floor();
-    for row in MODES.chunks(columns) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for (name, key) in row {
-                    let on = self.e.mode == *key;
-                    if mode_button(ui, p, name, key, on, cw).clicked() && !on {
-                        self.e.mode = key.to_string();
-                        self.e.refit();
-                        if self.need_blur() {
-                            self.make_blur();
-                        }
-                    }
-                }
-            });
-        }
-        }
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let eligible = self.e.size.0 > self.e.size.1 && self.cam_job.is_none();
-            if btn_if(ui, p, "Найти вебку и игру", Kind::Soft, eligible)
-                .on_hover_text("Заново определить рамки в горизонтальном исходнике").clicked() && eligible
-            {
-                self.start_cam(&self.e.path.clone(), true);
-            }
-            ui.add_enabled_ui(self.cam_job.is_none(), |ui| {
-                w::check(ui,p,&mut self.cam_each_frame,"Покадрово")
-                    .on_hover_text("По кнопке проверит каждый кадр от начала до конца выделенного отрезка и заменит сцены рамок. Можно отменить через Ctrl+Z.");
-            });
-            if let Some(percent)=self.cam_job.as_ref().and_then(|j|j.progress.as_ref()).map(|m|m.load(Ordering::Relaxed)) {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-                if w::button(ui,p,&format!("Остановить · {percent}%"),Kind::Soft).clicked(){
-                    self.cam_job=None;
-                    self.say("Поиск остановлен. Рамки не изменились.");
-                }
-            }
-            if self.e.mode=="split" && (self.e.rects.len()>1 || self.e.scenes.iter().any(|s|s.rects.len()>1)) {
-                let centered=self.e.center_stack && !self.e.manual_layout();
-                let kind=if centered {Kind::Accent} else {Kind::Soft};
-                if w::button(ui,p,"По центру",kind)
-                    .on_hover_text("Вернуть рамки текущей сцены в центр и сбросить их масштаб. Тяни верхний или нижний край, чтобы убрать размытые полосы. Угол меняет масштаб, середина двигает рамку. Alt отключает привязку, Ctrl двигает картинку внутри. Двойной щелчок сбрасывает одну рамку.").clicked() {
-                    self.e.center_stack = !centered;
-                    for frame in &mut self.e.rects {frame.placement=None;}
-                    self.e.save_scene();
-                }
-            }
-            if w::button(ui, p, "Сбросить", Kind::Soft).on_hover_text("Вернуть стандартные рамки и обрезку. В результате тяни изображение, край или угол. Колесо меняет масштаб, Alt отключает привязку, двойной щелчок сбрасывает положение.").clicked() {
-                self.e.crop = None;
-                self.e.fill_x = 0.5;
-                if self.e.mode!="split" {self.e.set_placement(0,None);}
-                self.e.center_stack = true;
-                self.e.shape = FrameShape::Rect;
-                self.e.default_rects();
-                if self.need_blur() { self.make_blur(); }
-            }
-        });
-        self.camera_motion_controls(ui,p);
-        self.camera_studio(ui,p);
+        self.framing_controls(ui,p);
         let tex=self.frame_tex.as_ref().map(|t|t.id());
         if self.e.mode != "split" {
             ui.add_space(4.0);
-            let region=if self.e.mode=="fill" {self.e.fill_rect()} else {self.e.crop.unwrap_or([0.,0.,1.,1.])};
+            let region=if matches!(self.e.mode.as_str(),"fill"|"crop") {self.e.fill_rect()} else {self.e.crop.unwrap_or([0.,0.,1.,1.])};
             if frame_ui::picker(ui,p,&mut self.e.shape,"Форма рамки",&mut self.shape_panel,tex,region,self.e.size) && self.need_blur() { self.make_blur(); }
             return;
         }
         ui.add_space(4.0);
         w::line(ui, p);
         ui.add_space(4.0);
-        if self.e.rects.is_empty() { self.e.default_rects(); }
-        self.frame_controls(ui,p);
         let active=self.e.active;
         let heading=match self.e.rects[active].name.as_str(){
             "Игра"=>"Форма игры".to_owned(),
@@ -6618,10 +6630,8 @@ impl EditorUi {
         ui.horizontal(|ui| {
             let top=ui.next_widget_position();
             w::form_label(ui, p, "Доля в клипе", TOOL_LABEL, true);
-            if short_panel {
-                ui.interact(Rect::from_min_size(top,vec2(TOOL_LABEL,w::CTL_H)),ui.scope_id().with("share_help"),egui::Sense::hover())
-                    .on_hover_text(format!("{}\n{share_help}",share_text(&self.e)));
-            }
+            ui.interact(Rect::from_min_size(top,vec2(TOOL_LABEL,w::CTL_H)),ui.scope_id().with("share_help"),egui::Sense::hover())
+                .on_hover_text(format!("{}\n{share_help}",share_text(&self.e)));
             let mut v = self.e.shares()[self.e.active.min(self.e.rects.len() - 1)];
             if w::stepper(ui, p, &mut v, 5.0, 10.0, 90.0, 0, " %") {
                 self.e.set_share(self.e.active, v);
@@ -6646,9 +6656,6 @@ impl EditorUi {
                 }
             }
         });
-        if !short_panel {
-            hint_help(ui,p,&share_text(&self.e),share_help);
-        }
     }
 
     fn tool_texts(&mut self, ui: &mut Ui, p: &Pal) {
@@ -6823,6 +6830,12 @@ impl EditorUi {
             let model = subs::MODELS[self.sub_quality].0;
             let language = subs::LANGS[self.sub_lang].0;
             if let Some(note)=self.speech_note() { w::wrap(ui,p,note,w::T_HINT,true); }
+            let previous = self.e.mask_subtitles;
+            w::check(ui,p,&mut self.e.mask_subtitles,"Скрывать слова в субтитрах")
+                .on_hover_text("Заменить запиканные слова звёздочками в кадре, на шкале и в готовом видео. Исходный текст доступен при редактировании фразы.");
+            if !previous && self.e.mask_subtitles {
+                self.restore_caption_marks();
+            }
             if self.censor_transcript().is_none() {
                 if w::button(ui, p, "Найти мат", Kind::Soft)
                     .on_hover_text("Распознать речь и найти слова по словарю. Субтитры и их время останутся как есть.").clicked() {
@@ -6839,7 +6852,7 @@ impl EditorUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.;
                     let hint = if count > 0 {
-                        "Использует уже распознанные слова. Заменит звук только на свободных участках. Текст и время субтитров сохранятся."
+                        "Использует уже распознанные слова. Заменит звук на свободных участках. Исходный текст и время фраз сохранятся."
                     } else {
                         "Среди уже распознанных слов нет новых совпадений. Добавь свои слова или проверь речь заново."
                     };
@@ -8223,7 +8236,7 @@ impl EditorUi {
                 Src::Frame(uv) => {
                     if let Some(t) = &self.frame_tex {
                         let source = Rect::from_min_max(pos2(uv[0], uv[1]), pos2(uv[2], uv[3]));
-                        frame_ui::paint(&pnt.with_clip_rect(self.placement_area(r)), t.id(), d, source, self.e.frame_shape(frame_index));
+                        frame_ui::paint(&pnt.with_clip_rect(self.placement_area(r)), t.id(), d, source, self.e.shape_at(frame_index,pos));
                     }
                     frame_index += 1;
                 }
@@ -8232,13 +8245,13 @@ impl EditorUi {
                     if let Some(frame) = &self.frame_img {
                         let (uv,mirror) = match src {
                             Src::Mirror(uv) | Src::Backdrop(_,uv) => (uv,true),
-                            _ => (self.e.crop.unwrap_or([0.,0.,1.,1.]).map(|v| v as f32),false),
+                            _ => (self.e.crop_at(pos).unwrap_or([0.,0.,1.,1.]).map(|v| v as f32),false),
                         };
                         if self.frame_blurs.len() <= frame_index {
                             self.frame_blurs.resize_with(frame_index+1,Default::default);
                         }
                         self.frame_blurs[frame_index].paint(&pnt,frame,d,uv,mirror);
-                        if self.e.frame_shape(frame_index).dim_backdrop() {
+                        if self.e.shape_at(frame_index,pos).dim_backdrop() {
                             pnt.rect_filled(d,0.,Color32::from_black_alpha(36));
                         }
                     }
@@ -8389,7 +8402,7 @@ impl EditorUi {
                     let st = self.e.sub_state(&ph, if moving { Some(pos - ph.t0) } else { None });
                     let sw = (w * 2.0).min(1080.0).max(200.0) as u32;
                     let s = &self.e.sub;
-                    let key = format!("sub:{}:{s:?}:{:?}:{sw}",ph.text,st.key());
+                    let key = format!("sub:{}:{s:?}:{:?}:{sw}",self.e.caption_text(&ph),st.key());
                     if let Some((id, sz, rgba)) = tex_in(&self.ctx, &mut self.textures, &key, || Some(self.e.sub_image(&ph, sw, st))) {
                         let k = w / sw as f32;
                         let shh = sz[1] as f32 * k;
@@ -8421,6 +8434,7 @@ impl EditorUi {
                 if let Some((_,id,dst)) = patches.next() { pnt.image(id,dst,full,Color32::WHITE); }
             }
         }
+        self.screen.guides.paint(&pnt, p, r);
         if self.preview_only(){return}
         if let Some(i) = self.picking_bg.filter(|i| self.sel_banner() == Some(*i)) {
             if let Some((id, rect, pixels)) = sample {
@@ -8722,6 +8736,7 @@ impl EditorUi {
     }
 
     fn export_request(&mut self) -> Option<crate::export_queue::Request> {
+        if self.board.is_some() {self.say("Сначала примени монтаж основной дорожки или выйди из него.");return None;}
         if !self.asset_snapshot_ready() { return None; }
         let clip=self.clip.clone()?;
         if self.e.look.sharp && let Some(reason)=crate::upscale::availability(&self.ctx).reason() {
@@ -8736,7 +8751,7 @@ impl EditorUi {
         let cfg=self.store.lock().unwrap();
         Some(crate::export_queue::Request {
             clip,source, edit:self.e.clone(),description:self.desc.trim().into(),
-            directory:cfg.cfg.edited_root(),stamp:draft_stamp(&self.e,&self.desc),gpu:cfg.cfg.gpu_encode,
+            directory:cfg.cfg.edited_root(),stamp:draft_stamp(&self.e,&self.desc),gpu:cfg.cfg.gpu_encode,paired:false,
         })
     }
 
@@ -8764,10 +8779,11 @@ impl EditorUi {
         self.remember_draft(true);
         self.eng.exports.start(self.eng.tx.clone(), &self.eng.store);
         let (id,stamp)=(req.clip.id.clone(),req.stamp.clone());
-        match self.eng.exports.submit(vec![req]) {
+        let paired=req.paired;
+        match self.eng.exports.submit(req.jobs()) {
             Ok(tickets)=>{
                 for ticket in tickets {self.pending_exports.push((id.clone(),stamp.clone(),ticket));}
-                self.say("Передаю клип в очередь…");
+                self.say(if paired {"Передаю версии 9:16 и 16:9 в очередь…"}else{"Передаю клип в очередь…"});
             }
             Err(error)=>self.say(error),
         }

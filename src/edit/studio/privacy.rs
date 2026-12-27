@@ -220,7 +220,7 @@ impl Edit {
             .map(|(i, s)| {
                 (
                     s.at,
-                    if i == self.scene {
+                    if i == self.scene && self.mode == "split" {
                         &self.rects
                     } else {
                         &s.rects
@@ -229,17 +229,18 @@ impl Edit {
                 )
             })
             .collect();
+        let (mode,shape,crop,x,placements,center)=self.stable_framing();
         let geometry = (
             (
                 &self.path,
                 &self.reel,
                 self.size,
-                &self.mode,
-                self.shape,
-                self.crop,
-                self.fill_x,
-                self.placements,
-                self.center_stack,
+                mode,
+                shape,
+                crop,
+                x,
+                placements,
+                center,
             ),
             (
                 frames,
@@ -254,7 +255,14 @@ impl Edit {
             self.studio.fingerprint(true),
         );
         // All of the above geometry consists of serializable primitive fields.
-        let bytes = serde_json::to_vec(&geometry).unwrap_or_default();
+        let mut bytes = serde_json::to_vec(&geometry).unwrap_or_default();
+        if self.portrait_canvas() && self.scenes.iter().any(|shot|shot.framing.is_some()) {
+            let current=self.framing();
+            let layouts:Vec<_>=self.scenes.iter().enumerate().map(|(i,shot)| {
+                if i==self.scene {Some(&current)} else {shot.framing.as_ref()}
+            }).collect();
+            bytes.extend(serde_json::to_vec(&layouts).unwrap_or_default());
+        }
         format!("v1:{:x}", Sha256::digest(bytes))
     }
 
@@ -689,6 +697,7 @@ mod tests {
     fn privacy_signature_only_changes_for_actual_scene_edits() {
         use crate::edit::{FrameRect, FrameScene};
         let mut e = Edit::default();
+        e.mode = "split".into();
         e.rects = vec![FrameRect {
             placement: None,
             name: "Камера".into(),
@@ -701,6 +710,7 @@ mod tests {
             e.scenes.push(FrameScene {
                 at,
                 rects: e.rects.clone(),
+                framing: None,
                 camera_tween: None,
             });
         }

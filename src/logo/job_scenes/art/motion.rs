@@ -51,6 +51,7 @@ fn palm_shape(painter: &Painter, body: Silhouette, p: &Pal, c: Pos2, dim: Vec2, 
     let size = dim.x;
     let fill = mix(p.logo, Color32::WHITE, 0.18);
     let rect = Rect::from_center_size(c, dim);
+    if crate::w::paint_glass_mascot(painter, p, rect, radius as f32) { return; }
     let palm = (rect, radius);
     if hand_overlap(palm, body, 0.).is_empty() {
         painter.rect_filled(rect, radius, fill);

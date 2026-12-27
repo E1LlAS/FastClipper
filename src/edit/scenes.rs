@@ -5,6 +5,8 @@ use super::*;
 pub struct FrameScene {
     pub at: f64,
     pub rects: Vec<FrameRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) framing: Option<framing::Framing>,
     /// None is a hard cut (including all existing drafts / manual scenes).
     /// Only this camera's crop interpolates; game, shapes and weights stay put.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,8 +42,11 @@ fn crop_aspect(r: Rect4) -> Option<f64> {
 
 impl Edit {
     pub fn save_scene(&mut self) {
+        if !self.portrait_canvas() || self.scenes.is_empty() { return; }
+        let view = self.scenes.get(self.scene).and_then(|s| s.framing.as_ref()).map(|_| self.framing());
         if let Some(scene) = self.scenes.get_mut(self.scene) {
-            scene.rects.clone_from(&self.rects);
+            if self.mode == "split" { scene.rects.clone_from(&self.rects); }
+            scene.framing = view;
         }
     }
     pub fn scene_at(&self, at: f64) -> usize {
@@ -57,6 +62,7 @@ impl Edit {
         let scene = self.scenes.get(index)?;
         let marker = scene.camera_tween?;
         let next = self.scenes.get(index + 1)?;
+        if !self.compatible_camera_layout(index, index + 1) { return None; }
         let before = self.scene_rects(index);
         let after = self.scene_rects(index+1);
         let from = before.get(marker.frame)?;
@@ -80,6 +86,7 @@ impl Edit {
     /// remain identical. Useful for the existing redaction tracker.
     pub(crate) fn same_camera_shot(&self, before:usize, after:usize) -> bool {
         if before==after { return true; }
+        if !self.compatible_camera_layout(before, after) { return false; }
         before.checked_add(1)==Some(after) && self.scenes.get(before).and_then(|s|s.camera_tween).is_some_and(|marker| {
             let from=self.scene_rects(before);
             let to=self.scene_rects(after);
@@ -108,7 +115,7 @@ impl Edit {
     }
 
     pub fn select_scene(&mut self, at: f64) -> bool {
-        if self.mode != "split" || self.scenes.is_empty() {
+        if !self.portrait_canvas() || self.scenes.is_empty() || !at.is_finite() {
             return false;
         }
         let index = self.scene_at(at);
@@ -117,13 +124,12 @@ impl Edit {
         }
         self.save_scene();
         self.scene = index;
-        self.rects.clone_from(&self.scenes[index].rects);
-        self.active = self.active.min(self.rects.len() - 1);
+        self.restore_shot();
         true
     }
     pub fn can_split_scene(&self, at: f64) -> bool {
         let gap = 1. / 30. - 1e-7;
-        self.mode == "split"
+        self.portrait_canvas()
             && !self.rects.is_empty()
             && at >= self.a + gap
             && at <= self.b - gap
@@ -133,12 +139,14 @@ impl Edit {
         if !self.can_split_scene(at) {
             return false;
         }
+        self.localize_framing();
         let tween = self.tween_at(self.scene_at(at));
         let rects = self.preview_scene(at).into_owned();
         if self.scenes.is_empty() {
             self.scenes.push(FrameScene {
                 at: 0.,
                 rects: self.rects.clone(),
+                framing: Some(self.framing()),
                 camera_tween: None,
             });
         }
@@ -151,6 +159,7 @@ impl Edit {
             FrameScene {
                 at,
                 rects,
+                framing: Some(self.framing()),
                 camera_tween: tween.map(|m| CameraTween { frame:m.frame, start:(m.start > at).then_some(m.start) }),
             },
         );
@@ -162,7 +171,7 @@ impl Edit {
         }
         self.scenes.remove(self.scene);
         self.scene -= 1;
-        self.rects.clone_from(&self.scenes[self.scene].rects);
+        self.restore_shot();
         self.active = 0;
         if self.scenes.len() == 1 {
             self.scenes.clear();
@@ -184,6 +193,9 @@ impl Edit {
             .take_while(|(_, s)| s.at < right)
             .map(|(i, s)| FrameScene {
                 at: (s.at - left).max(0.),
+                framing: if i == self.scene && self.portrait_canvas() && s.framing.is_some() {
+                    Some(self.framing())
+                } else { s.framing.clone() },
                 rects: if i == first && self.tween_at(i).is_some() {
                     self.preview_scene(left).into_owned()
                 } else {
@@ -207,7 +219,8 @@ impl Edit {
         {
             let at = (right-left-1./30.).max(0.);
             if at - last.at > 1./30. {
-                result.push(FrameScene { at,rects:self.preview_scene(left+at).into_owned(),camera_tween:None });
+                let framing=last.framing.clone();
+                result.push(FrameScene { at,rects:self.preview_scene(left+at).into_owned(),framing,camera_tween:None });
             } else {
                 last.camera_tween = None;
             }
@@ -243,6 +256,7 @@ impl Edit {
         }
         self.scenes = scenes;
         self.scene = 0;
+        self.restore_shot();
     }
 
     pub(super) fn load_scenes(&mut self, saved: &[FrameScene]) {
@@ -267,18 +281,29 @@ impl Edit {
             self.scenes.push(FrameScene {
                 at,
                 rects: self.rects.clone(),
+                framing: sc.framing.clone(),
                 camera_tween: sc.camera_tween.map(|mut marker| {
                     marker.start = marker.start.map(|at| self.a + at);
                     marker
                 }),
             });
         }
-        if let Some(s) = self.scenes.first() {
-            self.rects.clone_from(&s.rects);
+        if !self.scenes.is_empty() {
+            self.restore_shot();
             self.active = 0;
         }
         if self.scenes.len() == 1 {
             self.scenes.clear();
+        }
+    }
+
+    fn shot_graph(&self, index: usize, mh: u32, motion: Option<(&Tween, &str)>) -> String {
+        let geometry=self.scene_geometry(index);
+        let shot=geometry.as_ref().unwrap_or(self);
+        if shot.mode == "split" {
+            shot.split_graph(mh, self.scene_rects(index), motion)
+        } else {
+            shot.layout_graph(mh)
         }
     }
 
@@ -300,18 +325,17 @@ impl Edit {
             if spans.last().is_some_and(|(at,_)| *at == frame) { spans.pop(); }
             spans.push((frame,i));
         }
-        if spans.is_empty() { return self.split_graph(mh, &self.rects, None); }
+        if spans.is_empty() { return self.shot_graph(self.scene, mh, None); }
         let n=spans.len();
         if n == 1 {
             let (start,index)=spans[0];
-            let frames=self.scene_rects(index);
             if let Some(motion)=self.tween_at(index) {
                 // perspective's 'in' counter assumes one frame per 1/30 s.
                 let mapped=cut_map.source_expression(start,None);
-                let graph=self.split_graph(mh,frames,Some((&motion,&mapped)));
+                let graph=self.shot_graph(index,mh,Some((&motion,&mapped)));
                 return format!("[0:v]fps=30[fpsscene];{}",graph.replace("[0:v]","[fpsscene]"));
             }
-            return self.split_graph(mh,frames,None);
+            return self.shot_graph(index,mh,None);
         }
         let tags = |prefix: &str| (0..n).map(|i| format!("[{prefix}{i}]")).collect::<String>();
         let mut graph = format!("[0:v]fps=30,split={n}{}", tags("raw"));
@@ -321,7 +345,7 @@ impl Edit {
             let mapped=cut_map.source_expression(start,end_frame);
             let motion=self.tween_at(index);
             let part = self
-                .split_graph(mh, self.scene_rects(index), motion.as_ref().map(|m| (m,mapped.as_str())))
+                .shot_graph(index, mh, motion.as_ref().map(|m| (m,mapped.as_str())))
                 .replace("[", &format!("[s{i}_"));
             graph += &format!(
                 ";[raw{i}]trim=start_frame={start}{end},setpts=PTS-STARTPTS[s{i}_0:v];{part};[s{i}_m]setsar=1[done{i}]"
@@ -510,7 +534,7 @@ impl Edit {
             } else {
                 self.rects=vec![FrameRect{placement:None,name:"Камера".into(),rect:[0.,0.,1.,1.],weight:100.,free:true,shape:FrameShape::Rect}];
             }
-            scenes.push(FrameScene{at:*at,rects:self.rects.clone(),camera_tween:None});
+            scenes.push(FrameScene{at:*at,rects:self.rects.clone(),framing:Some(self.framing()),camera_tween:None});
         }
         self.rects.clone_from(&scenes[0].rects);
         self.scenes=scenes;
@@ -543,11 +567,11 @@ impl Edit {
         if first>=last || last>=self.scenes.len() || !(first..=last).contains(&keep) {return;}
         self.save_scene();
         self.scenes[first].rects=self.scenes[keep].rects.clone();
+        self.scenes[first].framing=self.scenes[keep].framing.clone();
         self.scenes[first].camera_tween=None;
         self.scenes.drain(first+1..=last);
         self.scene=if self.scene>last {self.scene-(last-first)} else {self.scene.min(first)};
-        self.rects.clone_from(&self.scenes[self.scene].rects);
-        self.active=self.active.min(self.rects.len().saturating_sub(1));
+        self.restore_shot();
         if self.scenes.len()==1 {self.scenes.clear();}
     }
 }
@@ -560,7 +584,7 @@ fn merge_only_selected_webcam_scenes() {
     e.scenes=(0..7).map(|i| {
         let mut rects=e.rects.clone();
         rects[0].name=format!("Камера {i}");
-        FrameScene{at:i as f64,rects,camera_tween:None}
+        FrameScene{at:i as f64,rects,framing:None,camera_tween:None}
     }).collect();
     e.scene=1;
     e.rects.clone_from(&e.scenes[1].rects);

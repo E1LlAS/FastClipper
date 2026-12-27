@@ -341,7 +341,7 @@ fn is_peak(signal: &[f64], t: usize) -> bool {
 
 /// Only acoustic VOD picks need confirmation in the actual cut. A legitimate
 /// visual moment selected by viewers may have no audio at all.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VodAudioCheck {
     support_floor: f64,
     peak_floor: f64,

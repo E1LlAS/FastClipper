@@ -222,12 +222,15 @@ fn compact_timeline_omits_only_placeholder_rows() {
     ed.compact_lanes = true;
     let rows = ed.video_rows(area);
     assert_eq!(ed.line_h(), regular_height - 28.);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
     assert!(matches!(rows[0].kind, Lane::Text));
-    assert!(matches!(rows[1].kind, Lane::Sub));
+    ed.e.subs.push(crate::subs::Phrase{t0:1.,t1:2.,text:"Тест".into()});
+    assert_eq!(ed.line_h(), regular_height - 28. + 36.);
+    assert!(matches!(ed.video_rows(area)[1].kind, Lane::Sub));
+    ed.e.subs.clear();
     ed.e.banners.push(ed.bn_next.clone());
     assert_eq!(ed.line_h(), regular_height);
-    assert_eq!(ed.video_rows(area).len(), 3);
+    assert_eq!(ed.video_rows(area).len(), 2);
     ed.compact_lanes = false;
     assert_eq!(ed.line_h(), regular_height);
 }

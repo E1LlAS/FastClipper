@@ -433,7 +433,7 @@ impl Runner {
         let stem=Path::new(first).file_stem().map(|s|s.to_string_lossy().replace("_9x16","")).unwrap_or_else(||"clip".into());
         let reserved=self.index.jobs.iter().filter(|r|r.status.running()).filter_map(|r|r.output.as_ref())
             .map(|p|store::path_key(&p.with_extension("txt"))).collect::<HashSet<_>>();
-        store::new_edit_path_reserved(&request.directory,&clip.login,&stem,request.edit.output.format,|path|{
+        store::new_edit_path_reserved(&request.directory,&clip.login,&stem,request.edit.output.format,request.aspect_suffix(),|path|{
             reserved.contains(&store::path_key(&path.with_extension("txt")))
         })
     }

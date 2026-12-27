@@ -906,15 +906,15 @@ impl Routine {
                     },
                 ) * s;
             if behind {
-                paint_hand(p, c, s * 0.82, bg, 0.45, None);
+                paint_hand(p, pal, c, s * 0.82, bg, 0.45, None);
                 return;
             }
 
             if matches!(act, Act::Phone | Act::Type) {
                 let dim = vec2(0.145, 0.177) * s;
-                hand_fill(p, Rect::from_center_size(c, dim), 2, bg, body, s);
+                hand_fill(p, pal, Rect::from_center_size(c, dim), 2, bg, body, s);
             } else {
-                paint_hand(p, c, s * 0.82, bg, x.abs(), body);
+                paint_hand(p, pal, c, s * 0.82, bg, x.abs(), body);
             }
         };
         let beat = Self::beat;
@@ -1130,7 +1130,7 @@ impl Routine {
                 {
                     corn(hx + 0.088, hy - 0.012);
                 }
-                paint_hand(p, at(hx, hy), s * 0.82, bg, 0.4, body);
+                paint_hand(p, pal, at(hx, hy), s * 0.82, bg, 0.4, body);
                 corn(-0.42 - 0.07 * hop, 0.146 - 0.55 * hop);
                 laptop(0.064, false);
                 let pull = smooth((phase - 0.88) / 0.12);

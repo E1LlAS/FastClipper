@@ -1207,8 +1207,12 @@ pub fn fb(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
-pub fn apply_style(ctx: &egui::Context, p: &Pal) {
+pub(crate) fn sync_glass_controls(ctx: &egui::Context, p: &Pal) {
     glass::configure(ctx, p);
+}
+
+pub fn apply_style(ctx: &egui::Context, p: &Pal) {
+    sync_glass_controls(ctx, p);
     ctx.all_styles_mut(|s| {
         s.interaction.tooltip_delay = 0.12;
         // The native ScrollArea gradient is opaque even on glass. It leaves

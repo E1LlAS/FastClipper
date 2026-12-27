@@ -107,18 +107,7 @@ fn cell_layout(width:f32) -> (usize, f32, f32) {
     (count,cell,if count==4 {65.} else {46.})
 }
 
-/// Используем уже загруженную текстуру видео и координаты выбранной рамки.
-/// Никаких дополнительных декодеров и кадровых буферов у миниатюр нет.
-pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
-    panel:&mut Option<String>,tex:Option<TextureId>,region:crate::edit::Rect4,size:(u32,u32))->bool {
-    let open = panel.as_deref() == Some(title);
-    let current = match *shape {
-        FrameShape::Rect => "Обычная",
-        FrameShape::Circle => "Круг",
-        FrameShape::Oval => "Овал",
-        FrameShape::Portrait => "Овал 4:5",
-        _ => "Скругление",
-    };
+pub(crate) fn section(ui:&mut Ui,p:&Pal,title:&str,current:&str,open:bool)->egui::Response {
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), w::CTL_H), Sense::click());
     let hot = response.hovered() || response.has_focus();
     let color = if hot { p.text } else { p.muted };
@@ -136,8 +125,24 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
         let top = w::label_top(&painter, &value, row.center().y);
         painter.galley(egui::pos2(row.right()-value.size().x-6.,top),value,p.muted);
     }
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),format!("{title} · {current}")));
-    if response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),
+        if current.is_empty() {title.to_owned()} else {format!("{title} · {current}")}));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Используем уже загруженную текстуру видео и координаты выбранной рамки.
+/// Никаких дополнительных декодеров и кадровых буферов у миниатюр нет.
+pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
+    panel:&mut Option<String>,tex:Option<TextureId>,region:crate::edit::Rect4,size:(u32,u32))->bool {
+    let open = panel.as_deref() == Some(title);
+    let current = match *shape {
+        FrameShape::Rect => "Обычная",
+        FrameShape::Circle => "Круг",
+        FrameShape::Oval => "Овал",
+        FrameShape::Portrait => "Овал 4:5",
+        _ => "Скругление",
+    };
+    if section(ui,p,title,current,open)
         .on_hover_text(if open { "Свернуть выбор формы" } else { "Выбрать форму" }).clicked() {
         *panel = (!open).then(|| title.to_owned());
     }

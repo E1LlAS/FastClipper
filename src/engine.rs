@@ -12,6 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod checkpoint;
+mod recording;
+pub(crate) use recording::download_for_editor;
+mod shortlist;
+pub(crate) use checkpoint::Resume;
+pub(crate) fn pending_recording(source:&RecordingSource)->Option<Resume>{checkpoint::find(source)}
+
 #[derive(Clone)]
 pub enum RecordingSource {
     Twitch(String),
@@ -646,7 +653,7 @@ impl Engine {
                     .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 3600.0)
                     .unwrap_or(24.0);
                 let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, &lv);
-                scored.push((sc, why, c, path));
+                scored.push((sc, why, c, path, None));
             }
             if !gave_up {
                 for (t, why) in held.drain(..) {
@@ -662,10 +669,11 @@ impl Engine {
                 continue;
             }
             scored.sort_by(|a, b| b.0.cmp(&a.0));
+            shortlist::review_viewers(self,&cfg,&mut scored);
             let mut kept = 0;
             let n = scored.len();
             let want = scored.iter().filter(|s| s.0 >= cfg.ready_min as i32).count().min(cfg.ready_keep as usize);
-            for (sc, why, c, path) in scored {
+            for (sc, why, c, path, neural_review) in scored {
                 if kept >= cfg.ready_keep as usize || sc < cfg.ready_min as i32 {
                     continue;
                 }
@@ -684,6 +692,7 @@ impl Engine {
                             desc,
                             login: login.clone(),
                             source: "Клип зрителей".into(),
+                            neural_review,
                             title: c.title.clone(),
                             duration: c.duration.round(),
                             score: sc,
@@ -809,310 +818,51 @@ impl Engine {
         let _ = std::fs::remove_file(&path);
     }
 
-    // ----- YouTube -----
-
-    fn yt_job(&self, url: String, login: String, cfg: store::Config) {
-        let analyzed_at = Instant::now();
-        let tag = format!("{:016x}", rand::random::<u64>());
-        let work = store::tmp_dir().join("yt").join(&tag);
-        let _ = std::fs::create_dir_all(&work);
-        let r = (|| -> Result<(), String> {
-            self.progress("YouTube: проверяю ролик", 0.02);
-            let info = extra::yt_info(&url)?;
-            let who: String = if !login.is_empty() {
-                login.clone()
-            } else {
-                let c: String = info.channel.chars().filter(|c| c.is_alphanumeric() || *c == '_').take(20).collect();
-                if c.is_empty() { "youtube".into() } else { c }
-            };
-            self.log(format!("YouTube: разбираю «{}», {} мин", info.title.chars().take(50).collect::<String>(), info.length / 60));
-            let mut chat: Option<Vec<u32>> = None;
-            if let (true, Some(rect)) = (cfg.yt_chat, cfg.yt_chat_rect) {
-                let low = extra::yt_video_low(&url, &work, &self.stop, |p| self.progress(format!("YouTube: скачиваю видео для чата {:.0}%", p * 100.0), p * 0.2))?;
-                let n = info.length.max(1) as f64;
-                let c = ff::chat_motion(&low.to_string_lossy(), rect, Some(&self.stop), |sec| {
-                    if sec % 30 == 0 {
-                        self.progress(format!("YouTube: смотрю чат на видео {:.0}%", sec as f64 / n * 100.0), 0.2 + 0.15 * sec as f64 / n);
-                    }
-                });
-                if c.iter().filter(|v| **v > 0).count() < 20 {
-                    self.log("YouTube: в выбранной области чат почти не двигается, ищу моменты по звуку");
-                } else {
-                    self.log("YouTube: чат на видео найден, учитываю его скорость");
-                    chat = Some(c);
-                }
-            }
-            if self.stopped() {
-                return Err("остановлено".into());
-            }
-            if info.length as usize>crate::moments::track::MAX_SECONDS{return Err("Запись превышает 7 суток.".into());}
-            let weights=&cfg.live_for(&who).weights;
-            let mut events=vec![];
-            let lv = if cfg.use_audio || chat.is_none() {
-                let audio = extra::yt_audio(&url, &work, &self.stop, |p| self.progress(format!("YouTube: скачиваю звук {:.0}%", p * 100.0), 0.35 + p * 0.1))?;
-                self.progress("YouTube: слушаю звук", 0.45);
-                let (levels,detected)=crate::moments::track::local_audio(&audio.to_string_lossy(),self,weights,None,&|sec|{
-                    self.progress("YouTube: анализ звука",0.45+0.05*(sec as f64/info.length.max(1) as f64).min(1.));
-                });
-                events=detected;
-                Some(levels)
-            } else { None };
-            if self.stopped() {
-                return Err("остановлено".into());
-            }
-            let zeros = chat.as_ref().map(|c| vec![0u32; c.len()]);
-            let source=crate::transcript::Source::YouTube(url.clone());
-            let mut map=crate::moments::track::Track::build(info.length as usize,lv.as_deref().unwrap_or_default(),&events,None);
-            map.attach(&source,&who,false);
-            map.automatic_save(self,&source);
-            let moments = score::rank_recording(info.length as usize, chat.as_deref(), zeros.as_deref(), lv.as_deref(), cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize, (cfg.pre as u64, cfg.post as u64, cfg.context),false,Some((&map,weights)))
-                .into_iter().map(|(score,sec,why,_)|(score,sec,why)).collect::<Vec<_>>();
-            if moments.is_empty() {
-                self.log(format!("YouTube: моментов с оценкой от {} не нашлось", cfg.min_score));
-            }
-            let (pre, post) = (cfg.pre as u64, cfg.post as u64);
-            let total = moments.len();
-            // клипы качаются и пережимаются по три сразу: так в 2–3 раза быстрее, чем по одному
-            let done = std::sync::atomic::AtomicUsize::new(0);
-            let items: Vec<(usize, (i32, usize, String))> = moments.into_iter().enumerate().collect();
-            // Каждая точная нарезка запускает собственный декодер и кодировщик.
-            let workers = if cfg.quality <= 1080 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 16) { 2 } else { 1 };
-            let refusal=std::sync::OnceLock::new();
-            let made = extra::par_map(&items, workers, |(i, (sc, ev, why))| {
-                if refusal.get().is_some() {return 0;}
-                if self.stopped() {
-                    return 0;
-                }
-                let (i, sc, ev) = (*i, *sc, *ev);
-                let (start, len) = score::context_bounds(lv.as_deref(), ev, pre, post, 8, info.length as usize, cfg.context);
-                let st = stamp(start);
-                let part = work.join(format!("cut{i}.mp4"));
-                let base = Self::output_base(&cfg, "YouTube", &who, &store::safe_name(&format!("yt{}_{tag}_{start:06}_{sc}", info.id)));
-                let saved = extra::yt_cut(&url, start, len, &part, cfg.quality, &self.stop)
-                    .and_then(|p| Self::save_clip_with_config(&cfg, &p.to_string_lossy(), &base, (None, None), Some(&self.stop)));
-                let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                self.progress(format!("YouTube: обработано {k} из {total}"), 0.5 + 0.48 * k as f64 / total.max(1) as f64);
-                match saved {
-                    Ok((files, src)) => {
-                        let desc = extra::describe(&who, if login.is_empty() { &info.channel } else { &login }, "", "", &format!("{}{start}", info.id));
-                        let result=self.add_owned_clip(Clip {
-                            files,
-                            src,
-                            desc,
-                            login: who.clone(),
-                            source: "YouTube".into(),
-                            rest: serde_json::Map::from_iter([("moment_offset".into(), (ev as u64).into()), ("source_offset".into(), start.into()), ("source_length".into(), len.into()),
-                                ("recording_duration".into(), info.length.into()), ("recording_quality".into(), cfg.quality.into())]),
-                            title: format!("{} · {st}", info.title.chars().take(60).collect::<String>()),
-                            duration: len as f64,
-                            score: sc,
-                            why: why.clone(),
-                            url: info.url.clone(),
-                            ..Default::default()
-                        });
-                        if let Err(error)=result {
-                            let _=refusal.set(error);
-                            return 0;
-                        }
-                        1
-                    }
-                    Err(err) => {
-                        self.log(format!("YouTube: клип на {st} не вырезался ({err})"));
-                        0
-                    }
-                }
-            });
-            if self.stopped() {
-                return Err("остановлено".into());
-            }
-            if let Some(error)=refusal.into_inner(){return Err(error);}
-            let total = made.iter().sum::<usize>();
-            if total==0 && !items.is_empty() {return Err("Не удалось сохранить ни одного клипа. Подробности в журнале.".into());}
-            self.log(format!("YouTube: ролик разобран, клипов {total}. Они во вкладке YouTube → «Клипы»."));
-            if total > 0 || items.is_empty() { crate::logo::milestones::analyzed(analyzed_at.elapsed()); }
-            self.progress("Готово", 1.0);
-            Ok(())
-        })();
-        if let Err(err) = r {
-            if !self.stopped() {
-                self.log(format!("YouTube: не получилось разобрать ({err})"));
-                self.progress(format!("Не получилось: {err}"), 0.0);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&work);
-    }
-
-    // ----- фильмы, сериалы, мультики -----
-
-    fn movie_job(&self, src: String, cfg: store::Config, track: Option<usize>) {
-        let analyzed_at = Instant::now();
-        let work = store::tmp_dir().join("movie").join(format!("{:08x}", rand::random::<u32>()));
-        let _ = std::fs::create_dir_all(&work);
-        let is_url = src.starts_with("http");
-        let track = track.filter(|_| !is_url);
-        let r = (|| -> Result<(), String> {
-            // 1. откуда берём видео
-            let (title, page, file) = if is_url {
-                self.progress("Фильм: проверяю ссылку", 0.02);
-                let info = extra::yt_info(&src).map_err(|e| format!("сайт не отдал видео ({e})"))?;
-                self.log(format!("Фильм: «{}», {} мин", info.title.chars().take(60).collect::<String>(), info.length / 60));
-                let f = extra::movie_low(&src, &work, &self.stop, |p| self.progress(format!("Фильм: скачиваю для разбора {:.0}%", p * 100.0), 0.02 + p * 0.3))?;
-                (info.title, info.url, f)
-            } else {
-                let p = PathBuf::from(&src);
-                if !p.exists() {
-                    return Err("файл не найден".into());
-                }
-                let t = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                self.log(format!("Фильм: разбираю файл «{t}»"));
-                (t, String::new(), p)
-            };
-            let original = crate::transcript::Source::FileOrUrl(src.clone());
-            let identity = original.cache_id()?;
-            let unchanged = || -> Result<(), String> {
-                if original.cache_id().as_deref() == Ok(identity.as_str()) { Ok(()) }
-                else { Err("Исходный файл изменился. Открой его заново и повтори анализ.".into()) }
-            };
-            let fs = file.to_string_lossy().to_string();
-            let (dur, _, has_audio) = ff::probe_for_analysis(&fs, track)?;
-            let length = dur.ceil() as usize;
-            if dur < 4.0 {
-                return Err("Для поиска моментов нужно хотя бы 4 секунды видео.".into());
-            }
-            if self.stopped() {
-                return Err("остановлено".into());
-            }
-            // 2. звук и монтаж
-            let n = length.max(1) as f64;
-            let base = if is_url { 0.32 } else { 0.02 };
-            self.progress("Фильм: слушаю звук", base);
-            if length>crate::moments::track::MAX_SECONDS{return Err("Запись превышает 7 суток.".into());}
-            let weights=&cfg.live.weights;
-            let (lv,events) = if has_audio {
-                crate::moments::track::local_audio(&fs,self,weights,track,&|sec| {
-                    if sec % 60 == 0 {
-                        self.progress(format!("Фильм: слушаю звук {:.0}%", sec as f64 / n * 100.0), base + 0.2 * sec as f64 / n);
-                    }
-                })
-            } else { (vec![],vec![]) };
-            if track.is_some() && lv.is_empty() && !self.stopped() {
-                return Err("Не удалось прочитать выбранную звуковую дорожку.".into());
-            }
-            let mut map=crate::moments::track::Track::build(length,&lv,&events,None);
-            unchanged()?;
-            map.automatic_save_version(self, &original, &identity, track);
-            if self.stopped() {
-                return Err("остановлено".into());
-            }
-            self.progress("Фильм: смотрю монтаж", base + 0.2);
-            let cuts = ff::scene_cuts(&fs, length, Some(&self.stop), |sec| {
-                self.progress(format!("Фильм: смотрю монтаж {:.0}%", sec as f64 / n * 100.0), base + 0.2 + 0.25 * sec as f64 / n);
-            });
-            if self.stopped() {
-                return Err("остановлено".into());
-            }
-            let moments = score::movie_rank(length, &cuts, &lv, cfg.sensitivity, cfg.min_score as i32, cfg.vod_top as usize,
-                (cfg.pre as u64, cfg.post as u64, cfg.context),Some((&map,weights)));
-            if moments.is_empty() {
-                self.log(format!("Фильм: моментов с оценкой от {} не нашлось. Попробуй поднять чувствительность в настройках.", cfg.min_score));
-            }
-            // 3. вырезаем клипы
-            let who: String = {
-                let c: String = title.chars().filter(|c| c.is_alphanumeric() || *c == ' ').take(30).collect::<String>().trim().replace(' ', "_");
-                if c.is_empty() { "film".into() } else { c }
-            };
-            let (pre, post) = (cfg.pre as u64, cfg.post as u64);
-            let total = moments.len();
-            let mut committed=0usize;
-            let from = base + 0.45;
-            let key = format!("{:08x}", rand::random::<u32>());
-            for (i, (sc, ev, why)) in moments.into_iter().enumerate() {
-                if self.stopped() {
-                    return Err("остановлено".into());
-                }
-                unchanged()?;
-                self.progress(format!("Фильм: вырезаю момент {} из {total}", i + 1), from + (1.0 - from) * i as f64 / total.max(1) as f64);
-                let (start, len) = score::context_bounds(Some(lv.as_slice()), ev, pre, post, 8, length, cfg.context);
-                let start = start.min((length as u64).saturating_sub(len));
-                let st = stamp(start);
-                let base_out = Self::output_base(&cfg, "Фильмы", &who, &format!("{key}_{start:06}_{sc}"));
-                // по ссылке берём отрезок в хорошем качестве, если сайт отдаёт; иначе режем из того, что есть
-                let mut cut: Option<PathBuf> = None;
-                if is_url {
-                    let part = work.join(format!("cut{i}.mp4"));
-                    if let Ok(p) = extra::yt_cut(&src, start, len, &part, cfg.quality, &self.stop) {
-                        cut = Some(p);
-                    }
-                }
-                let saved = match &cut {
-                    Some(p) => Self::save_clip_with_config(&cfg, &p.to_string_lossy(), &base_out, (None, None), Some(&self.stop)),
-                    None => {
-                        let part = work.join(format!("re{i}.mp4"));
-                        let r = ff::cut_exact_on_track(&fs, start as f64, len as f64, &part, &self.stop, track);
-                        if !ff::ok(&r) {
-                            Err(ff::err_text(&r))
-                        } else {
-                            Self::save_clip_with_config(&cfg, &part.to_string_lossy(), &base_out, (None, None), Some(&self.stop))
-                        }
-                    }
-                };
-                match saved {
-                    Ok((files, srcf)) => {
-                        let desc = extra::tagged_description(&title, ["#фильм", "#нарезка", "#моменты"].map(String::from));
-                        let mut clip = Clip {
-                            files,
-                            src: srcf,
-                            desc,
-                            login: who.clone(),
-                            source: "Фильм".into(),
-                            rest: serde_json::Map::from_iter([("moment_offset".into(), (ev as u64).into()), ("source_offset".into(), start.into()), ("source_length".into(), len.into()),
-                                ("recording_duration".into(), dur.into()), ("recording_quality".into(), cfg.quality.into()),
-                                ("source_path".into(), if is_url { String::new() } else { fs.clone() }.into())]),
-                            title: format!("{} · {st}", title.chars().take(60).collect::<String>()),
-                            duration: len as f64,
-                            score: sc,
-                            why,
-                            url: page.clone(),
-                            slug: format!("{key}{i}"),
-                            ..Default::default()
-                        };
-                        clip.remember_source_audio(track);
-                        self.add_owned_clip(clip)?;
-                        committed+=1;
-                    }
-                    Err(err) => self.log(format!("Фильм: момент на {st} не вырезался ({err})")),
-                }
-            }
-            if committed==0 && total>0 {return Err("Ни один момент не сохранился. Подробности в журнале.".into());}
-            self.log(format!("Фильм: в «Клипы» добавлено {committed} из {total} моментов."));
-            if !self.stopped() { crate::logo::milestones::analyzed(analyzed_at.elapsed()); }
-            self.progress("Готово", 1.0);
-            Ok(())
-        })();
-        if let Err(err) = r {
-            if !self.stopped() {
-                self.log(format!("Фильм: не получилось разобрать ({err})"));
-                self.progress(format!("Не получилось: {err}"), 0.0);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&work);
-    }
-
     /// Без длины части запускает поиск моментов. Настройки относятся только к этой работе.
     pub fn cut_recording(&self, source: RecordingSource, cfg: store::Config, part_seconds: Option<u32>) {
         self.cut_recording_on_track(source, cfg, part_seconds, None);
     }
 
     pub(crate) fn cut_recording_on_track(&self, source: RecordingSource, cfg: store::Config, part_seconds: Option<u32>, track: Option<usize>) {
+        self.start_recording(source,cfg,part_seconds,track,None);
+    }
+
+    pub(crate) fn start_recording(&self, source:RecordingSource, cfg:store::Config, part_seconds:Option<u32>,
+                                  track:Option<usize>, resume:Option<Resume>) {
         self.start(move |e| {
-            if let Some(seconds) = part_seconds {
-                e.slice_recording(source, &cfg, seconds);
-                return;
-            }
-            match source {
-                RecordingSource::Twitch(id) => e.vod_job(id, cfg),
-                RecordingSource::YouTube(url) => e.yt_job(url, String::new(), cfg),
-                RecordingSource::FileOrUrl(src) => e.movie_job(src, cfg, track),
+            if let Some(seconds)=part_seconds {e.slice_recording(source,&cfg,seconds);return;}
+            let began=Instant::now();
+            let work=store::tmp_dir().join("recording").join(format!("{:032x}",rand::random::<u128>()));
+            let outcome=(|| ->Result<usize,String>{
+                std::fs::create_dir_all(&work).map_err(|why|store::disk_hint(&why))?;
+                let continuing=resume.is_some();
+                let mut cp=checkpoint::Checkpoint::begin(&source,&cfg,track,resume)?;
+                if continuing {e.log("Продолжаю разбор записи с сохранённого этапа.");}
+                let count=match &source {
+                    RecordingSource::Twitch(id)=>recording::vod(&e,id,&cfg,&mut cp,&work),
+                    RecordingSource::YouTube(url)=>recording::youtube(&e,url,&cfg,&mut cp,&work),
+                    RecordingSource::FileOrUrl(path)=>recording::movie(&e,path,&cfg,track,&mut cp,&work),
+                }?;
+                if e.stopped(){return Err("остановлено".into());}
+                cp.complete()?;
+                Ok(count)
+            })();
+            let _=std::fs::remove_dir_all(&work);
+            match outcome {
+                Ok(count)=>{
+                    e.log(format!("Разбор завершён. Сохранено клипов: {count}."));
+                    crate::logo::milestones::analyzed(began.elapsed());
+                    e.progress("Готово",1.);
+                }
+                Err(_) if e.stopped()=>{
+                    if checkpoint::find(&source).is_some(){
+                        e.log("Разбор остановлен. Открой эту запись и нажми «Продолжить разбор».");
+                    }
+                }
+                Err(reason)=>{
+                    e.log(format!("Не удалось завершить разбор. {reason}"));
+                    e.progress(reason,0.);
+                }
             }
         });
     }
@@ -1142,18 +892,9 @@ impl Engine {
         let (file, title, login, home, page) = match source {
             RecordingSource::Twitch(id) => {
                 let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
-                let (video, _) = twitch::vod_urls(&id, cfg.quality)?;
-                let video = video.ok_or("нет видеопотока")?;
                 let file = work.join("source.mkv");
                 self.progress(if crate::kick::is_vod(&id) { "Нарезка: скачиваю запись Kick" } else { "Нарезка: скачиваю запись Twitch" }, 0.05);
-                let result = ff::run_stoppable(
-                    &["-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", &video,
-                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", &file.to_string_lossy()],
-                    &self.stop, Duration::from_secs(4 * 60 * 60),
-                );
-                if !ff::ok(&result) {
-                    return Err(ff::err_text(&result));
-                }
+                recording::download_vod(self, &id, cfg.quality, &file, info.length)?;
                 (file, info.title, info.login, "Клипы", twitch::vod_page(&id))
             }
             RecordingSource::YouTube(url) => {
@@ -1286,199 +1027,7 @@ impl Engine {
         Ok((saved, total))
     }
 
-    // ----- запись стрима -----
 
-    fn vod_job(&self, id: String, cfg: store::Config) {
-        let analyzed_at = Instant::now();
-        let batch = format!("{:016x}", rand::random::<u64>());
-        let work = store::tmp_dir().join("vod").join(&batch);
-        let r = (|| -> Result<(), String> {
-            let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
-            let login = info.login.clone();
-            let length = info.length as usize;
-            if length == 0 { return Err("Не удалось определить длительность записи.".into()); }
-            if length>crate::moments::track::MAX_SECONDS{return Err("Запись превышает 7 суток.".into());}
-            if crate::kick::is_vod(&id) && !cfg.use_audio { return Err("Для записей Kick включи анализ громкости в настройках записей.".into()); }
-            self.log(format!("{login}: разбираю запись «{}», {} мин", info.title.chars().take(50).collect::<String>(), length / 60));
-            let (video_url, audio_url) = twitch::vod_urls(&id, cfg.quality)?;
-            let video_url = video_url.ok_or("нет видеопотока")?;
-            let done_chat = Arc::new(Mutex::new(0.0f64));
-            let done_audio = Arc::new(Mutex::new(0.0f64));
-            let show = {
-                let (dc, da, e, login) = (done_chat.clone(), done_audio.clone(), self.clone(), login.clone());
-                move || {
-                    let (c, a) = (*dc.lock().unwrap(), *da.lock().unwrap());
-                    let text = if a >= 1.0 && c < 1.0 {
-                        let total=length.div_ceil(300);
-                        format!("{login}: читаю чат Twitch · готово {} из {total} частей", (c*total as f64).round() as usize)
-                    } else if c >= 1.0 {
-                        format!("{login}: анализ звука {:.0}%", a * 100.0)
-                    } else {
-                        format!("{login}: слушаю звук {:.0}%, читаю чат {:.0}%", a * 100.0, c * 100.0)
-                    };
-                    e.progress(text, ((a+c)/2.).min(0.99));
-                }
-            };
-            let weights=cfg.live_for(&login).weights;
-            let chat_thread=if cfg.use_chat && !crate::kick::is_vod(&id) {
-                let (e,id2,who,dc,show2)=(self.clone(),id.clone(),login.clone(),done_chat.clone(),show.clone());
-                Some(std::thread::spawn(move || {
-                    let result=crate::moments::track::chat(&id2,&who,length,&e.stop,|f|{
-                        *dc.lock().unwrap()=f;
-                        show2();
-                    });
-                    *dc.lock().unwrap()=1.;
-                    if result.is_none() && !e.stopped(){e.log(format!("{who}: чат записи недоступен, использую другие сигналы"));}
-                    result
-                }))
-            } else {
-                *done_chat.lock().unwrap() = 1.0;
-                None
-            };
-            let mut audio: Option<Vec<f64>> = None;
-            let mut events=vec![];
-            if let (true, Some(au)) = (cfg.use_audio, audio_url.as_ref().or(Some(&video_url))) {
-                if let Some((levels,detected))=crate::moments::track::neural_scan(au,self,&weights,None,&|sec|{
-                    *done_audio.lock().unwrap()=(sec as f64/length as f64).min(1.);
-                    show();
-                }){
-                    audio=Some(levels);
-                    events=detected;
-                }else if !self.stopped(){
-                let parts = if length > 1200 { 4 } else { 1 };
-                let boundary = |index: usize| index * length / parts;
-                let prog: Vec<AtomicUsize> = (0..parts).map(|_| AtomicUsize::new(0)).collect();
-                let idx: Vec<usize> = (0..parts).collect();
-                let chunks = extra::par_map(&idx, parts, |&i| {
-                    ff::vod_levels(au, boundary(i) as f64, (boundary(i + 1) - boundary(i)) as f64, Some(&self.stop), |sec| {
-                        prog[i].store(sec, Ordering::Relaxed);
-                        if sec % 20 == 0 {
-                            let s: usize = prog.iter().map(|p| p.load(Ordering::Relaxed)).sum();
-                            *done_audio.lock().unwrap() = (s as f64 / length.max(1) as f64).min(1.0);
-                            show();
-                        }
-                    })
-                });
-                let mut a = vec![];
-                for (i, ch) in chunks.into_iter().enumerate() {
-                    let want = boundary(i + 1) - boundary(i);
-                    let mut ch = ch;
-                    ch.resize(want, -90.0);
-                    a.extend(ch);
-                }
-                if a.iter().any(|v| *v > -80.0) {
-                    audio = Some(a);
-                }
-                }
-            }
-            *done_audio.lock().unwrap() = 1.0;
-            show();
-            let cr=chat_thread.and_then(|t|t.join().ok()).flatten();
-            if self.stopped() {return Err("остановлено".into());}
-            self.progress(format!("{login}: оцениваю найденные моменты…"),0.99);
-            let source=crate::transcript::Source::Twitch(id.clone());
-            let mut map=crate::moments::track::Track::build(length,audio.as_deref().unwrap_or_default(),&events,cr.as_ref());
-            map.attach(&source,&login,cfg.use_chat);
-            map.automatic_save(self,&source);
-            if !map.has_chat && !map.has_audio && !map.points.iter().any(|p|p.marks>0||p.clips>0) {
-                return Err("нет ни чата, ни звука для разбора".into());
-            }
-            let moments = score::rank_recording(
-                length,
-                cr.as_ref().map(|x| x.accepted.as_slice()),
-                cr.as_ref().map(|x| x.responses.as_slice()),
-                audio.as_deref(),
-                cfg.sensitivity,
-                cfg.min_score as i32,
-                cfg.vod_top as usize,
-                (cfg.pre as u64, cfg.post as u64, cfg.context),
-                true,Some((&map,&weights)),
-            );
-            let (pre, post) = (cfg.pre as u64, cfg.post as u64);
-            let total = moments.len();
-            if moments.is_empty() {
-                self.log(format!("{login}: запись разобрана, моментов с оценкой от {} не нашлось", cfg.min_score));
-            } else {
-                self.log(format!("{login}: запись разобрана, найдено моментов: {total}. Вырезаю клипы"));
-            }
-            let _ = std::fs::create_dir_all(&work);
-            let mut saved = 0usize;
-            let mut fails: Vec<String> = vec![];
-            for (i, (sc, ev, why, check)) in moments.into_iter().enumerate() {
-                if self.stopped() {
-                    return Err("остановлено".into());
-                }
-                self.progress(format!("{login}: вырезаю клип {} из {total}", i + 1), i as f64 / total as f64);
-                let (start, len) = score::context_bounds(audio.as_deref(), ev, pre, post, 8, length, cfg.context);
-                let st = stamp(start);
-                let tag = format!("vod{}_{batch}_{start:06}_{sc}",store::safe_name(&id));
-                // из сети режем сами во временный файл: так вырезку можно остановить и она не висит на оборванной связи
-                let part = work.join(format!("cut{i}.mp4"));
-                let ps = part.to_string_lossy().to_string();
-                let cut = ff::cut_exact(&video_url, start as f64, len as f64, &part, &self.stop);
-                if self.stopped() {
-                    return Err("остановлено".into());
-                }
-                let made = if ff::ok(&cut) {
-                    verify_vod_audio(check, &ps, (ev as u64).saturating_sub(start), len, &self.stop)
-                        .and_then(|()| Self::save_clip_with_config(&cfg, &ps, &Self::output_base(&cfg, "Клипы", &login, &tag), (None, None), Some(&self.stop)))
-                } else {
-                    Err(format!("ffmpeg не смог вырезать клип: {}", ff::err_text(&cut)))
-                };
-                let _ = std::fs::remove_file(&part);
-                match made {
-                    Ok((files, src)) => {
-                        let desc = extra::describe(&login, &info.name, "", "", &tag);
-                        self.add_owned_clip(Clip {
-                            files,
-                            src,
-                            desc,
-                            login: login.clone(),
-                            source: "Запись стрима".into(),
-                            rest: serde_json::Map::from_iter([("moment_offset".into(), (ev as u64).into()), ("source_offset".into(), start.into()), ("source_length".into(), len.into()),
-                                ("recording_duration".into(), info.length.into()), ("recording_quality".into(), cfg.quality.into())]),
-                            url: twitch::vod_page(&id),
-                            title: format!("{} · {st}", info.title.chars().take(60).collect::<String>()),
-                            duration: len as f64,
-                            score: sc,
-                            why,
-                            ..Default::default()
-                        })?;
-                        saved+=1;
-                    }
-                    Err(err) => {
-                        self.log(format!("{login}: клип на {st} не вырезался ({err})"));
-                        fails.push(err);
-                    }
-                }
-            }
-            if total > 0 {
-                if saved > 0 {
-                    self.log(format!("{login}: сохранено клипов: {saved} из {total}"));
-                } else if fails.iter().all(|f| same_key(f) == same_key(&fails[0])) {
-                    // причина одна на всех: повторяем её в итоге, чтобы не искать по строкам выше
-                    let why: String = fails.first().map(|f| f.chars().take(200).collect()).unwrap_or_default();
-                    self.log(format!("{login}: ни один клип из {total} не сохранился ({why})"));
-                } else {
-                    self.log(format!("{login}: ни один клип из {total} не сохранился, причины разные — они в строках выше"));
-                }
-            }
-            if total > 0 && saved == 0 {
-                self.progress("Клипы из записи не сохранились, причина в журнале", 0.0);
-            } else {
-                if !self.stopped() { crate::logo::milestones::analyzed(analyzed_at.elapsed()); }
-                self.progress("Готово", 1.0);
-            }
-            Ok(())
-        })();
-        if let Err(err) = r {
-            if !self.stopped() {
-                self.log(format!("Запись {id}: не получилось разобрать ({err})"));
-                self.progress(format!("Не получилось: {err}"), 0.0);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&work);
-    }
 }
 
 // ---------- слежение за одним стримером ----------
@@ -1520,11 +1069,18 @@ const SEG: f64 = 4.0;
 const KEEP: f64 = 240.0;
 
 fn add_viewer_time(clip:&mut Clip, info:&twitch::TopClip) {
+    if let Some(id) = info.recording_id.as_deref() { attach_recording(clip, id); }
     if let Some(offset)=info.offset {
         clip.rest.insert("source_offset".into(),offset.into());
     } else if let Some(time)=twitch::timestamp(&info.created)
         .and_then(|s|chrono::DateTime::from_timestamp(s as i64,0)) {
         clip.rest.insert("clip_clock".into(),time.with_timezone(&chrono::Local).format("%H:%M:%S").to_string().into());
+    }
+}
+fn attach_recording(clip: &mut Clip, id: &str) {
+    if !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) {
+        clip.rest.insert("recording_id".into(), id.into());
+        clip.rest.insert("recording_url".into(), twitch::vod_page(id).into());
     }
 }
 /// Столько секунд ждём новый кусок видео, прежде чем считать, что эфир не идёт.
@@ -2210,6 +1766,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
         url=crate::youtube_live::channel_url(&format!("yt:{}",info.id));
     }
     if let Some(zero)=broadcast_start.filter(|&s|s>0 && (s as f64)<=window.start && (s as f64)<=m.event) {
+        rest.insert("broadcast_start".into(),zero.into());
         rest.insert("source_offset".into(),(window.start-zero as f64).into());
         rest.insert("source_length".into(),dur.into());
         rest.insert("moment_offset".into(),(m.event as u64-zero).into());

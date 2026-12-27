@@ -161,15 +161,25 @@ impl Local {
         speech: bool,
         stop: &AtomicBool,
     ) -> Result<Review, String> {
-        if stop.load(Ordering::Acquire) {
+        let raw = self.generate(body, stop)?;
+        Review::parse(&raw, speech, frames)
+    }
+
+    pub(super) fn generate(self, mut body: Value, stop: &AtomicBool) -> Result<String, String> {
+        if stop.load(Ordering::Acquire) || !crate::store::neural() {
             return Err("Остановлено.".into());
         }
         // A non-responsive external service cannot hold up a Stop or a queue restart.
         // This thread owns no file, store, process or queue handle.
         let ai = crate::performance::acquire_ai(stop)?;
         let slot = ai.0.clone();
-        let mut body = body;
         body["options"]["num_thread"] = crate::performance::ai_threads().into();
+        // The bundled instance lives exclusively inside the current job. Keep
+        // its weights warm for adjacent candidates and the speech pass. Leave
+        // an independently running Ollama on its existing unload policy.
+        if self.0 != PORT {
+            body["keep_alive"] = "45s".into();
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("fc-model-response".into())
@@ -177,7 +187,7 @@ impl Local {
                 // Stop can return before the local HTTP server responds.
                 // Keep its slot reserved until this request actually finishes.
                 let _slot = slot;
-                let _ = tx.send(self.post(body, frames, speech));
+                let _ = tx.send(self.post(body));
             })
             .map_err(|_| "Не удалось отправить запрос локальной модели.")?;
         loop {
@@ -193,7 +203,7 @@ impl Local {
             }
         }
     }
-    fn post(self, body: Value, frames: u8, speech: bool) -> Result<Review, String> {
+    fn post(self, body: Value) -> Result<String, String> {
         let mut response = agent(240)
             .post(url(self.0, "generate"))
             .send_json(body)
@@ -212,8 +222,7 @@ impl Local {
         {
             return Err("Модель не закончила разбор.".into());
         }
-        let raw = value["response"].as_str().ok_or("Нет ответа модели.")?;
-        Review::parse(raw, speech, frames)
+        Ok(value["response"].as_str().ok_or("Нет ответа модели.")?.to_owned())
     }
 }
 

@@ -4,11 +4,23 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 
 mod lexicon;
-use lexicon::explicit;
+pub(crate) use lexicon::explicit;
 mod alignment;
 pub(crate) use alignment::{Alignment, align};
 
 pub const DEFAULT: f32 = 0.45;
+
+/// One dictionary decision for both the sound and its subtitle. Whisper can
+/// split a single expression across adjacent words.
+pub(crate) fn matched_words(words: &[Word], i: usize) -> Option<&[Word]> {
+    let w = &words[i];
+    match lexicon::joined_words(&words[i..]) {
+        Some(parts) => Some(parts),
+        None if (explicit(&w.text) && !lexicon::neutral_split(words, i))
+            || crate::user_words::matches(&w.text) => Some(&words[i..=i]),
+        None => None,
+    }
+}
 
 /// Метки слов абсолютные, участки в проекте отсчитываются от начала обрезки.
 pub fn suggested(words: &[Word], start: f64, end: f64, existing: &[Range]) -> Vec<Range> {
@@ -22,12 +34,7 @@ pub fn suggested(words: &[Word], start: f64, end: f64, existing: &[Range]) -> Ve
         if !w.t0.is_finite() || !w.t1.is_finite() || w.t1 <= w.t0 || w.t0 >= end || w.t1 + 1.5 < start {
             continue;
         }
-        let last = match lexicon::joined_end(&words[i..]) {
-            Some(t) => words[i..].iter().take(5).find(|part| part.t1 == t).unwrap_or(w),
-            None if (explicit(&w.text) && !lexicon::neutral_split(words,i))
-                || crate::user_words::matches(&w.text) => w,
-            None => continue,
-        };
+        let Some(last) = matched_words(words, i).and_then(|parts| parts.last()) else { continue };
         let (from,to) = alignment::bounds(w,last);
         // The aligned release may precede the caption end. Do not propose
         // a second signal for a tail already assigned to the next word.

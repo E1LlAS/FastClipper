@@ -283,8 +283,9 @@ impl EditorUi {
                         if on { p.text } else { p.muted },
                     );
                     let left = (time.right() + 10.).max(r.left() + 54.);
+                    let visible = self.e.caption_text(ph);
                     let mut job = egui::text::LayoutJob::simple_singleline(
-                        ph.text.replace(['\r', '\n'], " "),
+                        visible.replace(['\r', '\n'], " "),
                         w::f(w::T_TEXT),
                         p.text,
                     );
@@ -299,12 +300,12 @@ impl EditorUi {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             response.enabled(),
-                            format!("Фраза {} · {}", i + 1, ph.text),
+                            format!("Фраза {} · {}", i + 1, visible),
                         )
                     });
                     if response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(&ph.text)
+                        .on_hover_text(visible.as_ref())
                         .clicked()
                     {
                         pick = Some(i);

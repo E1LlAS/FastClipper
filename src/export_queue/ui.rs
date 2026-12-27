@@ -58,7 +58,11 @@ impl Preflight {
     }
 
     fn check(request:&Request,queue:&Queue)->Receiver<Precheck>{
-        let mut spec=forecast::Spec::from(request);
+        let (mut spec,other)=if request.paired {
+            let pair=request.clone().jobs();
+            let (vertical,wide)=if pair[0].edit.portrait_canvas(){(&pair[0],&pair[1])}else{(&pair[1],&pair[0])};
+            (forecast::Spec::from(vertical),Some(forecast::Spec::from(wide)))
+        }else{(forecast::Spec::from(request),None)};
         let folder=request.directory.clone();
         let data=queue.dashboard();
         let (tx,rx)=crossbeam_channel::bounded(1);
@@ -70,7 +74,13 @@ impl Preflight {
                     let _=ff::gpu_encoder();
                     spec.encoder=ff::gpu_known().flatten().map(forecast::encoder_name).unwrap_or("CPU").into();
                 }
-                let estimate=data.history.estimate(&spec);
+                let mut estimate=data.history.estimate(&spec);
+                if let Some(mut other)=other {
+                    if !other.valid(){return Err("Проверь длительность и размер второго видео.".into());}
+                    other.encoder.clone_from(&spec.encoder);
+                    estimate=estimate.combined(data.history.estimate(&other));
+                    spec.segmented |= other.segmented;
+                }
                 let space=forecast::Space::check(&folder,&store::app_dir(),estimate)?;
                 Ok((spec,estimate,space))
             })();
@@ -94,13 +104,31 @@ impl Preflight {
                 .auto_shrink([false,true]).show(ui,|ui|{
                 w::title(ui,p,"Экспорт клипа",w::T_TITLE);
                 ui.add(egui::Label::new(RichText::new(self.request.title()).font(w::f(w::T_TEXT)).color(p.muted)).truncate());
+                let pair_changed=w::check(ui,p,&mut self.request.paired,"Два файла · 9:16 и 16:9")
+                    .on_hover_text("Добавить обе версии в очередь. Каждую можно поставить на паузу или отменить отдельно.").changed();
+                if pair_changed {
+                    self.privacy_checked=false;
+                    self.privacy_review=self.request.edit.privacy_needs_review() || (self.request.paired &&
+                        (!self.request.edit.studio.privacy.areas.is_empty() || !self.request.edit.blurs.is_empty()));
+                }
+                if self.request.paired {
+                    w::wrap(ui,p,self.request.pair_hint(),w::T_HINT,true);
+                    if let Some(note)=self.request.pair_camera_note() {
+                        w::wrap(ui,p,note,w::T_HINT,true);
+                    }
+                }
                 if self.privacy_review {
-                    warning(ui,p,"Положение масок личных данных не проверено для этого кадра. Проверь их в разделе «Размытие» или повтори поиск.");
-                    w::check(ui,p,&mut self.privacy_checked,"Проверил маски на превью");
+                    if self.request.paired {
+                        warning(ui,p,"При смене формата размытие может оказаться в другом месте. Проверь обе версии в редакторе.");
+                        w::check(ui,p,&mut self.privacy_checked,"Проверил маски в обоих форматах");
+                    } else {
+                        warning(ui,p,"Положение масок личных данных не проверено для этого кадра. Проверь их в разделе «Размытие» или повтори поиск.");
+                        w::check(ui,p,&mut self.privacy_checked,"Проверил маски на превью");
+                    }
                 }
                 let before=self.request.edit.output;
                 option_fields(ui,p,&mut self.request.edit.output);
-                if before!=self.request.edit.output {
+                if pair_changed || before!=self.request.edit.output {
                     self.checked=None;
                     self.receiver=Self::check(&self.request,queue);
                     ctx.request_repaint();
@@ -110,7 +138,9 @@ impl Preflight {
                 match &self.checked {
                     Some(Ok((spec,estimate,space)))=>{
                         can_start=space.issue.is_none();
-                        w::title(ui,p,format!("{} × {} · 30 кадр/с · {}",spec.size.0,spec.size.1,crate::app::media_duration(spec.duration)),w::T_TEXT);
+                        let (x,y)=spec.size;
+                        let dimensions=if self.request.paired { format!("{x} × {y} и {y} × {x}") } else {format!("{x} × {y}")};
+                        w::title(ui,p,format!("{dimensions} · 30 кадр/с · {}",crate::app::media_duration(spec.duration)),w::T_TEXT);
                         w::wrap(ui,p,format!("{} · H.264 · {} · ≈ {} · ≈ {}",
                             spec.format.extension().to_uppercase(),spec.encoder,size(estimate.bytes),clock(estimate.seconds)),w::T_TEXT,false);
                         let label=if estimate.samples==0 {"Предварительная оценка. Фактический кодировщик и скорость будут видны в очереди.".to_string()}
@@ -119,7 +149,9 @@ impl Preflight {
                         let free=|n:Option<u64>|n.map(size).unwrap_or_else(||"неизвестно".into());
                         w::wrap(ui,p,format!("Свободно на диске экспорта {} · временные файлы ≈ {} (свободно {})",
                             free(space.output),size(estimate.temporary),free(space.temp)),w::T_HINT,true);
-                        if spec.segmented {
+                        if self.request.paired {
+                            w::wrap(ui,p,"Общий размер и время указаны для двух заданий. Восстановление зависит от эффектов в каждом файле.",w::T_HINT,true);
+                        } else if spec.segmented {
                             w::wrap(ui,p,format!("Восстановление по фрагментам · ≈ {} (свободно {})",size(estimate.fragments),free(space.fragments)),w::T_HINT,true);
                         } else {
                             w::wrap(ui,p,"Один проход. После паузы или сбоя кодирование начнётся заново с сохранёнными настройками.",w::T_HINT,true);

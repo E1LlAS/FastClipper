@@ -202,6 +202,7 @@ impl Edit {
             rects[camera].rect = rect;
             FrameScene {
                 at:if i == 0 { 0. } else { at },
+                framing:Some(self.framing()),
                 rects,
                 camera_tween:(i+1<n).then_some(CameraTween { frame:camera, start:(i==0).then_some(at) }),
             }

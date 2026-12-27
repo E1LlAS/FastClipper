@@ -8,6 +8,7 @@ pub(super) struct Screen {
     mode:Mode,
     pub(super) text_focus:Option<egui::Id>,
     previous_fullscreen:bool,
+    pub(super) guides:safe_zones::Guides,
     show_single:Option<usize>,
     inspector:Option<f32>, split:Option<f32>, preview:Option<f32>,
     hover_at:f64,
@@ -18,7 +19,7 @@ impl Screen{
 }
 
 impl EditorUi {
-    #[cfg(debug_assertions)]
+    #[cfg(any(test,debug_assertions))]
     pub(crate) fn test_watch_result(&mut self){self.screen_switch(Mode::Watching)}
     pub(crate) fn full_window(&self)->bool {self.screen.mode!=Mode::Normal}
     pub(crate) fn preview_only(&self)->bool {self.screen.playback()}
@@ -105,6 +106,8 @@ impl EditorUi {
                         ui.close();
                     }
                 }
+                ui.separator();
+                self.screen.guides.menu(ui,p);
                 if self.screen.mode==Mode::Editing && wide && !self.tracks_expanded && self.large_preview.is_none() {
                     ui.separator();
                     w::label(ui,p,"Окна просмотра",w::T_HINT,true);
@@ -117,8 +120,20 @@ impl EditorUi {
                     }
                     w::wrap(ui,p,"Тяни границу между панелями, чтобы изменить их размер.",w::T_HINT,true);
                 }
-                if !wide && w::button(ui,p,if self.tracks_expanded{"Обычный вид"}else{"Развернуть дорожки"},Kind::Soft).clicked(){
-                    self.set_tracks_expanded(!self.tracks_expanded);ui.close();
+                if self.large_preview.is_none() {
+                    ui.separator();
+                    let (label,hint) = if self.tracks_expanded {
+                        ("Обычный вид","Вернуться к обычному редактору · Esc")
+                    } else { ("Развернуть дорожки","Дать шкале больше места для монтажа") };
+                    if w::button(ui,p,label,Kind::Soft).on_hover_text(hint).clicked(){
+                        self.set_tracks_expanded(!self.tracks_expanded);ui.close();
+                    }
+                    if self.tracks_expanded && wide {
+                        let label = if self.tracks_sidebar { "Скрыть панель" } else { "Показать панель" };
+                        if w::button(ui,p,label,Kind::Soft).on_hover_text("Панель инструментов и настроек клипа").clicked(){
+                            self.tracks_sidebar = !self.tracks_sidebar;ui.close();
+                        }
+                    }
                 }
             });
     }
@@ -130,12 +145,15 @@ impl EditorUi {
         let video=Rect::from_center_size(r.center(),vec2(ow as f32*scale,oh as f32*scale));
         let resp=ui.allocate_rect(r,Sense::click());
         self.result_view(ui,p,video,&resp);
+        let guides=egui::Popup::context_menu(&resp).id(resp.id.with("playback_guides"));
+        let guides_open=guides.is_open();
+        guides.show(|ui| self.screen.guides.menu(ui,p));
         let (time,moved)=ui.input(|i|(i.time,i.pointer.delta()!=egui::Vec2::ZERO||i.pointer.any_down()));
         if moved {self.screen.hover_at=time}
         let show=!self.watching() || time-self.screen.hover_at<2.1;
         let width=(r.width()-36.).clamp(210.,680.);
         let bar=Rect::from_center_size(r.center_bottom()-vec2(0.,46.),vec2(width,50.));
-        if resp.clicked() && !(show && resp.interact_pointer_pos().is_some_and(|p|bar.contains(p))){
+        if !guides_open && resp.clicked() && !(show && resp.interact_pointer_pos().is_some_and(|p|bar.contains(p))){
             if resp.double_clicked(){self.restore_window();return}
             self.toggle_play();
         }

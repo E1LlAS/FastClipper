@@ -159,6 +159,11 @@ pub struct Config {
     pub neural_enabled: bool,
     pub neural_cpu: bool,
     pub rate_clips: bool,
+    /// Separate permission for evaluating temporary probes before publication.
+    #[serde(default)]
+    pub ready_smart: bool,
+    #[serde(skip)]
+    pub smart_selection: bool,
     #[serde(default)]
     pub model_setup_started: bool,
     /// сохранять клипы на видеокарте, если она есть
@@ -259,6 +264,8 @@ impl Default for Config {
             neural_enabled: false,
             neural_cpu: false,
             rate_clips: false,
+            ready_smart: false,
+            smart_selection: false,
             model_setup_started: false,
             gpu_encode: true,
             export_ffmpeg: String::new(),
@@ -574,7 +581,32 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
     return path;
 }
 
+pub(crate) fn twitch_recording_id(s: &str) -> Option<&str> {
+    (!s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit())
+        && s.bytes().any(|b| b != b'0')).then_some(s)
+}
+
 impl Clip {
+    pub(crate) fn broadcast_start(&self) -> Option<i64> {
+        let at = self.rest.get("broadcast_start")?.as_i64()?;
+        (at > 0 && chrono::DateTime::from_timestamp(at, 0).is_some()).then_some(at)
+    }
+
+    // Both history and crash recovery save the same public identity. A copied
+    // URL may contain a signed query, so reconstruct it exclusively from the ID.
+    pub(crate) fn sanitize_recording_identity(&mut self) {
+        self.rest.remove("recording_url");
+        if let Some(id) = self.rest.get("recording_id").and_then(Value::as_str).and_then(twitch_recording_id) {
+            let url = crate::twitch::vod_page(id);
+            self.rest.insert("recording_url".into(), url.into());
+        } else {
+            self.rest.remove("recording_id");
+        }
+        if self.broadcast_start().is_none() {
+            self.rest.remove("broadcast_start");
+        }
+    }
+
     pub(crate) fn replace_editor_source(&mut self, path: &str) {
         if self.rest.get("source_path").and_then(Value::as_str) != Some(path) {
             self.rest.remove("source_audio_track");
@@ -1246,8 +1278,9 @@ fn create_publication(dir: &Path, clip: &Clip) -> io::Result<()> {
         | "recording_quality" | "recording_duration" | "moment_offset" | "moment_clock"
         | "moment_trigger" | "voice_command" | "chat_command" | "clip_clock"
         | "viewer_mark" | "viewer_mark_id" | "viewer_votes" | "views" | "download_bytes"
-        | "slice_batch" | "movie" | "home" | "compilation" | "speech_fast" | "recording_id"
+        | "slice_batch" | "movie" | "home" | "compilation" | "speech_fast" | "recording_id" | "broadcast_start"
         | "full_recording" | "obs" | "obs_tracks" | "search_text" | "obs_webcam_source" | "obs_scenes_v1" | "sidecar_pending"));
+    entry.sanitize_recording_identity();
     entry.remember_source_audio(clip.source_audio_track());
     if let Some(id) = clip.project_id() {
         entry.rest.insert("project_id".into(), id.into());
@@ -1727,7 +1760,7 @@ impl ExportFormat {
 }
 
 pub fn new_edit_path(root: &Path, login: &str, stem: &str, format: ExportFormat) -> Result<PathBuf, String> {
-    new_edit_path_reserved(root, login, stem, format, |_| false)
+    new_edit_path_reserved(root, login, stem, format, "", |_| false)
 }
 
 /// Resolve the same per-channel directory during export and crash recovery.
@@ -1741,13 +1774,13 @@ pub(crate) fn edit_directory(root:&Path,login:&str) -> Result<PathBuf,String> {
 }
 
 /// The queue also reserves the description path across simultaneous formats.
-pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, format: ExportFormat, reserved: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, format: ExportFormat, aspect:&'static str, reserved: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
     let dir = edit_directory(root,login)?;
     std::fs::create_dir_all(&dir).map_err(|e|format!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
     let max = 250usize.saturating_sub(dir.to_string_lossy().encode_utf16().count()+16);
-    let stem = shortened(&layout::named(login,stem),max);
+    let stem = shortened(&layout::named(login,stem),max.saturating_sub(aspect.len()));
     for n in 1..=99_999 {
-        let out = dir.join(format!("{stem}_edit{n}.{}", format.extension()));
+        let out = dir.join(format!("{stem}{aspect}_edit{n}.{}", format.extension()));
         let exists = |path:&Path| path.try_exists().map_err(|e|disk_hint(&e));
         if !reserved(&out) && !exists(&out)? && !exists(&out.with_extension("txt"))? {return Ok(out);}
     }
@@ -1987,10 +2020,16 @@ mod profile_integrity_tests {
             ..Default::default()
         };
         c.claim_created_file(&file).unwrap();
+        c.rest.insert("recording_id".into(), "9977".into());
+        c.rest.insert("recording_url".into(), "https://example.invalid/?key=private".into());
+        c.rest.insert("broadcast_start".into(), 1798216700.into());
         create_publication(&root, &c).unwrap();
         let mut clips = Vec::new();
         recover_publications(&root, &mut clips).unwrap();
         assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].rest["recording_id"], "9977");
+        assert_eq!(clips[0].rest["recording_url"], "https://www.twitch.tv/videos/9977");
+        assert_eq!(clips[0].broadcast_start(), Some(1798216700));
         assert!(read_json::<Vec<Clip>>(&root.join("clips.json")).is_some());
         assert_eq!(std::fs::read(&draft).unwrap(), b"unsaved project");
         // Even a receipt left behind at the end of the last process is harmless.

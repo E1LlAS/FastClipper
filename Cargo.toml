@@ -1,11 +1,20 @@
 [package]
 name = "fastclipper"
-version = "1.1.0"
+version = "1.1.1"
 description = "FastClipper: клипы со стримов, роликов и фильмов в пару кликов"
 authors = ["Elias (E1LlAS)", "modafinil7"]
 license-file = "LICENSE"
 repository = "https://github.com/E1LlAS/FastClipper"
 edition = "2024"
+default-run = "fastclipper"
+
+[[bin]]
+name = "fc-release"
+path = "tools/fastclipper-release.rs"
+required-features = ["release-tool"]
+
+[features]
+release-tool = []
 
 [dependencies]
 bytemuck = "1.25"
@@ -29,6 +38,7 @@ native-tls = "0.2.18"
 rand = "0.10.4"
 regex = "1.13.2"
 rfd = "0.18.0"
+ring = "0.17.14"
 rustface = { version = "0.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

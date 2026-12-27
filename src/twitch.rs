@@ -11,6 +11,16 @@ pub const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
 pub type R<T> = Result<T, String>;
+pub(crate) const NO_PLAYBACK: &str = "Twitch не выдал доступ к видео. Проверь, открывается ли оно без входа в аккаунт.";
+const GQL_FORBIDDEN: &str = "Twitch отказал в доступе (HTTP 403).";
+const GQL_UNAUTHORIZED: &str = "Twitch требует авторизацию (HTTP 401).";
+
+fn playback_error(reason: String) -> String {
+    match reason.as_str() {
+        GQL_FORBIDDEN | GQL_UNAUTHORIZED | NO_PLAYBACK => reason,
+        _ => "Не удалось получить ответ от Twitch. Проверь соединение.".into(),
+    }
+}
 
 /// Соединения собираются заново, когда меняется прокси в настройках Windows (VPN включили или выключили
 /// на ходу): агент запоминает прокси в момент создания.
@@ -72,6 +82,9 @@ fn gql_limited(query: &str, vars: Value, attempts: u64, seconds: u64) -> R<Value
         let res = agent().post("https://gql.twitch.tv/gql").header("Client-ID", CLIENT_ID)
             .config().timeout_global(Some(Duration::from_secs(seconds))).build().send_json(&body);
         match res {
+            Ok(r) if r.status().as_u16() == 401 => return Err(GQL_UNAUTHORIZED.into()),
+            Ok(r) if r.status().as_u16() == 403 => return Err(GQL_FORBIDDEN.into()),
+            Ok(r) if !r.status().is_success() => last = format!("HTTP {}", r.status().as_u16()),
             Ok(mut r) => match r.body_mut().read_json::<Value>() {
                 Ok(mut d) => {
                     if d.get("data").map_or(true, |x| x.is_null()) {
@@ -152,8 +165,8 @@ fn token(login: Option<&str>, vod: Option<&str>) -> R<(String, String)> {
       videoPlaybackAccessToken(id:$vodID,params:{platform:"web",playerBackend:"mediaplayer",playerType:$playerType})@include(if:$isVod){value signature}}"#;
     let d = gql(q, json!({"login": login.unwrap_or(""), "isLive": login.is_some(), "vodID": vod.unwrap_or(""), "isVod": vod.is_some(), "playerType": "embed"}))?;
     let t = if d["streamPlaybackAccessToken"].is_object() { &d["streamPlaybackAccessToken"] } else { &d["videoPlaybackAccessToken"] };
-    if !t.is_object() {
-        return Err("Twitch не выдал доступ к видео".into());
+    if !t.is_object() || ["value","signature"].iter().any(|k| t[*k].as_str().is_none_or(|v|v.trim().is_empty())) {
+        return Err(NO_PLAYBACK.into());
     }
     Ok((s(t, "value"), s(t, "signature")))
 }
@@ -175,6 +188,79 @@ pub fn query(pairs: &[(&str, &str)]) -> String {
 }
 
 type Variant = (String, u32, String, u64);
+
+// Each request must use a fresh, normally issued token. Do not retry a
+// second refusal or propagate a signed URL, an HTTP body or a GQL error.
+fn twitch_playlist(
+    mut master: impl FnMut() -> R<String>,
+    mut read: impl FnMut(&str) -> R<(u16,String)>,
+) -> R<Vec<Variant>> {
+    for attempt in 0..=1 {
+        let url = master().map_err(playback_error)?;
+        let (code, body) = read(&url).map_err(|_| "Не удалось получить плейлист Twitch. Проверь соединение.")?;
+        match code {
+            200 => {
+                let choices = parse_variants(&url, &body)?;
+                if choices.is_empty() {
+                    return Err("Twitch вернул пустой плейлист.".into());
+                }
+                return Ok(choices);
+            }
+            403 if attempt == 0 => {
+                crate::diagnostics::record(format_args!("Twitch · плейлист HTTP 403, повторный запрос доступа"));
+            }
+            403 => return Err("Twitch повторно отказал в доступе к плейлисту (HTTP 403). Проверь, открывается ли видео на Twitch.".into()),
+            _ => return Err(format!("Плейлист Twitch недоступен (HTTP {code}).")),
+        }
+    }
+    unreachable!()
+}
+
+fn playback(login: Option<&str>, vod: Option<&str>, path: &str) -> R<Vec<Variant>> {
+    twitch_playlist(|| {
+        let (v, sig) = token(login, vod)?;
+        let nonce = rnd();
+        let mut params = vec![("sig", sig.as_str()), ("token", v.as_str()), ("allow_source", "true"), ("allow_audio_only", "true"), ("player", "twitchweb"), ("p", nonce.as_str())];
+        if login.is_some() { params.push(("fast_bread","true")); }
+        Ok(format!("https://usher.ttvnw.net/{path}.m3u8?{}", query(&params)))
+    }, |url| read_playlist(&agent(), url))
+}
+
+pub(crate) fn read_playlist(http: &ureq::Agent, url: &str) -> R<(u16, String)> {
+    let mut response = http.get(url).call().map_err(|_| "нет связи")?;
+    let code = response.status().as_u16();
+    // A refusal is valid even when it has no readable body.
+    let body = if code == 200 {
+        response.body_mut().with_config().limit(8 * 1024 * 1024)
+            .read_to_string().map_err(|_| "плейлист не прочитан")?
+    } else { String::new() };
+    Ok((code, body))
+}
+
+#[test]
+fn recording_playlist_renews_once_and_redacts_failures() {
+    let mut generation = 0;
+    let mut reads = 0;
+    let choices = twitch_playlist(|| {
+        generation += 1;
+        Ok(format!("https://test.invalid/{generation}/index.m3u8?token=test-only"))
+    }, |url| {
+        reads += 1;
+        assert!(url.contains(&format!("/{reads}/")));
+        Ok(if reads == 1 { (403,"test-only".into()) }
+           else { (200,"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400,RESOLUTION=1280x720\nchild.m3u8".into()) })
+    }).unwrap();
+    assert_eq!((reads,generation),(2,2));
+    assert_eq!(choices[0].2,"https://test.invalid/2/child.m3u8");
+    for (code,expected) in [(403,2),(401,1),(404,1),(503,1)] {
+        let mut attempts=0;
+        let error=twitch_playlist(|| {attempts+=1;Ok("https://test.invalid/?token=test-only".into())}, |_|Ok((code,"test-only".into()))).unwrap_err();
+        assert_eq!(attempts,expected);
+        assert!(error.contains(&code.to_string())&&!error.contains("test-only"));
+    }
+    let error=twitch_playlist(||Ok("ignored".into()), |_|Err("https://test.invalid/?token=test-only".into())).unwrap_err();
+    assert!(!error.contains("test-only"));
+}
 
 fn variants(master: &str) -> R<Vec<Variant>> {
     let (code, text) = get_text(master)?;
@@ -245,9 +331,7 @@ pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)>
     if crate::kick::is(login) {
         return Ok(pick(variants(&crate::kick::live_master(login)?)?, max_h));
     }
-    let (v, sig) = token(Some(login), None)?;
-    let q = query(&[("sig", &sig), ("token", &v), ("allow_source", "true"), ("allow_audio_only", "true"), ("fast_bread", "true"), ("player", "twitchweb"), ("p", &rnd())]);
-    Ok(pick(variants(&format!("https://usher.ttvnw.net/api/channel/hls/{login}.m3u8?{q}"))?, max_h))
+    Ok(pick(playback(Some(login), None, &format!("api/channel/hls/{login}"))?, max_h))
 }
 
 /// Ссылки на запись стрима: (видео, только звук).
@@ -268,9 +352,7 @@ fn vod_variants(vod: &str) -> R<Vec<Variant>> {
         if !choices.iter().any(|v| v.1>0) { choices.push((String::new(),1,master,0)); }
         return Ok(choices);
     }
-    let (v, sig) = token(None, Some(vod))?;
-    let q = query(&[("sig", &sig), ("token", &v), ("allow_source", "true"), ("allow_audio_only", "true"), ("player", "twitchweb"), ("p", &rnd())]);
-    variants(&format!("https://usher.ttvnw.net/vod/{vod}.m3u8?{q}"))
+    playback(None, Some(vod), &format!("vod/{vod}"))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -322,7 +404,7 @@ pub fn vod_page(id:&str) -> String {
 pub fn vod_info(id: &str) -> R<Option<Vod>> {
     if crate::kick::is_vod(id) { return crate::kick::vod_info(id); }
     let q = "query($id:ID!){video(id:$id){id title lengthSeconds publishedAt owner{login displayName}}}";
-    let d = gql(q, json!({"id": id}))?;
+    let d = gql(q, json!({"id": id})).map_err(playback_error)?;
     let v = &d["video"];
     if v.is_null() {
         return Ok(None);
@@ -367,6 +449,7 @@ pub fn timestamp(s: &str) -> Option<u64> {
 
 #[derive(Clone, Debug, Default)]
 pub struct TopClip {
+    pub recording_id: Option<String>,
     pub offset: Option<u64>,
     pub slug: String,
     pub title: String,
@@ -383,7 +466,7 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
     if crate::kick::is(login) {
         return crate::kick::top_clips(login, period, count);
     }
-    let q = "query($login:String!,$n:Int!,$p:ClipsPeriod!){user(login:$login){clips(first:$n,criteria:{period:$p,sort:VIEWS_DESC}){edges{node{slug title viewCount durationSeconds videoOffsetSeconds createdAt url game{name} broadcast{title}}}}}}";
+    let q = "query($login:String!,$n:Int!,$p:ClipsPeriod!){user(login:$login){clips(first:$n,criteria:{period:$p,sort:VIEWS_DESC}){edges{node{slug title viewCount durationSeconds video{id} videoOffsetSeconds createdAt url game{name} broadcast{title}}}}}}";
     let d = gql(q, json!({"login": login, "n": count, "p": period}))?;
     Ok(d["user"]["clips"]["edges"]
         .as_array()
@@ -393,6 +476,7 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
         .map(|e| {
             let x = &e["node"];
             TopClip {
+                recording_id: x["video"]["id"].as_str().map(str::to_owned),
                 offset: x["videoOffsetSeconds"].as_u64(),
                 slug: s(x, "slug"),
                 title: s(x, "title"),
@@ -434,7 +518,7 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
     if slug.starts_with(crate::kick::CLIP_PREFIX) {
         return crate::kick::clip_info(slug);
     }
-    let q = "query($slug:ID!){clip(slug:$slug){slug title viewCount durationSeconds videoOffsetSeconds createdAt url game{name} broadcast{title} broadcaster{login}}}";
+    let q = "query($slug:ID!){clip(slug:$slug){slug title viewCount durationSeconds video{id} videoOffsetSeconds createdAt url game{name} broadcast{title} broadcaster{login}}}";
     let d = gql(q, json!({"slug": slug}))?;
     let x = &d["clip"];
     if x.is_null() {
@@ -443,6 +527,7 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
     let login = s(&x["broadcaster"], "login");
     Ok(Some((
         TopClip {
+            recording_id: x["video"]["id"].as_str().map(str::to_owned),
             offset: x["videoOffsetSeconds"].as_u64(),
             slug: s(x, "slug"),
             title: s(x, "title"),
@@ -1243,6 +1328,40 @@ pub(crate) mod tests {
     pub(crate) fn fixture_agent()->ureq::Agent {
         ureq::Agent::config_builder().proxy(None).http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(15))).build().into()
+    }
+
+    #[test]
+    fn recording_http_playlist_refreshes_exactly_once_and_rejects_bad_data() {
+        const M3U8: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400,RESOLUTION=1280x720\nchild.m3u8";
+        let http = fixture_agent();
+        for (replies, expected) in [
+            (vec![(403,""),(200,M3U8)], None),
+            (vec![(403,""),(403,"secret-fixture")], Some("HTTP 403")),
+            (vec![(401,"secret-fixture")], Some("HTTP 401")),
+            (vec![(200,"secret-fixture")], Some("пустой плейлист")),
+            (vec![(0,"")], Some("соединение")),
+        ] {
+            let count = replies.len();
+            let (endpoint, server) = clip_http_fixture(replies);
+            let mut issued = 0;
+            let result = twitch_playlist(|| {
+                issued += 1;
+                Ok(format!("{endpoint}/{issued}/index.m3u8?token=secret-fixture"))
+            }, |url| read_playlist(&http,url));
+            let requests = server.join().unwrap();
+            assert_eq!(issued, count);
+            assert_eq!(requests.len(), count);
+            if let Some(message) = expected {
+                let reason = result.unwrap_err();
+                assert!(reason.contains(message) && !reason.contains("secret-fixture"));
+            } else {
+                assert!(result.unwrap()[0].2.ends_with("/2/child.m3u8"));
+            }
+        }
+        let mut count = 0;
+        let reason = twitch_playlist(|| { count += 1; Err(GQL_FORBIDDEN.into()) }, |_| panic!("no grant")).unwrap_err();
+        assert_eq!(count,1);
+        assert_eq!(reason,GQL_FORBIDDEN);
     }
 
     #[test]

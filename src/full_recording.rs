@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
 pub fn open(engine: &Engine, source: RecordingSource, cfg: Config) {
@@ -240,25 +241,9 @@ fn download(engine: &Engine, source: &RecordingSource, quality: u32, directory: 
         RecordingSource::Twitch(id) => {
             let info = twitch::vod_info(id)?.ok_or("Запись недоступна или эфир ещё идёт.")?;
             check_stop(&engine.stop)?;
-            let (video, _) = twitch::vod_urls(id, quality)?;
-            let video = video.ok_or("У записи нет доступного видеопотока.")?;
-            let expected = if crate::kick::is_vod(id) {
-                closed_hls_duration(&crate::kick::playlist(&video)?)?
-            } else { finished_hls_duration(&video, &engine.stop)? };
             let path = work.path.join("source.mkv");
-            let mut report = |value| engine.progress("Скачиваю полную запись…", 0.05 + 0.88 * value);
-            report(0.0);
-            let result = ff::run_monitored(
-                &["-rw_timeout", ff::RW_TIMEOUT, "-user_agent", ff::UA, "-i", &video,
-                    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", &path.to_string_lossy()],
-                &engine.stop,
-                Duration::from_secs(8 * 60 * 60),
-                Some((expected, &mut report)),
-            );
+            let expected = crate::engine::download_for_editor(engine, id, quality, &path)?;
             check_stop(&engine.stop)?;
-            if !ff::ok(&result) {
-                return Err("Не удалось скачать видеопоток записи.".into());
-            }
             (path, info.title, info.login, expected)
         }
         RecordingSource::YouTube(url) | RecordingSource::FileOrUrl(url) => {
@@ -290,18 +275,6 @@ fn download(engine: &Engine, source: &RecordingSource, quality: u32, directory: 
     check_stop(&engine.stop)?;
     work.commit(&info)?;
     Ok((path, info))
-}
-
-fn finished_hls_duration(url: &str, stop: &AtomicBool) -> Result<f64, String> {
-    check_stop(stop)?;
-    let mut response = twitch::agent().get(url).call().map_err(|_| "Плейлист записи недоступен.")?;
-    if !response.status().is_success() {
-        return Err(format!("Плейлист записи недоступен ({}).", response.status()));
-    }
-    let text = response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_string()
-        .map_err(|_| "Не удалось прочитать плейлист записи.")?;
-    check_stop(stop)?;
-    closed_hls_duration(&text)
 }
 
 pub(crate) fn closed_hls_duration(text: &str) -> Result<f64, String> {

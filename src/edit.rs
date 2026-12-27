@@ -11,11 +11,13 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod text_layout;
 mod caption_timing;
+mod caption_censor;
 mod blur_sequence;
 mod acceleration;
 pub(crate) mod audio_tools;
 pub(crate) mod clip_review;
 mod scenes;
+mod framing;
 mod placement;
 pub(crate) mod speech_trim;
 pub(crate) mod camera_motion;
@@ -30,7 +32,7 @@ pub fn bounded_speed(speed: f64) -> f64 {
 }
 pub const SLIDE: f64 = 0.35;
 pub const SUB_IN: f64 = 0.2;
-pub const MODES: &[(&str, &str)] = &[("На весь экран", "fill"), ("Вебка + игра", "split"), ("С размытым фоном", "fit"), ("Вырезать область", "frame")];
+pub const MODES: &[(&str, &str)] = &[("На весь экран", "fill"), ("Вебка + игра", "split"), ("С размытым фоном", "fit"), ("Вырезать область", "crop")];
 pub const SUB_ANIMS: &[&str] = &[
     "Выскакивает", "Подсветка слова", "Караоке", "Слово крупнее", "Проявляется", "Выезжает снизу", "Выезжает сбоку", "Падает сверху", "Прыгает",
     "Пульсирует", "Дрожит", "Печатается", "Без анимации",
@@ -97,6 +99,7 @@ impl Music {
 pub fn hint(mode: &str) -> &'static str {
     match mode {
         "fill" => "Кадр 9:16 вырезается из ролика без полос. Кликни или тяни по ролику, чтобы сдвинуть рамку, или тяни картинку прямо на «Что получится».",
+        "crop" => "Выдели нужную область на исходнике. Рамка сохранит размер вертикального видео.",
         "split" => "Области ролика встают друг под другом: вебка сверху, игра снизу. Выбери рамку и выдели её на ролике, углы тянутся мышью.",
         "wide" => "Горизонтальный клип 1920 × 1080. В кадре весь ролик или выбранная область. По краям размытый фон.",
         "fit" => "Ролик целиком по центру, по краям размытый фон. Можно выделить область мышью. На «Что получится» колесо мыши приближает ролик, мышью его можно двигать.",
@@ -697,6 +700,8 @@ pub struct Preset {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scenes: Vec<FrameScene>,
     pub crop: Option<Rect4>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) alternate_crop: Option<Rect4>,
     pub fill_x: f64,
     pub placements: [Option<[f32;3]>;4],
     pub sdvg: bool,
@@ -871,6 +876,10 @@ pub struct Edit {
     pub scenes: Vec<FrameScene>,
     #[serde(default)]
     pub scene: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) portrait: Option<framing::Framing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) alternate_crop: Option<Rect4>,
     pub active: usize,
     pub texts: Vec<Text>,
     pub blurs: Vec<BlurRegion>,
@@ -886,6 +895,11 @@ pub struct Edit {
     pub stock_size: (u32, u32),
     pub subs: Vec<Phrase>,
     pub words: Vec<Word>,
+    /// Old projects without this key keep their original, audio-only edits.
+    #[serde(default)]
+    pub(crate) mask_subtitles: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) caption_marks: Vec<Word>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) speech_origin: Option<crate::editor_ui::SpeechOrigin>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -925,7 +939,7 @@ impl Default for Edit {
             crop: None,
             fill_x: 0.5,
             placements: [None;4],
-            center_stack: true, rects: vec![], scenes: vec![], scene: 0,
+            center_stack: true, rects: vec![], scenes: vec![], scene: 0, portrait: None, alternate_crop: None,
             active: 0,
             texts: vec![],
             blurs: vec![],
@@ -940,6 +954,8 @@ impl Default for Edit {
             stock_size: (16, 9),
             subs: vec![],
             words: vec![],
+            mask_subtitles: true,
+            caption_marks: vec![],
             speech_origin: None,
             speech_signals: vec![],
             visual_coverage: None,
@@ -1151,6 +1167,11 @@ impl Edit {
     /// или по высоте (слишком узкая) вокруг лица; игра – самая крупная часть кадра нужной формы без вебки.
     pub fn apply_layout(&mut self, l: &crate::camfind::Layout) {
         use crate::camfind::Layout;
+        if !matches!(l, Layout::Unknown) {
+            self.restore_portrait();
+            self.localize_framing();
+            if self.mode == "crop" { self.set_framing("fit"); }
+        }
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         let mh = self.main_h() as f64;
         match l {
@@ -1210,6 +1231,7 @@ impl Edit {
                 self.mode = "split".into();
             }
         }
+        if !matches!(l, Layout::Unknown) { self.save_scene(); }
     }
 
     fn name_cameras(&mut self) {
@@ -1249,6 +1271,7 @@ impl Edit {
     }
 
     pub fn fill_rect(&self) -> Rect4 {
+        if self.mode == "crop" { return self.portrait_crop(self.crop.unwrap_or([0.,0.,1.,1.])); }
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         let fw = (h * 1080.0 / self.main_h() as f64 / w).min(1.0);
         let x0 = (self.fill_x - fw / 2.0).clamp(0.0, (1.0 - fw).max(0.0));
@@ -1264,7 +1287,7 @@ impl Edit {
                 rest.sort_by(|a, b| area(&self.rects[*a].rect).partial_cmp(&area(&self.rects[*b].rect)).unwrap());
                 std::iter::once(self.active).chain(rest).map(|i| (i, self.rects[i].rect)).collect()
             }
-            "fill" => vec![(0, self.fill_rect())],
+            "fill" | "crop" => vec![(0, self.fill_rect())],
             _ => self.crop.map(|c| vec![(0, c)]).unwrap_or_default(),
         }
     }
@@ -1273,6 +1296,7 @@ impl Edit {
         match self.mode.as_str() {
             "split" => self.rects[i].rect = r,
             "fill" => self.fill_x = (r[0] + r[2]) / 2.0,
+            "crop" => self.crop = Some(self.portrait_crop(r)),
             _ => self.crop = Some(r),
         }
     }
@@ -1302,7 +1326,7 @@ impl Edit {
     pub fn zoom_footage(&mut self, i: usize, k: f64) -> bool {
         let r = match self.mode.as_str() {
             "split" => self.rects.get(i).map(|x| x.rect),
-            "fit" | "wide" => Some(self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0])),
+            "fit" | "wide" | "crop" => Some(self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0])),
             _ => None,
         };
         let Some(r) = r else { return false };
@@ -1343,6 +1367,7 @@ impl Edit {
             shape: self.shape,
             center_stack: self.center_stack, rects: self.rects.clone(), scenes:self.preset_scenes(),
             crop: self.crop,
+            alternate_crop: self.alternate_crop,
             fill_x: self.fill_x,
             placements: self.placements,
             sdvg: self.sdvg,
@@ -1399,6 +1424,7 @@ impl Edit {
             self.mode = p.mode.clone();
         }
         self.scenes.clear();
+        self.portrait = None;
         self.scene=0;
         if (1..=4).contains(&p.rects.len()) {
             self.center_stack = p.center_stack;
@@ -1406,6 +1432,7 @@ impl Edit {
             self.active = 0;
         }
         self.crop = p.crop;
+        self.alternate_crop = p.alternate_crop;
         self.shape = p.shape;
         self.fill_x = p.fill_x;
         self.placements = p.placements;
@@ -1529,11 +1556,13 @@ impl Edit {
     /// The rendered preview follows source time without writing back into
     /// the selectable, editable camera keyframes.
     pub fn regions_at(&self, w:f32, h:f32, source_at:f64) -> Vec<([f32;4], Src)> {
-        let regions=if self.mode == "split" {
+        let geometry=self.scene_geometry(self.scene_at(source_at));
+        let shot=geometry.as_ref().unwrap_or(self);
+        let regions=if shot.mode == "split" {
             let rects=self.preview_scene(source_at);
-            self.regions_for(w,h,&rects)
+            shot.regions_for(w,h,&rects)
         } else {
-            self.regions(w,h)
+            shot.regions(w,h)
         };
         if self.studio.needs_frames(){self.studio_regions(w,h,source_at,regions)}else{regions}
     }
@@ -1569,7 +1598,7 @@ impl Edit {
             return out;
         }
         match self.mode.as_str() {
-            "fill" => {
+            "fill" | "crop" => {
                 if self.shape != FrameShape::Rect {
                     out.push(([0.0, top, w, top + mh], Src::Mirror(f(self.fill_rect()))));
                 }
@@ -1729,7 +1758,8 @@ impl Edit {
     // ---------- субтитры ----------
 
     pub fn sub_text(&self, p: &Phrase) -> String {
-        if self.sub.upper { p.text.to_uppercase() } else { p.text.clone() }
+        let text = self.caption_text(p);
+        if self.sub.upper { text.to_uppercase() } else { text.into_owned() }
     }
 
     pub fn sub_at(&self, pos: f64) -> Option<&Phrase> {
@@ -1997,7 +2027,7 @@ impl Edit {
     pub fn skin_rect(&self) -> Rect4 {
         match self.mode.as_str() {
             "split" => self.rects.iter().find(|r| r.name.to_lowercase().contains("камер")).or(self.rects.first()).map(|r| r.rect).unwrap_or([0.0, 0.0, 1.0, 1.0]),
-            "fill" => self.fill_rect(),
+            "fill" | "crop" => self.fill_rect(),
             _ => self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         }
     }
@@ -2043,24 +2073,18 @@ impl Edit {
         self.graph_layers(banner_imgs,studio::render::Export{work,stop,step,frames:&|_,_|{}},None)
     }
 
-    fn graph_layers(&self,banner_imgs:&[Option<String>],studio:studio::render::Export<'_>, progress:Option<&Progress>) -> Result<(String, Vec<String>, String), String> {
-        let work=studio.work;
-        studio::check(studio.stop)?;
-        let camera=if self.studio.needs_frames(){Some(studio.camera(self)?)}else{None};
-        let mh = self.main_h();
-        let mut inputs: Vec<String> = vec![];
-        let mut chain = if camera.is_some(){"[0:v]null[m]".to_string()}
-            else if let Some((canvas,crop,bounds))=self.single_layout() {
+    fn layout_graph(&self, mh:u32) -> String {
+        if let Some((canvas,crop,bounds))=self.single_layout() {
             self.placed_graph(canvas,crop,bounds)
         } else {match self.mode.as_str() {
             mode if mode != "split" && self.shape != FrameShape::Rect => {
-                let crop = if mode == "fill" { self.fill_rect() } else { self.crop.unwrap_or([0.,0.,1.,1.]) };
+                let crop = if matches!(mode,"fill"|"crop") { self.fill_rect() } else { self.crop.unwrap_or([0.,0.,1.,1.]) };
                 let canvas = if matches!(mode,"frame"|"wide") { self.out_size() } else { (1080,mh) };
                 let skin = self.look.skin_filter().map(|f| f + ",").unwrap_or_default();
                 self.shape.shaped_graph(&format!("[0:v]{},{skin}", self.px(crop)), "m", canvas,
                     matches!(mode,"fit"|"wide").then(|| self.crop_size(crop)), !matches!(mode,"fit"|"wide"), "(W-w)/2", "(H-h)/2", None)
             }
-            "fill" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
+            "fill" | "crop" => format!("[0:v]{},{}scale=1080:{mh}:flags=lanczos,setsar=1[m]", self.px(self.fill_rect()), self.look.skin_filter().map(|f| f + ",").unwrap_or_default()),
             "split" => self.scene_graph(mh),
             "fit" | "wide" => {
                 let (width,mh)=if self.mode=="wide"{self.out_size()}else{(1080,mh)};
@@ -2075,7 +2099,18 @@ impl Edit {
                 let pre = self.crop.map(|c| format!("{},", self.px(c))).unwrap_or_default();
                 format!("[0:v]{pre}{}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[m]", self.look.skin_filter().map(|f| f + ",").unwrap_or_default())
             }
-        }};
+        }}
+    }
+
+    fn graph_layers(&self,banner_imgs:&[Option<String>],studio:studio::render::Export<'_>, progress:Option<&Progress>) -> Result<(String, Vec<String>, String), String> {
+        let work=studio.work;
+        studio::check(studio.stop)?;
+        let camera=if self.studio.needs_frames(){Some(studio.camera(self)?)}else{None};
+        let mh = self.main_h();
+        let mut inputs: Vec<String> = vec![];
+        let mut chain = if camera.is_some(){"[0:v]null[m]".to_string()}
+            else if self.portrait_canvas() && !self.scenes.is_empty() { self.scene_graph(mh) }
+            else { self.layout_graph(mh) };
         // вырезка: кадры и звук вырезанных участков выбрасываются в самом начале, дальше вся цепочка
         // живёт во времени уже урезанного клипа, а секунды отрезка переводятся в него через cm
         let cuts = self.cuts();

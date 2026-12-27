@@ -46,9 +46,9 @@ fn glass_interval(
 
 impl EditorUi {
     pub(super) fn has_scene_lane(&self) -> bool {
-        self.e.mode == "split" && self.e.scenes.len() > 1
+        self.e.portrait_canvas() && self.e.scenes.len() > 1
     }
-    fn clear_frame_drag(&mut self) {
+    pub(super) fn clear_frame_drag(&mut self) {
         self.grab = None;
         self.foot_drag = None;
         self.div_drag = None;
@@ -70,11 +70,13 @@ impl EditorUi {
         }
     }
     fn new_scene(&mut self, at: f64) {
+        self.commit_step();
         if self.e.split_scene(at) {
             self.seek_preview(at);
             self.e.layer = None;
             self.time_sel = None;
             self.clear_frame_drag();
+            self.commit_step();
         }
     }
     pub(super) fn frame_controls(&mut self, ui: &mut Ui, p: &Pal) {
@@ -136,15 +138,15 @@ impl EditorUi {
                 }
             });
         });
+    }
+
+    pub(super) fn scene_controls(&mut self, ui: &mut Ui, p: &Pal) {
         let at = self.player.now_pos();
         let enabled = self.e.can_split_scene(at);
         ui.horizontal_wrapped(|ui| {
             if btn_if(ui, p, "Новая сцена", Kind::Soft, enabled)
-                .on_hover_text(if enabled {
-                    "Скопировать рамки с этой секунды. Предыдущая сцена останется без изменений."
-                } else {
-                    "Поставь курсор внутри сцены, отступив от края хотя бы на один кадр."
-                })
+                .on_hover_text("Скопировать вид с этого кадра. Меняй режим и рамки новой сцены независимо.")
+                .on_disabled_hover_text("Поставь курсор внутри сцены, отступив от края хотя бы на один кадр.")
                 .clicked()
                 && enabled
             {
@@ -179,11 +181,6 @@ impl EditorUi {
                     self.e.merge_scene();
                     self.clear_frame_drag();
                 }
-            } else {
-                let label=if enabled {"С этого кадра"}else{"Сдвинь курсор"};
-                w::label(ui,p,label,w::T_HINT,true).on_hover_text(if enabled {
-                    "Начать новую сцену и изменить рамки с этого кадра."
-                }else{"Поставь курсор на дорожке внутри сцены."});
             }
         });
     }

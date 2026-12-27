@@ -147,9 +147,12 @@ fn speech(path: &str, seconds: f64, stop: &AtomicBool) -> String {
     let Ok(words) = subs::transcribe(path, 0., seconds, quality, "auto", stop, &|_| {}) else {
         return String::new();
     };
+    spoken_text(words.iter().map(|w| w.text.as_str()))
+}
+
+pub(crate) fn spoken_text<'a>(words: impl IntoIterator<Item=&'a str>) -> String {
     let text = words
         .into_iter()
-        .map(|w| w.text)
         .collect::<Vec<_>>()
         .join(" ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -167,6 +170,14 @@ fn speech(path: &str, seconds: f64, stop: &AtomicBool) -> String {
 }
 
 pub(super) fn take(c: &Clip, stop: &AtomicBool) -> Result<(Sample, OwnedMedia), String> {
+    take_with_transcript(c, None, stop)
+}
+
+pub(super) fn take_with_transcript(
+    c: &Clip,
+    transcript: Option<String>,
+    stop: &AtomicBool,
+) -> Result<(Sample, OwnedMedia), String> {
     let file = paths(c)
         .into_iter()
         .filter(|s| input(s))
@@ -182,7 +193,7 @@ pub(super) fn take(c: &Clip, stop: &AtomicBool) -> Result<(Sample, OwnedMedia), 
     let at = times(c, seconds);
     let jpeg = sheet(&file.path, &at, h > w, stop)?;
     let spoken = if audio {
-        speech(&file.path, seconds, stop)
+        transcript.unwrap_or_else(|| speech(&file.path, seconds, stop))
     } else {
         String::new()
     };

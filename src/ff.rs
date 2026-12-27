@@ -239,6 +239,46 @@ pub(crate) fn spawn_analysis<S:AsRef<std::ffi::OsStr>>(args:&[S])->std::io::Resu
     spawn_owned(c.args(args).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()))
 }
 
+// HLS reports a refused or skipped *segment* at warning level and can still
+// exit successfully. Keep only a fixed diagnostic, never the signed URL.
+pub(crate) const VOD_LOST: &str = "Поток прерван.";
+pub(crate) const VOD_DENIED_SEGMENT: &str = "Сервис не отдал часть записи. Проверь, открывается ли она на сайте.";
+pub(crate) const VOD_DISK_FULL: &str = "Для записи не хватает места на диске.";
+pub(crate) fn vod_error(stderr: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("no space left on device") {
+        return Some(VOD_DISK_FULL);
+    }
+    for (code, message) in [(401, "HTTP 401"), (403, "HTTP 403"), (404, "HTTP 404"), (410, "HTTP 410")] {
+        if text.contains(&format!("http error {code}")) || text.contains(&format!("server returned {code}")) {
+            return Some(message);
+        }
+    }
+    if ["connection reset", "connection refused", "connection timed out", "connection aborted",
+        "network is unreachable", "input/output error", "failed to resolve hostname", "end of file",
+        "http error 5", "http error 429", "http error 408", "error reading http response",
+        "stream ends prematurely", "error during demuxing", "error in the pull function"]
+        .iter().any(|needle| text.contains(needle)) {
+        return Some(VOD_LOST);
+    }
+    // FFmpeg can suppress an HTTP authentication challenge for nested HLS
+    // requests. Do not retry an unexplained refusal or guess a status code.
+    ["failed to open segment", "failed too many times, skipping", "error when loading first segment"]
+        .iter().any(|needle| text.contains(needle)).then_some(VOD_DENIED_SEGMENT)
+}
+
+pub(crate) fn spawn_vod_audio<S: AsRef<std::ffi::OsStr>>(
+    args: &[S],
+) -> std::io::Result<(Child, std::thread::JoinHandle<Option<&'static str>>)> {
+    let mut command = base_cmd();
+    ai_priority(&mut command);
+    let mut child = spawn_owned(command.args(["-loglevel","warning"]).args(args)
+        .stdin(Stdio::null()).stderr(Stdio::piped()).stdout(Stdio::piped()))?;
+    let stderr = child.stderr.take().unwrap();
+    let report = std::thread::spawn(move || vod_error(&error_tail(stderr)));
+    Ok((child, report))
+}
+
 pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
     args: &[S], stop: &AtomicBool, max: Duration, progress: Option<(f64, &mut dyn FnMut(f64))>,
 ) -> Output {
@@ -471,6 +511,12 @@ fn in_args(src: &str) -> Vec<String> {
 /// Перекодирует границы с точностью до кадра, включая клипы между ключевыми кадрами.
 pub fn cut_exact(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool) -> Output {
     cut_exact_on_track(src, start, duration, out, stop, None)
+}
+
+pub(crate) fn cut_vod(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool) -> Output {
+    let mut args = vec![String::from("-loglevel"), String::from("warning")];
+    args.extend(exact_args(src, start, duration, out, video_args(19, true, false).0, &clip_audio_map(None)));
+    run_stoppable(&args, stop, Duration::from_secs(1800))
 }
 
 // Only the historical automatic selection permits a silent input. A missing
@@ -1239,7 +1285,7 @@ fn read_values(args: Vec<String>, key: &str, stop: Option<&AtomicBool>, mut each
     let idle = Duration::from_secs(if key == "pts_time:" { 7200 } else { 120 });
     let key = key.to_owned();
     let mut out = vec![];
-    read_metadata(args, stop, idle, move |line| {
+    let _ = read_metadata(args, stop, idle, false, move |line| {
         line.split_once(key.as_str()).map(|(_, raw)| raw.trim().parse::<f64>().unwrap_or(f64::NAN))
     }, |value| {
         out.push(value);
@@ -1249,13 +1295,17 @@ fn read_values(args: Vec<String>, key: &str, stop: Option<&AtomicBool>, mut each
 }
 
 fn read_metadata<T: Send + 'static>(
-    args: Vec<String>, stop: Option<&AtomicBool>, idle: Duration,
+    args: Vec<String>, stop: Option<&AtomicBool>, idle: Duration, remote: bool,
     mut parse: impl FnMut(&str) -> Option<T> + Send + 'static, mut consume: impl FnMut(T),
-) {
+) -> Result<(), String> {
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
     let cancelled = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
-    if cancelled() { return; }
-    let Ok(mut child) = spawn(&args, true) else { return };
+    if cancelled() { return Err("остановлено".into()); }
+    let (mut child, report) = if remote {
+        spawn_vod_audio(&args).map(|(child, report)| (child, Some(report)))
+    } else {
+        spawn(&args, true).map(|child| (child, None))
+    }.map_err(|_| "Не удалось запустить FFmpeg.")?;
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = sync_channel(256);
     let reader = std::thread::spawn(move || {
@@ -1269,21 +1319,29 @@ fn read_metadata<T: Send + 'static>(
         }
     });
     let mut last = Instant::now();
+    let mut finished = false;
     while !cancelled() && last.elapsed() < idle {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(value) => {
                 last = Instant::now();
                 consume(value);
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => { finished = true; break; }
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
     // Прерываем и запись в заполненный канал, и чтение пустой трубы.
     drop(rx);
-    let _ = child.kill();
-    let _ = child.wait();
+    if !remote || !finished { let _ = child.kill(); }
+    let status = child.wait();
     let _ = reader.join();
+    if let Some(report) = report {
+        if let Some(reason) = report.join().map_err(|_| "Не удалось проверить аудиопоток.")? {
+            return Err(reason.into());
+        }
+        if !finished || !status.is_ok_and(|s| s.success()) { return Err(VOD_LOST.into()); }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1335,15 +1393,20 @@ fn levels_args(src: &str, start: Option<f64>, duration: Option<f64>, track: Opti
 /// Timestamped per-second RMS for a bounded VOD segment. Input seeking (without
 /// -copyts) makes the filter PTS relative to the requested segment, not the VOD.
 /// Missing audio frames must stay missing, not move every later event earlier.
-pub(crate) fn vod_levels(src: &str, start: f64, duration: f64, stop: Option<&AtomicBool>, mut each: impl FnMut(usize)) -> Vec<f64> {
+pub(crate) fn vod_levels(src: &str, start: f64, duration: f64, stop: Option<&AtomicBool>, each: impl FnMut(usize)) -> Vec<f64> {
+    vod_levels_checked(src, start, duration, stop, each).unwrap_or_default()
+}
+
+pub(crate) fn vod_levels_checked(src: &str, start: f64, duration: f64, stop: Option<&AtomicBool>, mut each: impl FnMut(usize)) -> Result<Vec<f64>, String> {
     const MAX_SECONDS: usize = 7 * 24 * 3600;
     if !start.is_finite() || start < 0.0 || !duration.is_finite() || duration <= 0.0 || duration > MAX_SECONDS as f64 {
-        return vec![];
+        return Ok(vec![]);
     }
     let cap = duration.ceil() as usize;
     let mut levels: Vec<f64> = Vec::new();
     let mut stamp: Option<f64> = None;
-    read_metadata(levels_args(src, Some(start), Some(duration), None), stop, Duration::from_secs(120), move |line| {
+    let remote = src.starts_with("https://") || src.starts_with("http://");
+    read_metadata(levels_args(src, Some(start), Some(duration), None), stop, Duration::from_secs(120), remote, move |line| {
         if line.starts_with("frame:") {
             stamp = line.split_ascii_whitespace().find_map(|s| s.strip_prefix("pts_time:"))
                 .and_then(|s| s.parse::<f64>().ok());
@@ -1361,8 +1424,8 @@ pub(crate) fn vod_levels(src: &str, start: f64, duration: f64, stop: Option<&Ato
         if fresh { levels.resize(sec + 1, -90.0); }
         if rms.is_finite() { levels[sec] = levels[sec].max(rms.clamp(-90.0, 0.0)); }
         if fresh { each(levels.len()); }
-    });
-    levels
+    })?;
+    Ok(levels)
 }
 
 #[test]

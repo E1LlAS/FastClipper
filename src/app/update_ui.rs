@@ -70,7 +70,7 @@ impl App {
     pub(super) fn update_action(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
         let direct = self.cfg(|c| c.direct_update);
         let release = self.update.as_ref();
-        let version = release.map_or("", |r| r.version.as_str());
+        let version = release.map(update::Release::label).unwrap_or_default();
         match self.update_state.action(release, direct) {
             Action::Check => {
                 if w::button(ui, p, "Проверить обновления", Kind::Soft).clicked()
@@ -94,7 +94,7 @@ impl App {
                 {
                     let Some(rel) = release.cloned() else { return };
                     self.update_state = UpdateState::Installing;
-                    self.say(format!("Скачиваю версию {}…", rel.version));
+                    self.say(format!("Скачиваю версию {}…", rel.label()));
                     let tx = self.eng.tx.clone();
                     std::thread::spawn(move || {
                         let _ = tx.send(Event::Updated(update::install(&rel, |_| {})));
@@ -160,6 +160,7 @@ mod tests {
                 .into(),
             size: 100,
             sha256: "a".repeat(64),
+            proof: None,
         };
         use UpdateState::*;
         assert_eq!(Idle.action(None, true), Action::Check);

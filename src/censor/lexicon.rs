@@ -96,7 +96,7 @@ pub(super) fn neutral_split(words: &[Word], i: usize) -> bool {
     (i > 0 && near(&words[i-1], word)) || words.get(i+1).is_some_and(|next| near(word,next))
 }
 
-pub(super) fn explicit(raw: &str) -> bool {
+pub(crate) fn explicit(raw: &str) -> bool {
     let raw = raw.trim_matches(separator);
     if raw.is_empty() { return false; }
     if !raw.contains(separator) { return atom(raw); }
@@ -119,14 +119,14 @@ static START: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?ix
   | х|п|б|бл|бля|блят|бляд|су|суч|муд|муда|долбо|пид|пидо|ганд|гонд|гов|дерь|fu|fuc|shi
 )\z").unwrap());
 
-pub(super) fn joined_end(words: &[Word]) -> Option<f64> {
+pub(super) fn joined_words(words: &[Word]) -> Option<&[Word]> {
     let first = &words[0];
     let raw = first.text.trim_matches(separator);
     if raw.is_empty() || (!first.text.ends_with('-') && !START.is_match(raw)) { return None; }
     let mut text = normalized(raw);
     let mut prev = first;
     let mut found = None;
-    for next in words.iter().skip(1).take(4) {
+    for (i,next) in words.iter().enumerate().skip(1).take(4) {
         if !(next.t1 > next.t0 && next.t0 >= prev.t0 && next.t1 >= prev.t1
             && next.t0 - prev.t1 <= 0.12 + 1e-9 && next.t1 - first.t0 <= 1.5)
             || prev.text.trim_end().ends_with(['.', ',', '!', '?', ':', ';']) { break; }
@@ -147,7 +147,7 @@ pub(super) fn joined_end(words: &[Word]) -> Option<f64> {
             break;
         }
         text.push_str(&part);
-        if atom(&text) || crate::user_words::matches(&text) { found = Some(next.t1); }
+        if atom(&text) || crate::user_words::matches(&text) { found = Some(&words[..=i]); }
         if !START.is_match(&text) { break; }
         prev = next;
     }

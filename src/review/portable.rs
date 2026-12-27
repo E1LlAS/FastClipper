@@ -3,7 +3,7 @@
 //! The fixed distribution is checked on the background worker, never on a UI frame.
 use super::ollama::Local;
 use crate::{ff, store::OwnedMedia};
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -98,7 +98,7 @@ pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &
             continue;
         }
         let mut file = fs::File::open(&path).map_err(|_| INCOMPLETE)?;
-        let mut sha = Sha256::new();
+        let mut sha = Context::new(&SHA256);
         loop {
             if stop.load(Ordering::Acquire) {
                 return Err(INTERRUPTED);
@@ -109,7 +109,12 @@ pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &
             }
             sha.update(&buf[..n]);
         }
-        if format!("{:x}", sha.finalize()) != digest || !stamp.still_owned().unwrap_or(false) {
+        let mut actual = String::with_capacity(64);
+        for byte in sha.finish().as_ref() {
+            use std::fmt::Write;
+            write!(&mut actual, "{byte:02x}").map_err(|_| INCOMPLETE)?;
+        }
+        if actual != digest || !stamp.still_owned().unwrap_or(false) {
             return Err(INCOMPLETE);
         }
         cache.retain(|(_, c)| c.path != stamp.path);
@@ -221,7 +226,9 @@ impl WindowsHost {
             return Err(INTERRUPTED.into());
         }
         drop(listener);
-        let mut child = cmd.spawn().map_err(|_| FAILED)?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("Не удалось запустить локальную Ollama. {err}"))?;
         // Both handles stay live for the duration of this call. The job initially has no members.
         if unsafe {
             AssignProcessToJobObject(
@@ -233,7 +240,7 @@ impl WindowsHost {
         {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(FAILED.into());
+            return Err("Не удалось изолировать локальную Ollama. Запуск остановлен.".into());
         }
         let host = Self {
             _job: job,
@@ -241,22 +248,33 @@ impl WindowsHost {
         };
         let model = Local(addr.port());
         let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(22) {
+        // A cold GPU probe can outlast the first few HTTP timeouts, in
+        // particular while the PC is recording, exporting or under CPU load.
+        // Poll while this exact child is alive and let Stop interrupt the wait.
+        let mut last_error = None;
+        while since.elapsed() < Duration::from_secs(60) {
             if stop.load(Ordering::Acquire) {
                 return Err(INTERRUPTED.into());
             }
-            if child.try_wait().map_err(|_| FAILED)?.is_some() {
-                break;
+            if let Some(status) = child.try_wait().map_err(|_| FAILED)? {
+                return Err(format!(
+                    "Локальная Ollama завершилась при запуске ({status})."
+                ));
             }
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
-                && model.ready().is_ok()
-                && child.try_wait().map_err(|_| FAILED)?.is_none()
-            {
-                return Ok((model, host));
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok() {
+                match model.ready() {
+                    Ok(()) if child.try_wait().map_err(|_| FAILED)?.is_none() => {
+                        return Ok((model, host));
+                    }
+                    Ok(()) => return Err(FAILED.into()),
+                    Err(reason) => last_error = Some(reason),
+                }
             }
             std::thread::sleep(Duration::from_millis(120));
         }
-        Err(FAILED.into())
+        Err(last_error.unwrap_or_else(|| {
+            "Локальная Ollama не успела запуститься за минуту. Повтори попытку, когда нагрузка снизится.".into()
+        }))
     }
 }
 

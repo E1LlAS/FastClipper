@@ -81,7 +81,8 @@ impl History {
         clip.rest.retain(|key, _| matches!(key.as_str(), "home" | "movie" | "compilation" | "source_offset" | "source_length" |
             "source_path" | "moment_offset" | "moment_clock" | "moment_trigger" | "slice_batch" | "views" | "download_bytes" |
             "recording_quality" | "recording_duration" | "full_recording" | "chat_command" | "voice_command" | "clip_clock" |
-            "viewer_mark" | "viewer_votes"));
+            "viewer_mark" | "viewer_votes" | "recording_id" | "broadcast_start"));
+        clip.sanitize_recording_identity();
         clip.remember_source_audio(source_track);
         if clip.url.is_empty() && !clip.slug.is_empty() && clip.source == "Клип зрителей" {
             clip.url = if let Some(id) = clip.slug.strip_prefix(crate::kick::CLIP_PREFIX) {
@@ -355,6 +356,29 @@ mod tests {
         clip.rest.insert("source_audio_track".into(), "not a stream".into());
         history.remember(clip);
         assert!(!history.entries[0].clip.rest.contains_key("source_audio_track"));
+    }
+
+    #[test]
+    fn history_keeps_only_verified_recording_identity() {
+        let mut history = History::default();
+        let mut clip = Clip { id: "qa-recording".into(), ..Default::default() };
+        clip.rest.insert("recording_id".into(), "1234".into());
+        clip.rest.insert("recording_url".into(), "https://example.invalid/?token=test".into());
+        clip.rest.insert("source_offset".into(), 17.25.into());
+        clip.rest.insert("broadcast_start".into(), 1798216700.into());
+        history.remember(clip.clone());
+        let memo = &history.entries[0].clip.rest;
+        assert_eq!(memo["recording_url"], "https://www.twitch.tv/videos/1234");
+        assert_eq!(memo["broadcast_start"], 1798216700);
+        assert_eq!(memo["source_offset"], 17.25);
+        for id in ["0", "", "1234?key=test", "123456789012345678901"] {
+            clip.rest.insert("recording_id".into(), id.into());
+            clip.rest.insert("broadcast_start".into(), (-1).into());
+            history.remember(clip.clone());
+            let memo = &history.entries[0].clip.rest;
+            assert!(!memo.contains_key("recording_id") && !memo.contains_key("recording_url"));
+            assert!(!memo.contains_key("broadcast_start"));
+        }
     }
 
     #[test]

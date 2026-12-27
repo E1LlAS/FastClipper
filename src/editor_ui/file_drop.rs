@@ -66,8 +66,9 @@ impl EditorUi{
         self.register_sound(ui.max_rect().intersect(ui.clip_rect()));
     }
     pub(crate) fn drop_modal_allowed(&self,layer:egui::LayerId,target:Target)->bool{
-        (target==Music && self.drop_areas.1==Some(layer)) ||
-            (target==Timeline && self.board.is_some() && layer.id==egui::Id::unique("single_track_editor"))
+        // The source strip is now part of the editor. An actual modal above it
+        // must never pass through a drop to the hidden project.
+        target==Music && self.drop_areas.1==Some(layer)
     }
     pub(super) fn register_tool(&mut self,ui:&Ui){
         let t=match (self.time_sel,self.tool) {

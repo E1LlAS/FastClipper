@@ -213,6 +213,7 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
 fn clip(x: &Value, nick: &str) -> TopClip {
     let id = s(x, "id");
     TopClip {
+        recording_id: None,
         offset: x["video_offset_seconds"].as_u64().or_else(||x["vod_offset"].as_u64()),
         url: format!("https://kick.com/{nick}/clips/{id}"),
         slug: format!("{CLIP_PREFIX}{id}"),

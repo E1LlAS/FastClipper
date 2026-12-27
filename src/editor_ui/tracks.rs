@@ -39,22 +39,51 @@ impl Row {
 
 pub(super) const RULER_HEIGHT: f32 = 46.0;
 
-/// One ruler, subtitles and padding occupy 84 pt. Reserve additional tracks
-/// by whole rows so a compact monitor cannot bisect the last caption.
-pub(super) fn visible_lane_height(stage: f32, total: f32) -> f32 {
+fn base_height(subtitles: bool) -> f32 {
+    RULER_HEIGHT + 2. + if subtitles {36.} else {0.}
+}
+
+/// Keep the same whole-row budget with or without a subtitle lane.
+pub(super) fn visible_lane_height(stage: f32, total: f32, subtitles: bool) -> f32 {
     let cap = (stage * 0.32).clamp(84., 196.);
-    total.min(84. + 28. * ((cap - 84.) / 28.).floor())
+    let base = base_height(subtitles);
+    total.min(base + 28. * ((cap - base) / 28.).floor())
+}
+
+fn preserve_hidden_track(edit:&Edit, mut stack:Vec<V>)->Vec<V> {
+    // The invisible subtitle slot still affects the order when captions return.
+    if edit.subs.is_empty() && !stack.contains(&V::Subs)
+        && let Some(i)=edit.video_tracks().iter().position(|&t|t==V::Subs) {
+        stack.insert(i.min(stack.len()),V::Subs);
+    }
+    stack
+}
+
+#[test]
+fn hidden_subtitle_layer_keeps_its_stack_slot_when_visible_tracks_move() {
+    let mut edit=Edit::default();
+    edit.banners=vec![edit::Banner{
+        path:"dummy.png".into(), x:0.5,y:0.5,w:0.25,t:0.,d:1.,max:2.,video:false,pause:false,aspect:1.,
+        anim:"Без анимации".into(),out:"Без анимации".into(),vol:0.,sound:false,blur:false,chroma:None,
+    };2];
+    edit.track_order=vec![V::Banner(1),V::Subs,V::Banner(0)];
+    edit.track_order=preserve_hidden_track(&edit,vec![V::Banner(0),V::Banner(1)]);
+    edit.subs.push(crate::subs::Phrase{t0:0.,t1:1.,text:"Test".into()});
+    assert_eq!(edit.video_tracks(),[V::Banner(0),V::Subs,V::Banner(1)]);
 }
 
 #[test]
 fn studio_reserves_whole_tracks_at_compact_heights() {
     for h in 320..1000 {
-        let value = visible_lane_height(h as f32, 336.);
+        let value = visible_lane_height(h as f32, 336., true);
         assert!((84.0..=196.0).contains(&value));
         assert_eq!((value-84.) % 28., 0.);
+        let no_subs = visible_lane_height(h as f32, 336., false);
+        assert_eq!((no_subs-48.) % 28., 0.);
     }
-    assert_eq!(visible_lane_height(489., 140.), 140.);
-    assert_eq!(visible_lane_height(552., 84.), 84.);
+    assert_eq!(visible_lane_height(489., 140., true), 140.);
+    assert_eq!(visible_lane_height(552., 84., true), 84.);
+    assert_eq!(visible_lane_height(552., 48., false), 48.);
 }
 
 pub(super) struct PinnedRuler<'a> {
@@ -112,6 +141,7 @@ impl EditorUi {
                 V::Banner(i) => add(Lane::Banner,Some(i),Some(t)),
                 V::Text(i) => add(Lane::Text,Some(i),Some(t)),
                 V::Blur(i) => add(Lane::Blur,Some(i),Some(t)),
+                V::Subs if self.e.subs.is_empty() => {}
                 V::Subs => add(Lane::Sub,None,Some(t)),
             }
         }
@@ -124,7 +154,7 @@ impl EditorUi {
             self.e.banners.is_empty() as usize + self.e.texts.is_empty() as usize
         } else { 0 };
         let collapsed=self.e.blurs.iter().filter(|b|b.auto).count().saturating_sub(1);
-        84. + 28. * (self.e.texts.len()+self.e.blurs.len()-collapsed+self.e.banners.len()
+        base_height(!self.e.subs.is_empty()) + 28. * (self.e.texts.len()+self.e.blurs.len()-collapsed+self.e.banners.len()
             +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize + self.studio_lane_count()) as f32
     }
 
@@ -279,7 +309,7 @@ impl EditorUi {
                             if let Some(first)=auto.first() && let Some(idx)=stack.iter().position(|v|v==first) {
                                 stack.splice(idx..=idx,auto);
                             }
-                            insert=Some(stack);
+                            insert=Some(preserve_hidden_track(&self.e,stack));
                         }
                     }
                     if down && (pt.y<ui.clip_rect().top()+20. || pt.y>ui.clip_rect().bottom()-20.) {

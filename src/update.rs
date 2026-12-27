@@ -1,12 +1,14 @@
 //! Обновления из GitHub Releases. По умолчанию программа только узнаёт о новой версии и открывает страницу релиза:
 //! скачать и поставить её сама она может, если человек включил это в настройках (тогда файл сверяется с суммой релиза).
 use crate::twitch::{self, R};
+pub(crate) mod manifest;
+mod signed;
 
 /// Репозиторий, где выходят версии. Обновления берутся только отсюда.
-pub const REPO: &str = "E1LlAS/FastClipper";
+pub const REPO: &str = manifest::REPOSITORY;
 /// Версию приложения и ресурсов Windows задаёт build.rs.
 pub const VERSION: &str = env!("FASTCLIPPER_VERSION");
-const UPDATE_ASSET: &str = "FastClipper.exe";
+const UPDATE_ASSET: &str = manifest::FILE;
 
 fn asset_url(tag: &str) -> String {
     format!("https://github.com/{REPO}/releases/download/{tag}/{UPDATE_ASSET}")
@@ -19,6 +21,13 @@ pub struct Release {
     pub url: String,
     pub size: u64,
     pub sha256: String,
+    pub(crate) proof: Option<manifest::Envelope>,
+}
+impl Release {
+    pub(crate) fn label(&self)->String {
+        self.proof.as_ref().map_or_else(||self.version.clone(),
+            |p|format!("{} · сборка {}",self.version,p.release.build))
+    }
 }
 
 /// Числа версии: "v0.2.1" -> [0, 2, 1]. Всё, что не число, отбрасывается.
@@ -49,7 +58,8 @@ pub fn check() -> R<Option<Release>> {
         return Err(format!("GitHub ответил {code}"));
     }
     let d: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    Ok(release_from_metadata(&d, VERSION))
+    if let Some(rel)=release_from_metadata(&d,VERSION){return Ok(Some(rel));}
+    signed::check(&d)
 }
 
 fn release_from_metadata(d: &serde_json::Value, current: &str) -> Option<Release> {
@@ -67,6 +77,7 @@ fn release_from_metadata(d: &serde_json::Value, current: &str) -> Option<Release
         url: if url == asset_url(&tag) { url } else { String::new() },
         size: asset["size"].as_u64().unwrap_or(0),
         sha256: asset["digest"].as_str().and_then(|x| x.strip_prefix("sha256:")).unwrap_or_default().to_lowercase(),
+        proof:None,
     })
 }
 
@@ -98,20 +109,20 @@ pub(crate) fn verify_asset(path: &std::path::Path, size: u64, sha: &str, magic: 
 
 fn fetch_verified_url(
     url: &str, sha: &str, size: u64, target: &std::path::Path, magic: &[u8], max: u64,
-    progress: impl FnMut(f64),
+    download: impl FnOnce(&str, &std::path::Path, u64) -> R<()>,
 ) -> R<()> {
     if size == 0 || size > max || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("нет проверяемого размера или SHA-256".into());
     }
     let (pending, handle) = crate::store::PendingFile::create(target, "fc-download").map_err(|e| e.to_string())?;
     drop(handle);
-    twitch::download_bounded(url, pending.path(), size, progress)?;
+    download(url, pending.path(), size)?;
     verify_asset(pending.path(), size, sha, magic, max)?;
     pending.publish_new(target).map_err(|e| e.to_string())
 }
 
 const UPDATE_PREFIX: &str = ".fastclipper-update-";
-const UPDATE_LIMIT: u64 = 256 * 1024 * 1024;
+const UPDATE_LIMIT: u64 = manifest::MAX_EXE;
 const READY_ARG: &str = "--fc-update-ready-v1";
 
 struct Prepared {
@@ -119,14 +130,14 @@ struct Prepared {
     target: std::path::PathBuf,
     stage: std::path::PathBuf,
     nonce: String,
-    size: u64,
-    sha: String,
+    release:Release,
+    running:crate::store::OwnedMedia,
 }
 static PREPARED: std::sync::Mutex<Option<Prepared>> = std::sync::Mutex::new(None);
 pub(crate) fn discard_prepared() {
     if let Some(p) = PREPARED.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let next=p.stage.join("FastClipper.next.exe");
-        if verify_asset(&next,p.size,&p.sha,b"MZ",UPDATE_LIMIT).is_ok() {
+        if verify_asset(&next,p.release.size,&p.release.sha256,b"MZ",UPDATE_LIMIT).is_ok() {
             let _=std::fs::remove_file(next);
         }
         let _ = std::fs::remove_dir(p.stage);
@@ -135,43 +146,72 @@ pub(crate) fn discard_prepared() {
 pub(crate) static RESTART_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A verified artifact is staged without replacing the running program.
-/// Only a release publishing the health-handshake asset name is eligible.
+/// Only the real running executable and the bounded network transport are
+/// exposed in production. Tests can exercise this flow on disposable copies.
 pub fn install(rel: &Release, progress: impl FnMut(f64)) -> R<()> {
+    let target = std::env::current_exe().map_err(|e| e.to_string())?;
+    prepare_update(rel, target, |url, path, limit| {
+        twitch::download_bounded(url, path, limit, progress)
+    })
+}
+
+fn prepare_update(
+    rel: &Release,
+    target: std::path::PathBuf,
+    download: impl FnOnce(&str, &std::path::Path, u64) -> R<()>,
+) -> R<()> {
     let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
     if prepared.is_some() { return Err("обновление уже подготовлено".into()); }
     if !["v", "V", ""].iter().any(|prefix| rel.url == asset_url(&format!("{prefix}{}", rel.version)))
-        || rel.size < 1_000_000 {
+        || rel.size < manifest::MIN_EXE {
         return Err("Релиз не поддерживает безопасное обновление. Скачай его вручную с официальной страницы.".into());
     }
-    let target = std::env::current_exe().map_err(|e| e.to_string())?;
     // One writer to this executable even if the application has different
     // portable profiles. Keep the lock inode stable across processes.
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(target.with_extension("fc-update-lock")).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    signed::allow(rel,None)?;
+    let running=crate::store::OwnedMedia::inspect(&target).map_err(|_|"Не удалось подтвердить текущий файл программы.")?;
+    if rel.proof.is_some(){signed::confirm_running(&target)?;}
     let nonce = format!("{:016x}", rand::random::<u64>());
     let stage = target.with_file_name(format!("{UPDATE_PREFIX}{nonce}"));
     std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let new = stage.join("FastClipper.next.exe");
-    if let Err(e) = fetch_verified_url(&rel.url, &rel.sha256, rel.size, &new, b"MZ", UPDATE_LIMIT, progress) {
+    if let Err(e) = fetch_verified_url(&rel.url, &rel.sha256, rel.size, &new, b"MZ", UPDATE_LIMIT, download) {
         let _ = std::fs::remove_dir(&stage);
         return Err(e);
     }
+    if let Err(reason)=signed::allow(rel,Some(&new)) {
+        let _=std::fs::remove_file(&new);
+        let _=std::fs::remove_dir(&stage);
+        return Err(reason);
+    }
     // Informational only. Never read an executable path or an expected digest from the profile.
-    if let Err(e)=crate::store::write_json(&crate::store::app_dir().join("update-attempt.json"),&rel.version) {
+    let attempt=match &rel.proof{
+        Some(p)=>serde_json::json!({"version":rel.version,"build":p.release.build}),
+        None=>serde_json::Value::String(rel.version.clone()),
+    };
+    if let Err(e)=crate::store::write_json(&crate::store::app_dir().join("update-attempt.json"),&attempt) {
         crate::diagnostics::record(format_args!("Не удалось записать состояние обновления | {:?}", e.kind()));
     }
-    *prepared = Some(Prepared {_lock:lock,target,stage,nonce,size:rel.size,sha:rel.sha256.clone()});
+    *prepared = Some(Prepared {_lock:lock,target,stage,nonce,release:rel.clone(),running});
     Ok(())
 }
 
 pub(crate) fn previous_attempt() -> Option<String> {
     let path=crate::store::app_dir().join("update-attempt.json");
     if path.metadata().ok()?.len()>128 {return None;}
-    let v=crate::store::read_json::<String>(&path)?;
+    let value=crate::store::read_json::<serde_json::Value>(&path)?;
+    let (v,build)=if let Some(version)=value.as_str(){(version,None)}
+        else{(value["version"].as_str()?,Some(value["build"].as_u64()?))};
     if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit() || b==b'.') {return None;}
     let _=std::fs::remove_file(path);
-    Some(if newer(&v,VERSION) {
+    Some(if let Some(number)=build && v==VERSION {
+        if signed::build().is_none_or(|current|current<number) {
+            format!("Сборка {number} не установлена. Повтори обновление в настройках.")
+        }else{format!("Запущена версия {VERSION} · сборка {}.",signed::build()?)}
+    }else if newer(v,VERSION) {
         format!("Версия {v} не установлена. Запущена {VERSION}. Повтори обновление в настройках.")
     } else {format!("Запущена версия {VERSION}.")})
 }
@@ -238,7 +278,7 @@ impl LaunchWindow {
     }
 }
 
-fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) -> R<()> {
+fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) -> R<std::process::Child> {
     use std::time::{Duration, Instant};
     let mut child = std::process::Command::new(target).arg(READY_ARG).arg(nonce)
         .spawn().map_err(|e| format!("Новая версия не запустилась: {e}"))?;
@@ -256,7 +296,7 @@ fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) 
             Ok(None) => {}
         }
         match launch.check(started.elapsed(), marker.is_file()) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Ok(child),
             Ok(false) => {}
             Err(reason) => {
                 let _ = child.kill();
@@ -270,11 +310,20 @@ fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) 
 
 /// Called after GUI shutdown has released the profile writer lock.
 pub fn restart() -> R<()> {
+    apply_prepared(|target, stage, nonce| health_check(target, stage, nonce).map(drop))
+}
+
+fn apply_prepared(
+    start: impl FnOnce(&std::path::Path, &std::path::Path, &str) -> R<()>,
+) -> R<()> {
     let prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner())
         .take().ok_or("обновление не подготовлено")?;
-    let Prepared{target,stage,nonce,size,sha,..} = &prepared;
-    verify_asset(&stage.join("FastClipper.next.exe"), *size, sha, b"MZ", UPDATE_LIMIT)?;
-    replace_and_check(target,stage,||health_check(target,stage,nonce))
+    let Prepared{target,stage,nonce,release,running,..} = &prepared;
+    let next=stage.join("FastClipper.next.exe");
+    verify_asset(&next, release.size, &release.sha256, b"MZ", UPDATE_LIMIT)?;
+    signed::allow(release,Some(&next))?;
+    if !running.still_owned().unwrap_or(false){return Err("Файл программы уже изменён. Проверь обновления заново.".into());}
+    replace_and_check(target,stage,||start(target,stage,nonce))
 }
 
 #[cfg(test)]

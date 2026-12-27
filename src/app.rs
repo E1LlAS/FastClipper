@@ -110,9 +110,12 @@ struct ReadyDlg {
     quality: u32,
     min: u32,
     remember: bool,
+    smart: bool,
 }
 
 struct RecordingDlg {
+    pending: Option<crate::engine::Resume>,
+    continuing: bool,
     source: RecordingSource,
     title: String,
     duration: Option<f64>,
@@ -315,6 +318,12 @@ impl RecordingDlg {
         };
         let count = self.cfg.vod_top;
         let per_clip = self.cfg.pre.saturating_add(self.cfg.post).max(1);
+        if self.cfg.smart_selection {
+            let probes=count.saturating_mul(5);
+            let downloaded=f64::from(probes)*f64::from(per_clip);
+            let probe_size=download_size((bytes as f64 * downloaded / length).ceil() as u64);
+            return format!("{probes} проб по {per_clip} с ≈ {probe_size} + {analysis}. Возможна повторная загрузка победителей.");
+        }
         let requested = f64::from(count) * f64::from(per_clip);
         let selected = requested.min(length);
         let size = download_size((bytes as f64 * selected / length).ceil() as u64);
@@ -459,6 +468,7 @@ enum Col {
 #[derive(Default)]
 struct ClipList {
     rows: bool,
+    moments: moments::View,
     kind: usize,
     search: String,
     sort: Option<(Col, bool)>,
@@ -479,6 +489,7 @@ mod video_tools;
 mod storage_gate;
 mod preference_exit;
 mod cards;
+mod moments;
 mod project_strip;
 mod catalog_ui;
 mod channels;
@@ -861,7 +872,24 @@ impl App {
                 (s.login.clone(), if s.name.is_empty() { s.login.clone() } else { s.name.clone() }, on)
             })
             .collect();
-        self.ready_dlg = Some(ReadyDlg { list, period: c.ready_period, top: c.ready_top.max(c.ready_keep), keep: c.ready_keep, quality: c.ready_quality, min: c.ready_min, remember: c.ready_remember });
+        self.ready_dlg = Some(ReadyDlg { list, period: c.ready_period, top: c.ready_top.max(c.ready_keep), keep: c.ready_keep, quality: c.ready_quality, min: c.ready_min, remember: c.ready_remember, smart:c.ready_smart });
+    }
+
+    fn shortlist_option(&self,ui:&mut Ui,p:&Pal,on:&mut bool)->bool {
+        let installed=self.cfg(|c|c.neural_enabled)
+            && (self.model_check.state==crate::review::Availability::Ready ||
+                crate::review::install::installed(&store::tools_dir(),crate::review::install::QWEN).is_some());
+        if installed {
+            w::check(ui,p,on,"Отбирать с Qwen до сохранения")
+                .on_hover_text("Сравнить на этом компьютере до пяти кандидатов на место. В «Клипы» попадут только лучшие. Если оценка недоступна, сработает обычный отбор.");
+        }else{
+            *on=false;
+            if ui.link("Настроить отбор с Qwen").on_hover_text("Настройки → Нейросети → Оценка клипов").clicked(){
+                request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
+                return true;
+            }
+        }
+        false
     }
 
     fn ready_window(&mut self, ui: &mut Ui, p: &Pal) {
@@ -932,6 +960,7 @@ impl App {
                     ui.add_space(w::GAP_S);
                     head(ui, "Сохранить с каждого канала", "по оценке клипа");
                     w::slider_u32(ui, &mut d.keep, 1, 20, "");
+                    close |= self.shortlist_option(ui,p,&mut d.smart);
                     if d.keep > d.top {
                         d.top = d.keep;
                     }
@@ -984,6 +1013,7 @@ impl App {
                 c.ready_period = d.period.clone();
                 c.ready_top = d.top;
                 c.ready_keep = d.keep;
+                c.ready_smart = d.smart;
                 c.ready_quality = d.quality;
                 c.ready_min = d.min;
                 c.ready_remember = d.remember;
@@ -1026,7 +1056,10 @@ impl App {
             None
         };
         let mode = if matches!(&source, RecordingSource::FileOrUrl(path) if !path.starts_with("http")) { 3 } else { 0 };
+        let pending=crate::engine::pending_recording(&source);
+        let mode=if pending.is_some(){0}else{mode};
         self.recording_dlg = Some(RecordingDlg {
+            continuing:pending.is_some(), pending,
             source, title, duration: duration.filter(|n| *n > 0.0), probe, voices: vec![], voice: 0,
             cfg: self.eng.cfg(), mode, seconds: 60, advanced: false, transfer: None,
         });
@@ -1063,9 +1096,14 @@ impl App {
                 });
             });
             ui.add_space(w::GAP_S);
+            let old_mode=d.mode;
             ui.vertical_centered(|ui| {
                 w::seg_padded(ui, p, "recording_mode", &["Лучшие моменты", "Клипы подряд", "Поиск по тексту", "Вся запись"], &mut d.mode, 8.0);
             });
+            if old_mode==0 && d.mode!=0 && d.continuing {
+                d.cfg=self.eng.cfg();
+                d.transfer=None;
+            }
             if d.mode == 2 { transcript=true; return; }
             ui.add_space(w::GAP_S);
             crate::frame_ui::scroll_hint(ui);
@@ -1074,6 +1112,29 @@ impl App {
             let footer = if !online { 0. } else if d.mode == 0 { 48. } else { 24. };
             let reserve = 235. + footer + if busy { 24. } else { 0. };
             w::modal_scroll((area.y - reserve).max(85.0)).id_salt("recording_controls").show(ui, |ui| {
+                if d.mode==0 && let Some(previous)=&d.pending {
+                    w::wrap(ui,p,previous.label(),w::T_TEXT,false);
+                    if w::check(ui,p,&mut d.continuing,"Продолжить с сохранёнными параметрами").changed() {
+                        d.cfg=self.eng.cfg();
+                        d.transfer=None;
+                    }
+                    if d.continuing {
+                        let voice=previous.apply(&mut d.cfg);
+                        if let Some(i)=voice {
+                            d.voice=i;
+                            if d.probe.is_none() && d.analysis_track()!=Some(i) {
+                                ready=false;
+                                w::wrap(ui,p,"Дорожка недоступна. Начни разбор заново.",w::T_HINT,true);
+                            }
+                        }
+                        let mut text=format!("До {} клипов · {} с до и {} с после",d.cfg.vod_top,d.cfg.pre,d.cfg.post);
+                        if let Some(i)=voice {text.push_str(&format!(" · дорожка {}",i+1));}
+                        if d.cfg.smart_selection {text.push_str(" · Qwen");}
+                        w::wrap(ui,p,text,w::T_HINT,true);
+                        return;
+                    }
+                    w::wrap(ui,p,"Новый разбор заменит сохранённый прогресс. Уже готовые клипы останутся.",w::T_HINT,true);
+                }
                 d.voice_picker(ui, p);
                 ui.horizontal_wrapped(|ui|{
                     let map = w::button_dim(ui, p, "Тепловая карта", Kind::Soft, d.probe.is_none(), false)
@@ -1087,6 +1148,10 @@ impl App {
                 if d.mode == 0 {
                     w::label(ui, p, "Максимум клипов", w::T_TEXT, false);
                     w::slider_u32(ui, &mut cfg.vod_top, 1, 100, "");
+                    cancel |= self.shortlist_option(ui,p,&mut cfg.smart_selection);
+                    if cfg.smart_selection {
+                        w::wrap(ui,p,format!("До {} временных проб. Их загрузка и оценка займут дополнительное время.",cfg.vod_top.saturating_mul(5)),w::T_HINT,true);
+                    }
                     if w::button(ui, p, if d.advanced { "Скрыть параметры поиска" } else { "Параметры поиска" }, Kind::Soft).clicked() {
                         d.advanced = !d.advanced;
                     }
@@ -1106,7 +1171,8 @@ impl App {
                             w::label(ui, p, "После", w::T_TEXT, false);
                             crate::w::number(ui,egui::DragValue::new(&mut cfg.post).range(3..=30).suffix(" с"));
                         });
-                        w::check(ui, p, &mut cfg.context, "Захватить фразу и реакцию целиком");
+                        w::check(ui, p, &mut cfg.context, "Захватить фразу и реакцию целиком")
+                            .on_hover_text("С распознаванием речи проверю, не оборвалась ли фраза. При отборе с Qwen учту и соседнюю реплику, если в ней завязка или развязка шутки. Запас до 8 с с каждой стороны.");
                     }
                 } else if d.mode == 1 {
                     w::label(ui, p, "Длительность части", w::T_TEXT, false);
@@ -1160,12 +1226,14 @@ impl App {
             }
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let action = match d.mode {
+                    0 if d.continuing=>"Продолжить разбор",
+                    0 if d.pending.is_some()=>"Начать заново",
                     0=>"Найти моменты", 1=>"Нарезать",
                     _ if online && !d.transfer.as_ref().is_some_and(|t|t.result==Some(Transfer::Cached))=>"Скачать и открыть",
                     _=>"Открыть в редакторе",
                 };
                 go = w::button_dim(ui, p, action, Kind::Accent, ready, false).clicked() && ready;
-                cancel = w::button(ui, p, "Отмена", Kind::Soft).clicked();
+                cancel |= w::button(ui, p, "Отмена", Kind::Soft).clicked();
             });
         });
         let track = d.analysis_track();
@@ -1199,7 +1267,8 @@ impl App {
             };
             self.say(if d.mode == 0 { "Ищу лучшие моменты…" } else { "Готовлю видео к нарезке…" });
             self.job_started(tab);
-            self.eng.cut_recording_on_track(d.source, d.cfg, (d.mode == 1).then_some(d.seconds), track);
+            let resume=if d.mode==0 && d.continuing {d.pending}else{None};
+            self.eng.start_recording(d.source,d.cfg,(d.mode==1).then_some(d.seconds),track,resume);
         } else if !cancel && !modal.should_close() {
             self.recording_dlg = Some(d);
         }
@@ -1261,6 +1330,7 @@ impl App {
 
     pub fn go_tab(&mut self, i: usize, now: f64) {
         if i != self.tab {
+            if self.tab==1 && !self.editor.can_leave_board() {return;}
             self.cancel_editor_open();
             if TABS[self.tab] == "Редактор" {
                 self.editor.leave();
@@ -1463,7 +1533,7 @@ impl App {
                     self.update_state = UpdateState::Idle;
                     match r {
                         Ok(Some(rel)) => {
-                            self.say_ok(format!("Доступна версия {}. Обновить можно в настройках на вкладке «Программа».", rel.version));
+                            self.say_ok(format!("Доступна версия {}. Обновить можно в настройках на вкладке «Программа».", rel.label()));
                             self.update = Some(rel);
                         }
                         Ok(None) if asked => self.say_ok(format!("Обновлений нет: стоит последняя версия {}.", crate::update::VERSION)),
@@ -2175,7 +2245,13 @@ impl App {
         } else {
             self.library_header(ui, p, mode, gallery);
         }
-        let clips = self.visible(mode);
+        let projection=self.lists[li].moments.project(self.filtered_clips(mode));
+        if self.lists[li].moments.toolbar(ui,p,mode,&projection) {
+            self.lists[li].sel.clear();
+            self.lists[li].anchor=None;
+            ui.ctx().request_repaint();
+        }
+        let clips=projection.clips;
         let selected = clips.iter().filter(|c| self.lists[li].sel.contains(&c.id)).take(2).count();
         let has_sel = selected > 0;
         let batch_available = selected > 1;
@@ -2188,9 +2264,9 @@ impl App {
         } else { 0. };
         let list_h = ui.available_height() - if has_sel { actions_h + strip_h } else { 0. };
         if gallery && !self.lists[li].rows && !clips.is_empty() {
-            self.clip_grid(ui,p,&clips,li,list_h);
+            self.clip_grid(ui,p,&clips,li,list_h,&projection.decoration);
         } else {
-            self.table(ui, p, &clips, li, list_h);
+            self.table(ui, p, &clips, li, list_h,&projection.decoration);
         }
         if !has_sel{
             if ui.ui_contains_pointer() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i|i.modifiers.command && i.key_pressed(Key::A)){
@@ -2548,6 +2624,10 @@ impl App {
     }
 
     pub fn visible(&self, mode: usize) -> Vec<Clip> {
+        self.lists[mode].moments.project(self.filtered_clips(mode)).clips
+    }
+
+    fn filtered_clips(&self,mode:usize)->Vec<Clip> {
         let live = mode == 1;
         let s = self.store.lock().unwrap();
         let q = self.lists[mode].search.trim().trim_start_matches('@').to_lowercase();
@@ -2592,7 +2672,7 @@ impl App {
         v
     }
 
-    fn table(&mut self, ui: &mut Ui, p: &Pal, clips: &[Clip], li: usize, h: f32) {
+    fn table(&mut self, ui: &mut Ui, p: &Pal, clips: &[Clip], li: usize, h: f32, decoration:&moments::Decorations) {
         let live = li == 1;
         let full = ui.available_width();
         let cols: Vec<(Col, &str, f32)> = {
@@ -2697,10 +2777,16 @@ impl App {
                 let grade = c.rating_grade().to_string();
                 let gc = cards::rating_ink(w::grade_color(p, &grade), bg);
                 let mut x = r.left() + gutter;
+                let mut handled=false;
                 for col in &cols {
                     let cw = width(col);
                     let mut cell = Rect::from_min_size(pos2(x, r.top()), vec2(cw - 8.0, r.height()));
                     if col.0 == Col::Title {
+                        let (reserve,activated)=self.moment_buttons(ui,p,c,li,cell,false,decoration);
+                        cell.max.x-=reserve;
+                        handled=activated;
+                    }
+                    if col.0 == Col::Title && cell.width()>=110. {
                         self.want_thumb(c);
                         let media = clip_table_thumb_rect(cell);
                         let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
@@ -2778,7 +2864,13 @@ impl App {
                     };
                     let galley = ui.painter().layout(text, font, color, f32::INFINITY);
                     let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
-                    let label=if col.0==Col::Title { c.moment_label() } else { None };
+                    let label=if col.0==Col::Title {
+                        match (decoration.episode(c),c.moment_label()) {
+                            (Some(episode),Some(time))=>Some(format!("{episode} · {time}")),
+                            (Some(episode),None)=>Some(episode.to_owned()),
+                            (_,time)=>time,
+                        }
+                    } else { None };
                     let tx = if p.glass && matches!(col.0, Col::Dur | Col::Created) {
                         cell.right() - galley.size().x
                     } else { cell.left() + 4. };
@@ -2791,11 +2883,11 @@ impl App {
                     }
                     x += cw;
                 }
-                if resp.clicked() {
+                if !handled && resp.clicked() {
                     clicked = Some((i, false));
                 }
                 resp.context_menu(|ui| self.clip_menu(ui, c, li));
-                if !mods.shift && !mods.command &&
+                if !handled && !mods.shift && !mods.command &&
                     ((selected && resp.double_clicked()) || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) {
                     clicked = Some((i, true));
                 }
@@ -2804,7 +2896,7 @@ impl App {
         self.select_clips(clips,li,mods,clicked);
     }
 
-    fn clip_grid(&mut self, ui: &mut Ui, p: &Pal, clips: &[Clip], li: usize, h: f32) {
+    fn clip_grid(&mut self, ui: &mut Ui, p: &Pal, clips: &[Clip], li: usize, h: f32, decoration:&moments::Decorations) {
         let mut clicked = None;
         let mut mods = ui.input(|i| i.modifiers);
         cards::grid(ui, Id::unique(("grid", li)), clips.len(), h, |ui, i, rect| {
@@ -2817,8 +2909,8 @@ impl App {
                 (title, _) => title,
             };
             let source = if li == VIDEO_LIST { video::Filter::display(c) } else { c.source.as_str() };
-            let meta = [crate::kick::show(&c.login), source.to_owned()]
-                .into_iter().filter(|v| !v.is_empty() && *v != title).collect::<Vec<_>>().join("  ·  ");
+            let meta = decoration.episode(c).map(str::to_owned).unwrap_or_else(||[crate::kick::show(&c.login), source.to_owned()]
+                .into_iter().filter(|v| !v.is_empty() && *v != title).collect::<Vec<_>>().join("  ·  "));
             let grade = c.rating_grade();
             let pending = self.eng.reviews.pending(&c.id);
             let rated = cards::has_rating(c);
@@ -2840,7 +2932,8 @@ impl App {
                 cover: match self.thumbs.get(&c.id) { Some(Thumb::Ready(t)) => Some(t), _ => None }
             }.draw(ui, p, rect);
             let corner = cards::selection_zone(rect);
-            if resp.clicked() {
+            let (_,handled)=self.moment_buttons(ui,p,c,li,rect,true,decoration);
+            if !handled && resp.clicked() {
                 let check = resp.interact_pointer_pos().is_some_and(|at| corner.contains(at));
                 if check { mods.command = true; }
                 let keyboard = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -3200,6 +3293,8 @@ impl App {
     }
 
     fn accept_editor_open(&mut self,mut c:Clip,now:f64,media:crate::editor_ui::PreparedMedia,confirm_legacy:bool) {
+        let cue=c.rest.remove("_fc_open_source_at").and_then(|v|v.as_f64())
+            .filter(|&t|t.is_finite() && t>=0. && c.is_full_recording() && c.src==media.path());
         let previous_queue=self.editor.queue.clone();
         if media.was_chosen() && c.src!=media.path() {
             c.replace_editor_source(media.path());
@@ -3213,6 +3308,7 @@ impl App {
             Ok(msg)=>{
                 self.editor.from_desktop=self.tab==DESKTOP_TAB;
                 self.cinema.editor_opened(&self.editor);
+                if let Some(at)=cue && self.editor.e.path==c.src { self.editor.preview_cinema_cue(at); }
                 if let Some(msg)=msg {self.say(msg);}
                 else if self.status=="Проверяю исходник…" {self.status.clear();}
                 self.go_tab(1,now);
@@ -4284,8 +4380,9 @@ impl App {
                     let wall_changed = w::wall_picker(ui, p, &mut cfg.glass_wallpaper);
                     let motion_changed = w::glass_motion_picker(ui, p, &mut cfg.glass_motion);
                     if wall_changed || motion_changed {
-                        // Only the wallpaper or the lens uniforms changed.
-                        self.pal=w::configured(&self.theme,&cfg);
+                        // Native controls keep a copy of the palette in the egui context.
+                        self.pal = w::configured(&self.theme, &cfg);
+                        w::sync_glass_controls(ui.ctx(), &self.pal);
                         ui.ctx().request_repaint();
                     }
                 }
@@ -5390,6 +5487,7 @@ mod recording_transfer_tests {
 
     fn dialog(mode: usize) -> RecordingDlg {
         RecordingDlg {
+            pending:None, continuing:false,
             source: RecordingSource::YouTube("https://example.invalid/video".into()),
             title: "Тест".into(), duration: Some(574.), probe: None, voices: vec![], voice: 0, cfg: store::Config::default(),
             mode, seconds: 60, advanced: false, transfer: None,

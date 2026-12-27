@@ -71,7 +71,7 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
                     if let Some(origin)=&e.speech_origin {e.speech_signals.push(SpeechSignal::new(origin,&e,r));}
                 }
                 notes.push(format!("Сигналов цензуры · {}",found.len()));
-                e.ranges.extend(found);
+                e.add_speech_beeps(found,None);
             }
         }
     }
@@ -124,7 +124,7 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
     // linked_project resolves it only when the user has really saved the draft.
     let stamp=draft_stamp(&e,&description);
     let source=e.reel.as_ref().map(|r|r.proof.clone()).unwrap_or(source);
-    let request=Request {clip,edit:e,source,description,directory:settings.directory.clone(),stamp,gpu:settings.gpu};
+    let request=Request {clip,edit:e,source,description,directory:settings.directory.clone(),stamp,gpu:settings.gpu,paired:false};
     let privacy_review = request.edit.privacy_needs_review();
     Ok(ResultItem{privacy_review,request,draft,image,texture:None,note:notes.join(" · "),saved:false,sent:false,
         ticket:None,queue_error:String::new()})

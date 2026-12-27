@@ -46,7 +46,7 @@ pub(super) fn draw_scene(painter:&Painter,r:Rect,body:Silhouette,p:&Pal,scene:Sc
             painter.line_segment([bar,bar+vec2(view.width()*phase,0.)],Stroke::new(1.1,Color32::WHITE));
             painter.rect_stroke(screen,3.,Stroke::new(1.,outline),egui::StrokeKind::Inside);
             for d in [-1.,1.] {
-                paint_hand(painter,c+vec2(0.352*d,0.073)*size,size*0.65,hand,0.6,None);
+                paint_hand(painter,p,c+vec2(0.352*d,0.073)*size,size*0.65,hand,0.6,None);
             }
         }
     }

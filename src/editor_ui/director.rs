@@ -437,7 +437,7 @@ impl EditorUi {
             let n = found.len();
             for r in &mut found { r.sound=self.beep_sound; }
             if let Some(origin)=self.e.speech_origin.clone() { self.tag_speech_signals(&origin,&found); }
-            self.e.ranges.extend(found);
+            self.e.add_speech_beeps(found,None);
             details.push(format!("Запикано слов: {n}"));
         }
         if let Some(visual) = result.visual {

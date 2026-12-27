@@ -9,6 +9,9 @@ mod portable;
 mod queue;
 mod rubric;
 mod speech;
+mod context;
+pub(crate) use context::ClipEdge;
+pub(crate) use media::spoken_text;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +24,37 @@ pub(crate) const RULES: &str = "Событие — до 35 баллов, раз�
 
 pub(crate) fn enabled(cfg: &Config) -> bool {
     cfg.neural_enabled && cfg.rate_clips
+}
+/// One local runtime for all transient candidates in a recording. Opening
+/// never installs a model or persists a clip. The ordinary queue sees the
+/// same Review field on the final clip and will not submit it a second time.
+pub(crate) struct Shortlist(portable::Session);
+impl Shortlist {
+    pub(crate) fn open(stop:&std::sync::atomic::AtomicBool)->Result<Self,String>{
+        crate::store::require_neural()?;
+        if stop.load(std::sync::atomic::Ordering::Acquire){return Err("Остановлено.".into());}
+        let session=portable::Session::open(ollama::Local::default(),stop)?;
+        session.model.ready()?;
+        Ok(Self(session))
+    }
+    pub(crate) fn evaluate(&self,path:&std::path::Path,event:Option<u64>,gpu:bool,
+                           stop:&std::sync::atomic::AtomicBool,transcript:Option<String>)->Result<Review,String>{
+        use std::sync::atomic::Ordering;
+        crate::store::require_neural()?;
+        let mut clip=Clip{src:path.to_string_lossy().into_owned(),..Default::default()};
+        if let Some(at)=event {
+            clip.rest.insert("moment_offset".into(),at.into());
+            clip.rest.insert("source_offset".into(),0.into());
+        }
+        let (sample,file)=media::take_with_transcript(&clip,transcript,stop)?;
+        if stop.load(Ordering::Acquire) {return Err("Остановлено.".into());}
+        let review=self.0.model.review(&sample,gpu,stop)?;
+        if stop.load(Ordering::Acquire) || !file.still_owned().unwrap_or(false) {
+            return Err("Исходный фрагмент изменился.".into());
+        }
+        crate::store::require_neural()?;
+        Ok(review)
+    }
 }
 pub(crate) fn eligible(c: &Clip) -> bool {
     !c.id.is_empty()
@@ -54,6 +88,7 @@ struct Reply {
 }
 
 impl Review {
+    pub(crate) fn points(&self)->i32 { rubric::points(self.marks).unwrap_or_default() }
     fn valid(&self) -> bool {
         rubric::points(self.marks).is_some()
             && (1..=16).contains(&self.frames)

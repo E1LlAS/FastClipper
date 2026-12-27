@@ -237,12 +237,13 @@ fn dimensions(e: &Edit) -> (usize, usize) {
     )
 }
 fn base(e: &Edit, slot: usize, at: f64) -> Option<Rect4> {
-    if e.mode == "split" {
+    let index = e.scene_at(at);
+    if e.mode_at_scene(index) == "split" {
         e.preview_scene(at).get(slot).map(|r| r.rect)
-    } else if e.mode == "fill" {
-        Some(e.fill_rect())
+    } else if matches!(e.mode_at_scene(index),"fill"|"crop") {
+        Some(e.scene_geometry(index).as_ref().unwrap_or(e).fill_rect())
     } else {
-        Some(e.crop.unwrap_or(WHOLE))
+        Some(e.crop_at(at).unwrap_or(WHOLE))
     }
 }
 fn view(e: &Edit, slot: usize, at: f64, s: &Settings) -> Rect4 {

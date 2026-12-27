@@ -69,7 +69,7 @@ fn fixture(root:&Path,seconds:u32,size:&str)->Request{
     edit.b=seconds as f64;
     let clip=Clip{id:"qa-source".into(),src:file.into(),files:vec![file.to_string()],login:"qa".into(),title:"Synthetic".into(),
         duration:edit.b,..Default::default()};
-    Request{clip,edit,source,description:"queue fixture".into(),directory:root.join("output"),stamp:"immutable".into(),gpu:false}
+    Request{clip,edit,source,description:"queue fixture".into(),directory:root.join("output"),stamp:"immutable".into(),gpu:false,paired:false}
 }
 
 fn launch(path:&Path,limit:&Arc<AtomicUsize>)->(Queue,Receiver<Event>,std::thread::JoinHandle<()>) {
@@ -110,6 +110,36 @@ fn drain(queue:&Queue,events:&Receiver<Event>,success:usize,fail:usize)->Vec<Cli
     assert_eq!(rendered.len(),success);
     assert_eq!(errors.len(),fail);
     rendered
+}
+
+#[test]
+#[ignore="uses FFmpeg in isolated FC_PROFILE_DIR"]
+fn queue_pair_real_exports_are_distinct_and_publish_both_versions() {
+    let dir=sandbox();
+    let mut request=fixture(&dir.0,2,"320x180");
+    request.edit.set_framing("split");
+    assert!(request.edit.split_scene(1.));
+    request.edit.set_framing("fit");
+    request.edit.output.resolution=Resolution::Hd;
+    request.paired=true;
+    let original=serde_json::to_value(&request.edit).unwrap();
+    let (queue,events,handle)=launch(&dir.0.join("queue"),&Arc::new(AtomicUsize::new(1)));
+    let tickets=queue.submit(request.clone().jobs()).unwrap();
+    assert_eq!(tickets.len(),2);
+    let outputs=drain(&queue,&events,2,0);
+    assert_ne!(outputs[0].id,outputs[1].id);
+    for (tag,shape,aspect) in [("_9x16_edit",(720,1280),"9:16"),("_16x9_edit",(1280,720),"16:9")] {
+        let clip=outputs.iter().find(|c|c.files[0].contains(tag)).unwrap();
+        assert!(clip.title.contains(aspect));
+        let (dur,size,sound)=ff::probe(&clip.files[0]);
+        assert_eq!(size,shape);
+        assert!((dur-2.).abs()<0.1 && sound);
+        assert_eq!(std::fs::read_to_string(Path::new(&clip.files[0]).with_extension("txt")).unwrap(),"queue fixture");
+        println!("Verified {shape:?} with audio in {}",clip.files[0]);
+    }
+    assert_eq!(serde_json::to_value(&request.edit).unwrap(),original);
+    drop(queue);
+    handle.join().unwrap();
 }
 
 #[test]

@@ -11,6 +11,7 @@ enum Action {
     Import(Target, Vec<PathBuf>),
     Desktop(u64, Vec<PathBuf>),
     File(String),
+    Original(String,f64),
     Editor(Box<Clip>, String, bool),
 }
 
@@ -20,7 +21,7 @@ impl Action {
             Self::Import(_, files) | Self::Desktop(_, files) => {
                 (files.first().map(PathBuf::as_path), files.len())
             }
-            Self::File(path) | Self::Editor(_, path, _) => (Some(Path::new(path)), 1),
+            Self::File(path) | Self::Original(path,_) | Self::Editor(_, path, _) => (Some(Path::new(path)), 1),
         };
         let name = first.and_then(Path::file_name).unwrap_or_default().to_string_lossy();
         let mut label: String = name.chars().filter(|ch| !ch.is_control()).take(62).collect();
@@ -153,6 +154,11 @@ impl App {
         self.check_selection(Action::File(path), Some(self.editor.drop_stamp()));
     }
 
+    pub(super) fn open_local_moment(&mut self,path:String,at:f64) {
+        self.cancel_editor_open();
+        self.check_selection(Action::Original(path,at),Some(self.editor.drop_stamp()));
+    }
+
     pub(super) fn video_tools_tick(&mut self, ui: &Ui, now: f64) {
         if self.draining_auxiliary || ui.input(|i| i.viewport().close_requested()) {
             self.video_tools.cancel();
@@ -224,6 +230,7 @@ impl App {
             self.say_hint("Проект изменился. Выбери видео ещё раз.");
             return;
         }
+        let cue=if let Action::Original(_,at)=&item.action {Some(*at)}else{None};
         match item.action {
             Action::Import(target, files) => {
                 if self.drops.active() || (target == Target::Editor && self.editor.on_board()) {
@@ -234,7 +241,7 @@ impl App {
             }
             Action::Desktop(parent, files) => self.start_checked_desktop_import(ui, parent, files),
             Action::Editor(clip, path, chosen) => self.open_editor_checked(*clip, path, chosen, now),
-            Action::File(path) => {
+            Action::File(path) | Action::Original(path,_) => {
                 // Keep the receiver only for this selection. A later selection
                 // or navigation discards the result instead of opening it.
                 let (tx, rx) = mpsc::channel();
@@ -246,7 +253,12 @@ impl App {
                         &engine,
                         RecordingSource::FileOrUrl(path),
                         engine.cfg(),
-                    );
+                    ).map(|mut clip|{
+                        // Travel with this one checked request, never a later selection.
+                        // accept_editor_open consumes the hint before registration.
+                        if let Some(at)=cue {clip.rest.insert("_fc_open_source_at".into(),at.into());}
+                        clip
+                    });
                     let _ = tx.send(result);
                     ctx.request_repaint();
                 });

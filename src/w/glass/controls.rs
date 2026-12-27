@@ -237,12 +237,6 @@ pub(in crate::w) fn checkbox(ui: &Ui, p: &Pal, r: Rect, resp: &Response, on: boo
     let ring = Rect::from_center_size(r.center(), Vec2::splat(radius * 2.));
     ui.painter()
         .add(Face::Check(t.clamp(0., 1.)).shape(ui.painter(), p, ring, radius, optic));
-    // Tiny empty lenses need a visible outline even against a matching
-    // part of the wallpaper. Keep it inside the lens, out of the hit area.
-    let contrast = 0.58 - 0.25 * t.clamp(0., 1.);
-    ui.painter().circle_stroke(
-        ring.center(), radius - 0.68, Stroke::new(1.1, p.text.gamma_multiply(contrast)),
-    );
     tick(
         ui.painter(),
         ring.center(),

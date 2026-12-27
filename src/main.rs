@@ -60,12 +60,20 @@ fn icon() -> egui::IconData {
 }
 
 #[test]
-fn application_icon_has_the_loop_palette_and_transparent_corners() {
+fn application_icon_shows_fastik_with_two_white_eyes() {
     let image = icon();
     assert_eq!((image.width, image.height), (256, 256));
-    assert_eq!(image.rgba[3], 0);
-    for color in [[0x91, 0x46, 0xff, 0xff], [0xfc, 0xf2, 0x53, 0xff]] {
-        assert!(image.rgba.chunks_exact(4).filter(|pixel| **pixel == color).count() > 4096);
+    let pixel = |x: usize, y: usize| {
+        let start = (y * image.width as usize + x) * 4;
+        &image.rgba[start..start + 4]
+    };
+    for (x, y) in [(0, 0), (0, 255), (255, 0), (255, 255)] {
+        assert_eq!(pixel(x, y)[3], 0);
+    }
+    for y in [110, 128, 150] {
+        assert_eq!(pixel(97, y), &[255; 4]);
+        assert_eq!(pixel(128, y), &[0x91, 0x46, 0xff, 0xff]);
+        assert_eq!(pixel(162, y), &[255; 4]);
     }
 }
 

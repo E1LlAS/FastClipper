@@ -16,7 +16,7 @@ pub(crate) fn request(dir:&Path,id:&str)->Request {
     Request {
         clip:Clip{id:id.into(),src:file.clone(),files:vec![file.clone()],..Default::default()},
         edit:Edit{path:file,mode:"frame".into(),b:15.,dur:15.,size:(240,160),..Default::default()},
-        source,description:"QA".into(),directory:dir.join("out"),stamp:id.into(),gpu:false,
+        source,description:"QA".into(),directory:dir.join("out"),stamp:id.into(),gpu:false,paired:false,
     }
 }
 
