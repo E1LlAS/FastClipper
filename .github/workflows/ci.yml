@@ -41,7 +41,7 @@ jobs:
           }
 
   media:
-    name: Windows — склейка синтетических клипов
+    name: Windows — превью и склейка клипов
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
@@ -74,4 +74,6 @@ jobs:
           $env:TEMP = Join-Path $profile 'temp'
           $env:TMP = $env:TEMP
           New-Item $env:APPDATA,$env:TEMP -ItemType Directory -Force | Out-Null
+          cargo "+$env:RUST_VERSION" test --locked app::clip_thumb::tests::failed_and_portrait_decodes_leave_only_the_final_thumbnail -- --ignored --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Thumbnail test failed" }
           cargo "+$env:RUST_VERSION" test --locked compilation::tests::ffmpeg_compilation_preserves_order_duration_and_default_audio -- --ignored --exact --nocapture

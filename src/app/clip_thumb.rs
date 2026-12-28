@@ -405,6 +405,7 @@ fn encode_cover(im: &DynamicImage, out: &Path) -> Option<store::PendingFile> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "Requires FFmpeg. Run by the Windows media job."]
     fn failed_and_portrait_decodes_leave_only_the_final_thumbnail() {
         let d = crate::live::SessionDir::new("portrait-cache").unwrap();
         let file = d.0.join("phone.png");
@@ -417,7 +418,7 @@ mod tests {
         ];
         for (w, h) in [(180, 320), (320, 240), (320, 180)] {
             DynamicImage::new_rgb8(w, h).save(&file).unwrap();
-            let im = load_still(&out, 0., &paths, false).unwrap();
+            let im = load_still(&out, 0., &paths, false).expect("FFmpeg should decode the valid PNG after the broken image");
             assert!(wide(&im));
             assert!(wide(&image::open(&out).unwrap()));
             let names: Vec<_> = d.0.read_dir().unwrap().map(|f| f.unwrap().file_name()).collect();
