@@ -39,7 +39,7 @@ const RAGE_STEP: f32 = 0.4; // шаг остывания
 const BURST_PRE: f32 = 0.18; // вдох и раскалённая вспышка тела перед хлопком
 const BURST_FLY: f32 = 0.72; // трещины и разлёт клочьев
 const CRACK: f32 = 0.07; // из них: по раскалённому телу бегут трещины, куски ещё на месте
-const BURST_GONE: f32 = 2.4; // на месте лого только пунктирный контур
+const BURST_GONE: f32 = 0.33; // на месте лого только пунктирный контур
 const BURST_BACK: f32 = 1.25; // возвращается: маленьким, оглядывается, надувается
 const BACK_IN: f32 = 0.25; // из них: появляется маленьким
 const BACK_PEEK: f32 = 0.85; // до этого момента сидит маленьким и смотрит по сторонам
@@ -62,7 +62,7 @@ const T_THROW: f32 = PL_WIND + 0.25; // бросок; дальше полёт pl
 const PL_AFTER: f32 = 1.75; // после попадания: смех, выдох, руки прячутся
 const PL_MISS: f32 = 2.2;
 const TRAIL: usize = 28; // точек в следе погони // после промаха: досада, руки прячутся
-const LAUGH: f32 = 1.3; // смех: 9–10 толчков на 7.5 Гц, затухают
+const LAUGH: f32 = 1.3; // смех: два смешка, вдох и один большой выдох
 const PL_GAP: f64 = 180.0; // не чаще раза в три минуты
 /// Настройка «Лого может подталкивать курсор самолётиком». Ставит app.rs при загрузке и смене настроек.
 pub static NUDGE_ON: AtomicBool = AtomicBool::new(false);
@@ -77,11 +77,11 @@ const DANCE: f32 = 3.5; // семь долей
 // Сердечко: изредка складывает из розового листа сердечко, показывает его, смущается и прячет за спину.
 const HT_OUT: f32 = 0.35; // руки выезжают из-за спины
 const HT_FRONT: f32 = 0.6; // сошлись перед собой, появился лист
-const HT_FOLD: f32 = 0.3; // один сгиб; их три
+const HT_FOLD: f32 = 0.40; // один сгиб; их три
 const HT_RAISE: f32 = HT_FRONT + 3.0 * HT_FOLD; // сердечко готово, протягивает его зрителю
 const HT_SHOW: f32 = HT_RAISE + 0.35; // держит перед собой, сердечко дважды «тукает»
-const HT_BLUSH: f32 = HT_SHOW + 0.85; // проступают щёчки
-const HT_SHY: f32 = HT_SHOW + 1.3; // отводит взгляд в сторону и вниз, прижимает сердечко к себе
+const HT_BLUSH: f32 = HT_SHOW + 0.55; // проступают щёчки
+const HT_SHY: f32 = HT_SHOW + 1.0; // отводит взгляд в сторону и вниз, прижимает сердечко к себе
 const HT_HIDE: f32 = HT_SHY + 0.7; // прячет за спину
 const HT_TAIL: f32 = 1.5; // после этого: руки убраны, щёчки тают, два быстрых моргания
 const BLUSH: Color32 = Color32::from_rgb(0xff, 0x6e, 0x9c);
@@ -93,7 +93,7 @@ static ABSENCE: AtomicU32 = AtomicU32::new(0);
 /// Пробуждение играет один раз за запуск, у первого нарисованного лого.
 static WAKE_USED: AtomicBool = AtomicBool::new(false);
 
-/// Сколько дней прошло с прошлого запуска. От трёх дней лого встречает спящим, от двух недель потягивается дольше.
+/// Сколько дней прошло с прошлого запуска. Через час встречает спящим, через три дня потягивается дольше.
 pub fn set_absence(days: f32) {
     ABSENCE.store(days.max(0.0).to_bits(), Ordering::Relaxed);
 }
@@ -204,6 +204,9 @@ struct State {
     activity: activities::Routine,
     reaction: milestones::Reaction,
     job_active: bool,
+    // Work and a fresh clip keep the mascot awake even when a prop is off.
+    engaged: bool,
+    quiet: bool,
     init: bool,
     rng: u32,
     last_now: f64,
@@ -323,6 +326,7 @@ struct State {
     nudge_n: u8,     // сколько шагов сдвига курсора осталось
     nudge_v: Vec2,   // весь сдвиг в точках egui
     nudge_acc: Vec2, // остаток дробных пикселей
+    nudge_at: Pos2,  // куда доехал курсор на предыдущем шаге
     bseed: u32, // рисунок трещин этого взрыва
     // только для эмодзи (FC_EMOJI): 1 – глаза-сердечки, 2 – слёзы ручьём, 3 – тёмные очки; в программе всегда 0
     fx: u8,
@@ -367,10 +371,42 @@ pub fn active_logo(ui: &mut Ui, p: &Pal, size: f32, now: f64, busy: bool, clip: 
     draw(ui, p, size, now, Some((busy, clip)));
 }
 
+fn main_state_id() -> egui::Id { egui::Id::unique("fastik_main_state") }
+
+pub(crate) fn suspend_main(ctx: &egui::Context) {
+    job_scenes::suspend(ctx);
+    ctx.data_mut(|d| d.remove::<State>(main_state_id()));
+    milestones::Reaction::default().step(0., false, false, false);
+}
+
+fn viewport_visible(ui: &Ui) -> bool {
+    ui.is_visible() && ui.input(|i| i.viewport().minimized != Some(true)
+        && i.viewport().occluded != Some(true))
+}
+
+fn interactive(ui: &Ui) -> bool {
+    viewport_visible(ui) && ui.is_enabled() && ui.input(|i| i.focused)
+        && ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+}
+
 fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64>)>) {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     // Компактная шапка и боковая панель показывают одного и того же Фастика.
-    let id = if job.is_some() { egui::Id::unique("fastik_main_state") } else { resp.id };
+    let id = if job.is_some() { main_state_id() } else { resp.id };
+    let visible = viewport_visible(ui) && ui.is_rect_visible(r);
+    if !visible || ui.style().animation_time <= 0. {
+        if job.is_some() { suspend_main(ui.ctx()); }
+        else { ui.ctx().data_mut(|d| d.remove::<State>(id)); }
+        if visible {
+            let mut still = State::default();
+            if resp.is_pointer_button_down_on() || resp.clicked() { still.pose.happy = 1.; }
+            still.paint(ui.painter(), r, size, p, p.festive);
+        }
+        return;
+    }
+    let focused = interactive(ui);
+    let calm = CALM.load(Ordering::Relaxed);
+    let game = crate::performance::gaming();
     let frame = ui.ctx().cumulative_frame_nr();
     let mut s = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_default();
     let cue = job.and_then(|_| job_scenes::prepare(ui, p, now));
@@ -379,37 +415,47 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     if !(s.init && s.frame == frame) {
         let v = id.value();
         let inp = Inp {
-            ptr: ui.ctx().pointer_latest_pos(),
-            hovered: resp.hovered(),
-            down: resp.is_pointer_button_down_on(),
-            clicked: resp.clicked(),
+            ptr: ui.ctx().pointer_latest_pos().filter(|_| focused),
+            hovered: focused && resp.hovered(),
+            down: focused && resp.is_pointer_button_down_on(),
+            clicked: focused && resp.clicked(),
             c: r.center(),
             size,
             now,
             seed: (v as u32) ^ ((v >> 32) as u32),
             win: ui.ctx().content_rect(),
-            focused: ui.ctx().input(|i| i.focused),
+            focused,
             busy: ui.ctx().egui_is_using_pointer()
                 || ui.ctx().egui_wants_keyboard_input()
                 || ui.ctx().dragged_id().is_some()
                 || ui.ctx().memory(|m| m.focused().is_some())
-                || ui.ctx().input(|i| i.pointer.any_down()),
+                || egui::Popup::is_any_open(ui.ctx())
+                || ui.ctx().input(|i| i.pointer.any_down() || i.any_touches()
+                    || !i.keys_down.is_empty() || i.smooth_scroll_delta != Vec2::ZERO
+                    || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))),
             ppp: ui.ctx().pixels_per_point(),
         };
         s.activity.configure(p.scenes);
+        // A clip has only one opportunity to wake the face. Routine::step
+        // consumes its timestamp after this decision, including while hidden.
+        s.engaged = focused && !calm && job.is_some_and(|(work, clip)| {
+            work || (!inp.hovered && s.activity.fresh_clip(now, clip))
+        });
+        s.quiet = !focused || calm || game || job.is_none();
+        if !demo_on() && (s.quiet || s.engaged || s.job_active || (inp.busy && !inp.down && !inp.clicked)) {
+            s.cancel_tricks(!focused || calm || s.job_active);
+        }
         s.think(&inp, frame, demo_on());
         if let Some((busy, clip)) = job {
-            let free = (inp.focused || s.mode == Mode::Asleep) && !inp.down && !inp.clicked && !CALM.load(Ordering::Relaxed)
+            let free = (focused || s.mode == Mode::Asleep) && !inp.down && !inp.clicked && !calm
                 && !demo_on() && !s.pl && !s.dn && !s.ht && !s.wk && !s.burst && s.hands < 0.01
                 && s.rage == 0 && s.emo == Emo::None && s.mode != Mode::Drowsy;
             // В фоне разрешён только сон. Запуск ноутбука здесь переключал
             // Asleep → Watch → Asleep, потому что Watch уже требует фокуса.
             let job_scene = s.job_active;
-            let show_work = busy && inp.focused;
-            s.activity.step(now, show_work, clip, free && !job_scene, !inp.busy, s.still_t, inp.seed, s.mode == Mode::Asleep, !inp.hovered);
-            let visible = crate::w::motion(ui) && !demo_on() && ui.input(|i| {
-                i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true)
-            });
+            let show_work = busy && focused;
+            s.activity.step(now, show_work, clip, free && !job_scene, !inp.busy && !game, s.still_t, inp.seed, s.mode == Mode::Asleep, !inp.hovered);
+            let visible = focused && !calm && !game && !demo_on();
             let occupied = job_scene || s.pl || s.dn || s.ht || s.wk || s.burst || s.rage > 0
                 || s.hands > 0.01 || matches!(s.mode, Mode::Asleep | Mode::Drowsy);
             let expressive = free && !s.activity.playing();
@@ -425,7 +471,8 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     } else if job.is_some() && !s.burst {
         s.reaction.paint(ui.painter(), r, p);
     }
-    if s.pl && s.pl_t >= T_THROW || s.dn || s.mode == Mode::Asleep {
+    if !s.job_active && (demo_on() || !s.quiet)
+        && (s.pl && s.pl_t >= T_THROW || s.dn || s.mode == Mode::Asleep) {
         // самолётик, ноты и «z z z» летят поверх всего интерфейса; слой только рисует и ввод не перехватывает
         let fx = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id.with("fx")));
         if s.pl && s.pl_t >= T_THROW {
@@ -437,9 +484,9 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     let wake = if p.festive && size>=44. && s.mode != Mode::Asleep { s.wake.min(0.12) } else { s.wake };
     let asleep = s.mode == Mode::Asleep;
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
-    if asleep {
+    if asleep && !calm {
         sleep_repaint(ui);
-    } else if wake.is_finite() {
+    } else if wake.is_finite() && (!asleep || s.pose.shut < 0.99) {
         request_motion_frame(ui,wake.clamp(FRAME, 3600.0));
     }
 }
@@ -447,19 +494,15 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
 fn request_motion_frame(ui:&Ui, seconds:f32) {
     // Limit only the mascot's wakeups. User input and video playback still
     // have independent clocks. Do not disturb ongoing scenes when refocusing.
-    let (visible,focused)=ui.input(|i| (
-        i.viewport().minimized!=Some(true) && i.viewport().occluded!=Some(true),
-        i.focused,
-    ));
-    if !visible { return; }
+    if !interactive(ui) || ui.style().animation_time <= 0. { return; }
     let game=crate::performance::gaming();
-    let delay=if game { seconds.max(if focused {1./24.} else {1./10.}) }
+    let delay=if game { seconds.max(1./24.) }
         else if CALM.load(Ordering::Relaxed) { seconds.max(1./20.) } else {seconds};
     ui.ctx().request_repaint_after(Duration::from_secs_f32(delay));
 }
 
 fn sleep_repaint(ui: &Ui) {
-    request_motion_frame(ui,1./60.);
+    request_motion_frame(ui, FRAME);
 }
 
 /// По клику переключаем сценки независимо от поведения в боковой панели.
@@ -508,6 +551,7 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
         r
     });
     let r = row.inner;
+    if !ui.is_rect_visible(r) || !viewport_visible(ui) { return; }
     let id = ui.scope_id().with("fastik_settings_preview");
     let response = ui.interact(row.response.rect, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -522,7 +566,10 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
         *a
     });
     response.on_hover_text("Нажми, чтобы посмотреть следующую сценку");
-    if st.activity.sleeping() { st.pose.shut = 1.; sleep_repaint(ui); }
+    if st.activity.sleeping() {
+        st.pose.shut = 1.;
+        if st.activity.playing() || !CALM.load(Ordering::Relaxed) { sleep_repaint(ui); }
+    }
     else if st.activity.playing() { request_motion_frame(ui,FRAME); }
     st.paint(ui.painter(), r, PREVIEW_SIZE, p, p.festive);
 }
@@ -560,17 +607,43 @@ impl State {
         self.shake_t = 0.0;
     }
 
+    fn cancel_tricks(&mut self, stop_burst: bool) {
+        self.nudge_n = 0;
+        self.revenge = 0.;
+        if self.pl || self.dn || self.ht || self.wk || (stop_burst && (self.burst || self.rage > 0 || self.combo > 0)) {
+            self.pl = false;
+            self.dn = false;
+            self.ht = false;
+            self.wk = false;
+            self.hands = 0.;
+            self.laugh_t = 10.;
+            self.emo = Emo::None;
+            self.still_t = 0.;
+            self.hover_t = 0.;
+            self.mode = Mode::Watch;
+            if stop_burst {
+                self.burst = false;
+                self.combo = 0;
+                self.rage = 0;
+                self.swell = 0.;
+                self.shake_t = 10.;
+            }
+        }
+    }
+
     fn think(&mut self, inp: &Inp, frame: u64, demo: bool) {
         // Пропуск кадра при смене панели не прерывает жест. После долгой
         // паузы не воспроизводим запоздалый бросок или движение курсора.
-        let stale = frame > self.frame + 1 && inp.now - self.last_now > 1.0;
+        let stale = inp.now - self.last_now > 1.0 &&
+            (frame > self.frame + 1 || self.pl || self.nudge_n > 0);
         if !self.init || stale || inp.now < self.last_now {
             let seed = if self.rng != 0 { self.rng } else { (inp.seed ^ (inp.now * 1000.0) as u32) | 1 };
             // При возврате на вкладку сохраняем часы занятия, но не старые жесты мыши.
             let activity = if inp.now >= self.last_now { self.activity } else { Default::default() };
             let job_active = self.job_active;
             let reaction = if inp.now >= self.last_now { self.reaction } else { Default::default() };
-            *self = State { init: true, rng: seed, last_now: inp.now, activity, reaction, job_active, ..Default::default() };
+            *self = State { init: true, rng: seed, last_now: inp.now, activity, reaction, job_active,
+                engaged: self.engaged, quiet: self.quiet, ..Default::default() };
             self.blink_in = 1.2 + self.rnd() * 2.5;
             self.glance_in = 1.0 + self.rnd();
             self.away_at = AWAY_MIN + self.rnd() * AWAY_RND;
@@ -588,7 +661,7 @@ impl State {
             if !demo && !WAKE_USED.swap(true, Ordering::Relaxed) {
                 let days = f32::from_bits(ABSENCE.load(Ordering::Relaxed));
                 // не открывали хотя бы час: встречает спящим
-                if days >= 1.0 / 24.0 && !CALM.load(Ordering::Relaxed) {
+                if days >= 1.0 / 24.0 && !self.quiet && !self.engaged && !self.job_active && !CALM.load(Ordering::Relaxed) {
                     // давно не виделись: встречает спящим
                     self.wk = true;
                     self.wk_t = -1.0;
@@ -616,7 +689,7 @@ impl State {
         if demo && burst_demo() {
             // показ взрыва по шагам: ярость, осколки, пусто, возвращение
             // отрицательное – уровень ярости (-2 = ярость 2), иначе момент burst_t; T_END и больше – уже вернулось
-            const T: [f32; 11] = [-2.0, -4.0, 0.15, T_FLY + 0.05, T_FLY + 0.11, T_FLY + 0.25, T_FLY + 0.5, T_GONE + 1.2, T_BACK + 0.42, T_BACK + 0.97, 9.0];
+            const T: [f32; 11] = [-2.0, -4.0, 0.15, T_FLY + 0.05, T_FLY + 0.11, T_FLY + 0.25, T_FLY + 0.5, T_GONE + BURST_GONE*0.68, T_BACK + 0.42, T_BACK + 0.97, 9.0];
             let k = ((i.now / DEMO_STEP) as usize).min(T.len() - 1);
             self.mode = Mode::Watch;
             if T[k] < 0.0 {
@@ -753,7 +826,7 @@ impl State {
         } else if self.burst {
             // пока стоит один контур, кадр нужен только к возвращению; всё остальное – каждый кадр
             let t = self.burst_t;
-            if t > T_GONE + 0.5 && t < T_BACK { T_BACK - t + 0.005 } else { 0.0 }
+            if t > T_GONE + 0.26 && t < T_BACK { T_BACK - t + 0.005 } else { 0.0 }
         } else if self.swell > 0.01 || self.rage > 0 || self.pl || self.dn || self.ht || self.wk && self.wk_t >= 0.0 || self.hands > 0.005 || self.nudge_n > 0 {
             0.0
         } else {
@@ -833,13 +906,18 @@ impl State {
                 self.anchor = pp;
             }
         }
+        // Keep real motion separate from suppressing a startle while acting.
+        // A moving cursor can dodge a plane and wake the sleeping mascot.
+        let raw_moved = moved;
+        self.quiet_t = if speed < 40. && !raw_moved && i.ptr.is_some() {
+            self.quiet_t + el
+        } else { 0. };
         if !i.down && !i.clicked && ((self.activity.playing() && !self.activity.sleeping()) || self.dn || self.ht || self.pl || self.wk || self.job_active || self.emo != Emo::None || (self.mode == Mode::Asleep && (i.hovered || self.was_hov))) {
             moved = false;
             speed = 0.0;
         }
-        let left = self.prev_ptr.is_some() && i.ptr.is_none();
+        let left = i.focused && self.prev_ptr.is_some() && i.ptr.is_none();
         self.prev_ptr = i.ptr;
-        self.quiet_t = if speed < 40.0 { self.quiet_t + el } else { 0.0 };
         // лопнуло: пока не вернётся, на курсор и клики не отвечает, эмоции ведёт сам взрыв
         if self.burst {
             self.burst_t += el;
@@ -870,15 +948,17 @@ impl State {
                 self.nudge_acc += self.nudge_v * W[W.len() - n] * i.ppp;
                 let (dx, dy) = (self.nudge_acc.x.round(), self.nudge_acc.y.round());
                 self.nudge_acc -= vec2(dx, dy);
-                os_nudge(dx as i32, dy as i32);
-                self.nudge_n -= 1;
+                let at = i.ptr.expect("may_nudge requires a pointer");
+                if os_nudge(dx as i32, dy as i32, at.to_vec2() * i.ppp) {
+                    self.nudge_n -= 1;
+                    self.nudge_at = at + vec2(dx, dy) / i.ppp;
+                    self.anchor = self.nudge_at;
+                    self.prev_ptr = Some(self.nudge_at);
+                } else {
+                    self.nudge_n = 0;
+                }
             } else {
                 self.nudge_n = 0;
-            }
-            // сдвиг сделали мы сами: за движение пользователя его не считаем
-            self.prev_ptr = None;
-            if let Some(pp) = i.ptr {
-                self.anchor = pp + rest;
             }
         }
         self.revenge = (self.revenge - el).max(0.0);
@@ -903,10 +983,8 @@ impl State {
                     self.still_t = 0.0;
                     return;
                 }
-                if self.pl_chase {
-                    if let Some(pp) = i.ptr {
-                        self.pl_target = pp;
-                    }
+                if self.pl_chase && let Some(pp) = i.ptr {
+                    self.pl_target = pp;
                 }
             }
             if before < T_THROW && self.pl_t >= T_THROW {
@@ -952,7 +1030,8 @@ impl State {
                 }
             } else {
                 let timp = T_THROW + self.pl_dur;
-                if before < timp && stirred {
+                let dodged = i.ptr.is_none_or(|pp| pp.distance(self.pl_target) > 3.);
+                if before < timp && (stirred || dodged) {
                     self.pl_hit = false; // курсор ушёл, пока самолётик летел: промах
                     self.pl_end = 1;
                 }
@@ -965,10 +1044,11 @@ impl State {
                 let fly = if self.pl_chase { vec2(self.ch_a.cos(), self.ch_a.sin()) } else { (self.pl_target - self.pl_from).normalized() };
                 let d = fly * (8.0 + 7.0 * self.rnd());
                 // в погоне курсор двигаем, только если он сам уже почти стоял последние 150 мс
-                if (!self.pl_chase || self.quiet_t > 0.15) && self.may_nudge(i, d) {
+                if self.quiet_t > 0.15 && self.may_nudge(i, d) {
                     self.nudge_n = 4;
                     self.nudge_v = d;
                     self.nudge_acc = Vec2::ZERO;
+                    self.nudge_at = self.pl_target;
                 }
             }
             if !self.pl_hit && before < timp && self.pl_t >= timp {
@@ -995,7 +1075,7 @@ impl State {
             if before < 0.0 {
                 // спит, пока курсор не шевельнётся в окне; если так и не шевельнулся – проснётся сам
                 self.wk_wait += el;
-                if moved && i.ptr.is_some_and(|pp| i.win.contains(pp)) || i.clicked || self.wk_wait > 6.0 {
+                if raw_moved && i.ptr.is_some_and(|pp| i.win.contains(pp)) || i.clicked || self.wk_wait > 6.0 {
                     self.wk_t = 0.0;
                 }
             } else {
@@ -1072,9 +1152,10 @@ impl State {
         }
         let active = moved || left || i.clicked || i.down;
         let touch = i.clicked || i.down;
-        let scripted = self.job_active || self.activity.playing()
+        let scripted = self.job_active || self.engaged || self.activity.playing()
             || !touch && (self.reaction.animating_face() || (self.mode == Mode::Asleep && i.hovered));
-        let blanket_motion = self.activity.sleeping() && self.activity.playing() && !i.clicked && !i.down;
+        let blanket_motion = !self.engaged && !self.job_active && self.activity.sleeping()
+            && self.activity.playing() && !i.clicked && !i.down;
 
         // --- что-то произошло: «поймали» на том, что отвернулся, или разбудили ---
         if active && !scripted && self.emo == Emo::None {
@@ -1095,7 +1176,7 @@ impl State {
                 Mode::Drowsy => self.blink_in = 0.0,
                 // проспал больше минуты и его не трогали: просыпается не спеша –
                 // моргает, потягивается, зевает и радуется, как после долгого отсутствия
-                Mode::Asleep if !touch && self.still_t > ASLEEP_AT + 60.0 => {
+                Mode::Asleep if !touch && !self.quiet && self.still_t > ASLEEP_AT + 60.0 => {
                     self.wk = true;
                     self.wk_t = 0.0;
                     self.wk_wait = 0.0;
@@ -1116,9 +1197,9 @@ impl State {
                 _ => {}
             }
         }
-        if active && !blanket_motion {
+        if (active && !blanket_motion) || self.engaged {
             self.still_t = 0.0;
-            self.away_at = AWAY_MIN + self.rnd() * AWAY_RND;
+            if active { self.away_at = AWAY_MIN + self.rnd() * AWAY_RND; }
         } else {
             // курсор стоит или его нет в окне: время покоя идёт в обоих случаях,
             // иначе свёрнутое в фон приложение вечно перерисовывалось бы ради взглядов по сторонам
@@ -1139,7 +1220,7 @@ impl State {
 
         // --- испуг: курсор влетел прямо на лого. Пролёт мимо к кнопкам не считается ---
         self.startle_cd = (self.startle_cd - el).max(0.0);
-        if !scripted && i.hovered && !self.was_hov && speed > STARTLE_ENTER && self.startle_cd <= 0.0 && matches!(self.emo, Emo::None | Emo::Caught) {
+        if !self.quiet && !scripted && i.hovered && !self.was_hov && speed > STARTLE_ENTER && self.startle_cd <= 0.0 && matches!(self.emo, Emo::None | Emo::Caught) {
             self.set_emo(Emo::Startled, 0.6);
             // отшатывается от курсора
             self.kick(i.dir().map_or(vec2(0.0, -0.07), |d| -d * 0.07));
@@ -1149,7 +1230,10 @@ impl State {
         self.was_hov = i.hovered;
 
         // --- клики: серия быстрых кликов наращивает реакцию ---
-        if i.clicked {
+        if i.clicked && self.quiet {
+            self.combo = 0;
+            self.set_emo(Emo::Happy, 0.9);
+        } else if i.clicked {
             self.combo = if i.now - self.last_click < COMBO_GAP { self.combo.saturating_add(1) } else { 1 };
             self.last_click = i.now;
             if self.emo == Emo::Annoyed {
@@ -1171,7 +1255,7 @@ impl State {
             } else {
                 self.pop((0.11 + 0.012 * self.combo as f32).min(0.16));
                 match self.combo {
-                    1..=2 => self.set_emo(Emo::Happy, 0.9),
+                    1..=2 => self.set_emo(Emo::Happy, 0.74),
                     3..=4 => self.set_emo(Emo::Surprised, 0.8),
                     5..=7 => self.set_emo(Emo::Dizzy, 1.6),
                     _ => {
@@ -1210,7 +1294,7 @@ impl State {
         // --- фоновый режим. Пороги не дребезжат: still_t и hover_t только растут до сброса ---
         self.hover_t = if !scripted && i.hovered && !i.down { self.hover_t + el } else { 0.0 };
         // Подтягивание одеяла требует перерисовки, но не будит Фастика.
-        let occupied = self.job_active || (self.activity.playing() && !self.activity.sleeping());
+        let occupied = self.job_active || self.engaged || (self.activity.playing() && !self.activity.sleeping());
         let mode = if blanket_motion {
             Mode::Asleep
         } else if occupied {
@@ -1235,7 +1319,8 @@ impl State {
             self.enter(mode, i.dir());
         }
         // --- не пора ли запустить самолётик: курсор давно стоит в окне, в стороне от лого, человек ничем не занят ---
-        let ok = !self.job_active && !CALM.load(Ordering::Relaxed) && i.focused && !i.busy && !i.hovered && i.ptr.is_some_and(|pp| i.win.shrink(8.0).contains(pp) && (pp - i.c).length() > i.size * 1.5);
+        if self.quiet || self.engaged || self.job_active { return; }
+        let ok = !CALM.load(Ordering::Relaxed) && i.focused && !i.busy && !i.hovered && i.ptr.is_some_and(|pp| i.win.shrink(8.0).contains(pp) && (pp - i.c).length() > i.size * 1.5);
         if ok && (self.emo == Emo::None || self.revenge > 0.0 && self.emo != Emo::Sorry) && self.rage == 0 && self.peer_left <= 0.0 {
             let last = f64::from_bits(PLANE_LAST.load(Ordering::Relaxed));
             let due = !self.activity.playing() && self.mode == Mode::Away && self.still_t > self.pl_at && i.now - last > PL_GAP;
@@ -1288,59 +1373,88 @@ impl State {
         };
     }
 
-    /// Танец в этот миг: смещение тела (доли размера), растяжение по вертикали и поворот
-    /// (1 – лицом, 0 – ребром, -1 – спиной).
-    fn dance(&self) -> (Vec2, f32, f32) {
-        use std::f32::consts::{PI, TAU};
-        if !self.dn {
-            return (Vec2::ZERO, 0.0, 1.0);
-        }
+    /// Взгляд выбирает сторону, ладонь ведёт жест, корпус переносит вес.
+    /// Паузы оставляют время прочитать позу даже на значке 32 px.
+    fn dance(&self) -> DancePose {
+        let mut d = DancePose::default();
+        if !self.dn { return d; }
         let t = self.dn_t;
-        let ph = (t / BEAT).fract();
-        let beat = (t / BEAT) as i32;
-        // на долю тело приседает, между долями вытягивается и чуть подпрыгивает
-        let c = -(TAU * ph).cos();
-        let env = smooth(t / 0.2) * (1.0 - smooth((t - (DANCE - 0.25)) / 0.25));
-        let mut st = 0.07 * c;
-        let mut off = vec2(0.06 * (PI * t / BEAT).sin(), -0.035 * c.max(0.0));
-        let mut turn = 1.0;
+        let hold = |a, b, c, e| gesture(t, a, b, c, e);
+        let hop = |start: f32, end: f32| {
+            let u = ((t - start) / (end - start)).clamp(0., 1.);
+            4. * u * (1. - u)
+        };
         match self.dn_var {
             0 => {
-                if (2..4).contains(&beat) {
-                    // поводит плечами: 4 раза в секунду и мягко. Прежние 12 Гц при 30 кадрах в секунду
-                    // превращались в случайную дрожь
-                    let k = smooth((t - 2.0 * BEAT) / 0.15) * (1.0 - smooth((t - 4.0 * BEAT + 0.15) / 0.15));
-                    off.x += 0.022 * (TAU * 4.0 * t).sin() * k;
-                }
-                if beat >= 6 {
-                    // прыжок с позой
-                    off.y -= 0.12 * (PI * ph).sin();
-                    st += 0.05 * (PI * ph).sin();
-                }
+                // Два шага разной ширины, приготовление, прыжок и мягкая посадка.
+                let l = hold(0.18, 0.44, 0.73, 1.02);
+                let r = hold(0.89, 1.18, 1.51, 1.81);
+                let ready = hold(2.07, 2.32, 2.4, 2.52);
+                let land = hold(2.95, 3.04, 3.06, 3.32);
+                let arms = hold(2.37, 2.62, 2.82, 3.12);
+                // Сначала отрыв с места, затем перенос веса. К касанию боковая скорость уже нулевая.
+                let travel = -0.105*hold(0.30,0.525,0.991,1.209)
+                    + 0.09*hold(0.991,1.209,2.58,2.89);
+                let airborne = |a,b| {
+                    let k = hop(a,b);
+                    k*(0.62 + 0.38*k)
+                };
+                d.offset = vec2(travel, -0.104*airborne(0.25,0.57)
+                    - 0.129*airborne(0.96,1.24) - 0.153*airborne(2.52,2.95));
+                d.compression = 0.073*ready + 0.059*land
+                    + 0.047*hold(0.07,0.16,0.175,0.25) + 0.037*hold(0.765,0.86,0.88,0.96)
+                    + 0.066*hold(0.57,0.66,0.68,0.83) + 0.054*hold(1.24,1.34,1.37,1.57);
+                d.arms = [l*0.81 + arms, r + arms];
+                d.gaze = vec2(-0.86*hold(0.,0.17,0.63,0.92) + 0.82*hold(0.72,0.94,1.4,1.75),
+                    -0.75*hold(2.02,2.24,2.63,2.95));
+                d.joy = hold(1.23,1.34,1.56,1.74) + hold(2.58,2.73,3.07,3.36);
             }
-            1 => off.x = 0.055 * (PI * t / BEAT).cos(), // клонится к поднятой руке
+            1 => {
+                // Диско. Длинный жест вправо, короткий ответ слева и двойной акцент.
+                let r = hold(0.19,0.45,0.88,1.15) + hold(1.82,1.99,2.08,2.3);
+                let l = hold(0.98,1.22,1.52,1.82) + hold(2.19,2.34,2.43,2.65);
+                let finale = hold(2.55,2.81,3.09,3.38);
+                let counter = hold(1.70,1.98,2.09,2.34) - hold(2.13,2.34,2.44,2.69);
+                let dip = hold(0.86,1.035,1.045,1.23);
+                d.offset = vec2(0.091*(r-l) - 0.17*counter - 0.036*dip,
+                    -0.045*(r+l) + 0.05*dip - 0.067*finale);
+                d.compression = 0.057*(hold(0.82,1.01,1.05,1.23) + hold(2.35,2.5,2.54,2.69));
+                d.arms = [l + finale*0.12, r + finale];
+                d.gaze = vec2(0.86*(hold(0.,0.17,0.76,1.05) - hold(0.87,1.07,1.44,1.77)
+                    + hold(1.63,1.85,2.,2.21) - hold(2.05,2.23,2.39,2.6)), -0.55*(r+l));
+                d.joy = hold(0.53,0.65,0.86,1.01) + hold(2.69,2.84,3.11,3.34);
+            }
             _ => {
-                if t < 1.5 {
-                    // покачивается из стороны в сторону, 3.5 раза в секунду, к обороту затихает
-                    off.x = 0.03 * (TAU * 3.5 * t).sin() * (1.0 - smooth((t - 1.25) / 0.25));
-                    st *= 0.6;
-                } else if t < 2.5 {
-                    // оборот вокруг себя: ширина проходит через ноль, со спины глаз не видно
-                    turn = (TAU * smooth(t - 1.5)).cos();
-                    off.x = 0.0;
-                    st *= 0.3;
-                } else {
-                    off.x = 0.0;
-                }
+                // Волна переходит с левой ладони на правую. После паузы — поклон.
+                let l = hold(0.24,0.56,0.61,0.98);
+                let wave = hold(0.48,0.76,0.91,1.18);
+                let r = hold(0.82,1.08,1.23,1.51);
+                // Возврат идёт медленнее. У поклона сохраняется нижняя опора.
+                let pass = hold(1.27,1.49,1.58,1.88);
+                let reply = hold(1.53,1.75,1.80,2.13);
+                let bow = hold(2.38,2.69,2.92,3.28);
+                let open = hold(1.89,2.16,2.32,2.60);
+                d.offset = vec2(-0.073*l + 0.083*r - 0.05*reply, -0.116*wave - 0.071*pass);
+                d.compression = 0.090*bow + 0.042*hold(0.24,0.38,0.41,0.55);
+                d.arms = [l + 0.79*reply + 0.66*open, r + 0.66*open];
+                d.gaze = vec2(-0.91*hold(0.05,0.24,0.50,0.79) + 0.95*hold(0.6,0.88,1.09,1.40)
+                    - 0.62*hold(1.16,1.46,1.65,1.92), -0.75*wave + bow);
+                d.joy = hold(1.94,2.12,2.30,2.46) + hold(2.94,3.11,3.19,3.42);
             }
         }
-        (off * env, st * env, turn)
+        d
     }
 
     /// Можно ли сейчас сдвинуть настоящий курсор на `d` точек: настройка включена, окно в фокусе, человек
     /// ничего не тянет, не печатает и не держит кнопку, курсор в окне и после сдвига останется в нём.
     fn may_nudge(&self, i: &Inp, d: Vec2) -> bool {
-        NUDGE_ON.load(Ordering::Relaxed) && i.focused && !i.busy && !i.down && i.ptr.is_some_and(|pp| i.win.contains(pp) && i.win.shrink(6.0).contains(pp + d))
+        let expected = if self.nudge_n == 0 { self.pl_target } else { self.nudge_at };
+        NUDGE_ON.load(Ordering::Relaxed) && !CALM.load(Ordering::Relaxed)
+            && !self.quiet && !self.engaged && !self.job_active && self.pl && self.pl_hit
+            && i.focused && !i.busy && !i.down && !i.clicked && !i.hovered
+            && i.ppp.is_finite() && i.ppp > 0.
+            && i.ptr.is_some_and(|pp| pp.distance(expected) * i.ppp <= 1.5
+                && i.win.contains(pp) && i.win.shrink(6.).contains(pp + d))
     }
 
     /// Начало номера с сердечком: запоминаем, в какой стороне зритель.
@@ -1368,7 +1482,7 @@ impl State {
 
     /// Где сердечко, пока его показывают (доли размера от центра тела), и его масштаб.
     fn ht_heart(&self, t: f32) -> (Vec2, f32) {
-        let fold = vec2(0.0, 0.27);
+        let fold = PAPER_AT;
         if t < HT_RAISE {
             return (fold, 1.0);
         }
@@ -1376,13 +1490,9 @@ impl State {
         let show = vec2(self.ht_dir * 0.05, 0.43);
         let k = smooth((t - HT_RAISE) / (HT_SHOW - HT_RAISE));
         // «тук-тук»: два удара
-        let mut beat = 0.0;
-        for at in [HT_SHOW + 0.35, HT_SHOW + 0.8] {
-            let x = (t - at) / 0.24;
-            if (0.0..1.0).contains(&x) {
-                beat = (std::f32::consts::PI * x).sin().powi(2);
-            }
-        }
+        let u = t - HT_SHOW;
+        let beat = gesture(u, 0.23, 0.32, 0.34, 0.49)
+            + 0.61 * gesture(u, 0.53, 0.61, 0.63, 0.85);
         // смутилось: сердечко опускается и «сдувается» до обычного размера, щёчки над ним остаются на виду
         let shy = smooth((t - HT_SHY) / 0.3);
         let c = fold + (show - fold) * k + (vec2(0.0, 0.45) - show) * shy;
@@ -1398,12 +1508,7 @@ impl State {
         } else if t < HT_FRONT {
             (rest + (front - rest) * smooth((t - HT_OUT) / (HT_FRONT - HT_OUT)), true)
         } else if t < HT_RAISE {
-            // сгибает так же, как самолётик: руки по очереди сходятся к середине листа
-            let ph = (t - HT_FRONT) / HT_FOLD;
-            let k = ph.fract();
-            let tap = if k < 0.45 { (std::f32::consts::PI * k / 0.45).sin() } else { 0.0 };
-            let lead = if (ph as i32 % 2 == 0) == (s < 0.0) { 1.0 } else { 0.45 };
-            (front + vec2(-s * 0.12, -0.07) * (tap * lead), true)
+            (Fold::at(t, true).grip(front, s), true)
         } else {
             // держит сердечко с боков, чуть ниже середины
             let (c, sc) = self.ht_heart(t);
@@ -1417,24 +1522,25 @@ impl State {
     fn ht_item(&self) -> Option<(Vec2, f32, usize, bool, f32)> {
         let (t, h) = (self.ht_t, self.ht_hide);
         let tt = t.min(h);
-        if !self.ht || tt < HT_FRONT - 0.08 {
+        if !self.ht || tt <= HT_FRONT - 0.135 {
             return None; // листа ещё нет: если застали так рано, прятать нечего
         }
-        let ph = ((tt - HT_FRONT) / HT_FOLD).max(0.0);
-        let stage = if tt < HT_RAISE { (ph as usize).min(2) } else { 3 };
+        let fold = Fold::at(tt, true);
+        let stage = fold.stage;
         let (c, sc) = self.ht_heart(tt);
         if t < h {
-            let k = ph.fract();
-            let sq = if stage < 3 && t >= HT_FRONT && k < 0.3 { 1.0 - 0.45 * (std::f32::consts::PI * k / 0.3).sin() } else { 1.0 };
-            return Some((c, sc, stage, true, sq));
+            if fold.reveal < 0.09 { return None; }
+            return Some((c, sc * fold.reveal, stage, true, fold.thickness()));
         }
         // прячет: сердечко уезжает вместе с рукой вбок и за спину
         let hs = self.ht_hs;
-        let k = smooth((t - h) / 0.14);
+        let k = smooth((t - h) / 0.2);
         let (hp, top) = self.hand(hs);
         let off = (c - self.ht_hand(hs, h).0) * (1.0 - k);
         let hd = self.hands.clamp(0.0, 1.0);
-        Some((hp + off - vec2(hs * 0.12 * (1.0 - hd), 0.0), lerp(sc, 0.85, k), stage, top, 1.0))
+        if fold.reveal < 0.09 { return None; }
+        Some((hp + off - vec2(hs * 0.12 * (1.0 - hd), 0.0),
+            lerp(sc, 0.85, k)*fold.reveal, stage, top, fold.thickness()))
     }
 
     /// Не пора ли выкинуть спонтанный номер (танец или сердечко): раз в 4–8 минут, когда окно в фокусе
@@ -1476,7 +1582,10 @@ impl State {
         self.pl_target = target;
         self.pl_top = i.win.top() + 8.0;
         self.pl_th = if dir.x < 0.0 { -1.0 } else { 1.0 };
-        self.pl_from = i.c + (vec2(self.pl_th * 0.64, -0.2) + dir * 0.2 + vec2(0.0, -0.13)) * i.size;
+        // Точка старта — центр сложенного самолётика в ладони в момент выпуска.
+        // Тот же вектор используется на замахе, поэтому крыло не перескакивает.
+        let lift = i.c + vec2(self.pl_th*0.64, -0.33)*i.size;
+        self.pl_from = lift + (target-lift).normalized() * (0.2*i.size);
         let dist = (target - self.pl_from).length();
         // фигуру выбираем по расстоянию: на коротком пути петлю не развернуть
         let r = self.rnd();
@@ -1544,7 +1653,12 @@ impl State {
                 bez(arc, b, q) + f * (r * th.sin()) + n * (r * (1.0 - th.cos()))
             }
             // бочка: путь почти прямой, самолётик покачивается и переворачивается (см. plane_roll)
-            2 => bez(arc, b, e) + n * (5.0 * (TAU * smooth((e - 0.3) / 0.4)).sin()),
+            2 => {
+                // На коротком пути полный боковой размах резко менял направление носа.
+                // Даже вблизи курсора крыло делает полный оборот, а ось только слегка качается.
+                let sway = (dist * 0.018).min(5.0);
+                bez(arc, b, e) + n * (sway * Self::roll_phase(e).sin())
+            }
             // змейка: заходит на цель буквой S
             3 => a + v * e + n * ((dist * 0.12).clamp(20.0, 50.0) * (TAU * e).sin() * (1.0 - 0.5 * e)),
             // горка: набирает высоту, зависает и пикирует на цель
@@ -1572,13 +1686,26 @@ impl State {
             }
             _ => bez(arc, b, e),
         };
-        p.y = p.y.max(self.pl_top);
+        // У низкой шапки верхняя часть дуги плавно уплощается. Жёсткое
+        // ограничение высоты обрезало петлю длинным горизонтальным отрезком.
+        let baseline = lerp(a.y, b.y, e).max(self.pl_top);
+        let room = baseline - self.pl_top;
+        let rise = baseline - p.y;
+        if rise > 0.65*room {
+            let extra = (rise-0.65*room).max(0.);
+            let span = 0.35*room;
+            p.y = self.pl_top + span*span/(span + extra).max(0.001);
+        }
         p
+    }
+
+    fn roll_phase(e: f32) -> f32 {
+        std::f32::consts::TAU * smooth((e - 0.18) / 0.64)
     }
 
     /// Разворот крыла в бочке: 1 – плашмя, 0 – ребром, -1 – брюхом вверх.
     fn plane_roll(&self, e: f32) -> f32 {
-        if self.pl_trick == 2 { (std::f32::consts::TAU * smooth((e - 0.3) / 0.4)).cos() } else { 1.0 }
+        if self.pl_trick == 2 { Self::roll_phase(e).cos() } else { 1.0 }
     }
 
     /// Где сейчас самолётик в полёте (для взгляда).
@@ -1597,10 +1724,19 @@ impl State {
         self.laugh_t = 0.0;
     }
 
-    /// Толчок смеха 0..1 в этот миг: «ха-ха-ха» на 7.5 Гц с затуханием.
+    /// Ответ лапкой только на первый щелчок. События и тихий режим сохраняют свои реакции.
+    fn greets(&self) -> bool {
+        self.combo == 1 && self.emo == Emo::Happy && !self.quiet && !self.pl
+            && !self.dn && !self.ht && !self.wk && !self.job_active && !self.activity.playing()
+    }
+
+    /// Два коротких смешка, тихий вдох и последний, самый сильный выдох.
     fn laugh_beat(&self) -> f32 {
         if self.emo == Emo::Laugh && self.laugh_t < LAUGH {
-            (std::f32::consts::PI * 7.5 * self.laugh_t).sin().abs() * (-2.0 * self.laugh_t).exp()
+            let t = self.laugh_t;
+            0.76 * gesture(t, 0.025, 0.14, 0.16, 0.29)
+                + 0.52 * gesture(t, 0.33, 0.43, 0.46, 0.60)
+                + gesture(t, 0.77, 0.91, 0.94, 1.12)
         } else {
             0.0
         }
@@ -1633,26 +1769,14 @@ impl State {
         let front = vec2(s * 0.29, 0.35); // держит лист за нижние углы
         let t = self.pl_t;
         if self.dn {
-            use std::f32::consts::{PI, TAU};
-            let (t, k) = (self.dn_t, self.hands.clamp(0.0, 1.0));
-            let ph = (t / BEAT).fract();
-            let beat = (t / BEAT) as i32;
-            let pump = (-(TAU * ph).cos()).max(0.0);
-            let pose = match self.dn_var {
-                // качает руками по очереди; в финальном прыжке обе вверх
-                0 if beat >= 6 => vec2(s * 0.66, -0.4),
-                0 => vec2(s * 0.68, 0.02 - pump * if (beat % 2 == 0) == (s < 0.0) { 0.36 } else { 0.08 }),
-                // диско: одна рука вверх наискось, другая у бока, на каждую долю меняются
-                1 => {
-                    let a = smooth(0.5 + 1.2 * (PI * t / BEAT).cos());
-                    let lo = vec2(s * 0.62, 0.2);
-                    lo + (vec2(s * 0.76, -0.4) - lo) * if s > 0.0 { a } else { 1.0 - a }
-                }
-                // машет; в обороте руки уходят за тело; в конце «та-дам»
-                _ if t >= 2.5 => vec2(s * 0.76, -0.12 - 0.06 * pump),
-                _ => vec2(s * 0.68 * self.dance().2.abs(), 0.02 + 0.13 * (TAU * t * 2.0 + s).sin()),
-            };
-            return (hidden + (pose - hidden) * k, false);
+            let d = self.dance();
+            let k = d.arms[usize::from(s > 0.)].clamp(0., 1.);
+            let other = d.arms[usize::from(s < 0.)].clamp(0., 1.);
+            let arc = 4. * k * (1.-k);
+            let reach = if self.dn_var == 1 { k } else { 0. };
+            let pose = vec2(s * (0.605 + 0.055*arc + 0.025*k + 0.065*reach),
+                0.14 - 0.54*k - 0.086*reach + 0.11*other*(1.-k));
+            return (hidden + (pose - hidden) * self.hands.clamp(0., 1.), false);
         }
         if self.ht {
             let (t, h) = (self.ht_t, self.ht_hide);
@@ -1660,7 +1784,7 @@ impl State {
             if t >= h {
                 // прячет: одна рука уносит сердечко вбок, вторая просто уходит к боку;
                 // за спину обе втягивает уже `hands`
-                let k = smooth((t - h) / 0.14);
+                let k = smooth((t - h) / 0.2);
                 let side = if s == self.ht_hs { vec2(s * 0.7, 0.1) } else { rest };
                 pose += (side - pose) * k;
                 on_top = on_top && k < 0.9;
@@ -1668,21 +1792,37 @@ impl State {
             return (hidden + (pose - hidden) * self.hands.clamp(0.0, 1.0), on_top);
         }
         if self.wk {
-            // потягивается: руки вверх и в стороны
-            let pose = rest + (vec2(s * 0.74, -0.46) - rest) * self.wake_k();
+            // Сначала расправляет одну ладонь, затем дотягивается второй.
+            let phase = (self.wk_t - WK_BLINK) / self.wk_len();
+            let delay = if s > 0. { 0.12/self.wk_len() } else { 0. };
+            let up = gesture(phase, delay, 0.34+delay, 0.62+delay, 0.91+delay);
+            let pose = rest + (vec2(s * 0.65, -0.44) - rest) * up
+                + vec2(s * 0.048, 0.) * (4. * up * (1.-up));
             return (hidden + (pose - hidden) * self.hands.clamp(0.0, 1.0), false);
+        }
+        if self.greets() {
+            let t = self.emo_t;
+            let up = gesture(t, 0.055, 0.235, 0.40, 0.60);
+            let wave = gesture(t, 0.20, 0.30, 0.31, 0.424);
+            let pose = if s > 0. { vec2(0.644 + 0.094*wave, 0.06 - 0.415*up + 0.088*wave) }
+                else { vec2(-0.615, 0.062 + 0.101*up) };
+            return (hidden + (pose-hidden)*self.hands.clamp(0.,1.), false);
+        }
+        if self.emo == Emo::Laugh && !self.pl {
+            let beat = self.laugh_beat();
+            let open = gesture(self.laugh_t, 0.47, 0.64, 0.76, 0.93);
+            let settle = gesture(self.laugh_t, 0., 0.13, 1.04, 1.28);
+            let answer = if s > 0. { gesture(self.laugh_t,0.77,0.89,0.94,1.11) } else { 0. };
+            let bounce = vec2(s*(0.646+0.045*open), 0.185-0.18*beat+0.085*open+0.068*s*beat-0.29*answer);
+            let hand = rest+(bounce-rest)*settle;
+            return (hidden + (hand-hidden)*self.hands.clamp(0.,1.), false);
         }
         let (pose, on_top) = if !self.pl || t < PL_OUT {
             (rest, false)
         } else if t < PL_FRONT {
             (rest + (front - rest) * smooth((t - PL_OUT) / (PL_FRONT - PL_OUT)), true)
         } else if t < PL_RAISE {
-            // сгибает: на каждом сгибе руки сходятся к середине листа, по очереди то одна, то другая сильнее
-            let ph = (t - PL_FRONT) / PL_FOLD;
-            let k = ph.fract();
-            let tap = if k < 0.45 { (std::f32::consts::PI * k / 0.45).sin() } else { 0.0 };
-            let lead = if (ph as i32 % 2 == 0) == (s < 0.0) { 1.0 } else { 0.45 };
-            (front + vec2(-s * 0.12, -0.07) * (tap * lead), true)
+            (Fold::at(t, false).grip(front, s), true)
         } else {
             let timp = T_THROW + self.pl_dur;
             let dir = (self.pl_target - self.pl_from).normalized();
@@ -1699,16 +1839,19 @@ impl State {
             } else if s != self.pl_th {
                 (front + (rest - front) * smooth((t - PL_RAISE) / (PL_AIM - PL_RAISE)), t < PL_AIM)
             } else if t < PL_AIM {
-                (front + (up - front) * smooth((t - PL_RAISE) / (PL_AIM - PL_RAISE)), true)
+                let (out, rise) = plane_lift(t);
+                (front + (up-front)*vec2(out, rise), true)
             } else if t < PL_WIND {
                 (up, false)
-            } else if t < T_THROW - 0.05 {
-                (up - dir * (0.14 * smooth((t - PL_WIND) / (T_THROW - 0.05 - PL_WIND))), false)
+            } else if t < T_THROW - 0.11 {
+                (up - (dir*0.204 + vec2(0.,0.07)) * smooth((t - PL_WIND) / (T_THROW - 0.11 - PL_WIND)), false)
             } else if t < T_THROW {
-                (up + dir * (-0.14 + 0.34 * (t - (T_THROW - 0.05)) / 0.05), false)
+                let u = (t - (T_THROW - 0.11)) / 0.11;
+                (up + dir * (-0.204 + 0.404*u*u) - vec2(0.,0.07)*(1.-u*u), false)
             } else {
-                let back = smooth((t - T_THROW - 0.3) / 0.25);
-                (up + dir * 0.2 + (rest - up - dir * 0.2) * back, false)
+                let back = smooth((t - T_THROW - 0.14) / 0.32);
+                let follow = gesture(t-T_THROW, 0., 0.083, 0.106, 0.26);
+                (up + dir * (0.2+0.054*follow) + (rest - up - dir * 0.2) * back, false)
             }
         };
         (hidden + (pose - hidden) * self.hands.clamp(0.0, 1.0), on_top)
@@ -1859,7 +2002,7 @@ impl State {
             Mode::Asleep => vec2(0.0, 0.7),
         };
         match self.emo {
-            Emo::Happy => tgt = at_ptr * 0.25,
+            Emo::Happy => tgt = at_ptr * (0.25 + 0.75*smooth((self.emo_t-self.emo_dur+0.23)/0.23)),
             Emo::Surprised | Emo::Startled | Emo::Caught => tgt = at_ptr,
             Emo::Dizzy => tgt = Vec2::ZERO,
             Emo::Annoyed => tgt = at_ptr * 0.6, // сверлит взглядом
@@ -1870,7 +2013,7 @@ impl State {
         if self.pl && self.pl_t < T_THROW + self.pl_dur {
             // складывает – смотрит на руки; целится – на курсор; после броска провожает глазами самолётик
             tgt = if self.pl_t < PL_RAISE {
-                vec2(0.0, 0.95)
+                Fold::at(self.pl_t, false).gaze()
             } else {
                 let v = if self.pl_t < T_THROW { self.pl_target } else { self.plane_pos() } - i.c;
                 let d = v.length();
@@ -1878,24 +2021,18 @@ impl State {
             };
         }
         if self.dn {
-            // глаза ходят за плавным покачиванием тела, мелкие движения плеч их не дёргают
-            let sway = match self.dn_var {
-                1 => 0.055 * (std::f32::consts::PI * self.dn_t / BEAT).cos(),
-                2 => 0.0,
-                _ => 0.06 * (std::f32::consts::PI * self.dn_t / BEAT).sin(),
-            };
-            tgt = vec2((sway * 9.0).clamp(-0.8, 0.8), -0.1);
+            tgt = self.dance().gaze;
         }
         if self.ht {
             // складывает – смотрит на руки; показывает – на зрителя; смутилось – в сторону и вниз
             let (t, h) = (self.ht_t, self.ht_hide);
             if t < HT_RAISE.min(h) {
-                tgt = vec2(0.0, 0.95);
+                tgt = Fold::at(t, true).gaze();
             } else if self.ht_caught && t < h + 0.2 || t < HT_BLUSH.min(h) {
                 tgt = at_ptr;
             } else if t < HT_SHY.min(h) {
-                // щёчки проступили: взгляд забегал – то на зрителя, то в сторону
-                tgt = if ((t - HT_BLUSH) / 0.2) as i32 % 2 == 0 { vec2(-self.ht_dir * 0.75, 0.3) } else { at_ptr };
+                let side = gesture(t - HT_BLUSH, 0., 0.09, 0.22, 0.41);
+                tgt = at_ptr + (vec2(-self.ht_dir*0.75, 0.3) - at_ptr)*side;
             } else if t < h + 0.9 {
                 // смутилось: прячет глаза вбок и вниз, один раз робко подглядывает
                 tgt = if heart_peek(t) { at_ptr * 0.6 } else { vec2(-self.ht_dir * 0.8, 0.45) };
@@ -2031,8 +2168,11 @@ impl State {
             }
             // расстроен: брови домиком, глаза опущены
             Emo::Sorry => t = Pose { h: 0.74, w: 1.22, brow: -0.85, low: 0.09, ..NEUTRAL },
-            // смеётся: те же дужки, что у радости, чуть шире расставлены
-            Emo::Laugh => t = Pose { happy: 1.0, spread: 0.05, ..NEUTRAL },
+            Emo::Laugh => {
+                let breath = gesture(self.laugh_t, 0.54, 0.64, 0.75, 0.815);
+                t = Pose { happy: 1. - breath, h: 0.62, w: 1.24, low: -0.024*self.laugh_beat(),
+                    spread: 0.052 - 0.026*breath, ..NEUTRAL };
+            }
             Emo::None => {}
         }
         if self.pl && self.emo == Emo::None {
@@ -2047,10 +2187,8 @@ impl State {
             }
         }
         if self.dn {
-            // на акцентах глаза дужками; в финале тоже – довольный, оба глаза одинаковые
-            let (ph, beat) = ((self.dn_t / BEAT).fract(), (self.dn_t / BEAT) as i32);
-            let accent = beat % 2 == 1 && ph < 0.6 || self.dn_var == 0 && beat >= 6;
-            t = if accent || self.dn_t >= DANCE - 0.6 { Pose { happy: 1.0, spread: 0.04, ..NEUTRAL } } else { NEUTRAL };
+            let joy = self.dance().joy;
+            t = Pose { happy: joy, spread: 0.04 * joy, ..NEUTRAL };
         }
         if self.ht {
             let (ht, h) = (self.ht_t, self.ht_hide);
@@ -2069,11 +2207,13 @@ impl State {
         // подмигивание убрано: один сжатый глаз рядом с открытым выглядел как у пьяного
         let wink_to = 0.0;
         self.wink += (wink_to - self.wink) * (1.0 - (-dt * 20.0).exp());
-        let hands_to = if self.pl && self.pl_t < T_THROW + self.pl_dur + self.pl_after() - 0.3 || self.dn && self.dn_t < DANCE - 0.3 || self.ht && self.ht_t < self.ht_hide + 0.4 || self.wake_k() > 0.03 { 1.0 } else { 0.0 };
+        let chuckle = self.emo == Emo::Laugh && !self.pl && self.laugh_t < 1.12;
+        let greeting = self.greets() && self.emo_t < 0.521;
+        let hands_to = if greeting || chuckle || self.pl && self.pl_t < T_THROW + self.pl_dur + self.pl_after() - 0.3 || self.dn && self.dn_t < DANCE - 0.3 || self.ht && self.ht_t < self.ht_hide + 0.4 || self.wake_k() > 0.03 { 1.0 } else { 0.0 };
         self.hands += (hands_to - self.hands) * (1.0 - (-dt * 12.0).exp());
         if self.ht && self.ht_t >= self.ht_hide {
             // сердечко прячет быстро и по часам, а не пружиной: руки уходят за спину за четверть секунды
-            self.hands = self.hands.min(1.0 - smooth((self.ht_t - self.ht_hide - 0.1) / 0.22));
+            self.hands = self.hands.min(1.0 - smooth((self.ht_t - self.ht_hide - 0.16) / 0.26));
         }
         if i.down {
             t.h *= 0.75; // жмурится под нажатием
@@ -2119,10 +2259,10 @@ impl State {
         let kk = self.kick * ((self.kick_t * 30.0).min(1.0) * (-7.0 * self.kick_t).exp());
         self.laugh_t = (self.laugh_t + dt).min(10.0);
         // смех тоже трясёт верх тела: кончик колпака и помпон прыгают в такт
-        let top = vec2(kk.x + (self.shake_t * 34.0).sin() * self.shake_a * (-5.0 * self.shake_t).exp(), kk.y - bb - 0.055 * self.laugh_beat());
+        let top = vec2(kk.x + (self.shake_t * 34.0).sin() * self.shake_a * (-5.0 * self.shake_t).exp(), kk.y - bb - 0.121 * self.laugh_beat());
         // танец и потягивание тоже качают колпак
-        let (doff, dst, _) = self.dance();
-        let top = top + doff + vec2(0.0, -dst - 0.16 * self.wake_k());
+        let d = self.dance();
+        let top = top + d.offset + vec2(0.0, d.compression - 0.094 * self.wake_k());
         for _ in 0..4 {
             let a = (top - self.hat_p) * 140.0 - self.hat_v * 8.0;
             self.hat_v += a * hstep;
@@ -2210,17 +2350,26 @@ impl State {
 
     fn paint_acting(&self, pnt: &Painter, r: Rect, size: f32, pal: &Pal, hat: bool,
         acting: Option<job_scenes::Acting>) -> Option<Silhouette> {
-        let (bg, eye_ink) = (pal.logo, pal.logo_eyes);
+        let bg = pal.logo;
+        // Цвет глаз остаётся постоянным при бликах и смене настроения.
+        // На пользовательском светлом квадрате белые глаза могут исчезнуть.
+        let eye_ink = if pal.glass { pal.logo_eyes } else { contrasting_eye(bg, pal.logo_eyes) };
         let mut pose = if acting.is_some() {NEUTRAL} else {self.pose};
         if let Some(a) = acting {
             pose.shut = a.shut;
             pose.squint = a.squint;
+            pose.h = 1. - 0.46*a.squint;
+            pose.w = 1. + 0.21*a.squint;
             pose.droop = 0.;
             pose.brow = a.brow;
             pose.low = 0.;
             pose.happy = a.smile;
         }
         let action = acting.unwrap_or_else(|| self.reaction.expression());
+        if acting.is_none() && self.reaction.animating_face() {
+            pose.h *= 1. - 0.37 * action.squint;
+            pose.w *= 1. + 0.2 * action.squint;
+        }
         pose.happy = pose.happy.max(action.smile);
         let p = &pose;
         let show_other_props = acting.is_none();
@@ -2256,7 +2405,7 @@ impl State {
                 return None;
             } else {
                 // пусто, но видно, что место занято: бледный пунктирный контур лого
-                let a = 0.42 * smooth((t - T_GONE) / 0.45) * (1.0 - smooth((t - T_BACK - BACK_PEEK) / 0.25));
+                let a = 0.68 * smooth((t - T_GONE) / 0.14) * (1.0 - smooth((t - T_BACK - BACK_PEEK) / 0.25));
                 if a > 0.01 {
                     let half = size0 * 0.46;
                     let rr = size0 * 0.24;
@@ -2287,25 +2436,41 @@ impl State {
                 yoff = (1.0 - sc.min(1.0)) * size0 * 0.3;
             }
         }
-        // --- тело: нажатие приседает (замах), отпускание вытягивает вверх и гасится ---
-        // При 32 px: присед 2.2 px, пик прыжка 2.4–3.1 px. До края окна 10 px, обрезки нет.
-        let b = self.bounce_a * rebound(self.bounce_t) + self.activity.stretch();
-        // вздох: верх оседает на 1.5 px при 32 px и возвращается
+        // При потягивании нижняя грань остаётся на месте. Вверх тянется
+        // только верх корпуса, все остальные позы сохраняют квадрат.
+        let b = self.bounce_a * rebound(self.bounce_t)
+            + if show_other_props { self.activity.stretch() } else { 0. };
         let sigh = if self.sigh_t < SIGH { (std::f32::consts::PI * (self.sigh_t / SIGH).powf(0.7)).sin().powi(2) } else { 0.0 };
-        // смех: тело мелко подпрыгивает и чуть вытягивается на каждом «ха» (2 px при 38 px)
         let lb = self.laugh_beat();
-        let (doff, dst, turn) = if acting.is_some(){(Vec2::ZERO,0.,1.)} else {self.dance()};
+        let dance = if show_other_props { self.dance() } else { DancePose::default() };
         let wkk = self.wake_k();
-        let sy = 1.0 - 0.092 * action.squash + b - 0.07 * self.press - 0.05 * sigh + 0.04 * lb + dst + 0.16 * wkk;
-        let sx = 1.0 + 0.071 * action.squash - b * 0.6 + 0.03 * self.press + 0.015 * sigh - 0.6 * dst - 0.05 * wkk;
+        let pressure = if self.emo == Emo::Laugh {
+            let t = self.laugh_t;
+            0.041*gesture(t,0.22,0.30,0.315,0.405)
+                + 0.058*gesture(t,0.55,0.69,0.75,0.84)
+                + 0.038*gesture(t,1.04,1.14,1.15,1.30)
+        } else { 0. };
+        let load = (0.068*self.press + 0.044*sigh + dance.compression
+            + 0.056*action.squash - b + pressure - 0.060*lb).clamp(-0.115, 0.11);
+        let stretch = 0.098*wkk;
+        let scale = 1. - 0.29*load;
         // толчок нарастает за кадр и гаснет: мгновенный скачок выглядел бы как глюк
         let kick = self.kick * ((self.kick_t * 30.0).min(1.0) * (-7.0 * self.kick_t).exp());
         let shake = (self.shake_t * 34.0).sin() * self.shake_a * (-5.0 * self.shake_t).exp();
         let wobble = self.spin_ph.sin() * 0.025 * p.spin;
-        // низ остаётся на месте: квадрат «приседает», а не сжимается к центру
-        let off = (self.activity.pose_offset() + action.lean) * size + (vec2(kick.x + shake + wobble, kick.y + (1.0 - sy) * 0.5 - 0.035 * lb) + tremble + doff) * size + vec2(0.0, yoff);
-        let body = Rect::from_center_size(r.center() + off, vec2(size * sx * turn.abs().max(0.06), size * sy));
-        let silhouette = (body, (size * 0.28) as u8);
+        let routine = if show_other_props { self.activity.pose_offset() } else { Vec2::ZERO };
+        let off = (routine + action.lean + vec2(kick.x + shake + wobble, kick.y + 0.84*load - 0.071*lb - 0.5*stretch)
+            + tremble + dance.offset) * size + vec2(0.0, yoff);
+        let mut center = r.center() + off;
+        let side = size * scale;
+        let hat_size = size.min(size0) * if size0 < 44. { 0.84 } else { 1. };
+        // Ограничиваем верх только у реального края шапки. Прокрутка панели
+        // настроек не должна утягивать персонажа за границей видимой области.
+        if hat && size0 <= 40. && r.top() >= pnt.clip_rect().top() {
+            center.y = center.y.max(pnt.clip_rect().top() + (side + size*stretch)*0.5 + 0.23*hat_size + 0.5);
+        }
+        let body = Rect::from_center_size(center, vec2(side, side + size*stretch));
+        let silhouette = (body, (side * 0.28).round() as u8);
         // руки: пока сбоку – рисуются до тела и выезжают из-под его края; перед лицом – после глаз
         let show_hands = show_other_props && self.hands > 0.01 && !self.burst;
         if show_hands {
@@ -2321,7 +2486,7 @@ impl State {
             }
         }
         if show_other_props { self.activity.paint_layer(pnt, r, size, base, None, pal); }
-        // Use the animated silhouette itself, including turns, squashes and jumps.
+        // Рамка стекла совпадает с видимым контуром во всех позах.
         let radius = silhouette.1;
         let glass = pal.glass && crate::w::paint_glass_mascot(pnt, pal, body, radius as f32);
         if glass {
@@ -2341,7 +2506,7 @@ impl State {
             // грустит или спит – кончик поникает, радуется – задирается
             let tip = self.hat_lag * 1.3 + if self.hat_m > 0.0 { vec2(0.03, 0.05) } else { vec2(-0.03, 0.09) } * self.hat_m;
             // от злости колпак растягивается вширь вместе с телом, но выше не становится: над лого всего 10 px
-            paint_hat(pnt, pos2(body.center().x, body.top()), body.width(), size.min(size0), 0.0, 1.0, tip);
+            paint_hat(pnt, pos2(body.center().x, body.top()), body.width(), hat_size, 0.0, 1.0, tip);
         }
 
         // --- глаза ---
@@ -2356,7 +2521,10 @@ impl State {
         }
         .min(1.0 - p.shut)
             .min(if show_other_props { self.activity.lid_open() } else { 1. }) * (1.0 - 0.25 * sigh); // моргания не усиливают друг друга
-        let (gaze, smile) = acting.map_or_else(||self.activity.expression(self.gaze), |a|(a.gaze,0.));
+        let (gaze, smile) = acting.map_or_else(|| {
+            let (gaze, smile) = self.activity.expression(self.gaze);
+            (self.reaction.direct_gaze(gaze,action.gaze), smile)
+        }, |a|(a.gaze,0.));
         let ha = p.happy.max(smile);
         // закрытый глаз – горизонтальная чёрточка 5.8 x 2.3 px, а не точка: так сон и моргание читаются в 32 px
         let w = lerp(ew0 * p.w * (1.0 + 0.4 * (1.0 - open)), size * 0.24, ha);
@@ -2365,38 +2533,40 @@ impl State {
         // веко опускается сверху: укороченный глаз сдвигаем вниз
         let dy = eh0 * p.h * p.droop * 0.5 * (1.0 - ha) - size * 0.02 * ha;
         // новогодний красный нос оленя: между глазами и чуть ниже, за взглядом идёт слабее глаз
-        let nose = pos2(body.center().x + (0.01 * sx + self.gaze.x * GAZE_X * 0.6) * size, body.center().y + (0.2 * sy + self.gaze.y * GAZE_Y * 0.6) * size);
-        let face = turn >= 0.12; // в обороте спиной лица не видно
-        if hat && face {
+        let nose = pos2(body.center().x + (0.01 * scale + gaze.x * GAZE_X * 0.6) * size, body.center().y + (0.2 * scale + gaze.y * GAZE_Y * 0.6) * size);
+        if hat {
             pnt.circle_filled(nose, size * 0.14, NOSE.gamma_multiply(0.30));
         }
         // щёчки: два мягких розовых пятна под глазами, по краям лица – подальше от красного носа оленя
         let bl = self.blush();
-        if bl > 0.01 && face {
+        if bl > 0.01 {
             for s in [-1.0_f32, 1.0] {
                 let cc = pos2(
-                    body.center().x + (s * 0.3 * sx + self.gaze.x * GAZE_X * 0.6) * turn * size,
-                    body.center().y + (0.2 * sy + self.gaze.y * GAZE_Y * 0.6) * size,
+                    body.center().x + (s * 0.3 * scale + gaze.x * GAZE_X * 0.6) * size,
+                    body.center().y + (0.2 * scale + gaze.y * GAZE_Y * 0.6) * size,
                 );
                 pnt.add(Shape::ellipse_filled(cc, vec2(0.115, 0.075) * size, BLUSH.gamma_multiply(0.38 * bl)));
                 pnt.add(Shape::ellipse_filled(cc, vec2(0.085, 0.05) * size, BLUSH.gamma_multiply(0.85 * bl)));
             }
         }
+        // The eye line and the leading arm share the disco diagonal.
+        let cant = if self.dn_var == 1 { 0.054*(dance.arms[0]-dance.arms[1]) } else { 0. };
         let mut eyes_at = [Rect::NOTHING; 2];
+        let lift = if !show_other_props { 0. }
+            else if self.pl { 0.117 * gesture(self.pl_t, PL_OUT-0.1, PL_FRONT, PL_RAISE, PL_AIM) }
+            else if self.ht { 0.12 * gesture(self.ht_t, HT_OUT-0.1, HT_FRONT, HT_RAISE, HT_SHOW)
+                * (1.-smooth((self.ht_t-self.ht_hide)/0.28)) }
+            else { self.activity.lift() };
         for (k, fx) in [0.38_f32, 0.64].into_iter().enumerate() {
-            if !face {
-                break;
-            }
             let side = if k == 0 { -1.0 } else { 1.0 };
             // подмигивает правым: он сжимается в чёрточку
             let (w, h) = if k == 1 && show_other_props { (w * (1.0 + 0.4 * self.wink), lerp(h, hmin, self.wink)) } else { (w, h) };
-            let w = w * turn.min(1.0);
             // при головокружении глаза ходят по кругу в противофазе, диаметр круга 3.8 px
             let a = self.spin_ph + k as f32 * std::f32::consts::PI;
             let sp = vec2(a.cos(), a.sin()) * (p.spin * 0.06 * size);
             let c = pos2(
-                body.center().x + ((fx - 0.5 + side * p.spread) * sx + gaze.x * GAZE_X) * turn * size + sp.x,
-                body.center().y - self.activity.lift() * size + (gaze.y * GAZE_Y + p.low) * size + dy + sp.y,
+                body.center().x + ((fx - 0.5 + side * p.spread) * scale + gaze.x * GAZE_X) * size + sp.x,
+                body.center().y + (gaze.y * GAZE_Y + p.low - lift + side*cant) * size + dy + sp.y,
             );
             let eye = Rect::from_center_size(c, vec2(w, h));
             eyes_at[k] = eye;
@@ -2412,52 +2582,58 @@ impl State {
                 paint_heart(pnt, c + vec2(0.0, -0.01 * size), size * 0.135 * fk * (1.0 + 0.2 * beat));
                 continue;
             }
-            if (acting.is_some() || glass) && ha > 0.19 {
-                // In the work scenes the relieved eyelid eases to a real arc.
-                // Don't punch the old expression's circular notch into a tall pill.
-                let arc = smooth((ha-0.19)/0.28);
-                let half = size * (0.054 + 0.041*arc);
-                let lift = size * (0.023 + 0.030*arc);
-                let path = (0..=8).map(|i| {
+            let edge = if glass { 0.43 } else { 0.52 * flash };
+            let shade = if eye_ink.r() > 127 { Color32::BLACK } else { Color32::WHITE };
+            if ha > 0.19 {
+                // Один силуэт улыбки во всех темах, без заплатки цветом корпуса.
+                let arc = smooth((ha-0.19)/0.55);
+                let half = size * 0.088*arc;
+                let lift = size * 0.053*arc;
+                let path: Vec<_> = (0..=8).map(|i| {
                     let u = i as f32/4. - 1.;
                     pos2(c.x+u*half,c.y+lift*(1.55*u*u-0.62))
                 }).collect();
-                moving_rect(pnt, eye.shrink2(vec2(w*0.22,h*0.27)*arc),
-                    CornerRadius::same((w*0.48).ceil() as u8),eye_ink.gamma_multiply(1.-arc));
-                pnt.add(Shape::line(path,Stroke::new((size*0.059).max(1.25),eye_ink.gamma_multiply(arc))));
+                // Капсула закрывается, а её концы расходятся в улыбку.
+                // Оба силуэта непрозрачны даже в середине перехода.
+                let thick = lerp(w, (size*0.068).max(1.25), smooth(arc));
+                let pill = Rect::from_center_size(c-vec2(0.,lift*0.62),
+                    vec2(thick,lerp(h,thick,smooth(arc/0.55))));
+                let rr = (thick*0.5).ceil() as u8;
+                if edge > 0.01 {
+                    if arc < 0.55 { moving_rect(pnt, pill.expand(0.65), rr+1, shade.gamma_multiply(edge)); }
+                    if half > 0.18 {
+                        pnt.add(Shape::line(path.clone(), Stroke::new(thick+1.4, shade.gamma_multiply(edge))));
+                    }
+                }
+                if arc < 0.55 { moving_rect(pnt, pill, rr, eye_ink); }
+                if half > 0.18 {
+                    pnt.add(Shape::line(path,Stroke::new(thick,eye_ink)));
+                }
                 continue;
             }
             let radius = lerp(w.min(h) * 0.5, 0.8, p.squint).ceil() as u8;
-            if !glass || p.brow.abs() <= 0.03 {
-                moving_rect(pnt, eye, radius, eye_ink);
-            }
-            // радость: вырезаем низ кругом цвета лого – остаётся дужка «∩» толщиной около 2 px
-            if !glass && ha > 0.05 {
-                pnt.circle_filled(pos2(c.x, eye.bottom() - size * 0.03), size * 0.066 * ha, bg);
-            }
             // сердится: веко срезает глаз наискось, ниже у переносицы
             // грустит: то же веко, но ниже у внешнего края
             if p.brow.abs() > 0.03 {
                 let depth = p.brow.abs() * h * 0.6;
                 let (cl, cr) = if (side < 0.0) == (p.brow > 0.0) { (0.0, depth) } else { (depth, 0.0) };
-                if glass {
-                    glass_eyelid(pnt, eye, radius, cl, cr, eye_ink);
-                    continue;
+                if edge > 0.01 {
+                    glass_eyelid(pnt, eye.expand(0.65), radius, cl, cr, shade.gamma_multiply(edge));
                 }
-                let (xl, xr, top) = (eye.left() - 1.0, eye.right() + 1.0, eye.top());
-                pnt.add(Shape::convex_polygon(
-                    vec![pos2(xl, top - 1.0), pos2(xr, top - 1.0), pos2(xr, top + cr), pos2(xl, top + cl)],
-                    bg,
-                    Stroke::NONE,
-                ));
+                glass_eyelid(pnt, eye, radius, cl, cr, eye_ink);
+            } else {
+                if edge > 0.01 {
+                    moving_rect(pnt, eye.expand(0.65), radius.saturating_add(1), shade.gamma_multiply(edge));
+                }
+                moving_rect(pnt, eye, radius, eye_ink);
             }
         }
-        if self.fx_k > 0.02 && face {
+        if self.fx_k > 0.02 {
             let fk = self.fx_k;
             if self.fx == 1 {
                 // щёчки влюблённого
                 for sd in [-1.0_f32, 1.0] {
-                    let cc = pos2(body.center().x + sd * 0.33 * sx * size, body.center().y + 0.22 * sy * size);
+                    let cc = body.center() + vec2(sd * 0.33, 0.22)*side;
                     pnt.add(Shape::ellipse_filled(cc, vec2(0.1, 0.06) * size, BLUSH.gamma_multiply(0.8 * fk)));
                 }
             }
@@ -2506,9 +2682,9 @@ impl State {
                 }
             }
         }
-        if hat && face {
+        if hat {
             // на покрасневшем теле нос темнеет, иначе слился бы с ним
-            let rn = vec2(sx, sy) * (size * 0.07);
+            let rn = Vec2::splat(side * 0.07);
             pnt.add(Shape::ellipse_filled(nose, rn * 1.25, Color32::from_rgb(0x7a, 0x0a, 0x14).gamma_multiply(0.55)));
             pnt.add(Shape::ellipse_filled(nose, rn, mix(NOSE, Color32::from_rgb(0x9a, 0x0c, 0x16), sw * 0.8)));
             pnt.circle_filled(nose + vec2(-0.024, -0.026) * size, (size * 0.022).max(0.7), Color32::WHITE.gamma_multiply(0.9));
@@ -2516,19 +2692,19 @@ impl State {
         if show_hands {
             let t = self.pl_t;
             // лист и самолётик в руках: до броска
-            if self.pl && t >= PL_FRONT - 0.08 && t < T_THROW {
+            if self.pl && t >= PL_FRONT - 0.135 && t < T_THROW {
                 if t < PL_RAISE {
-                    let ph = ((t - PL_FRONT) / PL_FOLD).max(0.0);
-                    let k = ph.fract();
-                    // в момент сгиба лист на миг сплющивается
-                    let sq = if t >= PL_FRONT && k < 0.3 { 1.0 - 0.45 * (std::f32::consts::PI * k / 0.3).sin() } else { 1.0 };
-                    paint_paper(pnt, body.center() + vec2(0.0, 0.27) * size, size, (ph as usize).min(3), sq);
+                    let fold = Fold::at(t, false);
+                    if fold.reveal > 0.09 {
+                        paint_paper(pnt, body.center() + PAPER_AT*size, size*fold.reveal, fold.stage, fold.thickness());
+                    }
                 } else {
                     let dir = (self.pl_target - self.pl_from).normalized();
                     let (hp, _) = self.hand(self.pl_th);
-                    let lift = smooth((t - PL_RAISE) / (PL_AIM - PL_RAISE));
-                    let c = body.center() + (hp + vec2(0.0, -0.13 * lift)) * size;
-                    paint_plane(pnt, c, (size * 0.46).max(14.0), dir.y.atan2(dir.x) * lift, 1.0, 1.0);
+                    let (out, lift) = plane_lift(t);
+                    let grip = PAPER_AT - vec2(self.pl_th*0.29, 0.35);
+                    let c = body.center() + (hp + grip*vec2(1.-out,1.-lift) + vec2(0.,-0.13*lift))*size;
+                    paint_plane(pnt, c, plane_length(size), dir.y.atan2(dir.x)*lift, 1., 1.);
                 }
             }
             // лист и сердечко в руках
@@ -2550,41 +2726,43 @@ impl State {
     fn paint_air(&self, pnt: &Painter, r: Rect, size: f32, p: &Pal) {
         let c = r.center();
         if self.dn {
-            let light = mix(p.accent, Color32::WHITE, 0.72);
-            for n in 0..12 {
-                // по ноте каждые 0.3 с, живёт секунду: всплывает, покачивается и гаснет
-                let a = self.dn_t - (0.15 + 0.3 * n as f32);
+            let light = if p.dark { mix(p.accent, Color32::WHITE, 0.76) } else { p.accent };
+            // Акцент появляется у свободной ладони. Не залетаем на соседнюю кнопку.
+            let accents = match self.dn_var {
+                0 => [(0.38,1.), (1.13,-1.), (2.98,-1.)],
+                1 => [(0.42,-1.), (1.19,1.), (2.76,-1.)],
+                _ => [(0.11,1.), (1.02,-1.), (2.65,1.)],
+            };
+            for (n,(at,side)) in accents.into_iter().enumerate() {
+                let life = match (self.dn_var,n) {
+                    (2,0) => 0.59,
+                    (2,1) => 0.41,
+                    (_,2) => (DANCE-at).min(0.72),
+                    _ => 0.67,
+                };
+                let a = (self.dn_t - at) / life;
                 if !(0.0..1.0).contains(&a) {
                     continue;
                 }
-                let nf = n as f32;
-                // слева до края окна всего 16 px, поэтому левые ноты почти не уходят в сторону
-                let pos = if n % 2 == 0 {
-                    c + vec2(0.7 * size + 24.0 * a + (a * 7.0 + nf).sin() * 3.0, -0.18 * size - 10.0 * a)
-                } else {
-                    c + vec2(-0.72 * size - 5.0 * a + (a * 7.0 + nf).sin() * 2.0, -0.05 * size - 13.0 * a)
-                };
-                let alpha = smooth(a / 0.12) * (1.0 - smooth((a - 0.55) / 0.45));
-                paint_note(pnt, pos, (size * 0.085).max(3.2), 0.3 * (a * 5.0 + nf).sin(), n % 3 == 2, light, alpha);
+                let double = side < 0. && n == 2;
+                let x = if side < 0. { -0.815 - 0.046*a } else { 0.597 + 0.035*a };
+                let pos = c + vec2(x, -0.34 - 0.21*a*(1.4-0.4*a))*size;
+                let alpha = gesture(a, 0., 0.19, 0.6, 1.);
+                paint_note(pnt, pos, size * 0.067, side*(0.15-0.28*a), double, light, alpha);
             }
         }
         if self.mode == Mode::Asleep {
-            let now = self.last_now;
-            let n = (now / 0.9).floor() as i64;
-            for j in 0..3 {
-                // новая «z» каждые 0.9 с, живёт 2.2 с; размеры по кругу: маленькая, средняя, большая
-                let idx = n - j;
-                let a = ((now - idx as f64 * 0.9) / 2.6) as f32;
+            // Два выдоха, затем тишина. Каждая буква успевает уйти до края окна.
+            for (at, span, radius) in [(0.,1.72,2.4), (1.18,2.01,3.8)] {
+                let a = (self.last_now-at).rem_euclid(4.65) as f32 / span;
                 if !(0.0..1.0).contains(&a) {
                     continue;
                 }
-                let h = (2.5 + idx.rem_euclid(3) as f32) * (0.8 + 0.5 * a) * (size / 38.0).max(0.8);
-                let ph = idx.rem_euclid(7) as f32;
-                // над правым верхним углом, в основном вправо, по пологой S: выше названия приложения и ниже края окна
-                // улетают высоко вверх и вправо; у самого края окна не обрезаются, а скользят вдоль него
-                let mut pos = r.right_top() + vec2(-6.0 + 20.0 * a + (a * 6.3 + ph).sin() * 3.0, 2.0 - 34.0 * a);
-                pos.y = pos.y.max(pnt.clip_rect().top() + h + 3.0);
-                let (sn, cs) = (-0.25 + 0.2 * (a * 4.0 + ph).sin()).sin_cos();
+                let h = radius * (0.81 + 0.25*a) * (size / 32.);
+                let clearance = (r.top() - pnt.clip_rect().top() - h - 2.).clamp(0.,size*0.27);
+                let pos = r.right_top() + vec2((0.116+0.134*smooth(a))*size,
+                    lerp(0.21*size, -clearance, a));
+                let (sn, cs) = (-0.12 - 0.14*a).sin_cos();
                 let at = |x: f32, y: f32| pos + vec2(x * cs - y * sn, x * sn + y * cs);
                 let alpha = 0.75 * smooth(a / 0.12) * (1.0 - smooth((a - 0.65) / 0.35));
                 let zig = vec![at(-h * 0.8, -h), at(h * 0.8, -h), at(-h * 0.8, h), at(h * 0.8, h)];
@@ -2599,7 +2777,7 @@ impl State {
     /// Самолётик в полёте и его приземление: рисуется на слое поверх интерфейса, в экранных точках.
     fn paint_flight(&self, pnt: &Painter, size: f32) {
         let t = self.pl_t - T_THROW;
-        let len = (size * 0.46).max(16.0);
+        let len = plane_length(size);
         // пунктирный след: штрихи стоят на месте, пока самолётик улетает, и тают к хвосту
         let trail = |a: Pos2, b: Pos2, k: f32| {
             let fade = (1.0 - k).clamp(0.0, 1.0);
@@ -2620,13 +2798,14 @@ impl State {
                 let mut prev = self.ch_p;
                 for (k, q) in self.ch_tr[..n].iter().enumerate() {
                     // чётность считаем от общего числа точек пути, чтобы штрихи не ползли за самолётиком
-                    if (self.ch_total as usize + 200 - k) % 2 == 0 {
+                    if (self.ch_total as usize + 200 - k).is_multiple_of(2) {
                         trail(prev, *q, k as f32 / TRAIL as f32);
                     }
                     prev = *q;
                 }
                 let d = vec2(self.ch_a.cos(), self.ch_a.sin());
-                paint_plane(pnt, self.ch_p - d * (len * 0.5), len, self.ch_a, 1.0, 1.0);
+                let lead = smooth(self.ch_t / 0.16);
+                paint_plane(pnt, self.ch_p - d * (len * 0.5 * lead), len, self.ch_a, 1.0, 1.0);
                 return;
             }
         } else {
@@ -2650,10 +2829,13 @@ impl State {
                         trail(self.plane_path(e0), self.plane_path(e1), k as f32 / 34.0);
                     }
                 }
-                // нос самолётика, а не его середина, приходит в цель
-                let ang = tan.y.atan2(tan.x) + (t * 21.0).sin() * 0.05;
+                // В ладони опора в центре листа. К концу полёта до цели
+                // доходит нос. Смена опоры распределена по всей траектории.
+                let initial = (self.pl_target-self.pl_from).normalized();
+                let dir = initial + (tan.normalized()-initial)*smooth(e/0.11);
+                let ang = dir.y.atan2(dir.x);
                 let roll = self.plane_roll(e);
-                paint_plane(pnt, pos - vec2(ang.cos(), ang.sin()) * (len * 0.5), len, ang, 1.0, roll.abs().max(0.1));
+                paint_plane(pnt, pos - vec2(ang.cos(), ang.sin()) * (len * 0.5 * e), len, ang, 1.0, roll.abs().max(0.1));
                 return;
             }
         }
@@ -2902,6 +3084,21 @@ fn moving_rect(p: &Painter, rect: Rect, radius: impl Into<CornerRadius>, fill: C
     p.add(egui::epaint::RectShape::filled(rect, radius, fill).with_round_to_pixels(false));
 }
 
+fn contrasting_eye(body: Color32, preferred: Color32) -> Color32 {
+    let luma = |c: Color32| {
+        let c = egui::Rgba::from(c);
+        0.2126*c.r() + 0.7152*c.g() + 0.0722*c.b()
+    };
+    let (a,b) = (luma(body), luma(preferred));
+    if (a.max(b)+0.05)/(a.min(b)+0.05) >= 4.5 {
+        preferred
+    } else if a > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -2993,8 +3190,42 @@ fn hand_overlap(hand: Silhouette, body: Silhouette, width: f32) -> Vec<Pos2> {
     points
 }
 
+fn glass_hand(pnt: &Painter, pal: &Pal, rect: Rect, radius: u8, touching: bool) -> bool {
+    if !crate::w::paint_glass_mascot(pnt, pal, rect, radius as f32) { return false; }
+    // У маленькой ладони на светлых обоях пропадала нижняя грань.
+    // Сохраняем блик сверху и сам материал внутри, затемняем только край.
+    let side = rect.width().min(rect.height());
+    if !pal.dark && !touching && side > 1. {
+        let w = (side * 0.165).clamp(0.65, 1.1);
+        let inside = rect.shrink(w * 0.5);
+        let r = (radius as f32 - w * 0.5).clamp(0., (side - w) * 0.5);
+        let y = inside.bottom() - r;
+        let top = inside.top() + r;
+        let x0 = inside.left();
+        let x1 = inside.right();
+        let k = 0.293 * r;
+        let points = vec![
+            pos2(x0, top), pos2(x0, y), pos2(x0 + k, inside.bottom() - k),
+            pos2(x0 + r, inside.bottom()), pos2(x1 - r, inside.bottom()),
+            pos2(x1 - k, inside.bottom() - k), pos2(x1, y), pos2(x1, top),
+        ];
+        let shade = pal.logo_eyes.gamma_multiply(0.45 * smooth((side - 1.) / 2.));
+        pnt.add(Shape::line(points, Stroke::new(w, shade)));
+    }
+    true
+}
+
 fn hand_fill(pnt: &Painter, pal: &Pal, rect: Rect, radius: u8, bg: Color32, body: Option<Silhouette>, size: f32) {
-    if crate::w::paint_glass_mascot(pnt, pal, rect, radius as f32) { return; }
+    let touching = body.is_some_and(|(r,_)| r.intersects(rect));
+    if glass_hand(pnt, pal, rect, radius, touching) {
+        // На одном фоне стеклянные ладонь и корпус разделяет тонкий край линзы.
+        if touching {
+            let rim = Stroke::new((size * 0.024).clamp(0.65, 1.15), pal.logo_eyes.gamma_multiply(0.54));
+            pnt.add(egui::epaint::RectShape::stroke(rect, radius, rim, egui::StrokeKind::Inside)
+                .with_round_to_pixels(false));
+        }
+        return;
+    }
     if let Some(body) = body {
         let points = hand_overlap((rect, radius), body, (size * 0.013).clamp(0.55, 1.15));
         if points.len() >= 3 {
@@ -3002,27 +3233,70 @@ fn hand_fill(pnt: &Painter, pal: &Pal, rect: Rect, radius: u8, bg: Color32, body
         }
     }
     let fill = if body.is_some() { mix(bg, Color32::WHITE, 0.18) } else { bg };
-    pnt.rect_filled(rect, CornerRadius::same(radius), fill);
+    moving_rect(pnt, rect, radius, fill);
 }
 
 fn paint_hand(pnt: &Painter, pal: &Pal, c: Pos2, size: f32, bg: Color32, ax: f32, body: Option<Silhouette>) {
     let k = smooth((ax - 0.25) / 0.35);
-    let r = Rect::from_center_size(c, vec2(lerp(0.15, 0.2, k), lerp(0.19, 0.3, k)) * size);
-    // по целым пикселям: иначе края размыты, а тёмная кайма выглядела как свечение
-    let r = Rect::from_min_max(pos2(r.min.x.round(), r.min.y.round()), pos2(r.max.x.round(), r.max.y.round()));
+    let r = Rect::from_center_size(c, vec2(lerp(0.15, 0.19, k), lerp(0.19, 0.25, k)) * size);
     let cr = CornerRadius::same((size * lerp(0.045, 0.07, k)).round().max(2.0) as u8);
     hand_fill(pnt, pal, r, cr.nw, bg, body, size);
 }
 
-const PAPER: Color32 = Color32::from_rgb(0xea, 0xee, 0xf9);
-const PAPER_DARK: Color32 = Color32::from_rgb(0xc4, 0xcb, 0xe0);
-const PAPER_LINE: Color32 = Color32::from_rgb(0x5e, 0x68, 0x8e);
+const PAPER: Color32 = Color32::from_rgb(0xc4, 0xdf, 0xff);
+const PAPER_DARK: Color32 = Color32::from_rgb(0x76, 0x92, 0xd2);
+const PAPER_LINE: Color32 = Color32::from_rgb(0x29, 0x3b, 0x68);
+const PAPER_AT: Vec2 = Vec2::new(0., 318. / 1000.);
+fn plane_length(size: f32) -> f32 { (size * 0.46).max(16.) }
+
+/// Ладонь и самолётик идут вбок на уровне груди, затем вверх у края корпуса.
+/// Крылья проходят мимо глаз и остаются в руке вплоть до выпуска.
+fn plane_lift(t: f32) -> (f32, f32) {
+    let q = (t-PL_RAISE)/(PL_AIM-PL_RAISE);
+    (smooth(q/0.61), smooth((q-0.33)/0.67))
+}
+
+/// Одна фаза для рук, взгляда и бумаги. Лист меняет форму в момент
+/// максимального нажима, когда ведущая ладонь закрывает сгиб.
+struct Fold {
+    stage: usize,
+    lead: f32,
+    press: f32,
+    reveal: f32,
+}
+
+impl Fold {
+    fn at(t: f32, heart: bool) -> Self {
+        let (start, span, times): (f32, f32, &[f32]) = if heart {
+            (HT_FRONT, HT_FOLD, &[0., 1.12, 1.92, 3.])
+        } else {
+            (PL_FRONT, PL_FOLD, &[0., 1.05, 1.92, 3.12, 4.])
+        };
+        let u = ((t-start)/span).max(0.);
+        let i = times.windows(2).position(|w| u < w[1]).unwrap_or(times.len()-2);
+        let a = ((u-times[i])/(times[i+1]-times[i])).min(1.);
+        Self {
+            stage: (i+usize::from(a>=0.45)).min(3),
+            lead: if i%2==0 { -1. } else { 1. },
+            press: gesture(a, 0.04, 0.4, 0.49, 0.94),
+            reveal: smooth((t-start+0.135)/0.135),
+        }
+    }
+
+    fn grip(&self, front: Vec2, side: f32) -> Vec2 {
+        let press = self.press * if side == self.lead { 1. } else { 0.22 };
+        front + vec2(-side*0.133, -0.063) * press
+    }
+
+    fn gaze(&self) -> Vec2 { vec2(self.lead*self.press*0.51, 0.88) }
+    fn thickness(&self) -> f32 { 1. - 0.32*self.press }
+}
 
 /// Лист в руках, четыре стадии: лист, «домик» с загнутыми углами, узкий клин, готовый самолётик.
 /// `sq` – сплющивание по вертикали в момент сгиба.
 fn paint_paper(pnt: &Painter, c: Pos2, size: f32, stage: usize, sq: f32) {
     if stage >= 3 {
-        paint_plane(pnt, c, (size * 0.46).max(14.0), 0.0, 1.0, sq);
+        paint_plane(pnt, c, plane_length(size), 0.0, 1.0, sq);
         return;
     }
     let at = |x: f32, y: f32| c + vec2(x, y * sq) * size;
@@ -3054,7 +3328,7 @@ fn paint_paper(pnt: &Painter, c: Pos2, size: f32, stage: usize, sq: f32) {
 
 /// Миг, когда смутившееся лого подглядывает на зрителя.
 fn heart_peek(t: f32) -> bool {
-    t >= HT_SHY + 0.36 && t < HT_SHY + 0.56
+    (HT_SHY + 0.36..HT_SHY + 0.56).contains(&t)
 }
 
 const HEART: Color32 = Color32::from_rgb(0xff, 0x5c, 0x86);
@@ -3131,21 +3405,30 @@ fn paint_heart(pnt: &Painter, c: Pos2, hw: f32) {
 fn paint_plane(pnt: &Painter, c: Pos2, len: f32, ang: f32, alpha: f32, flat: f32) {
     let (sn, cs) = ang.sin_cos();
     let h = len * 0.5;
+    // У самолётика есть киль. На ребре остаётся читаемая плоскость даже
+    // над белой страницей, пока само крыло поворачивается в «бочке».
+    let profile = flat.max(0.52);
     let at = |x: f32, y: f32| {
-        let (x, y) = (x * h * (0.55 + 0.45 * flat), y * h * flat);
+        let (x, y) = (x * h * (0.79 + 0.21 * profile), y * h * profile);
         pos2(c.x + x * cs - y * sn, c.y + x * sn + y * cs)
     };
     let a = |col: Color32| col.gamma_multiply(alpha);
-    // киль (нижняя, теневая часть), потом крыло
-    pnt.add(Shape::convex_polygon(vec![at(1.0, 0.0), at(-0.55, 0.0), at(-0.8, 0.46)], a(PAPER_DARK), Stroke::NONE));
-    pnt.add(Shape::convex_polygon(vec![at(1.0, 0.0), at(-1.0, -0.5), at(-0.55, 0.0)], a(PAPER), Stroke::NONE));
-    pnt.add(Shape::line(vec![at(-1.0, -0.5), at(1.0, 0.0), at(-0.8, 0.46)], Stroke::new(0.9, a(PAPER_LINE))));
-    pnt.line_segment([at(1.0, 0.0), at(-0.55, 0.0)], Stroke::new(0.8, a(PAPER_LINE)));
+    let (tip, wing, keel, fold) = (at(1.,0.),at(-1.,-0.64),at(-0.81,0.61),at(-0.52,0.02));
+    pnt.add(Shape::convex_polygon(vec![tip,keel,fold],a(PAPER_DARK),Stroke::NONE));
+    pnt.add(Shape::convex_polygon(vec![tip,fold,wing],a(PAPER),Stroke::NONE));
+    let outline = Stroke::new((len*0.069).clamp(1.05,1.9), a(PAPER_LINE));
+    // Отдельные рёбра не дают острому стыку на носу торчать за силуэт.
+    for pair in [[wing,tip],[tip,keel],[keel,fold],[fold,wing]] {
+        pnt.line_segment(pair,outline);
+    }
+    pnt.line_segment([fold,tip],Stroke::new((len*0.054).max(0.85),a(PAPER_LINE)));
+    pnt.line_segment([at(-0.72,-0.41), at(0.11,-0.16)],
+        Stroke::new((len*0.049).max(0.75),a(Color32::WHITE)));
 }
 
 /// Сдвиг настоящего курсора на `dx`, `dy` физических пикселей от текущего места.
-#[cfg(windows)]
-fn os_nudge(dx: i32, dy: i32) {
+#[cfg(all(windows, not(test)))]
+fn os_nudge(dx: i32, dy: i32, expected: Vec2) -> bool {
     #[repr(C)]
     struct Pt {
         x: i32,
@@ -3155,21 +3438,31 @@ fn os_nudge(dx: i32, dy: i32) {
     unsafe extern "system" {
         fn GetCursorPos(p: *mut Pt) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn GetActiveWindow() -> *mut std::ffi::c_void;
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        fn ScreenToClient(window: *mut std::ffi::c_void, point: *mut Pt) -> i32;
     }
-    if dx == 0 && dy == 0 {
-        return;
-    }
+    if dx == 0 && dy == 0 { return true; }
+    if !expected.is_finite() { return false; }
     let mut p = Pt { x: 0, y: 0 };
-    // SAFETY: обе функции user32 принимают простые значения; указатель на локальную структуру жив весь вызов.
+    // SAFETY: The thread's active window is borrowed only for this call.
+    // POINT lives on this stack. If the user moved after egui sampled the
+    // pointer or changed foreground windows, cancel the entire remainder.
     unsafe {
-        if GetCursorPos(&mut p) != 0 {
-            SetCursorPos(p.x + dx, p.y + dy);
+        let window = GetActiveWindow();
+        if window.is_null() || GetForegroundWindow() != window || GetCursorPos(&mut p) == 0 {
+            return false;
         }
+        let mut client = Pt { x: p.x, y: p.y };
+        if ScreenToClient(window, &mut client) == 0
+            || (vec2(client.x as f32, client.y as f32) - expected).length() > 1.5
+            || GetForegroundWindow() != window { return false; }
+        SetCursorPos(p.x.saturating_add(dx), p.y.saturating_add(dy)) != 0
     }
 }
 
-#[cfg(not(windows))]
-fn os_nudge(_dx: i32, _dy: i32) {}
+#[cfg(any(not(windows), test))]
+fn os_nudge(_dx: i32, _dy: i32, _expected: Vec2) -> bool { false }
 
 /// Пилюля: половина длины `hl` вдоль оси под углом `ang`, радиус `rad`.
 fn capsule(c: Pos2, hl: f32, rad: f32, ang: f32, col: Color32) -> Shape {
@@ -3288,7 +3581,7 @@ fn paint_garland(pnt: &Painter, body: Rect, size: f32, now: f64, sw: f32, beat: 
 /// Лампочка: ореол, тёмный ободок (чтобы красная читалась на красном теле), колба и блик.
 /// Цвета строго чередуются по ходу провода: красная, зелёная. `b` – яркость 0..1.
 fn paint_bulb(pnt: &Painter, c: Pos2, size: f32, k: usize, b: f32, alpha: f32) {
-    let (dim, lit, rim) = if k % 2 == 0 {
+    let (dim, lit, rim) = if k.is_multiple_of(2) {
         (Color32::from_rgb(0x9c, 0x12, 0x1a), Color32::from_rgb(0xff, 0x4a, 0x3a), Color32::from_rgb(0x52, 0x06, 0x0e))
     } else {
         (Color32::from_rgb(0x12, 0x6e, 0x34), Color32::from_rgb(0x3d, 0xe6, 0x6a), Color32::from_rgb(0x05, 0x34, 0x1a))
@@ -3354,6 +3647,20 @@ fn paint_hat(pnt: &Painter, o: Pos2, w: f32, size: f32, ang: f32, alpha: f32, ti
     pnt.circle_filled(pom + vec2(0.02, 0.035) * size, r, shadow);
     pnt.circle_filled(pom, r, a(fluff));
     pnt.circle_filled(pom + vec2(-0.012, -0.015) * size, r * 0.82, white);
+}
+
+#[derive(Clone, Copy, Default)]
+struct DancePose {
+    offset: Vec2,
+    compression: f32,
+    arms: [f32; 2],
+    gaze: Vec2,
+    joy: f32,
+}
+
+/// Плавный вход, видимая неподвижная поза, затем выход.
+fn gesture(t: f32, start: f32, arrive: f32, release: f32, end: f32) -> f32 {
+    smooth((t - start) / (arrive - start)) * smooth((end - t) / (end - release))
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -3688,8 +3995,8 @@ mod helper_tests {
         let mut max_right = r.right();
         // Inspect both the outward swing and its mirrored return.
         for i in 0..=96 {
-            for t in [i as f64 / 120., 17.8 - i as f64 / 120.] {
-                st.activity.preview(t.min(17.799), false);
+            for t in [i as f64 / 120., 15.8 - i as f64 / 120.] {
+                st.activity.preview(t.min(15.799), false);
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     st.paint(ui.painter(), r, PREVIEW_SIZE, &p, false);
                 });
@@ -3795,6 +4102,129 @@ mod helper_tests {
 }
 
 #[cfg(test)]
+mod motion_design_tests {
+    use super::*;
+
+    #[test]
+    fn laugh_has_two_chuckles_a_breath_and_a_larger_finish() {
+        let mut s = State::default();
+        s.laugh();
+        let levels = [0.15,0.45,0.69,0.92,1.29].map(|t| {
+            s.laugh_t = t;
+            s.laugh_beat()
+        });
+        assert!(levels[1] > 0.48 && levels[1] < levels[0] && levels[0] < levels[3]);
+        assert_eq!((levels[2],levels[4]), (0.,0.));
+        s.emo = Emo::Happy;
+        s.laugh_t = 0.92;
+        assert_eq!(s.laugh_beat(), 0.);
+    }
+
+    #[test]
+    fn dance_keeps_both_eyes_and_a_square_in_the_header() {
+        let ctx = egui::Context::default();
+        let p = crate::w::palette("dark");
+        let r = Rect::from_min_size(pos2(16.,11.),Vec2::splat(32.));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for variant in 0..3 {
+                let mut s = State { dn: true, dn_var: variant, hands: 1., ..Default::default() };
+                let mut last = r.center();
+                for frame in 0..=210 {
+                    s.dn_t = frame as f32/60.;
+                    let d = s.dance();
+                    s.gaze = d.gaze;
+                    s.pose.happy = d.joy;
+                    let body = s.paint(ui.painter(),r,32.,&p,false).unwrap().0;
+                    assert!((body.width()-body.height()).abs()<0.001 && body.width()>31.);
+                    assert!(body.center().distance(last)<1.1, "jump at {variant}/{frame}");
+                    last = body.center();
+                    s.paint_air(ui.painter(),r,32.,&p);
+                }
+                assert!(last.distance(r.center())<0.01);
+            }
+        });
+        out.textures_delta.clear();
+        let eye_marks = out.shapes.iter().filter(|s| match &s.shape {
+            Shape::Rect(eye) => eye.fill == p.logo_eyes,
+            Shape::Path(arc) => arc.stroke.width > 2. && arc.points.len() == 9,
+            _ => false,
+        }).count();
+        assert!(eye_marks >= 2*211*3);
+        for s in &out.shapes {
+            let ink = s.shape.visual_bounding_rect();
+            assert!(ink.left()>=0. && ink.right()<63. && ink.top()>=0. && ink.bottom()<54., "{ink:?}");
+        }
+    }
+
+    #[test]
+    fn dance_moves_sideways_only_after_takeoff_and_greeting_is_reserved_for_one_click() {
+        let mut s = State { dn: true, dn_var: 0, ..Default::default() };
+        for frame in 1..=420 {
+            let before = s.dance().offset;
+            s.dn_t = frame as f32/120.;
+            let after = s.dance().offset;
+            if (after.x-before.x).abs()>1.0e-5_f32 {
+                assert!(before.y < -0.020 && after.y < -0.020);
+            }
+        }
+        s.dn = false;
+        s.emo = Emo::Happy;
+        s.hands = 1.;
+        s.emo_t = 0.235;
+        s.combo = 1;
+        assert!(s.greets() && s.hand(1.).0.y < -0.30);
+        s.quiet = true;
+        assert!(!s.greets());
+        s.quiet = false;
+        s.combo = 2;
+        assert!(!s.greets());
+    }
+
+    #[test]
+    fn paper_changes_only_under_the_palm_and_flies_from_the_grip() {
+        for heart in [false,true] {
+            let mut last = 0;
+            for frame in 0..=220 {
+                let fold = Fold::at(frame as f32/120., heart);
+                if fold.stage != last {
+                    assert_eq!(fold.stage, last+1);
+                    assert!(fold.press > 0.96);
+                    last = fold.stage;
+                }
+            }
+            assert_eq!(last, 3);
+        }
+        for target in [pos2(570.,18.),pos2(560.,350.),pos2(12.,370.)] {
+            let i = Inp {
+                now: 1., size: 32., c: pos2(32.,27.), ptr: Some(target), hovered: false,
+                clicked: false, down: false, focused: true, busy: false, ppp: 1., seed: 33,
+                win: Rect::from_min_size(Pos2::ZERO,vec2(1024.,800.)),
+            };
+            let mut s = State { rng: 73, hands: 1., ..Default::default() };
+            s.plane_start(&i,false);
+            s.pl_t = T_THROW;
+            let release = i.c + (s.hand(s.pl_th).0 - vec2(0.,0.13))*i.size;
+            for trick in 0..=5 {
+                s.pl_trick = trick;
+                assert!(release.distance(s.plane_path(0.))<0.01);
+                assert!(target.distance(s.plane_path(1.))<0.01);
+                for j in 0..=90 {
+                    let pos = s.plane_path(j as f32/90.);
+                    assert!(pos.is_finite() && pos.y>=s.pl_top-0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_body_colors_keep_the_face_legible() {
+        assert_eq!(contrasting_eye(Color32::from_rgb(145,70,255),Color32::WHITE),Color32::WHITE);
+        assert_eq!(contrasting_eye(Color32::from_rgb(242,246,252),Color32::WHITE),Color32::BLACK);
+        assert_eq!(contrasting_eye(Color32::from_rgb(21,19,40),Color32::BLACK),Color32::WHITE);
+    }
+}
+
+#[cfg(test)]
 mod continuity_tests {
     use super::*;
 
@@ -3813,6 +4243,75 @@ mod continuity_tests {
             init: true, frame: 1, last_now: i.now, prev_ptr: i.ptr,
             anchor: i.ptr.unwrap(), rng: 33, mode: Mode::Watch,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_dodged_plane_misses_and_mouse_motion_wakes_the_face() {
+        let mut plane = initial();
+        let mut i = input(1., 32.);
+        plane.plane_start(&i, false);
+        i.ptr = Some(pos2(870., 460.));
+        i.now = 1.15;
+        plane.think(&i, 2, false);
+        assert!(plane.pl && !plane.pl_hit && plane.quiet_t == 0.);
+        for frame in 3..=180 {
+            i.now += 1. / 30.;
+            plane.think(&i, frame, false);
+            assert_eq!(plane.nudge_n, 0);
+        }
+        let mut waking = initial();
+        waking.wk = true;
+        waking.wk_t = -1.;
+        waking.mode = Mode::Asleep;
+        i.now = 1.15;
+        waking.think(&i, 2, false);
+        assert_eq!(waking.wk_t, 0.);
+    }
+
+    #[test]
+    fn quiet_cancels_pending_actions_and_clicks_stay_gentle() {
+        let mut s = initial();
+        let mut i = input(1., 32.);
+        s.plane_start(&i, true);
+        s.nudge_n = 3;
+        s.revenge = 12.;
+        s.quiet = true;
+        s.cancel_tricks(true);
+        assert!(!s.pl && s.nudge_n == 0 && s.revenge == 0.);
+        i.clicked = true;
+        for frame in 2..18 {
+            i.now += 0.1;
+            s.think(&i, frame, false);
+            assert!(!s.burst && s.rage == 0 && s.emo == Emo::Happy);
+        }
+    }
+
+    #[test]
+    fn work_or_a_fresh_clip_wakes_a_sleeping_header_once() {
+        let p = crate::w::palette("OLED");
+        for busy in [false, true] {
+            let ctx = egui::Context::default();
+            let mut s = initial();
+            s.prev_ptr = None;
+            s.mode = Mode::Asleep;
+            s.still_t = ASLEEP_AT + 2.;
+            ctx.data_mut(|d| d.insert_temp(main_state_id(), s));
+            let mut played = false;
+            for frame in 0..40 {
+                let time = 1. + frame as f64 / 30.;
+                let input = egui::RawInput { time: Some(time), focused: true, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    active_logo(ui, &p, 32., time, busy, (!busy).then_some(1.));
+                });
+                out.textures_delta.clear();
+                let st = ctx.data(|d| d.get_temp::<State>(main_state_id())).unwrap();
+                played |= st.activity.playing() && !st.activity.sleeping();
+                assert!(st.mode != Mode::Asleep);
+            }
+            assert!(played, "no work or clip response after sleep, busy={busy}");
+            suspend_main(&ctx);
+            assert!(ctx.data(|d| d.get_temp::<State>(main_state_id())).is_none());
         }
     }
 
@@ -3889,7 +4388,7 @@ mod continuity_tests {
     }
 
     #[test]
-    fn sleeping_logo_keeps_moving_after_focus_loss() {
+    fn sleeping_logo_keeps_its_pose_without_scheduling_background_frames() {
         let ctx = egui::Context::default();
         let p = crate::w::palette("OLED");
         let mut s = initial();
@@ -3906,7 +4405,7 @@ mod continuity_tests {
             if n<190 {continue;}
             let state=ctx.data_mut(|d| d.get_temp::<State>(egui::Id::unique("fastik_main_state"))).unwrap();
             assert!(state.mode==Mode::Asleep && state.activity.sleeping() && state.pose.shut>0.95,"sleep lost on frame {n}");
-            assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay<=Duration::from_millis(17));
+            assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay>Duration::from_millis(400));
             let y = out.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Rect(r) if r.fill==Color32::from_rgb(118,190,255) => {
                     assert_eq!(r.round_to_pixels,Some(false));

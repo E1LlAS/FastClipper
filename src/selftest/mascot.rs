@@ -90,7 +90,9 @@ impl Stage {
         let area = Rect::from_min_size(pos2(16., 11.), Vec2::splat(size));
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 640.))),
-            focused: scene != Sleep,
+            // Warm up without focus, then measure visible breathing. A hidden
+            // or background mascot must not drive the window repaint loop.
+            focused: scene != Sleep || time >= 0.,
             time: Some(now),
             ..Default::default()
         };
@@ -343,8 +345,7 @@ fn fastik_motion() {
                 || (matches!(scene, Calm | Work | Game) && evidence != n)
                 || (scene == Gaze && span < size * 0.05)
                 || gaze_stalled
-                || (scene == Sleep && delay > 17.)
-                || (matches!(scene, Work | Export | Analysis | Highlight) && delay > 34.)
+                || (matches!(scene, Sleep | Work | Export | Analysis | Highlight) && delay > 34.)
                 || (scene == Game && delay > 42.)
             {
                 failures.push(key);

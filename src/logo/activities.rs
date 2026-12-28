@@ -31,8 +31,8 @@ impl Act {
 
     fn duration(self) -> f32 {
         match self {
-            Self::Phone => 17.8,
-            Self::Movie => 20.9,
+            Self::Phone => 15.8,
+            Self::Movie => 12.8,
             Self::Blanket => f32::INFINITY,
             Self::Read => 14.5,
             Self::Tea => 5.2,
@@ -64,15 +64,24 @@ pub(super) struct Routine {
 
 // Та же геометрия, что у большого Фастика, включая небольшую асимметрию глаз.
 pub(super) fn helper(p: &Painter, c: Pos2, size: f32, look: f32, blink: f32, pal: &super::Pal) {
+    helper_gaze(p, c, size, vec2(look, 0.), blink, pal);
+}
+
+pub(super) fn helper_gaze(p: &Painter, c: Pos2, size: f32, gaze: Vec2, blink: f32, pal: &super::Pal) {
     let body = Rect::from_center_size(c, Vec2::splat(size));
     let radius = (size * 0.28).round() as u8;
     if !crate::w::paint_glass_mascot(p, pal, body, radius as f32) {
-        p.rect_filled(body, CornerRadius::same(radius), pal.helper.body);
+        moving_rect(p, body, radius, pal.helper.body);
     }
+    // В шапке у напарника на глаз приходится всего 1–2 пикселя.
+    // Независимое округление краёв превращало взгляд в чередование точек и щелей.
+    let pixel = 1. / p.pixels_per_point();
+    let dim = (vec2(0.13 + 0.07 * blink, 0.36 - 0.27 * blink) * size)
+        .max(vec2(1.45, 1.05) * pixel);
     for x in [-0.12, 0.14] {
-        let dim = vec2(0.13 + 0.07 * blink, 0.36 - 0.27 * blink) * size;
-        p.rect_filled(
-            Rect::from_center_size(c + vec2(x + 0.1 * look, 0.) * size, dim),
+        moving_rect(
+            p,
+            Rect::from_center_size(c + (vec2(x, 0.) + gaze * 0.1) * size, dim),
             CornerRadius::same((dim.x * 0.5).ceil() as u8),
             pal.helper.eyes,
         );
@@ -161,6 +170,13 @@ impl Routine {
         self.t = 0.;
     }
 
+    pub(super) fn fresh_clip(&self, now: f64, clip: Option<f64>) -> bool {
+        self.prefs.clap
+            && clip != self.seen
+            && clip.is_some_and(|at| (0.0..1.0).contains(&(now - at)))
+            && now >= self.next_clip
+    }
+
     pub(super) fn step(
         &mut self,
         now: f64,
@@ -177,7 +193,7 @@ impl Routine {
             self.working = busy;
             self.job_at = now + 0.65;
         }
-        let fresh = clip != self.seen && clip.is_some_and(|at| (0.0..1.0).contains(&(now - at)));
+        let fresh = self.fresh_clip(now, clip);
         self.seen = clip;
         if !free {
             self.pending_clap = false;
@@ -205,7 +221,7 @@ impl Routine {
                 self.act = None;
             }
         }
-        if self.prefs.clap && fresh && now >= self.next_clip && (may_start || self.act.is_some()) {
+        if fresh && (may_start || self.act.is_some()) {
             self.pending_clap = true;
             self.next_clip = now + 8.;
             self.next = now + 9.;
@@ -270,33 +286,16 @@ impl Routine {
                 x if x < 9.55 => 2.55,
                 x if x < 11.55 => x - 7.,
                 x if x < 12.15 => 4.55,
-                x if x < 12.95 => x - 11.65,
-                x if x < 16.75 => 1.3,
-                _ => 1.3,
+                x if x < 17.55 => (x - 11.65).min(1.3),
+                x if x < 20.53 => (x - 17.).min(1.3),
+                _ => (t - 19.98).min(1.3),
             },
-            Some(Act::Movie) => {
-                // На спокойных участках остаются блики, взгляд и попкорн.
-                let cycle = (self.elapsed() / 34.) as u32;
-                if cycle > 0 && h01(self.variation, cycle + 87) < 0.68 {
-                    0.
-                } else {
-                    (t - 10.).max(0.)
-                }
-            }
+            Some(Act::Movie) if self.movie_surprise() => (t - 2.).max(0.),
+            Some(Act::Movie) => 0.,
             Some(Act::Type) => {
-                // Возвращаемся к началу строки только после остановки обеих рук.
-                if t < 9.55 {
-                    (t % 3.18).min(1.63)
-                } else {
-                    t - 8.
-                }
+                // Последнюю правку заканчиваем до открытия зелёного знака.
+                (t - 7.41).max(0.)
             }
-            Some(Act::Read) => match t {
-                x if x < 3.77 => x,
-                x if x < 8.57 => (x - 3.77) % 1.6,
-
-                _ => t - 8.57,
-            },
             _ => t,
         }
     }
@@ -317,15 +316,18 @@ impl Routine {
         let accent = match act {
             Act::Blanket => return 0.,
             Act::Phone => {
+                const SECOND_TAP: f32 = 3140. / 1000.; // seconds
                 0.072 * (spring(t - 0.76) + spring(t - 1.89))
-                    - 0.061 * (spring(t - 2.93) + spring(t - 3.14))
+                    - 0.061 * (spring(t - 2.93) + spring(t - SECOND_TAP))
                     + self.share() * (0.12 * spring(u - 7.7) + 0.083 * spring(u - 8.01))
             }
             Act::Movie => 0.17 * spring(t - 2.08) - 0.09 * spring(t - 2.5),
             Act::Type => -0.12 * spring(t - 3.06) + 0.053 * spring(t - 3.49),
-            Act::Ball => -0.108 * (spring(t - 1.16) + spring(t - 2.41) + spring(t - 3.24)),
+            Act::Ball => -0.092 * Self::THROWS.iter()
+                .map(|&(start, flight, _)| spring(t - start - flight)).sum::<f32>(),
             Act::Clap => -0.16 * spring(t - 0.63),
-            Act::Read => 0.078 * spring(u - 12.02) + 0.04 * spring(t - 1.81),
+            Act::Read => 0.063 * spring(u - 12.02)
+                + 0.035 * (spring(t - 1.81) + spring(t - 10.37)),
             Act::Tea => -0.056 * spring(t - 1.02) + 0.065 * spring(t - 3.41),
             Act::Peek => 0.117 * spring(t - 5.34),
             Act::Sweep => 0.086 * spring(t - 1.12) - 0.12 * spring(t - 5.7),
@@ -342,13 +344,16 @@ impl Routine {
         let beat = Self::beat;
         let blink = match self.act {
             Some(Act::Clap) => beat(t, 0.59, 0.67, 0.8),
-            Some(Act::Movie) => beat(self.action_time(), 2.38, 2.45, 2.57),
-            Some(Act::Phone) => beat(t, 4.08, 4.15, 4.25) + beat(t, 10.1, 10.16, 10.27),
-            Some(Act::Type) => beat(t, 6.05, 6.12, 6.23),
+            Some(Act::Movie) => beat(self.action_time(), 2.09, 2.15, 2.23)
+                + beat(t, 8.29, 8.36, 8.48) + beat(t, 14.2, 14.29, 14.42)
+                + beat(t, 21.3, 21.36, 21.49) + beat(t, 28.7, 28.78, 28.91),
+            Some(Act::Phone) => beat(t, 4.08, 4.15, 4.25) + beat(t, 10.1, 10.16, 10.27)
+                + beat(t, 16.56, 16.65, 16.79),
+            Some(Act::Type) => beat(t, 5.79, 5.86, 5.98),
             Some(Act::Tea) => beat(t, 2.1, 2.25, 2.7),
             Some(Act::Peek) => beat(t, 3.03, 3.09, 3.2),
             Some(Act::Sweep) => beat(t, 5.62, 5.72, 5.84),
-            Some(Act::Ball) => beat(t, 3.2, 3.27, 3.4),
+            Some(Act::Ball) => beat(t, 3.45, 3.54, 3.66),
             Some(Act::Read) => beat(t, 5.26, 5.32, 5.44) + beat(t, 11.77, 11.86, 12.),
             _ => 0.,
         };
@@ -368,9 +373,8 @@ impl Routine {
         let Some(act) = self.act else { return 0. };
         let t = self.elapsed();
         // Отдельные часы для жестов. Доставать и убирать предмет нужно лишь раз.
-        if self.length <= act.duration() {
-            return t;
-        }
+        // Короткое превью и так укладывается в один период. Не менять часы
+        // при сокращении длинной сцены, когда пора убрать предмет.
         match act {
             Act::Phone | Act::Movie => {
                 let period = if act == Act::Phone { 24. } else { 34. };
@@ -378,7 +382,7 @@ impl Routine {
                 let pause = if n == 0 {
                     0.
                 } else {
-                    h01(self.variation, n) * (period - 20.)
+                    h01(self.variation, n) * 2.4
                 };
                 (t % period - pause).max(0.)
             }
@@ -397,15 +401,45 @@ impl Routine {
     // Малыш прячется за корпусом, пока взгляд догоняет его прошлую позицию.
     fn peek(t: f32) -> (f32, f32, f32) {
         let hold = |a: f32, b: f32| smooth((t - a) / 0.31) * smooth((b - t) / 0.19);
-        let x =
-            0.625 * (-hold(0.28, 1.54) + hold(1.71, 2.95) - hold(3.08, 3.98) + hold(4.14, 6.93));
-        let look = -hold(1.26, 2.32) + hold(2.68, 3.69) - hold(3.82, 4.76) + hold(4.8, 6.81);
+        // Здесь t отсчитывается от окончания замаха. К 6.78 малыш уже за спиной.
+        let x = -0.65 * hold(0.28, 1.54) + 0.644 * hold(1.71, 2.95)
+            - 0.598 * hold(3.08, 3.83) + 0.678 * hold(3.99, 6.58);
+        let look = -hold(1.26, 2.32) + hold(2.68, 3.69) - hold(3.73, 4.61) + hold(4.65, 6.72);
         (x, look, Self::beat(t, 5.23, 5.55, 6.36))
     }
+
+    fn peek_y(t: f32) -> f32 {
+        0.055 - 0.29 * smooth((t - 1.43) / 0.51)
+            + 0.38 * smooth((t - 2.79) / 0.48)
+            - 0.31 * smooth((t - 3.63) / 0.57)
+            + 0.054 * Self::beat(t, 5.22, 5.37, 5.81)
+    }
+
     fn sweep(t: f32) -> (f32, f32) {
-        let up = smooth((t - 1.08) / 0.38) * smooth((5.52 - t) / 0.28);
-        let x = -0.59 * smooth(t / 0.61) + 1.18 * smooth((t - 1.45) / 3.45);
-        (x * smooth((7.36 - t) / 0.59), up)
+        let up = smooth((t - 1.08) / 0.39) * smooth((5.64 - t) / 0.43);
+        let x = -0.661 * smooth(t / 0.61) + 1.226 * Self::sweep_progress(t);
+        (x * smooth((7.14 - t) / 0.64), up)
+    }
+
+    fn sweep_progress(t: f32) -> f32 {
+        smooth((t - 1.48) / 3.58)
+    }
+
+    // Рабочий ход ведёт пыль только вперёд. Назад щётка идёт над полом.
+    fn brush(t: f32) -> (f32, f32) {
+        let step = 5. * Self::sweep_progress(t);
+        let f = step.fract();
+        let (reach, back) = if (2.0..3.0).contains(&step) {
+            // Середину дорожки проходим двумя короткими толчками.
+            (
+                2. + 0.54 * smooth(f / 0.24) + 0.46 * smooth((f - 0.41) / 0.27),
+                0.48 * Self::beat(f, 0.24, 0.33, 0.45) + Self::beat(f, 0.68, 0.83, 1.),
+            )
+        } else {
+            (step.floor() + smooth(f / 0.61), Self::beat(f, 0.61, 0.83, 1.))
+        };
+        // Пыль остаётся на месте, пока малыш подтягивает щётку к себе.
+        (-0.388 + 0.244 * reach, back)
     }
 
     fn watching_together(&self) -> bool {
@@ -418,7 +452,8 @@ impl Routine {
             return 0.;
         }
         let u = self.local_t();
-        smooth((u - 5.98) / 0.38) * smooth((10.18 - u) / 0.38)
+        // Телефон возвращается к лицу только после ответа малыша.
+        smooth((u - 5.50) / 0.46) * smooth((10.86 - u) / 0.48)
     }
     fn laugh(t: f32) -> f32 {
         Self::beat(t, 7.63, 7.77, 7.95) + 0.64 * Self::beat(t, 7.95, 8.07, 8.25)
@@ -432,38 +467,154 @@ impl Routine {
     fn shock(t: f32) -> f32 {
         Self::beat(t, 2.06, 2.18, 2.64)
     }
+    fn movie_surprise(&self) -> bool {
+        let cycle = (self.elapsed() / 34.) as u32;
+        cycle == 0 || h01(self.variation, cycle + 87) >= 0.68
+    }
+
+    // Подъём лапки, движение к лицу и размер зерна. В напряжённый момент
+    // лапка замирает, а зерно начинает полёт из той же точки.
+    fn popcorn(&self) -> (f32, f32, f32) {
+        let u = self.local_t();
+        if self.movie_surprise() && (2.43..4.64).contains(&u) {
+            let reach = smooth((u - 2.43) / 0.39) * smooth((4.64 - u) / 0.50);
+            let bite = 0.385 * smooth((u - 2.82) / 0.5) * smooth((4.36 - u) / 0.23);
+            let held = if u < 4.13 { smooth((u - 2.75) / 0.11) } else { 0. };
+            return (reach, bite, held);
+        }
+        for (start, duration) in [
+            (0.32, 1.59), (2.48, 1.89), (7.64, 1.95), (14.37, 1.51),
+            (22.36, 1.79), (29.16, 1.89),
+        ] {
+            let f = (u - start) / duration;
+            if (0.0..1.0).contains(&f) {
+                let reach = smooth(f / 0.22) * smooth((1. - f) / 0.28);
+                let bite = smooth((f - 0.22) / 0.31) * smooth((0.93 - f) / 0.33);
+                let held = smooth((f - 0.17) / 0.07) * smooth((0.60 - f) / 0.09);
+                return (reach, bite, held);
+            }
+        }
+        (0., 0., 0.)
+    }
+
+    fn popcorn_flight(t: f32) -> (f32, f32) {
+        let u = ((t - 2.13) / 0.69).clamp(0., 1.);
+        (u, 4. * u * (1. - u))
+    }
+
+    // Время отсчитывается от появления ноутбука. В двух паузах по 250 мс
+    // обе ладони лежат на клавишах, взгляд поднимается к экрану.
+    fn typing(u: f32) -> (f32, f32, f32) {
+        let (start, end, rate) = if u < 3.83 {
+            (0.19, 3.70, 18.5)
+        } else if u < 7.83 {
+            (3.95, 7.70, 22.8)
+        } else {
+            (7.95, 10.25, 16.8)
+        };
+        let dt = u - start;
+        let scan = smooth(dt / (end - start)) * smooth((12.48 - u) / 0.92);
+        let check = Self::beat(u, 3.52, 3.83, 4.15) + Self::beat(u, 7.48, 7.83, 8.13);
+        let pulse = (dt * rate + 0.58 * (dt * 6.7).sin()).sin();
+        let force = smooth(dt / 0.17) * smooth((end - u) / 0.13)
+            * (1. - 0.89 * Self::beat(u, 1.29, 1.59, 2.02))
+            * (1. - 0.79 * Self::beat(u, 5.24, 5.48, 5.89));
+        (pulse * force, scan, check)
+    }
+
+    fn code_glow(t: f32) -> f32 {
+        const GLOW_START: f32 = 3140. / 1000.; // seconds
+        smooth((t - GLOW_START) / 0.13) * smooth((4.08 - t) / 0.32)
+    }
     fn sip(t: f32) -> f32 {
         Self::beat(t, 0.56, 1.05, 1.56) * 0.63
             + smooth((t - 1.82) / 0.52) * smooth((3.57 - t) / 0.54)
     }
+    fn clap_open(t: f32) -> f32 {
+        smooth(t / 0.37) * (1. - smooth((t - 0.53) / 0.13))
+    }
+
+    fn tuck(t: f32) -> f32 {
+        0.62 * smooth((t - 0.2) / 0.41) + 0.38 * smooth((t - 0.73) / 0.38)
+    }
+
+    // У страницы один ход от правого края к левому. Нумерация строк
+    // не меняет фазу листания, даже если между кадрами прошло несколько строк.
+    fn page_turn(t: f32) -> f32 {
+        if t < 5. {
+            smooth((t - 1.56) / 0.70)
+        } else {
+            // Вторая страница на 120 мс задерживается над корешком.
+            let dt = t - 9.95;
+            0.5 * smooth(dt / 0.375) + 0.5 * smooth((dt - 0.495) / 0.375)
+        }
+    }
+
+    fn reading_gaze(t: f32) -> Vec2 {
+        let line = |phase: f32, count: f32| {
+            let n = phase.clamp(0., 1.) * count;
+            let row = n.floor().min(count - 1.);
+            let along = n - row;
+            let back = if row < count - 1. { smooth((along - 0.84) / 0.16) } else { 0. };
+            let x = -0.65 + 1.30 * smooth(along / 0.82) * (1. - back);
+            vec2(x, 0.18 + 0.4 * (row + back) / (count - 1.))
+        };
+        match t {
+            t if t < 1.56 => line(t / 1.56, 2.),
+            t if (2.26..9.95).contains(&t) => {
+                let reread = 0.39 * Self::beat(t, 5.63, 6.14, 7.36);
+                line((t - 2.26 - reread) / 7.69, 7.)
+            }
+            t if t >= 10.82 => line((t - 10.82) / 2.46, 3.),
+            _ => {
+                let u = Self::page_turn(t);
+                vec2(0.65 - 1.3 * u, 0.58 - 0.40 * u - 0.51 * (std::f32::consts::PI * u).sin())
+            }
+        }
+    }
+
+    // Запуск, время полёта, сторона ладони. Высота пропорциональна квадрату
+    // времени полёта, поэтому мяч падает с одним и тем же ускорением.
+    const BALL_X: f32 = 0.578;
+    const THROWS: [(f32, f32, f32); 3] = [
+        (0.36, 0.84, -1.),
+        (1.46, 0.92, 1.),
+        (2.60, 0.85, -1.),
+    ];
+
     fn toss(&self) -> (f32, f32) {
-        // Второй бросок заметно выше. Между бросками ладонь гасит удар.
-        for (start, flight, side, height) in [
-            (0.48, 0.68, -1., 0.78),
-            (1.39, 1.02, 1., 1.),
-            (2.64, 0.60, -1., 0.74),
-        ] {
-            if self.local_t() < start {
+        let t = self.local_t();
+        for (start, flight, side) in Self::THROWS {
+            if t < start {
                 return (side, 0.);
             }
-            let u = (self.local_t() - start) / flight;
-            if u < 1. {
-                return (side * (1. - 2. * u), 4. * u * (1. - u) * height);
+            let dt = t - start;
+            if dt < flight {
+                let h = 4. * dt * (flight - dt) / (0.92 * 0.92);
+                return (side * (1. - 2. * dt / flight), h);
             }
         }
         (1., 0.)
     }
     fn catch(&self) -> f32 {
-        [1.16, 2.41, 3.24]
-            .into_iter()
-            .map(|t| Self::beat(self.local_t(), t, t + 0.08, t + 0.23))
+        let t = self.local_t();
+        Self::THROWS.iter()
+            .map(|&(start, flight, _)| {
+                let dt = t - start - flight;
+                Self::beat(dt, 0., 0.085, 0.215)
+            })
             .sum()
     }
     pub(super) fn lift(&self) -> f32 {
         match self.act {
-            Some(Act::Clap) => 0.158 * self.amount(Act::Clap),
+            Some(Act::Clap) => (0.158 + 0.045 * Self::clap_open(self.local_t())) * self.amount(Act::Clap),
             Some(Act::Phone) => (0.03 + 0.163 * self.share()) * self.amount(Act::Phone),
-            Some(a @ (Act::Type | Act::Movie | Act::Read | Act::Tea)) => 0.137 * self.amount(a),
+            Some(Act::Read) => {
+                let turn = Self::page_turn(self.action_time());
+                (0.137 + 0.025 * (std::f32::consts::PI * turn).sin()) * self.amount(Act::Read)
+            }
+            Some(Act::Type) => 0.174 * self.amount(Act::Type),
+            Some(a @ (Act::Movie | Act::Tea)) => 0.137 * self.amount(a),
             _ => 0.,
         }
     }
@@ -484,18 +635,21 @@ impl Routine {
                     - 0.055 * beat(t, 3.2, 3.4, 3.72)
                     - 0.058 * self.share() * Self::laugh(self.local_t()),
             ),
-            Act::Type => (
-                0.,
-                0.055 * beat(t, 1.48, 2., 2.52) + 0.064 * beat(t, 3., 3.12, 3.33)
-                    - 0.048 * beat(t, 3.33, 3.55, 3.98),
-            ),
+            Act::Type => {
+                let (_, _, check) = Self::typing(self.local_t());
+                (
+                    0.025 * check,
+                    0.032 * check + 0.041 * beat(t, 1.48, 2., 2.52)
+                        + 0.055 * beat(t, 3., 3.12, 3.33) - 0.035 * beat(t, 3.33, 3.55, 3.98),
+                )
+            }
             Act::Clap => (0., 0.032 * beat(t, 0.59, 0.69, 0.94)),
-            Act::Ball => (
-                self.toss().0 * 0.054,
-                0.032 * self.catch() - 0.055 * self.toss().1,
-            ),
+            Act::Ball => {
+                let (x, h) = self.toss();
+                (x * (0.054 - 0.034 * smooth(h / 0.3)), 0.032 * self.catch() - 0.018 * h)
+            }
             Act::Read => (
-                0.04 * beat(t, 1.25, 1.6, 2.14),
+                0.037 * (beat(t, 1.25, 1.6, 2.14) + beat(t, 9.61, 10.07, 10.65)),
                 0.028 * beat(t, 2.1, 2.55, 3.7),
             ),
             Act::Tea => (
@@ -504,18 +658,19 @@ impl Routine {
             ),
             Act::Peek => {
                 let (_, look, caught) = Self::peek(t);
-                (0.037 * look, -0.062 * caught)
+                (0.037 * look, 0.035 * caught)
             }
             Act::Sweep => {
                 let (_, up) = Self::sweep(t);
-                (0., -0.252 * up + 0.037 * beat(t, 5.42, 5.54, 5.85))
+                let clearance = smooth((t - 2.36) / 0.72) * smooth((4.38 - t) / 0.7);
+                (0., -0.238 * up - 0.073 * clearance + 0.024 * beat(t, 5.49, 5.68, 5.92))
             }
             Act::Blanket => (0., 0.),
         };
         let nod = match act {
             Act::Read => 0.073 * beat(self.local_t(), 10.97, 11.87, 12.18),
-            Act::Phone => 0.039 * beat(self.local_t(), 14.4, 16., 16.8),
-            Act::Movie => 0.031 * beat(self.local_t(), 7.7, 10., 12.),
+            Act::Phone => 0.039 * beat(self.local_t(), 13.4, 13.95, 14.4),
+            Act::Movie => 0.031 * beat(self.local_t(), 8.52, 9.42, 10.36),
             _ => 0.,
         };
         let phase = self.reach_phase(act);
@@ -526,7 +681,7 @@ impl Routine {
             Act::Blanket => 0.,
             _ => 0.,
         };
-        let dip = if act == Act::Blanket {
+        let dip = if matches!(act, Act::Blanket | Act::Peek | Act::Sweep) {
             0.
         } else {
             0.046 * lean - 0.032 * beat(phase, 0.48, 0.68, 0.96)
@@ -554,7 +709,7 @@ impl Routine {
             ),
             Some(Act::Type) => (
                 Color32::from_rgb(114, 255, 194),
-                0.31 * Self::beat(t, 3.2, 3.37, 3.93),
+                0.31 * Self::code_glow(t),
             ),
             _ => return,
         };
@@ -614,20 +769,35 @@ impl Routine {
         let (mut x, mut y, mut smile) = match act {
             Act::Ball => {
                 let (x, h) = self.toss();
-                (x, 0.32 - 1.6 * h, smooth((t - 3.35) * 6.))
+                (x * (1. - 0.39 * smooth(h / 0.25)), 0.32 - 0.92 * h, smooth((t - 3.58) * 6.))
             }
             Act::Peek => {
                 let (_, look, caught) = Self::peek(t);
-                (look, -0.24, caught)
+                (look, 2.7 * Self::peek_y((t - 0.45).max(0.)) * look.abs(), caught)
             }
-            Act::Sweep => (Self::sweep(t).0 * 1.6, 1., Self::beat(t, 5.5, 6.1, 6.76)),
+            Act::Sweep => (Self::sweep(t).0 * 1.5, 1., Self::beat(t, 5.5, 6.1, 6.76)),
             Act::Blanket => (0., -0.55, 0.),
-            Act::Movie => (
-                -0.75 * Self::beat(t, 0.32, 0.6, 1.06) - 0.8 * Self::beat(t, 2.26, 2.5, 2.91)
-                    + 0.34,
-                0.42 - 1.4 * Self::beat(t, 2.16, 2.48, 2.84),
-                Self::beat(t, 2.94, 3.24, 4.11),
-            ),
+            Act::Movie => {
+                let u = self.local_t();
+                let (reach, bite, _) = self.popcorn();
+                let (_, hop) = Self::popcorn_flight(t);
+                let track = smooth((t - 2.08) / 0.19) * smooth((3.12 - t) / 0.29);
+                let screen = 0.44 + 0.34 * Self::beat(u, 6.32, 6.72, 7.71)
+                    - 0.67 * Self::beat(u, 10.22, 10.91, 13.95)
+                    + 0.41 * Self::beat(u, 16.57, 17.2, 18.77)
+                    - 0.55 * Self::beat(u, 25.55, 26.42, 27.87);
+                let focus = if self.movie_surprise() {
+                    smooth((u - 2.71) / 0.36) * smooth((4.77 - u) / 0.28)
+                } else {
+                    0.
+                };
+                let look = screen - 0.92 * reach * (1. - bite) * (1. - focus);
+                (
+                    lerp(look, -0.88, track),
+                    0.42 - 1.43 * hop + 0.38 * Self::beat(t, 2.61, 2.83, 3.08),
+                    Self::beat(t, 2.94, 3.24, 4.11) + 0.86 * Self::beat(u, 8.70, 9.21, 9.96),
+                )
+            }
             Act::Phone => (
                 0.69 - 0.29 * self.share(),
                 0.49 - 0.78 * Self::swipe(t + 0.075)
@@ -637,62 +807,39 @@ impl Routine {
                 Self::beat(t, 3.42, 3.8, 4.48),
             ),
             Act::Read => {
-                let u = if t < 1.6 { t } else { (t - 2.17).max(0.) };
-                let scan = (u / 0.8).fract();
-                (
-                    if (1.6..2.17).contains(&t) {
-                        0.69 - 1.38 * smooth((t - 1.6) / 0.57)
-                    } else {
-                        -0.69 + 1.38 * smooth(scan / 0.89)
-                    },
-                    0.31,
-                    0.,
-                )
+                let gaze = Self::reading_gaze(t);
+                (gaze.x, gaze.y, Self::beat(t, 6.27, 6.79, 7.45))
             }
             Act::Tea => (
                 0.6 * (1. - Self::sip(t)),
                 0.24,
                 Self::beat(t, 2.27, 2.8, 3.64),
             ),
-            Act::Type => (
-                if t < 1.55 {
-                    -0.5 + 0.9 * t / 1.55
-                } else if t < 2.35 {
-                    0.47
-                } else {
-                    -0.48 + 0.88 * smooth((t - 2.35) / 0.78)
-                },
-                0.38,
-                0.,
-            ),
+            Act::Type => {
+                let u = self.local_t();
+                let (_, scan, check) = Self::typing(u);
+                let look = lerp(-0.26 + 0.68 * scan, 0.87, check);
+                (look, 0.52 - 0.55 * check, 0.7 * Self::code_glow(t))
+            }
             Act::Clap => (0., 0.15, smooth((t - 0.66) * 8.)),
         };
         if act == Act::Phone && self.watching_together() {
             let u = self.local_t();
             let left = |start: f32| smooth((u - start) / 0.1) * smooth((start + 0.54 - u) / 0.14);
-            let noticed = left(2.22) + left(12.59);
+            let noticed = left(2.22);
             x = lerp(x, -0.98, noticed);
             y = lerp(y, -0.41, noticed);
-            let glance = left(5.69) + left(9.03);
+            let glance = left(5.69) + smooth((u - 9.03) / 0.25) * smooth((10.54 - u) / 0.36);
             x = lerp(x, 0.98, glance);
             y = lerp(y + 0.12 * self.share(), -0.54, glance);
-            smile += Self::beat(u, 7.55, 7.88, 8.45);
-        }
-        if act == Act::Type && self.local_t() < 9.55 {
-            let phase = self.local_t() % 3.18;
-            x = -0.24 + 0.86 * Self::beat(phase, 0., 1.62, 3.18);
-        }
-        if act == Act::Movie {
-            x += 0.46 * Self::beat(self.local_t(), 2.2, 2.54, 4.7)
-                - 0.72 * Self::beat(self.local_t(), 7., 7.53, 10.67)
-                + 0.48 * Self::beat(self.local_t(), 17.92, 18.19, 19.94);
+            smile = Self::beat(u, 7.55, 7.88, 8.45) + Self::beat(u, 10.21, 10.68, 11.37);
         }
         let dir = match act {
             Act::Ball => self.toss().0.signum(),
             Act::Phone | Act::Tea => 1.,
             _ => 0.,
         };
-        let look = if act == Act::Blanket {
+        let look = if matches!(act, Act::Blanket | Act::Peek | Act::Sweep) {
             0.
         } else {
             Self::beat(self.reach_phase(act), 0., 0.27, 0.86)
@@ -710,7 +857,7 @@ impl Routine {
         body: Option<Silhouette>,
         pal: &super::Pal,
     ) {
-        let helper = |p: &Painter, c, size, look, blink| helper(p, c, size, look, blink, pal);
+        let helper = |p: &Painter, c, size, gaze, blink| helper_gaze(p, c, size, gaze, blink, pal);
         let behind = body.is_none();
         let Some(act) = self.act else {
             return;
@@ -721,62 +868,89 @@ impl Routine {
                 let t = self.local_t();
                 let at = |x, y| r.center() + vec2(x, y) * s;
                 let beat = Self::beat;
+                let visible = self.amount(act);
                 if act == Act::Peek {
-                    let (x, _, caught) = Self::peek(t);
-                    let y = -0.12 + 0.13 * (t * 2.7).sin() - 0.15 * caught;
+                    let (x, _, _) = Self::peek(t);
+                    let y = Self::peek_y(t);
                     helper(
                         p,
-                        at(x, y),
-                        0.335 * s,
-                        -x.signum(),
-                        beat(t, 5.23, 5.35, 5.47),
+                        at(x * visible, y * visible),
+                        0.346 * s,
+                        vec2(-x.signum(), -2.35 * y),
+                        beat(t, 1.15, 1.21, 1.32) + beat(t, 5.23, 5.35, 5.47),
                     );
                 } else {
                     let (x, up) = Self::sweep(t);
-                    let stroke = up * (t * 9.8).sin();
-                    let y = 0.427 + 0.014 * stroke
-                        - 0.29 * (1. - smooth(t / 0.7) * smooth((7.35 - t) / 0.61));
-                    let edge = (x + 0.232 + 0.087 * stroke).min(0.666);
-                    let bristle = at(edge, y + 0.207);
-                    for i in 0..3 {
-                        let spot = -0.16 + 0.225 * i as f32;
-                        let trail = (edge + 0.095).max(spot);
-                        let dust = up * smooth((0.72 - trail) / 0.14);
+                    let x = x * visible;
+                    let floor = smooth(t / 0.69) * smooth((7.11 - t) / 0.64) * visible;
+                    let (front, retract) = Self::brush(t);
+                    let y = 0.13 + 0.337 * floor;
+                    // При нажатии ворс гнётся назад, концы остаются на полу.
+                    // Скорость берём за те же 45 мс при любой частоте кадров.
+                    let press = smooth((front - Self::brush(t - 0.045).0) / 0.038);
+                    let bristle = at(
+                        lerp(0.18, front - 0.09 * retract, floor),
+                        y + 0.125 + 0.016 * press - 0.086 * retract,
+                    );
+                    let (head, tuft, crumb) = if pal.dark {
+                        (Color32::from_rgb(95, 226, 205), Color32::from_rgb(38, 178, 169),
+                         Color32::from_rgb(245, 196, 118))
+                    } else {
+                        (Color32::from_rgb(24, 153, 143), Color32::from_rgb(13, 91, 105),
+                         Color32::from_rgb(138, 82, 35))
+                    };
+                    // У каждой крошки свой проход. На 32 px перед щёткой
+                    // остаётся больше пикселя просвета даже у самой крупной.
+                    for (spot, end, size) in [
+                        (-0.146, 0.048, 0.041), (0.142, 0.424, 0.034), (0.566, 0.938, 0.039),
+                    ] {
+                        let trail = (front + 0.194).max(spot);
+                        let dust = up * visible * smooth((end - trail) / 0.115);
                         if dust > 0.02 {
+                            let roll = beat(trail - spot, 0., 0.048, 0.129);
                             p.circle_filled(
-                                at(trail, 0.65 - 0.032 * (stroke + i as f32).abs()),
-                                s * 0.026 * dust,
-                                Color32::from_rgb(204, 182, 154),
+                                at(trail, 0.711 - size - 0.049 * roll),
+                                s * size * dust,
+                                crumb,
                             );
                         }
                     }
-                    let grip = at(x + 0.047, y - 0.188);
-                    p.line_segment(
-                        [bristle, grip],
-                        Stroke::new(s * 0.037, Color32::from_rgb(180, 137, 99)),
-                    );
-                    p.rect_filled(
-                        Rect::from_center_size(bristle, vec2(0.205, 0.102) * s),
-                        2,
-                        Color32::from_rgb(91, 204, 194),
-                    );
+                    let grip = at(x + 0.111, y - 0.237 - 0.046 * retract);
                     for i in [-1., 0., 1.] {
-                        let c = bristle + vec2(i * 0.063, 0.036) * s;
+                        let root = bristle + vec2(i * 0.071, 0.025) * s;
+                        let tip = bristle + vec2(
+                            i * 0.081 - 0.038 * press + 0.016 * retract,
+                            0.094 - 0.016 * press,
+                        ) * s;
                         p.line_segment(
-                            [c, c + vec2(0., 0.034) * s],
-                            Stroke::new(s * 0.03, Color32::from_rgb(40, 151, 154)),
+                            [root, tip],
+                            Stroke::new(s * 0.05, tuft),
                         );
                     }
+                    moving_rect(
+                        p,
+                        Rect::from_center_size(bristle, vec2(0.224, 0.08) * s),
+                        1,
+                        head,
+                    );
+                    let glance = beat(t, 5.26, 5.94, 6.43);
                     helper(
                         p,
-                        at(x - 0.076, y - 0.012),
-                        0.318 * s,
-                        0.76,
+                        at(x + 0.019 * retract, y),
+                        0.336 * s,
+                        vec2(0.76 - 1.57 * glance, 0.50 - 1.32 * glance),
                         beat(t, 5.44, 5.53, 5.72),
                     );
-                    let hand = Rect::from_center_size(grip.lerp(bristle, 0.39), vec2(0.073, 0.092) * s);
-                    if !crate::w::paint_glass_mascot(p, pal, hand, 2.) {
-                        p.rect_filled(hand, 2, pal.helper.body);
+                    // Древко проходит перед корпусом и под ладонью, не теряясь за щекой.
+                    let wood = if pal.dark {
+                        Color32::from_rgb(190, 135, 85)
+                    } else {
+                        Color32::from_rgb(112, 67, 38)
+                    };
+                    p.line_segment([grip, bristle], Stroke::new(s * 0.058, wood));
+                    let hand = Rect::from_center_size(grip.lerp(bristle, 0.48), vec2(0.09, 0.105) * s);
+                    if !super::glass_hand(p, pal, hand, 2, false) {
+                        moving_rect(p, hand, 2, pal.helper.body);
                     }
                 }
             }
@@ -787,21 +961,22 @@ impl Routine {
             let u = self.local_t();
 
             let a = Self::beat(u, 1.4, 1.87, 3.8);
-            let b = smooth((u - 5.22) / 0.46) * smooth((10.64 - u) / 0.46);
-            let c = Self::beat(u, 12.4, 12.65, 14.4);
-            let x = (0.585 * b - 0.615 * a - 0.616 * c) * phase;
+            let b = smooth((u - 5.37) / 0.46) * smooth((10.64 - u) / 0.46);
+            let answer = Self::beat(u, 9.24, 9.64, 10.36);
+            let x = (0.622 * b - 0.637 * a) * phase;
             if x.abs() > 0.27 && self.watching_together() {
                 helper(
                     p,
                     r.center()
                         + vec2(
                             x,
-                            -0.23 + 0.133 * b - 0.076 * Self::laugh(u - 0.12)
-                                + 0.018 * (u * 5.).sin(),
+                            -0.23 + 0.133 * b - 0.052 * Self::laugh(u - 0.12),
                         ) * s,
                     (0.33 + 0.041 * b) * s,
-                    -x.signum(),
-                    Self::beat(u, 2.4, 2.47, 2.56) + Self::beat(u, 7.73, 7.94, 8.22),
+                    vec2(-x.signum(), 0.31 + 0.56 * b - 1.42 * answer),
+                    Self::beat(u, 2.4, 2.47, 2.56)
+                        + Self::beat(u, 7.73, 7.94, 8.22)
+                        + Self::beat(u, 9.42, 9.54, 9.68),
                 );
             }
         }
@@ -834,7 +1009,7 @@ impl Routine {
         let offset = match act {
             Act::Phone => at_edge - vec2(0.466, 0.209),
             Act::Tea => at_edge - vec2(0.24, 0.39),
-            Act::Ball => at_edge - vec2(0.49 * self.toss().0, 0.179),
+            Act::Ball => at_edge - vec2(Self::BALL_X * self.toss().0, 0.137),
             Act::Clap => at_edge - vec2(0., 0.343),
             Act::Read => at_edge - vec2(0., 0.395),
             Act::Movie | Act::Type => at_edge - vec2(0., 0.445),
@@ -850,10 +1025,15 @@ impl Routine {
                     -0.078 * swing
                 },
             );
+        let book_dip = if act == Act::Read {
+            0.063 * (std::f32::consts::PI * Self::page_turn(t)).sin().max(0.)
+        } else {
+            0.
+        };
         let pt = |x: f32, y: f32| {
             let y = match act {
                 Act::Clap => lerp(y, 0.343 + (y - 0.343) * 0.22, folded),
-                Act::Read => lerp(y, 0.395 + (y - 0.395) * 0.2, folded),
+                Act::Read => lerp(y + book_dip, 0.395 + (y - 0.395) * 0.2, folded),
                 Act::Type | Act::Movie => 0.445 + (y - 0.445) * (0.28 + 0.72 * lift),
                 _ => y,
             };
@@ -911,14 +1091,22 @@ impl Routine {
             }
 
             if matches!(act, Act::Phone | Act::Type) {
-                let dim = vec2(0.145, 0.177) * s;
-                hand_fill(p, pal, Rect::from_center_size(c, dim), 2, bg, body, s);
+                let (dim, fill) = if act == Act::Type {
+                    (vec2(0.177, 0.207), mix(bg, Color32::WHITE, 0.12))
+                } else {
+                    (vec2(0.145, 0.177), bg)
+                };
+                hand_fill(p, pal, Rect::from_center_size(c, dim * s), 2, fill, body, s);
             } else {
                 paint_hand(p, pal, c, s * 0.82, bg, x.abs(), body);
             }
         };
         let beat = Self::beat;
         let silver = Color32::from_rgb(183, 195, 222);
+        let lid_tip = |open: f32| {
+            let (sn, cs) = (open * 1.83).sin_cos();
+            vec2(-0.521 * cs, -0.121 * cs - 0.36 * sn)
+        };
         let laptop = |dx: f32, coding: bool| {
             let at = |x: f32, y: f32| pt(x + dx, y);
             let plate = |corners: [Pos2; 4], color| {
@@ -948,67 +1136,99 @@ impl Routine {
             }
             // Крышка наклонена от Фастика, клавиатура остаётся перед ним.
             let open = smooth((phase - 0.62) / 0.32);
-            let angle = open * 1.83;
-            let tip = at(
-                0.095 - 0.521 * angle.cos(),
-                0.565 - 0.121 * angle.cos() - 0.36 * angle.sin(),
-            ) - hinge;
+            let extension = lid_tip(open);
+            let tip = at(0.095 + extension.x, 0.565 + extension.y) - hinge;
             let a = hinge + tip;
             let b = end + tip;
 
             plate([hinge, a, b, end], Color32::from_rgb(89, 101, 135));
             line(a, b, 0.038, silver);
             line(a, hinge, 0.049, silver);
+            if !coding && open > 0.35 {
+                line(end, b, 0.032, silver.gamma_multiply(smooth((open - 0.35) / 0.36)));
+            }
             line(hinge, end, 0.034, ink);
             p.circle_filled(hinge, s * 0.032, silver);
             if coding && open > 0.55 {
                 let mark = |x: f32, y: f32| {
                     hinge + (end - hinge) * (0.5 + x / 0.4) + tip * (0.5 - y / 0.38)
                 };
+                let compact = s * p.pixels_per_point() < 45.;
+                let glow = Self::code_glow(t);
+                let code = mix(milk, Color32::from_rgb(114, 255, 194), glow);
                 for d in [-1., 1.] {
-                    for v in [-0.054, 0.054] {
-                        line(mark(d * 0.141, 0.), mark(d * 0.074, v), 0.034, milk);
+                    for v in [-0.065, 0.065] {
+                        line(mark(d * 0.141, 0.), mark(d * if compact { 0.046 } else { 0.074 }, v), 0.037, code);
                     }
                 }
-                line(mark(0.015, -0.079), mark(-0.015, 0.079), 0.033, milk);
+                if !compact {
+                    line(mark(0.015, -0.079), mark(-0.015, 0.079), 0.033, code);
+                }
             }
         };
         match act {
             Act::Peek | Act::Sweep => return,
             Act::Blanket => {
                 // Крошечный помощник вытягивает край одеяла, выглядывает и ныряет обратно.
-                let tuck = 0.62 * smooth((t - 0.2) / 0.41) + 0.38 * smooth((t - 0.73) / 0.38);
+                let tuck = Self::tuck(t);
                 let top = 0.46 - 0.21 * tuck + 0.018 * (t * 2.35).sin();
+                // Ткань сначала следует за ближней лапкой, затем выравнивается.
+                let lag = 0.21 * (tuck - Self::tuck(t - 0.12));
+                let edge_y = |x: f32| top + lag * ((x + 0.52) / 1.04).clamp(0., 1.);
                 let blue = Color32::from_rgb(44, 76, 151);
                 let sky = Color32::from_rgb(118, 190, 255);
                 let bottom = 0.53;
-                block(0., (top + bottom) * 0.5, 1.04, bottom - top, blue);
+                let tilted = lag > 0.0005;
+                if tilted {
+                    p.add(Shape::convex_polygon(
+                        vec![pt(-0.52, top), pt(0.52, top + lag), pt(0.52, bottom), pt(-0.52, bottom)],
+                        blue, Stroke::NONE,
+                    ));
+                } else {
+                    block(0., (top + bottom) * 0.5, 1.04, bottom - top, blue);
+                }
                 for i in -2..=2 {
                     let x = i as f32 * 0.2;
-                    line(pt(x, top), pt(x, bottom), 0.04, sky.gamma_multiply(0.55));
+                    line(pt(x, edge_y(x)), pt(x, bottom), 0.04, sky.gamma_multiply(0.55));
                 }
                 for j in 1..=2 {
-                    let y = top + (bottom - top) * j as f32 / 3.;
-                    line(pt(-0.49, y), pt(0.49, y), 0.035, sky.gamma_multiply(0.55));
+                    let row = |x| pt(x, lerp(edge_y(x), bottom, j as f32 / 3.));
+                    line(row(-0.49), row(0.49), 0.035, sky.gamma_multiply(0.55));
                 }
-                block(0., top, 1.07, 0.11, sky);
                 let peek = smooth((phase - 0.42) / 0.28) * smooth((2. - t) / 0.36);
                 if self.prefs.helper && self.prefs.tuck && peek > 0.02 {
                     let x = -0.43 + 0.06 * tuck;
-                    for d in [-0.1, 0.1] {
-                        let hand = Rect::from_center_size(pt(x + d, top), vec2(0.083, 0.103) * (s * peek));
-                        if !crate::w::paint_glass_mascot(p, pal, hand, 2.) {
-                            block(x + d, top, 0.083 * peek, 0.103 * peek, pal.helper.body);
-                        }
-                    }
-                    let y = top - 0.15 * peek - 0.046 * beat(t, 1.18, 1.33, 1.62);
+                    // Уходит за отворот в натуральную величину, лапки отпускают край последними.
+                    let edge = pt(x, edge_y(x)).y;
+                    let mut clip = p.clip_rect();
+                    clip.max.y = clip.max.y.min(edge);
+                    let y = edge_y(x) + 0.16 - 0.336 * peek - 0.038 * beat(t, 1.18, 1.33, 1.62);
                     helper(
-                        p,
+                        &p.with_clip_rect(clip),
                         pt(x, y),
-                        0.34 * s * peek,
-                        tuck,
+                        0.34 * s,
+                        vec2(tuck, -0.48),
                         beat(t, 1.36, 1.44, 1.56),
                     );
+                }
+                if tilted {
+                    let left = pt(-0.48, edge_y(-0.48));
+                    let right = pt(0.48, edge_y(0.48));
+                    line(left, right, 0.11, sky);
+                    p.circle_filled(left, 0.055 * s, sky);
+                    p.circle_filled(right, 0.055 * s, sky);
+                } else {
+                    block(0., top, 1.07, 0.11, sky);
+                }
+                if self.prefs.helper && self.prefs.tuck && peek > 0.02 {
+                    let x = -0.43 + 0.06 * tuck;
+                    let hold = smooth(peek / 0.46);
+                    for d in [-0.1, 0.1] {
+                        let hand = Rect::from_center_size(pt(x + d, edge_y(x + d)), vec2(0.083, 0.103) * (s * hold));
+                        if !super::glass_hand(p, pal, hand, 2, false) {
+                            moving_rect(p, hand, 2, pal.helper.body);
+                        }
+                    }
                 }
             }
             Act::Phone => {
@@ -1074,19 +1294,30 @@ impl Routine {
                 disc(0.036, -0.14, 0.019, milk);
                 let hold = rotate(0.126, 0.145);
                 hand(x + hold.x, y + hold.y);
-                let heart = beat(t, 3.18, 3.41, 4.27);
-                if heart > 0.02 {
-                    paint_heart(
-                        p,
-                        pt(x + 0.01, -0.175 - 0.29 * smooth((t - 3.18) / 1.1)),
-                        s * 0.14 * heart,
+                let (center, heart) = if self.watching_together() {
+                    // Ответ появляется над малышом и летит к Фастику независимо от телефона.
+                    let pop = beat(u, 9.61, 10.01, 10.91) * smooth((phase - 0.65) / 0.35);
+                    let pos = vec2(
+                        0.645 - 0.298 * smooth((u - 10.02) / 0.82),
+                        -0.445 - 0.211 * smooth((u - 9.61) / 1.03) - 0.028 * pop,
                     );
+                    (r.center() + pos * s, 0.122 * pop)
+                } else {
+                    (
+                        pt(x + 0.01, -0.175 - 0.29 * smooth((t - 3.18) / 1.1)),
+                        0.14 * beat(t, 3.18, 3.41, 4.27),
+                    )
+                };
+                if heart > 0.004 {
+                    let mut painter = p.clone();
+                    painter.multiply_opacity(smooth(heart / 0.05));
+                    paint_heart(&painter, center, s * heart);
                 }
             }
             Act::Movie => {
                 let shock = Self::shock(t);
-                let hop = beat(t, 2.1, 2.46, 2.83);
-                let bucket = 0.072 * shock;
+                let (flight, hop) = Self::popcorn_flight(t);
+                let bucket = 0.072 * shock - 0.026 * beat(t, 2.82, 2.89, 3.04);
                 // Стакан сначала прячется за корпусом, затем выходит сбоку в руке.
                 let shift = vec2(
                     0.385 - 0.61 * out + 0.225 * lift,
@@ -1107,60 +1338,46 @@ impl Routine {
                 for x in [-0.447, -0.323] {
                     block(x, 0.398 - bucket, 0.05, 0.28, milk);
                 }
-                let corn = |x, y| {
-                    p.circle_filled(at(x, y), s * 0.074, gold);
-                    p.circle_filled(at(x - 0.01, y - 0.014), s * 0.052, milk);
+                let corn = |x, y, amount: f32| {
+                    if amount > 0.02 {
+                        p.circle_filled(at(x, y), s * 0.074 * amount, gold);
+                        p.circle_filled(at(x - 0.01 * amount, y - 0.014 * amount), s * 0.052 * amount, milk);
+                    }
                 };
                 for (x, y) in [(-0.48, 0.23), (-0.38, 0.194), (-0.29, 0.222)] {
-                    corn(x, y - bucket);
+                    corn(x, y - bucket, 1.);
                 }
-                // Рука тянется за новой порцией. На напряжённом месте замирает и отдёргивается.
-                let elapsed = self.local_t();
-                let reach = beat(elapsed, 0.34, 0.65, 1.9)
-                    + beat(elapsed, 9.84, 10.22, 12.76)
-                    + beat(elapsed, 15.72, 16.17, 17.92);
-                let bite = beat(elapsed, 0.68, 1.17, 1.8)
-                    + 0.47 * smooth((elapsed - 10.23) / 0.51) * smooth((12.33 - elapsed) / 0.22)
-                    + beat(elapsed, 16.18, 16.93, 17.81);
-                let hx = -0.504 + 0.334 * bite;
-                let hy = 0.36 - 0.112 * reach - 0.081 * bite - bucket;
-                if (0.63..1.18).contains(&elapsed)
-                    || (10.2..12.14).contains(&elapsed)
-                    || (16.16..16.93).contains(&elapsed)
-                {
-                    corn(hx + 0.088, hy - 0.012);
+                let (reach, bite, held) = self.popcorn();
+                let palm = |a, b| vec2(-0.504 + 0.342 * b, 0.36 - 0.106 * a - 0.051 * b);
+                let kernel_offset = vec2(0.086, -0.012);
+                let glove = palm(reach, bite);
+                if (2.13..3.07).contains(&t) {
+                    let from = palm(1., 0.385) + kernel_offset;
+                    let fall = smooth((t - 2.82) / 0.25);
+                    corn(
+                        lerp(from.x, -0.421, flight) - 0.119 * hop,
+                        lerp(from.y, 0.146, flight) - 0.55 * hop - bucket + 0.057 * fall,
+                        1. - fall,
+                    );
+                } else {
+                    corn(glove.x + kernel_offset.x, glove.y + kernel_offset.y - bucket, held);
                 }
-                paint_hand(p, pal, at(hx, hy), s * 0.82, bg, 0.4, body);
-                corn(-0.42 - 0.07 * hop, 0.146 - 0.55 * hop);
+                paint_hand(p, pal, at(glove.x, glove.y - bucket), s * 0.82, bg, 0.4, body);
                 laptop(0.064, false);
-                let pull = smooth((phase - 0.88) / 0.12);
-                let a = smooth((phase - 0.62) / 0.32) * 1.83;
-                hand(
-                    lerp(
-                        lerp(0.5, 0.558 - 0.49 * a.cos(), smooth((phase - 0.46) / 0.16)),
-                        0.53,
-                        pull,
-                    ),
-                    lerp(0.445 - 0.12 * a.cos() - 0.32 * a.sin(), 0.414, pull),
-                );
+                // Лапка скользит вдоль внешнего ребра к нижнему углу крышки.
+                // В покое её край на 32 px перекрывает рамку примерно на пиксель.
+                let open = smooth((phase - 0.62) / 0.32);
+                let settle = smooth((phase - 0.84) / 0.15);
+                let along = smooth((phase - 0.46) / 0.16) * (1. - 0.84 * settle);
+                let grip = vec2(0.494 + 0.064, 0.445) + lid_tip(open) * along;
+                hand(grip.x + 0.039 * settle, grip.y + 0.016 * settle);
             }
             Act::Type => {
                 laptop(0., true);
                 let enter = beat(t, 3., 3.12, 3.34);
+                let (pulse, scan, check) = Self::typing(self.local_t());
                 for side in [-1., 1.] {
-                    let rhythm = if self.local_t() < 3.18 {
-                        22.
-                    } else if self.local_t() < 6.36 {
-                        32.
-                    } else {
-                        18.
-                    };
-                    let burst = if t < 1.55 {
-                        beat(t, 0.24, 0.64, 1.6)
-                    } else {
-                        beat(t, 2.14, 2.56, 3.)
-                    };
-                    let lift = burst * (side * (t * rhythm).sin()).max(0.)
+                    let lift = (side * pulse).max(0.)
                         + if side > 0. {
                             beat(t, 2.82, 3., 3.12)
                         } else {
@@ -1177,7 +1394,7 @@ impl Routine {
                                     smooth((phase - 0.46) / 0.16),
                                 )
                             },
-                            -0.12 + side * 0.137 + 0.018 * lift,
+                            -0.12 + side * (0.146 - 0.027 * lift) + 0.082 * (scan - 0.5) * (1. - check),
                             smooth((phase - 0.86) / 0.14),
                         ),
                         lerp(
@@ -1187,22 +1404,31 @@ impl Routine {
                                 let a = smooth((phase - 0.62) / 0.32) * 1.83;
                                 0.445 - 0.12 * a.cos() - 0.312 * a.sin()
                             },
-                            0.329 - 0.031 * side - 0.102 * lift + 0.037 * enter,
+                            0.358 - 0.022 * side - 0.134 * lift + 0.037 * enter,
                             smooth((phase - 0.86) / 0.14),
                         ),
                     );
                 }
             }
             Act::Read => {
-                let u = smooth((t - 1.56) / 0.59);
-                let lift = (std::f32::consts::PI * u).sin();
-                let tip = pt(0.36 * (1. - 2. * u), 0.20 - 0.185 * lift);
+                let u = Self::page_turn(t);
+                let lift = (std::f32::consts::PI * u).sin().max(0.);
+                // Лист изгибается у корешка. В профиль остаётся светлая кромка.
                 if lift > 0.01 {
-                    p.add(Shape::convex_polygon(
-                        vec![pt(0., 0.295), tip, tip + vec2(0., 0.23 * s), pt(0., 0.55)],
-                        milk,
-                        Stroke::NONE,
-                    ));
+                    let spine = pt(0., 0.284);
+                    let tip = pt(0.38 * (1. - 2. * u), 0.198 - 0.143 * lift);
+                    let bend = tip + vec2(0.155 * lift, 0.075 * lift) * s;
+                    // При переходе через вертикаль два ребра почти параллельны.
+                    // Явная сетка исключает выброс вершины при сглаживании острого угла.
+                    let mut page = egui::epaint::Mesh::default();
+                    for point in [spine, tip, bend, pt(0., 0.55)] {
+                        page.colored_vertex(point, milk);
+                    }
+                    page.add_triangle(0, 1, 2);
+                    page.add_triangle(0, 2, 3);
+                    page.add_triangle(0, 1, 3);
+                    p.add(Shape::mesh(page));
+                    line(spine, tip, 0.042, milk);
                 }
                 for side in [-1., 1.] {
                     let outer = 0.405 * side;
@@ -1221,56 +1447,80 @@ impl Routine {
                 }
                 line(pt(-0.23, 0.245), pt(-0.23, 0.391), 0.068, gold);
                 hand(-0.416, 0.394);
-                hand(0.411 - 0.18 * lift, 0.399 - 0.2 * lift);
+                let reach = Self::beat(t, 1.29, 1.58, 2.23) + Self::beat(t, 9.68, 9.97, 10.67);
+                hand(0.411 - 0.19 * lift, 0.399 - 0.174 * reach - 0.091 * lift);
             }
             Act::Tea => {
                 let sip = Self::sip(t);
                 let x = 0.24 - 0.22 * sip;
-                let y = 0.39 - 0.15 * sip;
-                p.circle_stroke(pt(x + 0.17, y), s * 0.075, Stroke::new(s * 0.045, milk));
-                block(x, y, 0.34, 0.27, ink);
-                block(x, y, 0.31, 0.24, milk);
-                block(x, y - 0.10, 0.24, 0.05, Color32::from_rgb(115, 60, 35));
-                for j in [0., 0.5] {
-                    let f = (t * 1.3 + j).fract();
-                    let a = pt(
-                        x + 0.065 + (t * 7. + j * 6.).sin() * 0.035,
-                        y - 0.17 - 0.21 * f,
-                    );
-                    line(
-                        a,
-                        a - vec2(0.035, 0.075) * s,
-                        0.035,
-                        Color32::WHITE
-                            .gamma_multiply((1. - f) * (1. - sip) * smooth((phase - 0.7) / 0.3)),
-                    );
+                let y = 0.39 - 0.15 * sip - 0.0625 * beat(t, 0.56, 1.05, 1.56);
+                // Наклон чашки и обеих лапок общий, уровень чая почти горизонтален.
+                let (sn, cs) = (-0.245 * sip).sin_cos();
+                let rotate = |a: f32, b: f32| vec2(a * cs - b * sn, a * sn + b * cs);
+                let at = |a, b| pt(x, y) + rotate(a, b) * s;
+                let handle = at(0.185, -0.024);
+                p.circle_stroke(handle, s * 0.081, Stroke::new(s * 0.083, ink));
+                p.circle_stroke(handle, s * 0.081, Stroke::new(s * 0.046, milk));
+                let cup = [
+                    (-0.17, -0.13), (0.17, -0.13), (0.152, 0.065), (0.12, 0.119),
+                    (0.08, 0.137), (-0.08, 0.137), (-0.12, 0.119), (-0.152, 0.065),
+                ];
+                p.add(Shape::convex_polygon(
+                    cup.into_iter().map(|(a, b)| at(a, b)).collect(),
+                    milk,
+                    Stroke::new(s * 0.027, ink),
+                ));
+                line(at(-0.12, -0.10), at(0.12, -0.10 + 0.036 * sip), 0.044, Color32::from_rgb(115, 60, 35));
+                let steam = smooth((0.31 - sip) / 0.31) * smooth((phase - 0.7) / 0.3);
+                if steam > 0.01 {
+                    for j in [0., 0.5] {
+                        let f = (t * 0.85 + j).fract();
+                        // Пар сносит к ручке. При подъёме кружки он тает до встречи с глазом.
+                        let a = at(0.088 + 0.071 * f, -0.166 - 0.235 * f);
+                        let b = a + vec2(0.045, -0.066) * s;
+                        let c = b + vec2(-0.034, -0.058) * s;
+                        let fade = smooth(f / 0.21) * smooth((1. - f) / 0.54);
+                        let color = Color32::WHITE.gamma_multiply(steam * fade * 0.92);
+                        line(a, b, 0.051, color);
+                        line(b, c, 0.044, color);
+                    }
                 }
-                hand(x + 0.23, y + 0.025);
-                hand(x - 0.15, y + 0.1);
+                for (a, b) in [(0.221, 0.071), (-0.15, 0.09)] {
+                    let palm = rotate(a, b);
+                    hand(x + palm.x, y + palm.y);
+                }
             }
             Act::Ball => {
                 let (x, h) = self.toss();
-                let catch = self.catch() * 0.09;
+                let catch = self.catch() * 0.091 + 0.06 * beat(t, 0.15, 0.27, Self::THROWS[0].0);
                 for side in [-1., 1.] {
+                    let follow = Self::THROWS.iter()
+                        .filter(|&&(_, _, d)| d == side)
+                        .map(|&(start, _, _)| beat(t - start, 0., 0.095, 0.34))
+                        .sum::<f32>();
                     let hold = (side * x).max(0.);
-                    hand(side * 0.49, 0.33 + hold * (catch - 0.19 * smooth(h / 0.29)));
+                    hand(side * (Self::BALL_X - 0.042 * follow), 0.288 + hold * catch - 0.122 * follow);
                 }
-                let c = pt(0.49 * x, 0.179 + catch - 0.78 * h);
-                p.circle_filled(c, s * 0.114, ink);
-                p.circle_filled(c, s * 0.09, gold);
+                let c = pt(Self::BALL_X * x, 0.137 + catch - 0.82 * h);
+                p.circle_filled(c, s * 0.114, gold);
                 p.circle_filled(c - vec2(0.025, 0.03) * s, s * 0.027, milk);
             }
             Act::Clap => {
-                let open = smooth(t / 0.37) * (1. - smooth((t - 0.53) / 0.13));
+                let open = Self::clap_open(t);
                 let y = 0.344 + 0.06 * smooth((t - 0.61) * 18.) * (1. - smooth((t - 0.7) * 7.));
                 block(0., y + 0.07, 0.69, 0.32, ink);
-                line(pt(-0.31, y + 0.22), pt(0.31, y + 0.22), 0.027, silver);
-                let edge = |u: f32| pt(-0.34 + u * 0.68, y - 0.085 - 0.17 * open * u);
-                line(edge(0.), edge(1.), 0.106, ink);
-                for j in 0..4 {
-                    let a = 0.06 + j as f32 * 0.24;
-                    line(edge(a), edge(a + 0.12), 0.074, milk);
+                line(pt(-0.31, y + 0.22), pt(0.31, y + 0.22), 0.031, silver);
+                // Верхняя планка поворачивается вокруг шарнира, ладонь держит её конец.
+                let (sn, cs) = (open * 0.395).sin_cos();
+                let edge = |u: f32, v: f32| {
+                    pt(-0.32 + u * cs + v * sn, y - 0.085 - u * sn + v * cs)
+                };
+                line(edge(0., 0.), edge(0.65, 0.), 0.116, ink);
+                for j in 0..3 {
+                    let a = 0.095 + j as f32 * 0.19;
+                    line(edge(a, 0.028), edge(a + 0.077, -0.028), 0.064, milk);
                 }
+                p.circle_filled(edge(0., 0.), s * 0.04, silver);
                 let check = smooth((t - 0.68) / 0.21);
                 if check > 0. {
                     let a = pt(-0.11, y + 0.06);
@@ -1286,7 +1536,7 @@ impl Routine {
                     }
                 }
                 hand(-0.36, y + 0.10);
-                hand(0.37, y - 0.08 - 0.17 * open);
+                hand(-0.32 + 0.69 * cs, y - 0.085 - 0.69 * sn);
             }
         }
     }
@@ -1295,6 +1545,178 @@ impl Routine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_timing_and_eye_contact_follow_props() {
+        assert_eq!(Act::Phone.duration(), 15.8);
+        let mut r = Routine::default();
+        r.begin(Act::Movie, 0.);
+        r.t = 5.635;
+        assert!(Routine::popcorn_flight(r.action_time()).1 > 0.99);
+        let top = r.expression(Vec2::ZERO).0;
+        r.t = 5.99;
+        let bottom = r.expression(Vec2::ZERO).0;
+        assert!(top.x < -0.7 && top.y < -0.7 && bottom.x < -0.7 && bottom.y > 0.65);
+        r.begin(Act::Type, 0.);
+        for at in [5., 9.] {
+            for tick in -7..=7 {
+                r.t = at + tick as f32 / 60.;
+                assert_eq!(Routine::typing(r.local_t()).0, 0.);
+            }
+            r.t = at;
+            assert!(r.expression(Vec2::ZERO).0.x > 0.8);
+        }
+        for frame in 0..=24 {
+            r.t = 11.90 + frame as f32 / 60.;
+            assert_eq!(Routine::code_glow(r.action_time()), 1.);
+            assert_eq!(r.reach_phase(Act::Type), 1.);
+        }
+        for t in [10.33, 10.385, 10.44] {
+            assert_eq!(Routine::page_turn(t), 0.5);
+        }
+        r.begin(Act::Sweep, 0.);
+        r.t = 4.;
+        let under = r.pose_offset().y;
+        r.t = 2.8;
+        let clearance = 32. * (r.pose_offset().y - under);
+        assert!((2.0..3.0).contains(&clearance));
+    }
+
+    #[test]
+    fn catches_and_throws_share_the_same_clock_and_gravity() {
+        let mut r = Routine::default();
+        r.begin(Act::Ball, 0.);
+        for (start, flight, hand) in Routine::THROWS {
+            r.t = start + Act::Ball.put_away();
+            let (x, y) = r.toss();
+            assert!((x - hand).abs() < 0.001 && y.abs() < 0.001);
+            r.t += flight * 0.5;
+            let (x, y) = r.toss();
+            assert!(x.abs() < 0.001 && (y / flight.powi(2) - 1. / 0.92_f32.powi(2)).abs() < 0.001);
+            assert_eq!(r.catch(), 0.);
+            r.t += flight * 0.5;
+            let (x, y) = r.toss();
+            assert!((x + hand).abs() < 0.001 && y.abs() < 0.001);
+            r.t += 0.085;
+            assert!(r.catch() > 0.99);
+        }
+    }
+
+    #[test]
+    fn helper_hides_before_cut_and_dust_never_follows_the_return_stroke() {
+        for act in [Act::Peek, Act::Sweep] {
+            let mut r = Routine::default();
+            r.begin(act, 0.);
+            r.t = act.duration() - 1. / 30.;
+            let t = r.local_t();
+            match act {
+                Act::Peek => assert_eq!(Routine::peek(t), (0., 0., 0.)),
+                Act::Sweep => assert_eq!(Routine::sweep(t), (0., 0.)),
+                _ => unreachable!(),
+            }
+        }
+        let mut trail = -1.;
+        for tick in 0..(8 * 120) {
+            let (mark, _) = Routine::brush(tick as f32 / 120.);
+            assert!(mark >= trail);
+            trail = mark;
+        }
+    }
+
+    #[test]
+    fn phone_reply_stays_above_the_helper() {
+        let ctx = egui::Context::default();
+        let pal = crate::w::palette("dark");
+        let mut r = Routine::default();
+        r.begin(Act::Phone, 0.);
+        for size in [24., 32., 38., 51.] {
+            let rect = Rect::from_center_size(pos2(80., 80.), Vec2::splat(size));
+            let mut shared_frames = 0;
+            for frame in 600..690 {
+                r.t = frame as f32 / 60.;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let p = ui.painter();
+                    r.paint_layer(p, rect, size, pal.logo, None, &pal);
+                    r.paint_layer(p, rect, size, pal.logo, Some((rect, (size * 0.28) as u8)), &pal);
+                });
+                out.textures_delta.clear();
+                let face = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(q) if q.fill == pal.helper.body => Some(q.rect),
+                    _ => None,
+                });
+                let tip = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Path(q) if q.fill == HEART_LINE => Some(s.shape.visual_bounding_rect().bottom()),
+                    _ => None,
+                });
+                if let (Some(face), Some(tip)) = (face, tip) {
+                    assert!(face.top() - tip >= 1., "size {size}, frame {frame}");
+                    shared_frames += 1;
+                }
+            }
+            assert!(shared_frames >= 20, "size {size}, frames {shared_frames}");
+        }
+    }
+
+    #[test]
+    fn two_full_page_turns_without_gaze_jumps() {
+        let mut turns = 0;
+        let mut lifted = false;
+        let mut gaze = Routine::reading_gaze(0.);
+        for tick in 1..(14 * 120) {
+            let t = tick as f32 / 120.;
+            let page = Routine::page_turn(t);
+            let active = page > 0. && page < 1.;
+            if active && !lifted {
+                turns += 1;
+            }
+            lifted = active;
+            let next = Routine::reading_gaze(t);
+            assert!((gaze - next).length() < 0.15, "gaze jump at {t}");
+            gaze = next;
+        }
+        assert_eq!(turns, 2);
+    }
+
+    #[test]
+    fn turning_pages_have_no_off_canvas_vertices() {
+        let ctx = egui::Context::default();
+        let pal = crate::w::palette("dark");
+        let mut r = Routine::default();
+        r.begin(Act::Read, 0.);
+        for size in [32., 51.] {
+            let rect = Rect::from_center_size(pos2(80., 80.), Vec2::splat(size));
+            let safe = rect.expand(size * 0.30);
+            for frame in 0..(Act::Read.duration() * 60.) as usize {
+                r.t = frame as f32 / 60.;
+                if r.reach_phase(Act::Read) < 1. {
+                    continue;
+                }
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    r.paint_layer(
+                        ui.painter(), rect, size, pal.logo, Some((rect, (size * 0.28) as u8)), &pal,
+                    );
+                });
+                out.textures_delta.clear();
+                for batch in ctx.tessellate(out.shapes, out.pixels_per_point) {
+                    if let egui::epaint::Primitive::Mesh(mesh) = batch.primitive {
+                        assert!(mesh.vertices.iter().all(|v| safe.contains(v.pos)), "{size} {}", r.t);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_clip_is_gated_before_and_after_a_clap() {
+        let mut r = Routine::default();
+        assert!(r.fresh_clip(5., Some(5.)));
+        r.step(5., false, Some(5.), true, true, 0., 1, false, true);
+        assert!(!r.fresh_clip(5.1, Some(5.)) && !r.fresh_clip(5.1, Some(5.1)));
+        assert!(!r.fresh_clip(14., Some(13.)) && r.fresh_clip(14., Some(14.)));
+        r.configure(crate::store::ScenePrefs { clap: false, ..Default::default() });
+        assert!(!r.fresh_clip(15., Some(15.)));
+    }
+
     #[test]
     fn disabled_scenes_are_skipped_in_preview_and_header() {
         let mut r = Routine::default();
@@ -1651,9 +2073,10 @@ mod tests {
         assert_eq!(a.act, None);
         a.preview(18., true);
         assert_eq!(a.act, Some(Act::Movie));
-        a.preview(37., false);
+        let end = 18. + Act::Movie.duration() as f64;
+        a.preview(end - 0.25, false);
         assert!(a.playing());
-        a.preview(39., false);
+        a.preview(end + 0.01, false);
         assert!(!a.playing());
     }
     #[test]

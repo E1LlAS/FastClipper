@@ -97,19 +97,33 @@ impl Playback {
         }
         let (atlas, start) = self.atlas.as_ref()?;
         let n = atlas.size()[1] / H;
-        let index = (((now - start).max(0.) * FPS as f64) as usize) % n;
+        // One screening per event. Hold the final image during the nod and
+        // closing gesture instead of rewinding the progress bar.
+        let index = (((now - start).max(0.) * FPS as f64) as usize).min(n.checked_sub(1)?);
         Some(Frame { texture: atlas.id(), uv: frame_uv(index, n), phase: (index + 1) as f32 / n as f32 })
     }
+}
+
+fn playback_id() -> egui::Id { egui::Id::unique("fastik_screen_playback") }
+
+pub(super) fn cancel(ctx: &egui::Context) {
+    let id = playback_id();
+    ctx.data_mut(|d| {
+        if let Some(old) = d.get_temp::<Playback>(id) {
+            old.cancel.store(true, Ordering::Release);
+            d.remove::<Playback>(id);
+        }
+    });
 }
 
 /// Replacement, timeout, hidden window or opt-out drop the texture and disconnect
 /// the old result channel before accepting another clip.
 pub(super) fn poll(ctx: &egui::Context, now: f64, event: Option<Instant>, file: Option<PathBuf>) -> Option<Frame> {
-    let id = egui::Id::unique("fastik_screen_playback");
+    let id = playback_id();
     let mut current = ctx.data(|d| d.get_temp::<Playback>(id));
     if current.as_ref().is_some_and(|p| Some(p.event) != event) {
-        if let Some(old) = current.take() { old.cancel.store(true, Ordering::Release); }
-        ctx.data_mut(|d| d.remove::<Playback>(id));
+        cancel(ctx);
+        current = None;
     }
     let mut changed = false;
     if let Some((at, path)) = event.zip(file) {
@@ -128,6 +142,21 @@ pub(super) fn poll(ctx: &egui::Context, now: f64, event: Option<Instant>, file: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hiding_the_header_cancels_pending_decode_and_drops_the_receiver() {
+        let ctx = egui::Context::default();
+        let (sender, pending) = crossbeam_channel::bounded(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        ctx.data_mut(|d| d.insert_temp(playback_id(), Playback {
+            event: Instant::now(), cancel: stop.clone(), pending, atlas: None,
+        }));
+        cancel(&ctx);
+        assert!(stop.load(Ordering::Acquire));
+        let frame = egui::ColorImage::filled([1, 1], Color32::BLACK);
+        assert!(matches!(sender.try_send(frame), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+        assert!(ctx.data(|d| d.get_temp::<Playback>(playback_id())).is_none());
+    }
+
     #[test]
     fn strip_uv_never_crosses_frame_boundaries() {
         for i in 0..FRAMES {
@@ -157,6 +186,9 @@ mod tests {
         let second = poll(&ctx, 0.2, Some(at), None).unwrap();
         assert_eq!(first.texture, second.texture);
         assert!(first.uv.bottom() < second.uv.top());
+        let end = poll(&ctx, 2.25, Some(at), None).unwrap();
+        assert_eq!(end.phase, 1.);
+        assert_eq!(end.uv, frame_uv(FRAMES - 1, FRAMES));
         assert!(poll(&ctx, 0.3, None, None).is_none());
         assert!(poll(&ctx, 0.4, Some(at), None).is_none(), "must not replay a cleared clip");
     }

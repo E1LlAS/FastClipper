@@ -102,6 +102,14 @@ impl Reaction {
         self.expressive && self.active.is_some() && self.elapsed < DURATION
     }
 
+    /// The eyes lead the prop, then release to the live cursor without
+    /// resetting the gaze spring or stealing a click.
+    pub(super) fn direct_gaze(&self, current: Vec2, target: Vec2) -> Vec2 {
+        if !self.animating_face() { return current; }
+        let mix = smooth(self.elapsed/0.165)*smooth((DURATION-self.elapsed)/0.31);
+        current+(target-current)*mix
+    }
+
     pub(super) fn expression(&self) -> job_scenes::Acting {
         let mut a = job_scenes::Acting::default();
         if !self.expressive {
@@ -109,21 +117,37 @@ impl Reaction {
         }
         let Some(kind) = self.active else { return a };
         let t = self.elapsed;
-        let beat = |at: f32, peak: f32, end: f32| {
-            smooth((t - at) / (peak - at)) * smooth((end - t) / (end - peak))
-        };
-        a.smile = match kind {
-            Kind::Analysis => beat(0.66, 0.86, 1.63),
-            Kind::Exports => beat(0.17, 0.46, 1.6),
-            Kind::Highlight => beat(0.21, 0.44, 1.49),
-        };
-        let nod = if kind == Kind::Analysis {
-            beat(0.63, 0.82, 1.09) + 0.66 * beat(1.06, 1.2, 1.45)
-        } else {
-            -beat(0.18, 0.36, 0.67) - 0.38 * beat(0.66, 0.81, 1.08)
-        };
-        a.squash = 0.35 * nod;
-        a.lean = vec2(0., 0.035 * nod);
+        let g = |a,b,c,d| gesture(t,a,b,c,d);
+        match kind {
+            Kind::Exports => {
+                // Check pen lifts at 450 ms. One grounded nod follows the mark.
+                let nod = g(0.47, 0.63, 0.67, 0.90);
+                let read = g(0.,0.17,0.44,0.66);
+                a.gaze = vec2(0.92*read, -0.57*read + 0.75*nod);
+                a.lean = vec2(0.027*read, 0.046*nod);
+                a.squash = 0.78*nod;
+                a.smile = g(0.50,0.67,1.30,1.65);
+            }
+            Kind::Analysis => {
+                // Follow the sweep. The small lean settles before the glint.
+                let seek = g(0.,0.18,0.67,1.02);
+                let focus = g(0.21,0.41,0.55,0.71);
+                let find = g(0.67,0.80,0.86,1.11);
+                a.gaze = vec2((0.89+0.11*focus)*seek, (0.12-0.98*smooth(t/0.67))*seek);
+                a.squint = 0.82*focus;
+                a.lean = vec2(0.038*seek - 0.051*find, 0.020*focus - 0.034*find);
+                a.smile = g(0.76,0.93,1.31,1.64);
+            }
+            Kind::Highlight => {
+                let look = g(0.,0.19,0.48,0.77);
+                let breathe = g(0.20,0.34,0.35,0.49);
+                let proud = g(0.36,0.64,0.87,1.34);
+                a.gaze = vec2(0.80*look,-0.98*look - 0.24*proud);
+                a.lean = vec2(-0.027*proud,-0.076*proud);
+                a.squash = 0.57*breathe - 0.56*proud;
+                a.smile = g(0.45,0.64,1.32,1.63);
+            }
+        }
         a
     }
 
@@ -163,14 +187,15 @@ impl Reaction {
         };
         match kind {
             Kind::Highlight => {
-                let pulse = 0.78 + 0.22 * (t * 10. - 1.6).sin();
-                let center = at + vec2(-1.6, -0.9 * (t * 5.).sin()) * k;
+                let pulse = 0.58 + 0.45*gesture(t,0.08,0.34,0.39,0.77)
+                    + 0.37*gesture(t,0.81,1.04,1.06,1.45);
+                let center = at + vec2(-1.6, -1.7 * gesture(t,0.14,0.54,0.77,1.45)) * k;
                 sparkle(center, k * 7. * pulse, gold.gamma_multiply(amount));
-                sparkle(center + vec2(6., -6.) * k, 2.4 * k * (1.7 - pulse), shade);
-                sparkle(center + vec2(-3., 7.) * k, 2.1 * k * pulse, shade);
+                sparkle(center + vec2(6., -6.) * k, 2.95 * k * (1.7 - pulse), shade);
+                sparkle(center + vec2(-3., 7.) * k, 2.55 * k * pulse, shade);
             }
             Kind::Exports => {
-                let center = at + vec2(-0.5, 0.65 * (t * 7.).sin()) * k;
+                let center = at + vec2(-0.5, 1.05 * gesture(t,0.13,0.23,0.24,0.38)) * k;
                 let back = Rect::from_center_size(center + vec2(1., -1.5) * k, vec2(10., 12.) * k);
                 paint.rect_filled(back, 2, shade);
                 let front = back.translate(vec2(-2.5, 3.) * k);
@@ -182,17 +207,19 @@ impl Reaction {
                 let pen = Stroke::new(1.6 * k, Color32::from_rgb(14, 111, 63).gamma_multiply(amount));
                 paint.line_segment([begin, begin.lerp(middle, smooth((t - 0.18) / 0.12))], pen);
                 if t > 0.3 {
-                    paint.line_segment([middle, middle.lerp(end, smooth((t - 0.3) / 0.18))], pen);
+                    paint.line_segment([middle, middle.lerp(end, smooth((t - 0.3) / 0.15))], pen);
                 }
             }
             Kind::Analysis => {
-                let scan = smooth(t / 0.66);
-                let center = at + vec2(-4. + 2.5 * scan, 3. - 6. * scan) * k;
-                let handle = [center + vec2(3., 3.) * k, center + vec2(7., 7.) * k];
+                let scan = smooth(t / 0.61);
+                let arc = 4.*scan*(1.-scan);
+                let center = at + vec2(-2.8 + 1.3*scan + 2.26*arc, 5.2 - 8.3*scan) * k;
+                let handle = [center + vec2(3., 3.) * k, center + vec2(7.7, 7.7) * k];
                 paint.line_segment(handle, Stroke::new(2.8 * k, shade));
                 paint.circle_filled(center, 5.3 * k, paper);
-                paint.circle_stroke(center, 5.3 * k, Stroke::new(1.4 * k, shade));
-                sparkle(center, 3.8 * k * smooth((t - 0.55) / 0.23), ink);
+                let rim = if p.dark { Color32::from_rgb(157, 132, 235).gamma_multiply(amount) } else { ink };
+                paint.circle_stroke(center, 5.3 * k, Stroke::new(1.55 * k, rim));
+                sparkle(center, 4.0 * k * smooth((t - 0.66) / 0.16), ink);
             }
         }
     }
@@ -228,6 +255,28 @@ mod tests {
     }
 
     #[test]
+    fn reaction_looks_at_result_before_smiling_and_releases_gaze() {
+        let at = |kind, elapsed| Reaction {
+            active: Some(kind), expressive: true, elapsed, ..Default::default()
+        };
+        let natural = vec2(-0.44,0.82);
+        for kind in KINDS {
+            let r = at(kind,0.30);
+            let a = r.expression();
+            assert!(a.gaze.x > 0.7 && a.smile == 0.);
+            let late = at(kind,1.06).expression();
+            assert!(late.smile > 0.8);
+            for t in [0.,DURATION] {
+                assert_eq!(at(kind,t).direct_gaze(natural,Vec2::ZERO),natural);
+            }
+        }
+        assert_eq!(at(Kind::Exports,0.45).expression().smile,0.);
+        assert!(at(Kind::Exports,0.64).expression().lean.y>0.);
+        assert!(at(Kind::Analysis,0.52).expression().squint>0.6);
+        assert!(at(Kind::Highlight,0.66).expression().lean.y < -0.06);
+    }
+
+    #[test]
     fn moving_over_a_smile_does_not_replace_it_with_a_startle() {
         let start = pos2(450., 64.);
         let mut state = State {
@@ -241,7 +290,7 @@ mod tests {
             ..Default::default()
         };
         let mut input = Inp {
-            now: 1.22,
+            now: 1.69,
             size: 32.,
             c: pos2(32., 27.),
             ptr: Some(pos2(32., 27.)),
@@ -259,7 +308,7 @@ mod tests {
         assert!(state.emo == Emo::None);
         state.reaction.advance(input.now, 0, true, false, true);
         assert!(state.reaction.expression().smile > 0.);
-        input.now = 1.33;
+        input.now = 1.80;
         input.clicked = true;
         state.think(&input, 3, false);
         assert_eq!(state.combo, 1);

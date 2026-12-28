@@ -644,7 +644,10 @@ impl App {
         let video_tools = video_tools::VideoTools::startup(&cc.egui_ctx);
         w::ui_fonts::setup_config(&cc.egui_ctx,&store.lock().unwrap().cfg);
         let pal = { let c = &store.lock().unwrap().cfg; w::configured(&theme, c) };
-        crate::logo::NUDGE_ON.store(store.lock().unwrap().cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+        {
+            let st = store.lock().unwrap();
+            crate::logo::NUDGE_ON.store(st.cfg.logo_nudge && !st.cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
+        }
         {let data=store.lock().unwrap(); store::set_neural(data.cfg.neural_enabled,data.cfg.neural_cpu);}
         crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
         crate::ff::set_export_ffmpeg_path(&store.lock().unwrap().cfg.export_ffmpeg);
@@ -1649,7 +1652,11 @@ impl App {
         if self.studio_link.tick(&self.eng) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.storage_step(ui) {return;}
+        if self.storage_step(ui) {
+            self.last_clip_at = None;
+            crate::logo::suspend_main(ui.ctx());
+            return;
+        }
         self.model_tick(ui);
         self.cfg(|cfg| w::sync_icon_skin(ui.ctx(), cfg));
         ui.ctx().options_mut(|opts| opts.zoom_with_keyboard = self.tab != 1);
@@ -1684,6 +1691,11 @@ impl App {
         if !p.festive { self.sidebar(ui,&p,now,compactness); }
         if self.editor.stale_layout_status(&self.status) { self.status.clear(); }
         self.statusbar(ui, &p, minimal || self.tab==1);
+        } else {
+            // Full-window editing omits the header entirely. Do not retain a
+            // clip, decoder or cursor gesture for a later return to it.
+            self.last_clip_at = None;
+            crate::logo::suspend_main(ui.ctx());
         }
         let margin=if editing_full {egui::Margin::ZERO}else{egui::Margin { left: 16, right: 16, top: 0, bottom: 6 }};
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(margin)).show(ui, |ui| {
@@ -1855,7 +1867,15 @@ impl App {
                         .max_rect(logo_box).layout(egui::Layout::top_down(egui::Align::Min)));
                     // Leave room for his hands/props just as on the body overlay.
                     mascot.set_clip_rect(ui.ctx().content_rect());
-                    crate::logo::active_logo(&mut mascot,p,32.,now,self.busy,self.last_clip_at);
+                    // Export and editor workers do not send Engine::Busy.
+                    // A paused or interrupted queue alone is not processing.
+                    let working = self.busy || self.eng.exports.is_busy()
+                        || self.editor.background_jobs_active() || self.activity.active();
+                    if ui.input(|i| !i.focused || i.viewport().minimized == Some(true)
+                        || i.viewport().occluded == Some(true)) {
+                        self.last_clip_at = None;
+                    }
+                    crate::logo::active_logo(&mut mascot,p,32.,now,working,self.last_clip_at);
                     ui.add_space(10.);
                     if w::tg_button(ui,p,32.).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
@@ -4405,7 +4425,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     row(ui, "Поведение");
                     w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим")
-                        .on_hover_text("Отключить автоматические сценки, полёты, снег и реакции значков на наведение");
+                        .on_hover_text("Отключить автоматические сценки, полёты, сдвиг курсора, снег и реакции значков на наведение");
                     ui.add_enabled_ui(!cfg.logo_calm, |ui| {
                         w::check(ui,p,&mut cfg.logo_nudge,"Самолётик двигает курсор")
                             .on_hover_text("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей.");
@@ -4466,7 +4486,7 @@ impl App {
                 }
                 crate::logo::job_scenes::settings(ui,p,&mut cfg.scenes,&crate::logo::job_scenes::TOGETHER);
                 self.pal.scenes = cfg.scenes;
-                crate::logo::NUDGE_ON.store(cfg.logo_nudge, std::sync::atomic::Ordering::Relaxed);
+                crate::logo::NUDGE_ON.store(cfg.logo_nudge && !cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
                 crate::logo::CALM.store(cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
             }),
             "dependencies" => section(ui, p, "Инструменты и модели", |ui| {

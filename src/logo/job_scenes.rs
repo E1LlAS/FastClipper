@@ -6,6 +6,9 @@ use std::time::Instant;
 static NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
 static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 mod playback;
+// Preview and header use the same acting clock, including the final release.
+const SCENE_SECONDS: f64 = 4.;
+const SCREEN_OPEN: f32 = 0.81;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
@@ -90,7 +93,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePref
         });
     }
     let demo = ui.ctx().data(|d| d.get_temp::<(Scene,f64)>(group));
-    if let Some((scene, started)) = demo.filter(|(_, t)| (0.0..4.0).contains(&(now - t)))
+    if let Some((scene, started)) = demo.filter(|(_, t)| (0.0..SCENE_SECONDS).contains(&(now - t)))
         && scenes.contains(&scene) && allowed {
         // Keep the settings controls stationary. On small windows use a single
         // area below the group instead of inserting rows between buttons.
@@ -104,7 +107,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePref
         if ui.is_rect_visible(area) {
             // The rigid headband needs a little extra headroom while it is
             // lifted. Keep the same size, not a rescaled prop.
-            let offset=vec2(-13.,-6.);
+            let offset=vec2(-10.,-2.);
             let r=Rect::from_center_size(area.center()+offset,Vec2::splat(40.));
             let painter = ui.painter().with_clip_rect(area);
             painter.rect_filled(area,8,p.field);
@@ -153,6 +156,17 @@ fn notice(kind: Scene, flag: usize, file: Option<&std::path::Path>) {
 
 pub(crate) fn shield() { notice(Scene::Shield, SHIELD_READY, None); }
 pub(crate) fn screening(file: &std::path::Path) { notice(Scene::Screening, SHOW_READY, Some(file)); }
+
+/// A hidden header never calls prepare. Revoke posting permission while
+/// holding the same lock as notice(), then drop any in-flight local strip.
+pub(super) fn suspend(ctx: &egui::Context) {
+    {
+        let mut slot = NOTICE.lock().unwrap();
+        READY.store(0, Ordering::Release);
+        *slot = None;
+    }
+    playback::cancel(ctx);
+}
 #[cfg(any(windows, test))]
 pub(super) struct Cue {
     pub kind: Scene,
@@ -164,20 +178,25 @@ pub(super) struct Cue {
 /// resurface after re-enabling a setting or switching back to this window.
 pub(super) fn prepare(ui: &Ui, p: &Pal, now: f64) -> Option<Cue> {
     *CTX.lock().unwrap() = Some(ui.ctx().clone());
-    let focused = ui.input(|i| i.focused && i.viewport().minimized != Some(true)
-        && i.viewport().occluded != Some(true));
+    let focused = super::interactive(ui) && !crate::performance::gaming()
+        && ui.style().animation_time > 0.;
     let calm = CALM.load(Ordering::Relaxed);
     let allowed = focused && !calm;
     let mut slot = NOTICE.lock().unwrap();
     READY.store(permissions(p.scenes, focused, calm), Ordering::Release);
-    if slot.as_ref().is_some_and(|n| !allowed || !n.kind.enabled(p.scenes) || n.at.elapsed() >= Duration::from_secs(5)) {
+    if slot.as_ref().is_some_and(|n| !allowed || !n.kind.enabled(p.scenes) || n.at.elapsed() >= Duration::from_secs_f64(SCENE_SECONDS)) {
         *slot = None;
     }
     let notice = slot.as_ref().map(|n| (n.kind,n.at));
     let event = notice.filter(|(kind,_)| *kind == Scene::Screening).map(|(_,at)|at);
     let file = slot.as_mut().and_then(|n|n.file.take());
     drop(slot);
-    let movie = playback::poll(ui.ctx(), now, event, file);
+    // Load in the background as the screen unfolds. Hold the first frame
+    // until the aperture is open, including when decoding finishes early.
+    let media_time = event.map_or(now, |at| {
+        (at.elapsed().as_secs_f64() - f64::from(SCREEN_OPEN)).max(0.)
+    });
+    let movie = playback::poll(ui.ctx(), media_time, event, file);
     let (kind,at)=notice?;
     let elapsed=at.elapsed().as_secs_f32();
     Some(Cue {kind,elapsed,movie})
