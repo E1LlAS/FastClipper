@@ -279,7 +279,7 @@ impl App {
                 } else {
                     &v.title
                 };
-                let resp = cards::Card {
+                let (resp, _) = cards::Card {
                     id: ui.scope_id().with(("recording", &v.id)),
                     title,
                     meta: &meta,

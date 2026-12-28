@@ -203,6 +203,9 @@ impl TableRow<'_> {
             x += width;
             if kind == Col::Score {
                 self.score(app, ui, &resp, cell, bg, secondary);
+                if c.displayed_rating().is_some() {
+                    app.score_button(ui, p, c, cell, ui.scope_id().with(("score-cell", li)));
+                }
                 continue;
             }
             if kind == Col::Title {
@@ -378,9 +381,6 @@ impl TableRow<'_> {
                         p.muted,
                     );
                 }
-            }
-            if ui.rect_contains_pointer(cell) {
-                resp.clone().on_hover_text(c.rating_hint());
             }
         }
     }

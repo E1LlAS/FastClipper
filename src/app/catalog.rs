@@ -545,11 +545,9 @@ impl App {
         let g = text_clip.layout_no_wrap(format!("{} {grade}", c.rating()), w::fb(w::T_TEXT), gc);
         let gw = g.size().x;
         text_clip.galley(pos2(x + 22.0, cy + 24.0 - g.size().y / 2.0), g, gc);
+        self.score_button(ui, p, c, score_area, ui.scope_id().with("preview_score"));
         if let Some(review) = &c.neural_review {
             let tx = x + 22.0 + gw + 12.0;
-            let info = Rect::from_min_max(pos2(x, cy + 10.), r.right_bottom());
-            ui.interact(info, ui.scope_id().with("preview_score"), Sense::hover())
-                .on_hover_text(c.rating_hint());
             let text = fit_text(
                 &text_clip,
                 &format!("ИИ · {}", review.evidence()),
@@ -572,9 +570,6 @@ impl App {
                 .then(|| crate::score::sound_only_details(&c.why))
                 .flatten()
             {
-                let score_info = Rect::from_min_max(pos2(x, cy + 10.0), r.right_bottom());
-                ui.interact(score_info, ui.scope_id().with("preview_score"), Sense::hover())
-                    .on_hover_text(format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION));
                 (
                     String::new(),
                     format!("{} {}", crate::score::AUDIO_ONLY_EXPLANATION, details),
@@ -707,7 +702,7 @@ impl App {
                 Some((score, w::grade_color(p, grade)))
             };
             let is_selected = self.lists[li].sel.contains(&c.id);
-            let resp = cards::Card {
+            let (resp, score_rect) = cards::Card {
                 id: ui.scope_id().with(("clip", li, &c.id)),
                 title,
                 meta: &meta,
@@ -722,6 +717,9 @@ impl App {
                 },
             }
             .draw(ui, p, rect);
+            if let Some(zone) = score_rect.filter(|_| rated) {
+                self.score_button(ui, p, c, zone, resp.id);
+            }
             let corner = cards::selection_zone(rect);
             let (_, handled) = self.moment_buttons(ui, p, c, li, rect, true, decoration);
             if !handled && resp.clicked() {

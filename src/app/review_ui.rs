@@ -1,4 +1,6 @@
 use super::*;
+
+mod score;
 use crate::review::{self, Availability, Snapshot};
 
 fn status(s: &Snapshot) -> String {
@@ -157,12 +159,16 @@ impl App {
         }
     }
 
-    pub(super) fn review_menu(&mut self, ui: &mut Ui, p: &Pal, li: usize) {
-        let s = self.eng.reviews.snapshot();
-        let active = self.cfg(review::enabled)
+    fn rating_ready(&self) -> bool {
+        self.cfg(review::enabled)
             && (self.model_check.state == Availability::Ready
                 || review::install::installed(&store::tools_dir(), review::install::QWEN)
-                    .is_some());
+                    .is_some())
+    }
+
+    pub(super) fn review_menu(&mut self, ui: &mut Ui, p: &Pal, li: usize) {
+        let s = self.eng.reviews.snapshot();
+        let active = self.rating_ready();
         let text = if s.running {
             format!("ИИ · {}/{}", s.done + s.skipped, s.total)
         } else {

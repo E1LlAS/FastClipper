@@ -207,7 +207,7 @@ impl Review {
     pub(crate) fn evidence(&self) -> &str {
         &self.evidence
     }
-    pub(crate) fn detail(&self, first: i32) -> String {
+    pub(crate) fn breakdown(&self) -> String {
         let [a, b, c, d, e] = self.marks;
         let scale = self.scale;
         let main = if self.from_speech {
@@ -216,7 +216,7 @@ impl Review {
             "Кадры"
         };
         let inputs = if self.legacy() {
-            "Прежняя оценка. Обновить можно в меню «Оценка ИИ».".to_owned()
+            "Прежняя оценка по старой шкале.".to_owned()
         } else if let Some(other) = self.other_marks {
             let second = if self.from_speech {
                 "Кадры"
@@ -233,8 +233,13 @@ impl Review {
             format!("Только {} · {} из 100", main.to_lowercase(), self.points())
         };
         format!(
-            "{NAME}\n{inputs}\n{}\n\n{main} · Событие {a}/{scale} · Развязка {b}/{scale}\nКонтекст {c}/{scale} · Завершённость {d}/{scale} · Темп {e}/{scale}\n\n{RULES}\nПервичная оценка — {first} из 100.",
-            self.evidence
+            "{inputs}\n\n{main} · Событие {a}/{scale} · Развязка {b}/{scale}\nКонтекст {c}/{scale} · Завершённость {d}/{scale} · Темп {e}/{scale}"
+        )
+    }
+    pub(crate) fn detail(&self, first: i32) -> String {
+        format!(
+            "{NAME}\n{}\n{}\n\n{RULES}\nПервичная оценка — {first} из 100.",
+            self.evidence, self.breakdown()
         )
     }
 }

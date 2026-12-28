@@ -209,7 +209,7 @@ fn caption_value(
 }
 
 impl Card<'_> {
-    pub fn draw(self, ui: &mut Ui, p: &Pal, rect: Rect) -> egui::Response {
+    pub fn draw(self, ui: &mut Ui, p: &Pal, rect: Rect) -> (egui::Response, Option<Rect>) {
         let resp = ui
             .interact(rect, self.id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -217,8 +217,8 @@ impl Card<'_> {
             egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), self.selected, self.title)
         });
         if p.glass {
-            self.glass_card(ui, p, rect, &resp);
-            return resp;
+            let score_zone = self.glass_card(ui, p, rect, &resp);
+            return (resp, score_zone);
         }
         let Self {
             title,
@@ -331,18 +331,19 @@ impl Card<'_> {
             w::f(13.),
             p.muted,
         );
-        if let Some((text, ink)) = score {
-            caption_value(ui, &resp, &paint,
+        let score_zone = score.map(|(text, ink)| {
+            let width = caption_value(ui, &resp, &paint,
                 rect.right_bottom() + vec2(-7., -17.),
                 &text,
                 w::fb(13.),
                 rating_ink(ink, w::lerp(w::lerp(p.card, p.soft_hover, k), picked, pick)),
             );
-        }
-        resp
+            score_zone(rect, width)
+        });
+        (resp, score_zone)
     }
 
-    fn glass_card(&self, ui: &Ui, p: &Pal, rect: Rect, resp: &egui::Response) {
+    fn glass_card(&self, ui: &Ui, p: &Pal, rect: Rect, resp: &egui::Response) -> Option<Rect> {
         let paint = ui.painter_at(rect);
         let focus = resp.has_focus() && !resp.hovered();
         let picked = w::glass_progress(ui, resp.id.with("card-picked"), self.selected);
@@ -388,6 +389,7 @@ impl Card<'_> {
                 let clip = rect.with_max_x(left + free).intersect(paint.clip_rect());
                 paint.with_clip_rect(clip).text(pos2(left, y), Align2::LEFT_CENTER, label, font, color);
             }
+            reserved
         };
         let duration = if self.duration.is_finite() && self.duration > 0. {
             media_duration(self.duration)
@@ -405,11 +407,17 @@ impl Card<'_> {
         let (score, color) = self.score.as_ref().map_or(("", ink.secondary), |(s,c)| {
             (s.as_str(), rating_ink(*c, ink.limit))
         });
-        caption(rect.bottom() - 16., meta, w::f(w::T_HINT), ink.secondary, score, color);
+        let reserved = caption(rect.bottom() - 16., meta, w::f(w::T_HINT), ink.secondary, score, color);
         if focus {
             paint.hline(left..=right, rect.bottom() - 1., Stroke::new(1.5, p.text));
         }
+        (reserved > 0.).then(|| score_zone(rect, reserved - 9.))
     }
+}
+
+// Use the painted width, including any leading glyph, in both card themes.
+fn score_zone(rect: Rect, width: f32) -> Rect {
+    Rect::from_min_max(rect.right_bottom() - vec2(width + 14., 29.), rect.right_bottom()).intersect(rect)
 }
 
 #[test]
