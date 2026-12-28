@@ -15,6 +15,9 @@ use std::{
 pub(crate) const QWEN: &str = "qwen3-vl-2b-instruct";
 pub(crate) const SPEECH: &str = "speech-tools-b5907";
 const SPEECH_PINS: &str = include_str!("speech.pins");
+// The old, shared runtime is still used by 1.1.1. Verify its exact old
+// inventory in place. New installs extract only the Whisper allowlist.
+const OLD_SPEECH_PINS: &str = concat!(include_str!("speech-legacy-extra.pins"), include_str!("speech.pins"));
 const MARKER: &str = ".fastclipper-package";
 const HASH_ERROR: &str = "Не совпала контрольная сумма. Повтори загрузку.";
 const FILE_ERROR: &str = "Не удалось записать файлы. Проверь место на диске и права на папку.";
@@ -40,8 +43,18 @@ fn list(name: &str) -> &'static str {
         _ => "",
     }
 }
+fn installed_list(dir: &Path, name: &str) -> &'static str {
+    if name == SPEECH && dir.join("runtime/parakeet-cli.exe").is_file() {
+        OLD_SPEECH_PINS
+    } else {
+        list(name)
+    }
+}
 fn pins(name: &str) -> impl Iterator<Item = (&'static str, &'static str, u64)> + use<> {
-    list(name).lines().filter_map(|row| {
+    parse_pins(list(name))
+}
+fn parse_pins(manifest: &'static str) -> impl Iterator<Item = (&'static str, &'static str, u64)> {
+    manifest.lines().filter_map(|row| {
         let (hash, rest) = row.split_once(' ')?;
         let (size, path) = rest.split_once(' ')?;
         Some((path, hash, size.parse().ok()?))
@@ -66,16 +79,13 @@ pub(crate) fn installed(tools: &Path, name: &str) -> Option<u64> {
     }
     let ready = match name {
         QWEN => d.join("runtime/ollama.exe").is_file() && d.join(portable::MANIFEST).is_file(),
-        SPEECH => {
-            d.join("runtime/whisper-cli.exe").is_file()
-                && d.join("runtime/parakeet-cli.exe").is_file()
-        }
+        SPEECH => d.join("runtime/whisper-cli.exe").is_file(),
         _ => false,
     };
-    ready.then(|| bytes(name))
+    ready.then(|| parse_pins(installed_list(&d, name)).map(|(_, _, bytes)| bytes).sum())
 }
 pub(crate) fn speech_tool(name: &str) -> Option<PathBuf> {
-    if !matches!(name, "parakeet-cli.exe" | "whisper-cli.exe") {
+    if name != "whisper-cli.exe" {
         return None;
     }
     let root = path(SPEECH);
@@ -85,7 +95,7 @@ pub(crate) fn speech_tool(name: &str) -> Option<PathBuf> {
 pub(crate) fn check_tool(p: &Path) -> R<()> {
     let root = path(SPEECH);
     if p.starts_with(&root) {
-        portable::verify(&root, SPEECH_PINS, &AtomicBool::new(false))
+        portable::verify(&root, installed_list(&root, SPEECH), &AtomicBool::new(false))
             .map_err(|_| "Повреждены модули распознавания речи. Переустанови их в «Нейросетях».")?;
     }
     Ok(())
@@ -342,7 +352,7 @@ fn verify_at(d: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     {
         return Err("Не найден установленный FastClipper комплект.".into());
     }
-    portable::verify(d, list(name), stop)?;
+    portable::verify(d, installed_list(d, name), stop)?;
     check(stop)
 }
 pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
@@ -355,7 +365,7 @@ pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     // The marker is last. Unknown files and shared runtimes are never listed.
     let mut files = Vec::new();
     let mut dirs = std::collections::BTreeSet::new();
-    for (p, _, _) in pins(name) {
+    for (p, _, _) in parse_pins(installed_list(&d, name)) {
         let f = d.join(p);
         for parent in f.ancestors().skip(1).take_while(|p| *p != d) {
             dirs.insert(parent.to_owned());
@@ -378,8 +388,15 @@ pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
 mod tests {
     use super::*;
     #[test]
+    fn whisper_install_is_standalone_and_accepts_only_known_legacy_files() {
+        assert_eq!(parse_pins(OLD_SPEECH_PINS).map(|p| p.2).sum::<u64>(), 18_366_976);
+        assert!(pins(SPEECH).any(|p| p.0.ends_with("whisper-cli.exe")));
+        assert!(!pins(SPEECH).any(|p| p.0.contains("parakeet")));
+        assert!(speech_tool("parakeet-cli.exe").is_none());
+    }
+    #[test]
     fn release_sizes_are_the_sum_of_pinned_files() {
-        for (name, size) in [(SPEECH, 18_366_976), (QWEN, 3_356_706_901)] {
+        for (name, size) in [(SPEECH, 17_395_712), (QWEN, 3_356_706_901)] {
             assert_eq!(size, bytes(name));
             for (p, h, s) in pins(name) {
                 if p.starts_with("models/manifests") {

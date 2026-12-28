@@ -919,7 +919,7 @@ pub(super) fn youtube(
     let need_voice = cfg.context
         && cfg.neural_enabled
         && store::neural()
-        && ["Быстро", "Точнее"].into_iter().any(crate::subs::ready);
+        && crate::subs::available_model().is_some();
     if (!plan && (cfg.use_audio || chat.is_none())) || need_voice {
         let download = retry(e, "YouTube · загрузка звука", |_| {
             extra::yt_audio(url, work, &e.stop, |p| e.progress("Загружаю звук", p))

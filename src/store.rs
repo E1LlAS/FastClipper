@@ -168,6 +168,8 @@ pub struct Config {
     pub smart_selection: bool,
     #[serde(default)]
     pub model_setup_started: bool,
+    /// Separate from the old generic marker. Explicit removal must survive restart.
+    pub tinyasr_setup_done: bool,
     /// сохранять клипы на видеокарте, если она есть
     pub gpu_encode: bool,
     /// Доверенная сборка FFmpeg для NVENC-экспорта; другие задачи используют основной файл.
@@ -269,6 +271,7 @@ impl Default for Config {
             ready_smart: false,
             smart_selection: false,
             model_setup_started: false,
+            tinyasr_setup_done: false,
             gpu_encode: true,
             export_ffmpeg: String::new(),
             speech_title: true,

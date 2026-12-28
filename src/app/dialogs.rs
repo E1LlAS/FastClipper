@@ -4,6 +4,10 @@ use super::*;
 impl App {
     pub(super) fn modals(&mut self, ui: &mut Ui, p: &Pal) {
         legal::show(ui, p);
+        if self.speech_setup {
+            self.speech_setup_dialog(ui, p);
+            return;
+        }
         if self.remove_group.is_some() {
             self.remove_dialog(ui, p);
             return;
@@ -63,6 +67,38 @@ impl App {
         }
         if self.chat_pick.is_some() {
             self.chat_area_dialog(ui, p);
+        }
+    }
+
+    fn neural_toggle(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        let mut enabled = self.cfg(|c| c.neural_enabled);
+        ui.horizontal(|ui| {
+            if w::toggle(ui, p, &mut enabled).changed() {
+                self.set_cfg(|c| c.neural_enabled = enabled);
+                store::set_neural(enabled, self.cfg(|c| c.neural_cpu));
+            }
+            w::label(ui, p, "Использовать нейросети", w::T_TEXT, false);
+        });
+        enabled
+    }
+
+    fn speech_setup_dialog(&mut self, ui: &mut Ui, p: &Pal) {
+        let size = ui.ctx().content_rect().size();
+        let dialog = egui::Modal::new(Id::unique("speech-setup"))
+            .backdrop_color(w::backdrop(p))
+            .frame(w::card(p).inner_margin(20))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((size.x - 64.).clamp(240., 510.));
+                w::title(ui, p, "Модели речи", w::T_HEAD);
+                let enabled = self.neural_toggle(ui, p);
+                w::modal_scroll((size.y - 180.).clamp(96., 360.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.components.speech_models_ui(ui, p, enabled));
+                ui.add_space(w::GAP_S);
+                w::button(ui, p, "Закрыть", Kind::Soft).clicked()
+            });
+        if dialog.inner || dialog.should_close() {
+            self.speech_setup = false;
         }
     }
 
@@ -214,21 +250,14 @@ impl App {
                 }
             });
             if !self.setup_models && self.components.model_progress(ui,p){
-                w::wrap(ui,p,"Установка в фоне · полный комплект 4,74 ГБ на диске. Монтаж уже доступен.",w::T_HINT,true);
+                w::wrap(ui,p,"Установка в фоне · полный комплект около 4,11 ГБ на диске. Монтаж уже доступен.",w::T_HINT,true);
             }else {
-                w::wrap(ui,p,"Для обычного монтажа модели не нужны. Они помогают оценивать клипы, находить вебку, распознавать речь и размывать видео.",w::T_HINT,true);
+                w::wrap(ui,p,"Для обычного монтажа модели не нужны. Для речи по умолчанию используется TinyASR. Другие модели можно установить отдельно.",w::T_HINT,true);
             }
             if self.setup_models {
                 w::modal_scroll((ui.ctx().content_rect().height()-420.).clamp(112.,400.)).id_salt("setup_models").auto_shrink([false,true]).show(ui,|ui|{
                     ui.set_width((ui.available_width()-12.).max(260.));
-                    let mut enabled=self.cfg(|c|c.neural_enabled);
-                    ui.horizontal(|ui|{
-                        if w::toggle(ui,p,&mut enabled).changed(){
-                            self.set_cfg(|c|c.neural_enabled=enabled);
-                            store::set_neural(enabled,self.cfg(|c|c.neural_cpu));
-                        }
-                        w::label(ui,p,"Использовать нейросети",w::T_TEXT,false);
-                    });
+                    let enabled = self.neural_toggle(ui, p);
                     self.components.model_summary(ui,p,enabled);
                     self.components.models_ui(ui,p,enabled);
                 });
@@ -384,7 +413,7 @@ impl App {
             // (название, пояснение, путь)
             let rows = [
                 ("Настройки и шаблоны", "Библиотека (если не отмечена ниже), черновики, шрифты и личные файлы останутся.".to_string(), app.clone()),
-                ("Проверенные модели распознавания", "Удалятся только совпавшие с контрольной суммой модели. Ручные инструменты, кэш и другие файлы останутся.".to_string(), format!("{app}\\models\\whisper")),
+                ("Проверенные модели распознавания", "Удалятся только совпавшие с контрольной суммой модели. Ручные инструменты, кэш и другие файлы останутся.".to_string(), format!("{app}\\models")),
                 ("Клипы из списка", clips_hint, out.clone()),
             ];
             for (i, (title, hint, path)) in rows.iter().enumerate() {

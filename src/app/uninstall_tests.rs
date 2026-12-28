@@ -209,7 +209,8 @@ fn uninstall_settings_and_models_keep_portable_outputs_and_unknown_files() {
     let keep_note = portable.join("created.txt");
     let unregistered = profile.join("personal.txt");
     let manual_tool = profile.join("tools/ffmpeg.exe");
-    let known_model = models.join(crate::subs::MODELS[0].1);
+    fs::create_dir_all(profile.join("models")).unwrap();
+    let known_model = profile.join("models").join(crate::subs::tiny::FILE);
     let locked_model = models.join(crate::subs::MODELS[1].1);
     for (file, bytes) in [
         (&config, r#"{"theme":"dark","out_dir":"fixture","streamers":[]}"#),
@@ -253,14 +254,16 @@ fn uninstall_settings_and_models_keep_portable_outputs_and_unknown_files() {
         assert!(path.is_file(), "{path:?}");
     }
 
-    // A custom output directory inside the tools area and unknown
-    // content at a reserved name are both deliberately left untouched.
+    // Custom output directories in both model locations and unknown
+    // content at a reserved name are deliberately left untouched.
     fs::write(&known_model, b"custom output").unwrap();
     fs::write(&config, br#"{"personal":"not a FastClipper config"}"#).unwrap();
     keep.protect_tree(&models);
+    keep.protect_tree(known_model.parent().unwrap());
     let result = uninstall_profile_entries(&profile, true, true, &keep, |_| true);
     assert_eq!((result.deleted, result.failed), (0, 0));
     assert_eq!(fs::read(&known_model).unwrap(), b"custom output");
+    assert_eq!(fs::read(&locked_model).unwrap(), b"clip asset");
     assert!(config.is_file());
 }
 

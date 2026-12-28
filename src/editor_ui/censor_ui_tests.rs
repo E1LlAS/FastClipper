@@ -399,7 +399,7 @@ fn apply_to_all_preserves_levels_cuts_silence_and_undo() {
 #[test]
 fn recheck_updates_signal_times_without_changing_captions() {
     let mut ed = editor();
-    assert_eq!(subs::MODELS[ed.sub_quality].0, "Точнее");
+    assert_eq!(subs::MODELS[ed.sub_quality].0, "TinyASR");
     ed.e.a = 10.;
     ed.e.b = 18.;
     let word = |at| subs::Word {
@@ -424,6 +424,8 @@ fn recheck_updates_signal_times_without_changing_captions() {
     assert!(!cache.current(&ed.e, cache.revision.wrapping_add(1)));
     let job = ed.sub_stop.clone();
     ed.sub_request = Some(SpeechRequest {
+        started: std::time::Instant::now(),
+        model: subs::tiny::NAME,
         origin: SpeechOrigin::capture(&ed.e).unwrap(),
         captions: None,
     });
@@ -449,6 +451,8 @@ fn recheck_updates_signal_times_without_changing_captions() {
     assert!((ed.e.ranges[0].t1 - 4.325).abs() < 1e-6);
     ed.e.ranges.clear();
     ed.sub_request = Some(SpeechRequest {
+        started: std::time::Instant::now(),
+        model: subs::tiny::NAME,
         origin: SpeechOrigin::capture(&ed.e).unwrap(),
         captions: None,
     });
@@ -486,6 +490,8 @@ fn recognition_does_not_cross_voice_trim_source_or_manual_edits() {
     let mut old_job = ed.sub_stop.clone();
     let request = |ed: &EditorUi| {
         Some(SpeechRequest {
+            started: std::time::Instant::now(),
+            model: subs::tiny::NAME,
             origin: SpeechOrigin::capture(&ed.e).unwrap(),
             captions: Some(ed.e.subs.clone()),
         })

@@ -349,7 +349,7 @@ impl Engine {
         self.review_new(&c);
         // название по речи: для клипов, которые режет сама программа; у клипов зрителей название дали люди.
         // Модель не качаем ради этого: если её ещё нет, остаётся прежнее название
-        if crate::store::neural() && self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && (crate::subs::have_model("Точнее") || crate::subs::have_model("Быстро")) {
+        if crate::store::neural() && self.cfg().speech_title && !matches!(c.source.as_str(), "Клип зрителей" | "Подборка" | "Поиск по тексту") && !c.edited() && !c.is_slice() && crate::subs::available_model().is_some() {
             self.title_queue(c);
         }
     }
@@ -1169,9 +1169,9 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     };
     let prepare=|| {
         let tmp=materialized.get_or_init(||window.materialize(work)).as_ref().ok()?;
-        if !cfg.speech_title || !want_tw || !crate::subs::ready("Быстро") { return None; }
+        if !cfg.speech_title || !want_tw || !crate::subs::tiny::installed() { return None; }
         let at=(m.event-window.start-12.0).clamp(0.0,window.len);
-        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,"Быстро","auto",&e.shutdown).ok().and_then(|w|crate::subs::title_from(&w))
+        crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,crate::subs::tiny::NAME,"auto",&e.shutdown).ok().and_then(|w|crate::subs::title_from(&w))
     };
     let (speech,tw) = if !want_tw { (prepare(),None) }
     else {
@@ -1283,7 +1283,7 @@ fn confirmed_link_updates_only_the_existing_unlinked_live_row() {
 mod live_tests {
     use super::*;
     #[test]
-    #[ignore = "Local recording with one known spoken command, FFmpeg and Parakeet"]
+    #[ignore = "Local recording with one known spoken command, FFmpeg and TinyASR"]
     fn replay_recorded_command() {
         let test_profile=std::env::var_os("FC_PROFILE_DIR").expect("isolated temporary FC_PROFILE_DIR");
         assert_eq!(store::app_dir(),PathBuf::from(test_profile));

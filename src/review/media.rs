@@ -140,7 +140,7 @@ fn speech(path: &str, seconds: f64, stop: &AtomicBool) -> String {
     if stop.load(Ordering::Acquire) || !store::neural() {
         return String::new();
     }
-    let Some(quality) = ["Быстро", "Точнее"].into_iter().find(|q| subs::ready(q))
+    let Some(quality) = subs::available_model()
     else {
         return String::new();
     };

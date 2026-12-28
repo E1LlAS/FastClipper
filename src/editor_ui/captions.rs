@@ -152,6 +152,7 @@ impl EditorUi {
             // модель не скачалась: даём прямой путь к архиву с ней и к инструкции, куда его положить
             let quality = subs::MODELS[self.sub_quality.min(subs::MODELS.len() - 1)].0;
             if self.sub_note.1
+                && quality == subs::WHISPER
                 && self.sub_note.0.contains("модель не скачалась")
                 && !subs::have_model(quality)
             {
@@ -179,20 +180,27 @@ impl EditorUi {
             w::wrap(ui, p, note, w::T_HINT, true);
         }
         ui.horizontal_wrapped(|ui| {
-            if w::button(
-                ui,
-                p,
-                if self.sub_busy {
-                    "Остановить"
+            let model = subs::MODELS[self.sub_quality].0;
+            let (action, hint) = if self.sub_busy {
+                ("Остановить", "Прервать распознавание")
+            } else if !store::neural() {
+                ("Включить нейросети", "Открыть настройки нейросетей")
+            } else if !w::speech_ready(ui, model) {
+                if model == subs::WHISPER {
+                    ("Настроить Whisper", "Открыть настройки и установить Whisper")
                 } else {
-                    "Распознать речь"
-                },
-                Kind::Accent,
-            )
-            .on_hover_text("Приложение послушает выбранный отрезок клипа и расставит фразы по времени")
-            .clicked()
-            {
-                self.recognize();
+                    ("Настроить TinyASR", "Открыть настройки и установить TinyASR")
+                }
+            } else {
+                ("Распознать речь", "Распознать речь в выбранном отрезке и расставить фразы по времени")
+            };
+            if w::button(ui, p, action, Kind::Accent).on_hover_text(hint).clicked() {
+                // Recheck on click in case an external runtime changed since the UI probe.
+                if !self.sub_busy && (!store::neural() || !subs::ready(model)) {
+                    crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
+                } else {
+                    self.recognize();
+                }
             }
             egui::ComboBox::from_id_salt("sublang")
                 .selected_text(subs::LANGS[self.sub_lang].0)
@@ -205,30 +213,31 @@ impl EditorUi {
         });
         {
             ui.horizontal_wrapped(|ui| {
-                w::form_label(ui, p, "Модель", TOOL_LABEL, true);
-                let q: Vec<&str> = subs::MODELS.iter().map(|m| m.0).collect();
-                w::seg(ui, p, "subq", &q, &mut self.sub_quality);
+                w::form_label(ui, p, "Модель", (TOOL_LABEL - 30.).min(66.), true);
+                let previous = self.sub_quality;
+                w::speech_picker(ui, p, "subq", &mut self.sub_quality);
+                if previous != self.sub_quality && !self.sub_busy && self.sub_note.1 {
+                    self.sub_note = (String::new(), false);
+                }
             });
             {
-                let (name, _, mb, model) = subs::MODELS[self.sub_quality.min(subs::MODELS.len() - 1)];
-                let what = if self.e.span() > 180.0 {
+                let (name, _, _, _) = subs::MODELS[self.sub_quality];
+                let what = if !store::neural() {
+                    "Разреши распознавание в настройках нейросетей."
+                } else if !w::speech_ready(ui, name) {
+                    if name == subs::WHISPER {
+                        "Для шумных записей. Установи Whisper в настройках нейросетей."
+                    } else {
+                        "Установи TinyASR из комплекта приложения. Интернет не нужен."
+                    }
+                } else if self.e.span() > 180.0 {
                     "Длинную запись распознаём по частям. Время зависит от длины и модели."
                 } else if self.sub_quality == 0 {
-                    "Для обычной речи. Язык определяется автоматически."
+                    "Быстрая расшифровка. Работает без интернета."
                 } else {
-                    "Лучше распознаёт имена и тихую речь. Занимает больше времени."
+                    "Для сложной речи и записей с шумом. Работает дольше."
                 };
-                let title = match model {
-                    "large.v3.turbo" => "Whisper large-v3-turbo",
-                    "parakeet" => "Parakeet TDT 0.6B v3",
-                    _ => name,
-                };
-                let load = if subs::have_model(name) {
-                    String::new()
-                } else {
-                    format!(" Установи {title} ({mb} МБ) в «Настройки → Нейросети».")
-                };
-                w::wrap(ui, p, format!("{what}{load}"), w::T_HINT, true);
+                w::wrap(ui, p, what, w::T_HINT, true);
             }
         }
         ui.horizontal_wrapped(|ui| {
@@ -523,6 +532,8 @@ impl EditorUi {
         };
         self.sub_busy = true;
         self.sub_request = Some(SpeechRequest {
+            started: std::time::Instant::now(),
+            model: subs::MODELS[self.sub_quality].0,
             origin,
             captions: (!find_only).then(|| self.e.subs.clone()),
         });

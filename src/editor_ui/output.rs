@@ -53,7 +53,7 @@ impl EditorUi {
                 };
                 let origin = request.origin;
                 match r {
-                    Err(e) => self.sub_note = (format!("Не получилось: {e}."), true),
+                    Err(e) => self.sub_note = (format!("Не получилось: {e}"), true),
                     Ok(words) if find_only => {
                         self.censor_matches = None;
                         let empty = words.is_empty();
@@ -85,6 +85,8 @@ impl EditorUi {
                             );
                         } else {
                             self.rechunk();
+                            let time = subs::elapsed(request.started.elapsed());
+                            self.sub_note.0 = format!("{} · {time} · фраз {}", request.model, self.e.subs.len());
                         }
                     }
                 }

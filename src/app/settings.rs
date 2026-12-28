@@ -459,7 +459,10 @@ mod tests {
             let id = navigation_index(i);
             assert_eq!(navigation_index(id), i);
             match *name {
-                "Нейросети" => assert_eq!(id, SettingsAnchor::Review.page()),
+                "Нейросети" => {
+                    assert_eq!(id, SettingsAnchor::Review.page());
+                    assert_eq!(id, SettingsAnchor::Speech.page());
+                }
                 "Программа" => assert_eq!(id, SettingsAnchor::VideoTools.page()),
                 "Сохранение" => assert_eq!(id, SettingsAnchor::Gpu.page()),
                 _ => assert_eq!(i, id),

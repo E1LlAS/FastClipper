@@ -79,35 +79,21 @@ pub(super) fn trace_title(report: &str, video: &str) {
             return;
         }
     };
-    let mut out = vec![format!("0.0 с: {}", "Название стрима")];
-    let mut last = "Название стрима".to_string();
-    while t0.elapsed().as_secs() < 400 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let t = store
-            .lock()
-            .unwrap()
-            .clips
-            .iter()
-            .find(|k| k.id == id)
-            .map(|k| k.title.clone())
-            .unwrap_or_default();
-        if t != last {
-            out.push(format!("{:.1} с: {t}", t0.elapsed().as_secs_f32()));
-            last = t;
-            if out.len() >= 3 {
-                break;
-            }
-        }
+    // Publishing queues the title synchronously. An empty queue also covers
+    // disabled speech, silent clips and titles for which no change is needed.
+    while eng.titles_running() && t0.elapsed().as_secs() < 400 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let desc = store
-        .lock()
-        .unwrap()
-        .clips
-        .iter()
-        .find(|k| k.id == id)
-        .map(|k| k.desc.clone())
-        .unwrap_or_default();
-    out.push(format!("описание: {desc:?}"));
+    let mut out = vec!["0.0 с: Название стрима".to_owned()];
+    if eng.titles_running() {
+        out.push("Вышло время ожидания заголовка.".to_owned());
+    }
+    if let Some(clip) = store.lock().unwrap().clips.iter().find(|k| k.id == id) {
+        if clip.title != "Название стрима" {
+            out.push(format!("{:.1} с: {}", t0.elapsed().as_secs_f32(), clip.title));
+        }
+        out.push(format!("описание: {:?}", clip.desc));
+    }
     store.lock().unwrap().clips.retain(|k| k.id != id);
     store.lock().unwrap().save();
     let _ = std::fs::write(report, out.join("\n"));
@@ -119,7 +105,7 @@ pub(super) fn test_titles(report: &str, files: &[String]) {
     let mut out = vec![];
     for f in files {
         let d = ff::probe(f).0;
-        let q = std::env::var("FC_TITLE_Q").unwrap_or("Точнее".into());
+        let q = std::env::var("FC_TITLE_Q").unwrap_or_else(|_| subs::tiny::NAME.into());
         let r = subs::transcribe(f, 0.0, d, &q, "auto", &never, &|_| {});
         let line = match r {
             Ok(w) => format!(

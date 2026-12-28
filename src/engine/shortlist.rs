@@ -170,9 +170,7 @@ fn extend(
     if !cfg.context || !cfg.neural_enabled || !store::neural() || c.checked_words || e.stopped() {
         return None;
     }
-    let quality = ["Быстро", "Точнее"]
-        .into_iter()
-        .find(|q| crate::subs::ready(q))?;
+    let quality = crate::subs::available_model()?;
     let min = (c.event as u64).saturating_sub(cfg.pre as u64 + 8);
     let max = (c.event as u64 + cfg.post as u64 + 8).min(duration as u64);
     let (a, b) = (c.start, c.start + c.len);

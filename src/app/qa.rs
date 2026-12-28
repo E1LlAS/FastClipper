@@ -176,7 +176,7 @@ impl App {
             6 => {
                 if let Some(dlg) = self.transcript_dlg.as_mut() {
                     dlg.test_search("автомобиль");
-                    if crate::subs::ready("Быстро") {
+                    if crate::subs::ready(crate::subs::tiny::NAME) {
                         dlg.test_run(&self.eng);
                     }
                 }

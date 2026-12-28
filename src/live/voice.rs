@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Uses a local speech fixture, FFmpeg and installed Parakeet"]
+    #[ignore = "Uses a local speech fixture, FFmpeg and installed TinyASR"]
     fn real_segmented_voice() {
         let path = std::env::var("FC_VOICE_SAMPLE").expect("FC_VOICE_SAMPLE");
         let expected = std::env::var("FC_VOICE_WORD").unwrap_or("клип".to_owned());
@@ -290,7 +290,7 @@ mod tests {
             .unwrap()
             .parse::<f64>()
             .unwrap();
-        assert!(subs::ready("Быстро"));
+        assert!(subs::ready(subs::tiny::NAME));
         let dir = SessionDir::new("voice_test").unwrap();
         let out = ff::run(&[
             "-f",

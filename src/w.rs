@@ -324,6 +324,10 @@ pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str
     if id=="theme" && !names.is_empty() && ui.available_width()>=229. {
         return theme_gallery(ui,p,names,selected);
     }
+    adaptive_picker(ui, p, id, names, selected)
+}
+
+fn adaptive_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str], selected: &mut usize) -> bool {
     if seg_width(ui,names) <= ui.available_width() {
         return seg(ui,p,id,names,selected);
     }
@@ -2407,6 +2411,9 @@ fn disabled_editor_scope_restores_the_parent_motion_policy() {
         ui.add_enabled_ui(false,|ui|editor_tools_hover(ui,|ui|assert!(!allowed(ui))));
     }).textures_delta.clear();
 }
+
+mod speech;
+pub(crate) use speech::{speech_help, speech_picker, speech_ready};
 
 /// Маленький значок подсказки: длинное пояснение живёт в его тултипе.
 pub fn help(ui: &mut Ui, p: &Pal, text: &str) -> Response {

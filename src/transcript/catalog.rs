@@ -502,11 +502,12 @@ pub(crate) fn voice_commands(source: &Source) -> Vec<f64> {
         .collect()
 }
 fn cached(version: &super::SourceVersion) -> Option<(Transcript, &'static str, &'static str)> {
-    for &(quality, model, _, _) in MODELS.iter().rev() {
+    // Existing transcripts from the retired fast model stay searchable.
+    // Its data is read only, never used as a TinyASR cache hit.
+    const PREVIOUS: &str = "ggml-parakeet-tdt-0.6b-v3-q8_0.bin";
+    for model in MODELS.iter().map(|m| m.1).chain([PREVIOUS]) {
         for &(name, code) in LANGS {
-            if quality == MODELS[0].0 && code != "auto" {
-                continue;
-            }
+            if model == PREVIOUS && code != "auto" { continue; }
             for lang in [name, code] {
                 let file = super::cache_path_for_id(&speech(), &version.key, model, lang);
                 if let Some(t) = store::read_json::<Transcript>(&file).filter(valid_cache) {
@@ -571,11 +572,7 @@ pub fn index(
     let mut local = engine.clone();
     local.stop = task.stop.clone();
     let (quality, model, _, _) = MODELS[model_index];
-    let lang = if model_index == 0 {
-        LANGS.last().unwrap().0
-    } else {
-        LANGS[lang_index].0
-    };
+    let lang = LANGS[lang_index].0;
     let mut done = 0usize;
     let mut reused = 0usize;
     let mut errors = Vec::new();

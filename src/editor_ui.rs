@@ -376,6 +376,8 @@ fn draft_stamp(e: &Edit, desc: &str) -> String {
 }
 
 struct SpeechRequest {
+    started: std::time::Instant,
+    model: &'static str,
     origin: SpeechOrigin,
     captions: Option<Vec<Phrase>>,
 }
@@ -998,7 +1000,7 @@ impl EditorUi {
             stock_t0: None,
             stock_what: String::new(),
             stock_pct: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            sub_quality: 1,
+            sub_quality: 0,
             sub_lang: 0,
             sub_per: 2,
             sub_sel: None,

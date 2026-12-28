@@ -14,6 +14,14 @@ struct Model {
     use_for: &'static str,
     bytes: u64,
 }
+pub(super) fn tiny_spec() -> Spec {
+    Spec {
+        name: subs::tiny::FILE,
+        label: "TinyASR · RU / EN / UK",
+        hash: subs::tiny::SHA256,
+        url: "",
+    }
+}
 fn catalog() -> Vec<Model> {
     let mut list = Vec::new();
     for mut spec in specs().into_iter().filter(|s| s.model()) {
@@ -28,15 +36,15 @@ fn catalog() -> Vec<Model> {
                 "Точное и строгое размытие вместе с 320n · CPU / GPU",
                 103_538_690,
             ),
-            name if name.contains("parakeet") => (
-                "Parakeet TDT 0.6B v3 · Q8_0",
-                "Быстрая расшифровка, субтитры и команды · нужен Parakeet CLI",
-                670_000_000,
+            subs::tiny::FILE => (
+                spec.label,
+                "По умолчанию для клипов, субтитров, расшифровок и команд",
+                subs::tiny::BYTES,
             ),
             "ggml-large-v3-turbo-q5_0.bin" => (
                 "Whisper large-v3-turbo · Q5_0",
-                "Точная расшифровка, субтитры и команды · нужен Whisper CLI",
-                574_041_195,
+                "Для шумных записей · нужен модуль Whisper",
+                subs::WHISPER_BYTES,
             ),
             _ => continue,
         };
@@ -54,7 +62,7 @@ fn catalog() -> Vec<Model> {
         bytes: 1_588_012,
     });
     for (name, label, use_for) in [
-        (SPEECH, "Модули речи", "Запускают Whisper и Parakeet на этом ПК"),
+        (SPEECH, "Модуль Whisper", "Нужен только для распознавания через Whisper"),
         (
             QWEN,
             "Qwen3‑VL 2B Instruct",
@@ -72,18 +80,28 @@ fn catalog() -> Vec<Model> {
             use_for,
         });
     }
-    // A small built-in model is available first, then speech and the heavier downloads.
+    // Keep the two speech choices together at the top of the list.
     list.sort_by_key(|m| match m.spec.name {
-        FACE => 0,
-        SPEECH => 1,
-        "nudenet-320n-ir9.onnx" => 2,
-        "ggml-large-v3-turbo-q5_0.bin" => 3,
-        "nudenet-640m-ir9.onnx" => 4,
-        QWEN => 5,
-        _ => 6,
+        subs::tiny::FILE => 0,
+        "ggml-large-v3-turbo-q5_0.bin" => 1,
+        SPEECH => 2,
+        FACE => 3,
+        "nudenet-320n-ir9.onnx" => 4,
+        "nudenet-640m-ir9.onnx" => 5,
+        QWEN => 6,
+        _ => 7,
     });
     list
 }
+/// One explicit install covers both required files on an empty profile.
+/// A partial installation keeps both rows so only the missing part is offered.
+fn whisper_bundle(models: &[Model], root: &Path) -> Option<Model> {
+    let runtime = models.iter().find(|m| m.spec.name == SPEECH)?;
+    let weights = models.iter().find(|m| m.spec.name == subs::MODELS[1].1)?;
+    (installed(root, runtime.spec).is_none() && installed(root, weights.spec).is_none())
+        .then_some(*runtime)
+}
+
 fn size(bytes: u64) -> String {
     if bytes == 0 {
         return "0 МБ".into();
@@ -150,6 +168,7 @@ pub(super) struct Manager {
     deleting: bool,
     pub(in crate::app) external_qwen: bool,
     pub(in crate::app) stop_reviews: bool,
+    speech_on_enable: bool,
 }
 impl Manager {
     fn poll(&mut self) -> bool {
@@ -288,6 +307,43 @@ impl Drop for Manager {
     }
 }
 impl Panel {
+    /// Install only the local speech resource before live watchers first start.
+    /// No network and no replacement of existing files, including unrecognized ones.
+    pub(in crate::app) fn startup(root: &Path, cfg: &mut store::Config) -> Self {
+        let mut panel = Self::default();
+        if cfg.tinyasr_setup_done {
+            return panel;
+        }
+        let spec = tiny_spec();
+        if spec.target(root).symlink_metadata().is_ok() {
+            cfg.tinyasr_setup_done = true;
+        } else if !cfg.neural_enabled {
+            panel.models.speech_on_enable = true;
+        } else if subs::tiny::available() {
+            let progress = Progress::default();
+            let row = Row::new(spec, root, &progress);
+            if !row.installed && !row.repair {
+                match install_tracked(root, &row, &progress.stop, &|_| {}, &|| false) {
+                    Ok(_) => cfg.tinyasr_setup_done = true,
+                    Err(error) => {
+                        panel.models.message = format!("Не удалось установить TinyASR. {error}");
+                    }
+                }
+            } else {
+                cfg.tinyasr_setup_done = true;
+            }
+        }
+        panel
+    }
+
+    pub(in crate::app) fn first_speech_enable(&mut self, ui: &Ui) -> bool {
+        if self.models.speech_on_enable && !self.tasks() {
+            self.models.speech_on_enable = false;
+            return subs::tiny::available() && self.model_install(ui, Some(subs::tiny::FILE));
+        }
+        false
+    }
+
     pub(in crate::app) fn model_poll(&mut self) -> bool {
         self.models.poll()
     }
@@ -337,6 +393,16 @@ impl Panel {
         true
     }
     pub(in crate::app) fn models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.model_rows(ui, p, enabled, |_| true);
+    }
+
+    pub(in crate::app) fn speech_models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.model_rows(ui, p, enabled, |name| {
+            name == subs::tiny::FILE || name == subs::MODELS[1].1 || name == SPEECH
+        });
+    }
+
+    fn model_rows(&mut self, ui: &mut Ui, p: &Pal, enabled: bool, show: impl Fn(&str) -> bool) {
         let root = store::tools_dir();
         self.progress_ui(ui, p, true);
         let busy = self.job.is_some() || self.models.job.is_some();
@@ -344,12 +410,21 @@ impl Panel {
             w::wrap(ui, p, &self.models.message, w::T_HINT, true);
         }
         let mut action = None;
-        for m in catalog() {
+        let models = catalog();
+        let bundle = whisper_bundle(&models, &root);
+        for m in models {
             let spec = m.spec;
+            if !show(spec.name) || (spec.name == SPEECH && bundle.is_some()) {
+                continue;
+            }
+            let companion = bundle.filter(|_| spec.name == subs::MODELS[1].1);
             let disk = installed(&root, spec);
             ui.separator();
             ui.push_id(spec.name, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if spec.name == subs::tiny::FILE || spec.name == subs::MODELS[1].1 {
+                        w::speech_help(ui, p);
+                    }
                     w::title(ui, p, spec.label, w::T_TEXT);
                     if self.models.external_qwen && spec.name == QWEN && disk.is_none() {
                         w::label(ui, p, "Уже в Ollama · 1,93 ГБ", w::T_HINT, true);
@@ -369,15 +444,23 @@ impl Panel {
                             self.models.confirm = vec![spec];
                         }
                     } else {
-                        w::label(ui, p, format!("≈ {}", size(m.bytes)), w::T_HINT, true);
-                        if enabled && !busy && w::button(ui, p, "Установить", Kind::Soft).clicked()
-                        {
-                            action = Some(vec![spec]);
+                        let total = m.bytes + companion.map_or(0, |extra| extra.bytes);
+                        w::label(ui, p, format!("≈ {}", size(total)), w::T_HINT, true);
+                        if enabled && !busy && w::button(ui, p, "Установить", Kind::Soft).clicked() {
+                            action = Some(if let Some(extra) = companion {
+                                vec![extra.spec, spec]
+                            } else {
+                                vec![spec]
+                            });
                         }
                     }
                 });
-                let desc = if spec.name == QWEN && self.models.external_qwen && disk.is_none() {
+                let desc = if companion.is_some() {
+                    "Для шумных записей. Установятся модель и модуль Whisper."
+                } else if spec.name == QWEN && self.models.external_qwen && disk.is_none() {
                     "Внешняя модель. FastClipper не удаляет файлы общей Ollama."
+                } else if spec.name == subs::tiny::FILE && !subs::tiny::available() {
+                    "Положи speech-tools/tinyasr-cli.exe рядом с FastClipper и нажми «Установить»."
                 } else {
                     m.use_for
                 };
@@ -590,9 +673,32 @@ fn catalog_counts_shared_models_once() {
     let names: HashSet<_> = items.iter().map(|m| m.spec.name).collect();
     assert_eq!(names.len(), items.len());
     assert_eq!(items.len(), 7);
-    assert_eq!(size(items.iter().map(|m| m.bytes).sum()), "4,74 ГБ");
+    assert_eq!(size(items.iter().map(|m| m.bytes).sum()), "4,11 ГБ");
+    let tiny = items.iter().find(|m| m.spec.name == subs::tiny::FILE).unwrap();
+    assert_eq!(size(tiny.bytes), "46,2 МБ");
+    assert_eq!(tiny.spec.hash.len(), 64);
+    assert!(tiny.spec.model() && !pack::is_pack(tiny.spec.name));
     assert!(!store::Config::default().neural_enabled);
 }
+#[test]
+fn whisper_groups_only_a_fresh_install() {
+    let d = crate::live::SessionDir::new("speech-pair").unwrap();
+    let root = d.0.join("tools");
+    let models = catalog();
+    assert_eq!(whisper_bundle(&models, &root).unwrap().spec.name, SPEECH);
+    let weights = models.iter().find(|m| m.spec.name == subs::MODELS[1].1).unwrap();
+    let path = weights.spec.target(&root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"existing").unwrap();
+    assert!(whisper_bundle(&models, &root).is_none());
+    fs::remove_file(&path).unwrap();
+    let package = pack::dir(&root, SPEECH);
+    fs::create_dir_all(package.join("runtime")).unwrap();
+    fs::write(package.join(".fastclipper-package"), b"marker").unwrap();
+    fs::write(package.join("runtime/whisper-cli.exe"), b"runtime").unwrap();
+    assert!(whisper_bundle(&models, &root).is_none());
+}
+
 #[test]
 fn model_lifecycle_is_local_and_selective() {
     let d = crate::live::SessionDir::new("model-manager").unwrap();
@@ -611,4 +717,51 @@ fn model_lifecycle_is_local_and_selective() {
     assert!(remove(&root, s, &progress.stop).is_err());
     assert_eq!(fs::read(s.target(&root)).unwrap(), b"foreign");
     assert_eq!(fs::read(other).unwrap(), b"keep");
+}
+
+#[test]
+#[ignore = "Requires the standalone TinyASR installer or its local sibling executable"]
+fn tiny_local_install_remove_reinstall() {
+    let dir = crate::live::SessionDir::new("tiny-installer").unwrap();
+    let root = dir.0.join("tools");
+    let spec = tiny_spec();
+    let progress = Progress::default();
+    let stop = &progress.stop;
+    let install = || {
+        let row = Row::new(spec, &root, &progress);
+        assert!(!row.installed);
+        install_tracked(&root, &row, stop, &|_| {}, &|| false).unwrap();
+    };
+    let mut cfg = store::Config {
+        model_setup_started: true,
+        ..Default::default()
+    };
+    let panel = Panel::startup(&root, &mut cfg);
+    assert!(!cfg.tinyasr_setup_done && !spec.target(&root).exists());
+    assert!(panel.models.speech_on_enable);
+    cfg.neural_enabled = true;
+    let panel = Panel::startup(&root, &mut cfg);
+    assert!(cfg.tinyasr_setup_done, "{}", panel.models.message);
+    assert!(!cfg.live.accurate);
+    assert_eq!(installed(&root, spec), Some(subs::tiny::BYTES));
+    let path = spec.target(&root);
+    assert!(crate::subs::verified_cached_model(&path));
+    let neighbour = path.with_file_name("manual.exe");
+    fs::write(&neighbour, b"keep").unwrap();
+    remove(&root, spec, stop).unwrap();
+    assert!(!path.exists());
+    let saved = serde_json::to_string(&cfg).unwrap();
+    let mut reopened: store::Config = serde_json::from_str(&saved).unwrap();
+    let panel = Panel::startup(&root, &mut reopened);
+    assert!(!panel.models.speech_on_enable);
+    assert!(!path.exists(), "explicit removal must survive restart");
+    install();
+    assert!(crate::subs::verified_cached_model(&path));
+    fs::write(&path, b"unrecognized").unwrap();
+    cfg.tinyasr_setup_done = false;
+    let _ = Panel::startup(&root, &mut cfg);
+    assert!(cfg.tinyasr_setup_done);
+    assert!(remove(&root, spec, stop).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"unrecognized");
+    assert_eq!(fs::read(neighbour).unwrap(), b"keep");
 }

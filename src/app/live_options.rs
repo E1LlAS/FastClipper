@@ -58,17 +58,17 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
                     &mut live.command_pre,
                     &mut live.command_post,
                 );
-                label_tip(ui,"Модель речи","Быстро — Parakeet. Точнее — Whisper large-v3-turbo для русской речи. При нескольких эфирах возможна задержка.");
+                w::form_label(ui, p, "Модель речи", label_width, false);
                 let mut model = live.accurate as usize;
-                w::seg(ui, p, "voice_model", &["Быстро", "Точнее"], &mut model);
+                w::speech_picker(ui, p, "voice_model", &mut model);
                 live.accurate = model == 1;
                 ui.end_row();
             }
         });
     if live.command {
         let (name, _, mb, _) = crate::subs::MODELS[live.accurate as usize];
-        let download = if crate::subs::have_model(name) {
-            "уже скачана".into()
+        let download = if w::speech_ready(ui, name) {
+            "уже установлена".into()
         } else {
             format!("установи в «Настройки → Нейросети» (≈ {mb} МБ)")
         };
@@ -76,9 +76,9 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
             ui,
             p,
             if live.accurate {
-                "На слабом процессоре «Точнее» может не успеть сохранить клип. Для нескольких эфиров выбери «Быстро»."
+                "Whisper может распознавать команды с задержкой. Для нескольких эфиров выбери TinyASR."
             } else {
-                "На слабом процессоре команда может сработать слишком поздно для клипа. При задержках сократи число эфиров."
+                "Если команды срабатывают с задержкой, сократи число одновременных эфиров."
             },
             w::T_HINT,
             false,

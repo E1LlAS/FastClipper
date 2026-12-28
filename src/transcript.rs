@@ -173,7 +173,7 @@ fn tokens(value: &str) -> Vec<String> {
 }
 
 enum Finished {
-    Text(Result<(Transcript, bool, SourceVersion), String>),
+    Text(Result<(Transcript, bool, SourceVersion, std::time::Duration), String>),
     Clip(Result<Box<Outcome>, String>),
 }
 
@@ -199,6 +199,7 @@ pub struct Dialog {
     after: u32,
     error: String,
     cached: bool,
+    processing_time: Option<std::time::Duration>,
     saved: Option<Clip>,
     retry: Option<Retry>,
     source_version: Option<SourceVersion>,
@@ -214,7 +215,7 @@ impl Dialog {
             cfg: cfg.clone(),
             duration_hint: None,
             video_bytes: None,
-            model: 1,
+            model: 0,
             lang: 0,
             query: String::new(),
             index: None,
@@ -228,6 +229,7 @@ impl Dialog {
             after: cfg.post,
             error: String::new(),
             cached: false,
+            processing_time: None,
             saved: None,
             retry: None,
             source_version: None,
@@ -283,7 +285,8 @@ impl Dialog {
     fn collect_job(&mut self) {
         let Some(job) = &self.job else { return };
         match job.try_recv() {
-            Ok(Finished::Text(Ok((text, cached, version)))) => {
+            Ok(Finished::Text(Ok((text, cached, version, elapsed)))) => {
+                self.processing_time = (!cached).then_some(elapsed);
                 self.source_version=Some(version);
                 self.index = Some(Index::new(text));
                 self.cached = cached;
@@ -310,7 +313,7 @@ impl Dialog {
         let source = self.source.clone();
         let title=self.title.clone();
         let (quality, model) = (MODELS[self.model].0, MODELS[self.model].1);
-        let lang = if self.model == 0 { LANGS[LANGS.len() - 1].0 } else { LANGS[self.lang].0 };
+        let lang = LANGS[self.lang].0;
         let progress = self.progress.clone();
         let (tx, rx) = mpsc::channel();
         self.error.clear();
@@ -324,14 +327,16 @@ impl Dialog {
             };
             let result=SourceVersion::capture(&source).and_then(|version| {
                 let path=cache_path_for_id(&crate::storage::transcripts(),&version.key,model,lang);
+                let started = std::time::Instant::now();
                 let (text,cached)=prepare_verified(&e,&source,&version,quality,lang,&path,&report)?;
+                let elapsed = started.elapsed();
                 version.verify(&source)?;
                 let info=catalog::Info::new(source.clone(),title).enrich(&e.stop);
                 version.verify(&source)?;
                 if let Err(err)=catalog::register_verified(&info,&version,model,lang,&text){
                     e.log(format!("Поиск по всем записям · {err}"));
                 }
-                Ok((text,cached,version))
+                Ok((text,cached,version,elapsed))
             });
             if let Err(err) = &result {
                 e.log(format!("Поиск по тексту: {err}"));
@@ -430,16 +435,13 @@ impl Dialog {
                     ui.add_enabled_ui(available, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             w::label(ui, p, "Модель", w::T_TEXT, false);
-                            let model_names = [MODELS[0].0, MODELS[1].0];
-                            w::seg(ui, p, "index_model", &model_names, &mut self.model);
-                            if self.model != 0 {
-                                egui::ComboBox::from_id_salt("index_language").selected_text(LANGS[self.lang].0)
-                                    .width(112.0).show_combo(ui, |ui| {
-                                        for (i, (name, _)) in LANGS.iter().enumerate() {
-                                            ui.fc_value(&mut self.lang, i, *name);
-                                        }
-                                    });
-                            }
+                            w::speech_picker(ui, p, "index_model", &mut self.model);
+                            egui::ComboBox::from_id_salt("index_language").selected_text(LANGS[self.lang].0)
+                                .width(130.0).show_combo(ui, |ui| {
+                                    for (i, (name, _)) in LANGS.iter().enumerate() {
+                                        ui.fc_value(&mut self.lang, i, *name);
+                                    }
+                                });
                         });
                         w::wrap(ui, p, "Речь распознаётся на компьютере. Подготовленный текст сохранится для следующих поисков.", w::T_HINT, true);
                         if let Some(hint) = self.audio_download_hint() {
@@ -449,6 +451,8 @@ impl Dialog {
                 } else {
                     if self.cached {
                         w::label(ui, p, "Загружена сохранённая расшифровка", w::T_HINT, true);
+                    } else if let Some(elapsed) = self.processing_time {
+                        w::label(ui, p, format!("{} · подготовка текста за {}", MODELS[self.model].0, subs::elapsed(elapsed)), w::T_HINT, true);
                     }
                     if crate::w::edit_field(ui,p,!working, egui::TextEdit::singleline(&mut self.query).hint_text("Слово или фраза").desired_width(f32::INFINITY)).changed() {
                         self.refresh_query();
@@ -948,11 +952,11 @@ mod tests {
         assert!(media.is_file(), "Fixture not found: {}", media.display());
         let phrase = std::env::var("FC_TRANSCRIPT_PHRASE").unwrap_or_else(|_| "красный автомобиль".into());
         let language = std::env::var("FC_TRANSCRIPT_LANG").unwrap_or_else(|_| "ru".into());
-        let quality = std::env::var("FC_TRANSCRIPT_MODEL").unwrap_or_else(|_| MODELS[1].0.into());
+        let quality = std::env::var("FC_TRANSCRIPT_MODEL").unwrap_or_else(|_| MODELS[0].0.into());
         let lang = LANGS.iter().find(|lang| language == lang.0 || language == lang.1)
-            .expect("FC_TRANSCRIPT_LANG must be ru, en, or auto").0;
-        let model = MODELS.iter().find(|m| m.0 == quality)
-            .expect("FC_TRANSCRIPT_MODEL must be Быстро or Точнее").1;
+            .expect("FC_TRANSCRIPT_LANG must be ru, en, uk or auto").0;
+        let model = MODELS.iter().find(|m| m.0 == subs::model_name(&quality))
+            .expect("FC_TRANSCRIPT_MODEL must be TinyASR or Whisper").1;
         assert!(subs::ready(&quality), "Install the local speech model and tool before running this test");
         assert!(crate::ff::ffmpeg().is_some(), "FFmpeg must be installed before the test");
 

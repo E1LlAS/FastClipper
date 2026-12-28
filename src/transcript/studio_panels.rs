@@ -182,8 +182,9 @@ impl Studio {
             });
             ui.horizontal_wrapped(|ui|{
                 w::label(ui,p,"Речь",w::T_TEXT,false);
-                w::seg(ui,p,"archive-model",&[MODELS[0].0,MODELS[1].0],&mut self.model);
-                if self.model!=0{choice(ui,"archive-lang",&[LANGS[0].0,LANGS[1].0,LANGS[2].0],&mut self.language,135.);}
+                w::speech_picker(ui,p,"archive-model",&mut self.model);
+                let languages:Vec<_>=LANGS.iter().map(|l|l.0).collect();
+                choice(ui,"archive-lang",&languages,&mut self.language,135.);
                 let (model,_,mb,_)=MODELS[self.model];
                 if !crate::subs::have_model(model){w::label(ui,p,format!("Модель ≈ {mb} МБ"),w::T_HINT,true);}
             });

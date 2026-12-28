@@ -4,6 +4,10 @@ use super::*;
 impl App {
     pub(super) fn settings_models(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
         section(ui, p, "Нейросети", |ui| {
+            if !cfg.neural_enabled && self.settings_anchor == Some(SettingsAnchor::Speech) {
+                self.settings_anchor = None;
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+            }
             ui.horizontal_wrapped(|ui| {
                 w::toggle(ui, p, &mut cfg.neural_enabled);
                 w::title(ui, p, "Использовать нейросети", w::T_TEXT);
@@ -40,6 +44,10 @@ impl App {
                 self.components.model_summary(ui, p, cfg.neural_enabled)
             });
             section(ui, p, "Модели FastClipper", |ui| {
+                if self.settings_anchor == Some(SettingsAnchor::Speech) {
+                    self.settings_anchor = None;
+                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                }
                 self.components.models_ui(ui, p, cfg.neural_enabled)
             });
             section(ui, p, "Анализ звука и монтаж", |ui| {

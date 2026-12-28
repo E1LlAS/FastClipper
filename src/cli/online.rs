@@ -23,7 +23,7 @@ pub(super) fn selftest(out: &str, speech: Option<&str>) {
     if let Some(p) = speech {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let d = ff::media_duration(p);
-        let r = subs::transcribe(p, 0.0, d, "Быстро", "Русский", &stop, &|_| {});
+        let r = subs::transcribe(p, 0.0, d, subs::tiny::NAME, "Русский", &stop, &|_| {});
         lines.push(format!(
             "речь: {:?}",
             r.map(|w| w.iter().map(|x| x.text.clone()).collect::<Vec<_>>().join(" "))

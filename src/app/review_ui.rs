@@ -37,6 +37,9 @@ impl App {
             self.eng.reviews.cancel();
             return;
         }
+        if self.components.first_speech_enable(ui) {
+            self.set_cfg(|c| c.tinyasr_setup_done = true);
+        }
         if self.model_check.state == Availability::Unknown {
             self.model_check.start();
         }
@@ -123,10 +126,10 @@ impl App {
         if cfg.neural_enabled {
             let info = if !active {
                 "После сохранения клипа до 3 минут. Видео остаётся на компьютере."
-            } else if crate::subs::ready("Быстро") || crate::subs::ready("Точнее") {
+            } else if crate::subs::available_model().is_some() {
                 "Кадры и речь · после сохранения клипа до 3 минут · на этом ПК"
             } else {
-                "Пока только кадры. Для диалогов нужны модули речи и Whisper или Parakeet."
+                "Пока только кадры. Для анализа речи установи TinyASR или Whisper с модулем распознавания."
             };
             w::wrap(ui, p, info, w::T_HINT, true);
         }

@@ -1,5 +1,5 @@
 //! Speech titles run after a clip is published. Each engine owns its queue.
-//! A slow pass may refine the fast result only while it is still current.
+//! Use one local recognizer per clip, without re-running Whisper on a quick title.
 use super::{Clip, Engine, Event, store};
 use crate::store::Store;
 use std::collections::VecDeque;
@@ -9,23 +9,13 @@ use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 pub(super) struct Queue {
-    fast: VecDeque<Clip>,
-    precise: VecDeque<Clip>,
+    pending: VecDeque<Clip>,
     running: bool,
 }
 
-enum Pass {
-    Fast(Clip),
-    Precise(Clip),
-}
-
 impl Queue {
-    fn next(&mut self) -> Option<Pass> {
-        let next = self
-            .fast
-            .pop_front()
-            .map(Pass::Fast)
-            .or_else(|| self.precise.pop_front().map(Pass::Precise));
+    fn next(&mut self) -> Option<Clip> {
+        let next = self.pending.pop_front();
         if next.is_none() {
             self.running = false;
         }
@@ -42,7 +32,7 @@ impl Engine {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        queue.fast.push_back(clip);
+        queue.pending.push_back(clip);
         if queue.running {
             return;
         }
@@ -63,6 +53,10 @@ impl Engine {
         }
     }
 
+    pub(crate) fn titles_running(&self) -> bool {
+        self.titles.lock().unwrap().running
+    }
+
     fn titles_enabled(&self) -> bool {
         !self.shutdown.load(Ordering::Acquire)
             && store::neural()
@@ -71,23 +65,14 @@ impl Engine {
 
     fn run_titles(&self) {
         loop {
-            let Some(pass) = self.titles.lock().unwrap().next() else {
+            let Some(mut clip) = self.titles.lock().unwrap().next() else {
                 return;
             };
-            if !self.titles_enabled() {
+            if !self.titles_enabled() || clip.rest.contains_key("speech_fast") {
                 continue;
             }
-            match pass {
-                Pass::Fast(mut clip) => {
-                    if !clip.rest.contains_key("speech_fast") && crate::subs::have_model("Быстро")
-                    {
-                        self.transcribe_title(&mut clip, "Быстро");
-                    }
-                    if crate::subs::have_model("Точнее") {
-                        self.titles.lock().unwrap().precise.push_back(clip);
-                    }
-                }
-                Pass::Precise(mut clip) => self.transcribe_title(&mut clip, "Точнее"),
+            if let Some(model) = crate::subs::available_model() {
+                self.transcribe_title(&mut clip, model);
             }
         }
     }
@@ -129,7 +114,7 @@ impl Engine {
             Ok(change) => {
                 if change == TitleUpdate::WithDescription {
                     // Only publish notes for a committed row, and never replace
-                    // a user's existing sidecar, even on the more accurate pass.
+                    // a user's existing sidecar.
                     for file in &expected.files {
                         let notes = Path::new(file).with_extension("txt");
                         if let Err(error) = store::write_description(&notes, &expected.desc)
@@ -279,16 +264,18 @@ mod tests {
     }
 
     #[test]
-    fn pending_new_clips_take_priority_over_the_precise_pass() {
+    fn each_queued_clip_is_processed_once_in_order() {
         let (_, clip) = fixture();
         let mut q = Queue {
             running: true,
             ..Default::default()
         };
-        q.precise.push_back(clip.clone());
-        q.fast.push_back(clip);
-        assert!(matches!(q.next(), Some(Pass::Fast(_))));
-        assert!(matches!(q.next(), Some(Pass::Precise(_))));
+        let mut second = clip.clone();
+        second.id.push_str("-2");
+        q.pending.push_back(clip.clone());
+        q.pending.push_back(second.clone());
+        assert_eq!(q.next().unwrap().id, clip.id);
+        assert_eq!(q.next().unwrap().id, second.id);
         assert!(q.next().is_none());
         assert!(!q.running);
     }

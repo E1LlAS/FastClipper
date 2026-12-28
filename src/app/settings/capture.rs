@@ -35,18 +35,10 @@ impl App {
                     w::form_label(ui, p, "Называть клипы по речи", w::FORM_LABEL, false);
                     ui.horizontal(|ui| {
                         w::toggle(ui, p, &mut cfg.speech_title);
-                        let (fast, acc) = (
-                            crate::subs::have_model("Быстро"),
-                            crate::subs::have_model("Точнее"),
-                        );
-                        let note = if fast && acc {
-                            "Сначала появится черновое название, затем точная модель уточнит его."
-                        } else if acc {
-                            "Название подберёт точная модель."
-                        } else if fast {
-                            "из того, что сказано в клипе · быстрая модель"
-                        } else {
-                            "Установи модель речи в «Настройки → Нейросети»."
+                        let note = match crate::subs::available_model() {
+                            Some(crate::subs::tiny::NAME) => "По речи в клипе · TinyASR",
+                            Some(_) => "По речи в клипе · Whisper",
+                            None => "Установи модель речи в «Настройки → Нейросети».",
                         };
                         w::wrap(ui, p, note, w::T_HINT, true);
                     });

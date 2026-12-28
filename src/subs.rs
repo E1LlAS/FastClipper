@@ -1,5 +1,7 @@
-//! Автосубтитры: речь распознаётся на этом компьютере программой whisper.cpp.
-//! Программа и модель скачиваются один раз при первом распознавании.
+//! Распознавание речи на компьютере. TinyASR поставляется отдельной программой
+//! с собственными весами. Для Whisper нужны whisper.cpp и файл модели.
+pub(crate) mod tiny;
+
 use crate::ff;
 use crate::store::tools_dir;
 use crate::twitch::{self, R};
@@ -10,9 +12,48 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// Качество: название, файл модели, примерный размер в МБ, имя набора для точной привязки слов ко времени.
-pub const MODELS: &[(&str, &str, u32, &str)] = &[("Быстро", "ggml-parakeet-tdt-0.6b-v3-q8_0.bin", 670, "parakeet"), ("Точнее", "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo")];
-pub const LANGS: &[(&str, &str)] = &[("Русский", "ru"), ("English", "en"), ("Сам определи", "auto")];
+/// Index 0 replaces the old fast backend. The persisted live switch remains
+/// backwards compatible: false selects TinyASR, true selects Whisper.
+pub(crate) const WHISPER: &str = "Whisper";
+pub(crate) const WHISPER_BYTES: u64 = 574_041_195;
+pub const MODELS: &[(&str, &str, u32, &str)] = &[
+    (tiny::NAME, tiny::FILE, 46, "tinyasr"),
+    (WHISPER, "ggml-large-v3-turbo-q5_0.bin", 574, "large.v3.turbo"),
+];
+pub const LANGS: &[(&str, &str)] = &[
+    ("Русский", "ru"), ("English", "en"), ("Українська", "uk"), ("Сам определи", "auto"),
+];
+
+// Older CLI invocations and test fixtures used the names of the modes.
+pub(crate) fn model_name(value: &str) -> &str {
+    match value {
+        "Быстро" => tiny::NAME,
+        "Точнее" => WHISPER,
+        name => name,
+    }
+}
+
+/// Background work takes one pass. Whisper is a fallback if the user
+/// removed TinyASR or is running an older installation without it.
+pub(crate) fn available_model() -> Option<&'static str> {
+    if tiny::installed() {
+        Some(tiny::NAME)
+    } else {
+        ready(WHISPER).then_some(WHISPER)
+    }
+}
+
+pub(crate) fn elapsed(duration: std::time::Duration) -> String {
+    let tenths = (duration.as_secs_f64()*10.).round() as u64;
+    match tenths {
+        0 => "менее 0,1 с".into(),
+        1..=599 => format!("{},{} с", tenths/10, tenths%10),
+        _ => {
+            let secs = (tenths + 5)/10;
+            format!("{} мин {:02} с", secs / 60, secs % 60)
+        }
+    }
+}
 
 fn speech_language(lang: &str) -> &'static str {
     LANGS.iter()
@@ -58,22 +99,28 @@ fn trusted_cli(name: &str) -> Option<PathBuf> {
         .into_iter().find(|p| p.is_file()).or_else(|| ff::which(name)).or_else(||crate::review::install::speech_tool(name))
 }
 
-fn ensure_cli(name: &str, _step: &dyn Fn(String)) -> R<PathBuf> {
-    let path=trusted_cli(name).ok_or_else(|| format!(
-        "Для распознавания положи проверенный {name} вместе с его DLL в папку speech-tools рядом с программой или в {}.",
-        tools_dir().join("manual").join("speech-tools").display()
-    ))?;
+fn whisper_cli() -> R<PathBuf> {
+    let path = trusted_cli("whisper-cli.exe")
+        .ok_or("Установи модуль Whisper в «Настройки → Нейросети».")?;
     crate::review::install::check_tool(&path)?;
     Ok(path)
 }
 
 pub fn model_path(quality: &str) -> PathBuf {
-    let file = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).1;
-    whisper_dir().join(file)
+    if model_name(quality) == WHISPER {
+        whisper_dir().join(MODELS[1].1)
+    } else {
+        crate::store::models_dir().join(tiny::FILE)
+    }
 }
 
 pub fn have_model(quality: &str) -> bool {
-    model_path(quality).is_file()
+    match model_name(quality) {
+        tiny::NAME => tiny::installed(),
+        // The CLI verifies SHA-256 before use. Don't enable a partial manual copy in the UI.
+        WHISPER => model_path(WHISPER).metadata().is_ok_and(|m| m.is_file() && m.len() == WHISPER_BYTES),
+        _ => false,
+    }
 }
 
 /// Страница с архивами моделей и инструкцией, как поставить модель вручную.
@@ -83,7 +130,6 @@ pub fn models_page() -> String {
 
 /// Контрольные суммы моделей: файл с запасного адреса принимается, только если совпал с настоящим.
 pub(crate) const MODEL_SHA: &[(&str, &str)] = &[
-    ("ggml-parakeet-tdt-0.6b-v3-q8_0.bin", "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e"),
     ("ggml-large-v3-turbo-q5_0.bin", "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
 ];
 
@@ -99,6 +145,9 @@ fn file_sha256(p: &Path) -> Option<String> {
 /// Manual executables, other files and unknown model revisions are retained.
 pub(crate) fn verified_cached_model(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name|name.to_str()) else { return false; };
+    if name == tiny::FILE {
+        return file_sha256(path).as_deref() == Some(tiny::SHA256);
+    }
     let Some((_, digest)) = MODEL_SHA.iter().find(|(file,_)| *file == name) else { return false; };
     file_sha256(path).as_deref() == Some(*digest)
 }
@@ -131,17 +180,18 @@ fn ensure_model(quality: &str, _stop: &AtomicBool, _step: &dyn Fn(String)) -> R<
     if p.is_file() {
         return checked_model(&p);
     }
-    Err("Установи модель речи в «Настройки → Нейросети».".into())
+    Err(format!("Установи {quality} в «Настройки → Нейросети»."))
 }
 
 pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))->R<PathBuf> {
     std::fs::create_dir_all(p.parent().ok_or("Нет папки")?).map_err(|e|e.to_string())?;
-    let (_, file, _, _) = *MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]);
-    let repo = if file.contains("parakeet") { "ggml-org/parakeet-GGUF" } else { "ggerganov/whisper.cpp" };
+    let file = MODELS.iter().find(|m| m.0 == model_name(quality) && m.1.ends_with(".bin"))
+        .ok_or("Эта модель не загружается из сети.")?.1;
+    let repo = "ggerganov/whisper.cpp";
     // Hugging Face у части провайдеров закрыт: тогда берём копию из релизов этого репозитория.
     // Общедоступное зеркало hf-mirror.com не годится: оно само пересылает на huggingface.co
     // на GitHub модель лежит архивом с говорящим именем: его же человек может скачать и поставить руками
-    let pack = if file.contains("parakeet") { "model-fast_only-if-download-fails.zip" } else { "model-accurate_only-if-download-fails.zip" };
+    let pack = "model-accurate_only-if-download-fails.zip";
     let sources = [
         ("Hugging Face", format!("https://huggingface.co/{repo}/resolve/main/{file}")),
         ("GitHub", format!("https://github.com/{}/releases/download/models/{pack}", crate::update::REPO)),
@@ -205,11 +255,58 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
     Err(format!("модель не скачалась ни с Hugging Face, ни с GitHub ({}). {}. Модель можно поставить вручную: кнопка ниже откроет страницу с архивом и инструкцией", errs.join("; "), twitch::net_hint()))
 }
 
-/// Слова отрезка [a, b] ролика, время в секундах от начала ролика.
 /// Готовы ли программа распознавания и модель (без докачки).
 pub fn ready(quality: &str) -> bool {
-    let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
-    have_model(quality) && trusted_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }).is_some()
+    match model_name(quality) {
+        tiny::NAME => tiny::installed(),
+        WHISPER => have_model(WHISPER) && trusted_cli("whisper-cli.exe").is_some(),
+        _ => false,
+    }
+}
+
+/// One source interval and its processing context. Both backends must use the
+/// same time base, language choice and cancellation signal.
+struct SpeechWindow<'a> {
+    wav: &'a Path,
+    start: f64,
+    end: f64,
+    language: &'a str,
+    live_levels: Option<&'a [f64]>,
+    stop: &'a AtomicBool,
+    step: &'a dyn Fn(String),
+}
+
+enum Recognizer {
+    Tiny(PathBuf),
+    Whisper { cli: PathBuf, model: PathBuf },
+}
+
+impl Recognizer {
+    fn open(quality: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Self> {
+        crate::store::require_neural()?;
+        if stop.load(Ordering::Acquire) { return Err("остановлено".into()); }
+        match model_name(quality) {
+            tiny::NAME if tiny::installed() => Ok(Self::Tiny(model_path(tiny::NAME))),
+            tiny::NAME => Err("Установи TinyASR в «Настройки → Нейросети».".into()),
+            WHISPER => Ok(Self::Whisper {
+                model: ensure_model(WHISPER, stop, step)?,
+                cli: whisper_cli()?,
+            }),
+            _ => Err("Неизвестная модель речи.".into()),
+        }
+    }
+
+    fn listen(&self, window: SpeechWindow<'_>) -> R<Vec<Word>> {
+        let threads = crate::performance::ai_threads() as usize;
+        let live = window.live_levels.is_some();
+        match self {
+            Self::Tiny(cli) => tiny::transcribe(cli, threads.min(if live { 3 } else { 16 }), window),
+            Self::Whisper { cli, model } => {
+                let threads = if live { threads.min(8) } else { threads };
+                whisper_words(cli, model, threads, window)
+            }
+        }
+    }
 }
 
 /// То же, что `transcribe`, но если модель сейчас занята другим клипом – сразу ошибка, без ожидания.
@@ -270,16 +367,13 @@ pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &
 
 #[allow(clippy::too_many_arguments)]
 fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool, step: &dyn Fn(String), track: Option<usize>) -> R<Vec<Word>> {
-    let preset = MODELS.iter().find(|m| m.0 == quality).unwrap_or(&MODELS[0]).3;
-    let cli = ensure_cli(if preset == "parakeet" { "parakeet-cli.exe" } else { "whisper-cli.exe" }, step)?;
-    crate::store::require_neural()?;
-    let model = ensure_model(quality, stop, step)?;
+    let engine = Recognizer::open(quality, stop, step)?;
     if stop.load(Ordering::Relaxed) {
         return Err("остановлено".into());
     }
     step("Достаю звук из клипа…".into());
-    let work = std::env::temp_dir().join(format!("fc_subs_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&work);
+    let session = crate::live::SessionDir::new("speech")?;
+    let work = &session.0;
     let wav = work.join("speech.wav");
     let mut args = vec!["-ss".into(), format!("{a:.2}"), "-t".into(), format!("{:.2}", (b - a).max(0.5)), "-i".into(), path.to_owned()];
     if let Some(n) = track { args.extend(["-map".into(), format!("0:a:{n}")]); }
@@ -287,29 +381,16 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     args.push(wav.to_string_lossy().into_owned());
     let r = ff::run_stoppable(&args, stop, std::time::Duration::from_secs(3600));
     if stop.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_dir_all(&work);
         return Err("остановлено".into());
     }
     if !ff::ok(&r) || std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 2000 {
-        let _ = std::fs::remove_dir_all(&work);
         return Err("в этом клипе нет звука".into());
     }
     step("Слушаю речь…".into());
-    let code = speech_language(lang);
-    let threads = crate::performance::ai_threads() as usize;
-    let out = work.join("out");
-    if preset == "parakeet" {
-        let r = parakeet(&cli, &model, &wav, a, threads, stop, step);
-        let env = envelope(&wav);
-        let _ = std::fs::remove_dir_all(&work);
-        let mut words = r?;
-        snap_onsets(&mut words, &env, a);
-        tidy(&mut words, b);
-        return Ok(words);
-    }
-    let result = whisper_words(&cli, &model, &wav, &out, a, b, quality, code, preset, threads, None, stop, step);
-    let _ = std::fs::remove_dir_all(&work);
-    result
+    engine.listen(SpeechWindow {
+        wav: &wav, start: a, end: b, language: speech_language(lang),
+        live_levels: None, stop, step,
+    })
 }
 
 // Every entry point takes the shared permit before the speech-specific
@@ -339,7 +420,7 @@ fn speech_only_passes_an_advertised_cpu_switch() {
     assert_eq!(cpu_switch(""),None);
 }
 fn speech_run(
-    cli:&Path, args:&[String], help:&str, wav:&Path, parakeet:bool,
+    cli:&Path, args:&[String], help:&str, wav:&Path, capture_stdout:bool,
     slow:&str, stop:&AtomicBool, step:&dyn Fn(String)
 )->R<String> {
     let cpu = cpu_switch(help);
@@ -353,7 +434,7 @@ fn speech_run(
         c.current_dir(cli.parent().unwrap_or(Path::new("."))).args(args);
         if !gpu && let Some(switch) = cpu {c.arg(switch);}
         let stderr = std::fs::File::create(&log).map_err(|e|e.to_string())?;
-        let stdout = if parakeet {Stdio::from(stderr.try_clone().map_err(|e|e.to_string())?)} else {Stdio::null()};
+        let stdout = if capture_stdout {Stdio::from(stderr.try_clone().map_err(|e|e.to_string())?)} else {Stdio::null()};
         c.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
         let mut child = crate::ff::spawn_owned(&mut c).map_err(|e|format!("программа распознавания не запустилась ({e})"))?;
         let (t0, mut shown) = (std::time::Instant::now(), 0u64);
@@ -371,7 +452,7 @@ fn speech_run(
             if let Some(st) = poll_speech(&mut child)? {break st;}
             std::thread::sleep(std::time::Duration::from_millis(150));
         };
-        if status.success() && !parakeet {return Ok(String::new());}
+        if status.success() && !capture_stdout {return Ok(String::new());}
         let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
         if status.success() {return Ok(text);}
         let diagnostic = text.to_ascii_lowercase();
@@ -394,8 +475,9 @@ fn poll_speech(child: &mut std::process::Child) -> R<Option<std::process::ExitSt
     })
 }
 
-fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, quality:&str,
-    code:&str, preset:&str, threads:usize, live_levels:Option<&[f64]>, stop:&AtomicBool, step:&dyn Fn(String))->R<Vec<Word>> {
+fn whisper_words(cli: &Path, model: &Path, threads: usize, window: SpeechWindow<'_>) -> R<Vec<Word>> {
+    let SpeechWindow { wav, start: a, end: b, language: code, live_levels, stop, step } = window;
+    let out = wav.with_file_name("words");
     let help = cli_help(cli);
     // точная привязка слов ко времени есть только в свежих сборках whisper.cpp и не работает вместе с flash attention
     let dtw = help.contains("--dtw") && help.contains("--no-flash-attn") && help.contains("--output-json-full");
@@ -410,11 +492,11 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
         args.extend(["-bs","1","-bo","1","-nf"].map(String::from));
     }
     if dtw {
-        args.extend(["-ojf", "-nfa", "-dtw", preset].map(String::from));
+        args.extend(["-ojf", "-nfa", "-dtw", MODELS[1].3].map(String::from));
     } else {
         args.push("-oj".into());
     }
-    let slow = if quality == "Точнее" { " В режиме «Точнее» это идёт дольше самого отрезка." } else { "" };
+    let slow = " Whisper может обрабатывать звук дольше самого отрезка.";
     speech_run(cli,&args,&help,wav,false,slow,stop,step)?;
     let text = std::fs::read(out.with_extension("json")).map_err(|e| format!("распознавание ничего не вернуло ({e})"))?;
     let offline_levels;
@@ -471,94 +553,21 @@ fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, qua
 
 /// Распознавание звука эфира идёт отдельно от субтитров. Для всех эфиров
 /// одновременно запускаем не больше одного процесса с моделью.
-pub(crate) fn stream_words(wav:&Path, levels:&[f64], start:f64, end:f64, accurate:bool, stop:&AtomicBool, started:impl FnOnce(), report:impl Fn(String))->R<Vec<Word>> {
-    crate::store::require_neural()?;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_words(
+    wav: &Path, levels: &[f64], start: f64, end: f64, accurate: bool, stop: &AtomicBool,
+    started: impl FnOnce(), report: impl Fn(String),
+) -> R<Vec<Word>> {
     static LIVE: Mutex<()> = Mutex::new(());
-    if stop.load(Ordering::Acquire){return Err("остановлено".into())}
-    let (quality,_,mb,preset)=MODELS[accurate as usize];
-    let binary=if accurate {"whisper-cli.exe"} else {"parakeet-cli.exe"};
-    let (cli,model)=if ready(quality) {
-        (ensure_cli(binary,&|_|{})?,checked_model(&model_path(quality))?)
-    }else{
-        let _setup=speech_lock(&LOCK,stop)?;
-        if stop.load(Ordering::Acquire){return Err("остановлено".into())}
-        let cli=ensure_cli(binary,&report)?;
-        if !have_model(quality){report(format!("Готовлю модель «{quality}» для голосовых команд (около {mb} МБ)…"))}
-        let model=ensure_model(quality,stop,&|_|{})?;
-        report(format!("Голосовые команды готовы · {quality}."));
-        (cli,model)
-    };
-    if stop.load(Ordering::Acquire){return Err("остановлено".into())}
+    let engine = Recognizer::open(MODELS[accurate as usize].0, stop, &report)?;
     // Подготовка модели не должна задерживать эфиры с уже установленной моделью.
     let _ai = crate::performance::acquire_ai(stop)?;
-    let _slot=speech_lock(&LIVE,stop)?;
-    if stop.load(Ordering::Acquire){return Err("остановлено".into())}
+    let _slot = speech_lock(&LIVE, stop)?;
+    if stop.load(Ordering::Acquire) { return Err("остановлено".into()); }
     started();
-    let threads=crate::performance::ai_threads().min(if accurate {8} else {3}) as usize;
-    if accurate {
-        return whisper_words(&cli,&model,wav,&wav.with_file_name("words"),start,end,quality,"ru",preset,threads,Some(levels),stop,&|_|{})
-    }
-    parakeet(&cli,&model,wav,start,threads,stop,&|_|{})
-}
-
-fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: &AtomicBool, step: &dyn Fn(String)) -> R<Vec<Word>> {
-    let args = ["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-t", &threads.to_string(), "-np", "-ps"].map(String::from);
-    let text = speech_run(cli,&args,&cli_help(cli),wav,true,"",stop,step)?;
-    Ok(parakeet_words(&text, a))
-}
-
-/// Разбор вывода parakeet-cli -ps: строки вида «t0= 288 t1= 304 word_start=true "▁Е"», время в сотых секунды.
-fn parakeet_words(text: &str, a: f64) -> Vec<Word> {
-    let num = |line: &str, key: &str| -> Option<f64> { line.split(key).nth(1)?.split_whitespace().next()?.parse().ok() };
-    let mut words: Vec<Word> = vec![];
-    for line in text.lines() {
-        let (Some(t0), Some(t1)) = (num(line, " t0="), num(line, " t1=")) else { continue };
-        let Some(q) = line.find('"') else { continue };
-        let Some(tok) = line[q + 1..].strip_suffix('"').or_else(|| line[q + 1..].trim_end().strip_suffix('"')) else { continue };
-        if tok.starts_with('<') {
-            continue;
-        }
-        let mut start = line.contains("word_start=true") || tok.starts_with('\u{2581}');
-        let piece = tok.trim_start_matches('\u{2581}');
-        if piece.is_empty() {
-            continue;
-        }
-        // модель не всегда помечает начало слова после знака и перед числом: «кажется.24», «бустер10»
-        if let (false, Some(prev)) = (start, words.last()) {
-            let first = piece.chars().next().unwrap_or(' ');
-            let mut tail = prev.text.chars().rev();
-            let (last, before) = (tail.next().unwrap_or(' '), tail.next().unwrap_or(' '));
-            let decimal = matches!(last, '.' | ',' | ':') && before.is_ascii_digit() && first.is_ascii_digit();
-            // «PS5», «CS2»: цифра после латинской буквы — часть названия; после русской — отдельное число
-            let number = first.is_ascii_digit() && last.is_alphabetic() && !last.is_ascii_alphabetic();
-            if first.is_alphanumeric() && !decimal && (matches!(last, '.' | '!' | '?' | ',' | ':' | ';') || number) {
-                start = true;
-            }
-        }
-        let (t0, t1) = (a + t0 / 100.0, a + t1 / 100.0);
-        match words.last_mut() {
-            Some(w) if !start => {
-                w.text.push_str(piece);
-                // знак препинания слово не удлиняет
-                if piece.chars().any(|c| c.is_alphanumeric()) {
-                    w.t1 = w.t1.max(t1 + 0.08);
-                }
-            }
-            _ => words.push(Word { alignment: None, t0, t1: (t1 + 0.08).max(t0 + 0.06), text: piece.to_string() }),
-        }
-    }
-    // слова не наезжают друг на друга
-    for i in 1..words.len() {
-        if words[i - 1].t1 > words[i].t0 {
-            words[i - 1].t1 = words[i].t0.max(words[i - 1].t0 + 0.04);
-        }
-    }
-    for w in words.iter_mut() {
-        w.t0 = (w.t0 * 100.0).round() / 100.0;
-        w.t1 = (w.t1 * 100.0).round() / 100.0;
-    }
-    words.retain(|w| w.text.chars().any(|c| c.is_alphanumeric()));
-    words
+    engine.listen(SpeechWindow {
+        wav, start, end, language: "ru", live_levels: Some(levels), stop, step: &|_| {},
+    })
 }
 
 /// Приводит слова в порядок для любой модели: без тире диалога в начале, не длиннее разумного,
@@ -818,24 +827,15 @@ pub fn stamp(sec: f64) -> String {
     format!("{}:{:05.2}", (s as u64) / 60, s % 60.0)
 }
 
-#[cfg(test)]
-mod parakeet_tests {
-    use super::parakeet_words;
-
-    /// Настоящий кусок вывода parakeet-cli -ps: слова склеиваются из кусков, запятая остаётся при слове,
-    /// <unk> пропускается, время переводится из сотых секунды и сдвигается на начало отрезка.
-    #[test]
-    fn parakeet_real_output() {
-        let lines: [&str; 9] = [r#"Segment 0: [0 -> 756] "x""#, r#"Tokens [6]:"#, r#"  [ 0] id= 1798 frame= 36 dur_idx= 2 dur_val= 2 p=0.8919 plog=-0.1144 t0= 288 t1= 304 word_start=true "▁Е""#, r#"  [ 1] id= 1499 frame= 40 dur_idx= 1 dur_val= 1 p=0.9978 plog=-0.0022 t0= 320 t1= 328 word_start=false "ба""#, r#"  [ 2] id=  519 frame= 41 dur_idx= 1 dur_val= 1 p=0.9958 plog=-0.0043 t0= 328 t1= 336 word_start=false "ть""#, r#"  [ 3] id= 7877 frame= 42 dur_idx= 1 dur_val= 1 p=0.5227 plog=-0.6487 t0= 336 t1= 336 word_start=false ",""#, r#"  [ 4] id= 2444 frame= 44 dur_idx= 1 dur_val= 1 p=0.7905 plog=-0.2351 t0= 352 t1= 360 word_start=true "▁Л""#, r#"  [ 5] id=    0 frame= 45 dur_idx= 1 dur_val= 1 p=0.6554 plog=-0.4225 t0= 360 t1= 368 word_start=false "<unk>""#, r#"  [ 6] id=  392 frame= 47 dur_idx= 1 dur_val= 1 p=0.3487 plog=-1.0536 t0= 376 t1= 384 word_start=false "ва""#];
-        let w = parakeet_words(&lines.join(&char::from(10).to_string()), 10.0);
-        assert_eq!(w.len(), 2);
-        assert_eq!(w[0].text, "Ебать,");
-        assert_eq!(w[1].text, "Лва");
-        assert!((w[0].t0 - 12.88).abs() < 0.001, "{}", w[0].t0);
-        assert!(w[0].t1 <= w[1].t0 + 0.001 && w[1].t0 > 13.5);
-    }
+#[test]
+fn legacy_fast_and_precise_voice_modes_choose_the_correct_engine() {
+    assert_eq!(model_name("Быстро"), MODELS[0].0);
+    assert_eq!(model_name("Точнее"), MODELS[1].0);
+    assert_eq!(model_path("Быстро").file_name().unwrap(), tiny::FILE);
+    assert_eq!(model_path(WHISPER).file_name().unwrap(), MODELS[1].1);
+    assert!(!ready("unknown"));
+    assert!(Recognizer::open("unknown", &AtomicBool::new(false), &|_|{}).is_err());
 }
-
 
 #[cfg(test)]
 mod title_tests {

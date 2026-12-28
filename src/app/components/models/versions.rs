@@ -161,7 +161,7 @@ impl Report {
                 ui,
                 p,
                 format!(
-                    "Прежний набор — {}. Для режима «Точнее» доступна {} ({}). Прежний файл останется на месте. Для распознавания нужен Whisper CLI.",
+                    "Прежний набор — {}. Для Whisper доступна {} ({}). Прежний файл останется на месте. Для распознавания нужен Whisper CLI.",
                     update.previous.version,
                     next.spec.label,
                     size(next.bytes)
@@ -238,7 +238,7 @@ pub(super) fn scan(tools: &Path, progress: &Progress) -> R<Report> {
         step(s.label)?;
         let revision = Revision {
             label: if s.name == SPEECH {
-                "Модули речи b5907"
+                "Модуль Whisper b5907"
             } else {
                 s.label
             },
@@ -259,7 +259,7 @@ pub(super) fn scan(tools: &Path, progress: &Progress) -> R<Report> {
         } else {
             let path = s.target(tools);
             if !absent(&path) {
-                let exact = matches!(s.name, WHISPER | FACE).then_some(m.bytes);
+                let exact = matches!(s.name, WHISPER | FACE | subs::tiny::FILE).then_some(m.bytes);
                 report.record(revision, matches(&path, s.hash, exact, stop));
             } else {
                 report.missing.push(revision);

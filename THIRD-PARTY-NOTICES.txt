@@ -33,11 +33,14 @@ Local adaptation for Windows ML: ONNX IR header changed from 10 to 9.
 - whisper.cpp and OpenAI Whisper large-v3-turbo: MIT.
   https://github.com/ggerganov/whisper.cpp
   https://huggingface.co/openai/whisper-large-v3-turbo
-- NVIDIA Parakeet TDT 0.6B v3: original model under CC BY 4.0.
-  https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
-  https://creativecommons.org/licenses/by/4.0/
-  GGUF conversion and Q8_0 quantization by ggml-org (repository marked MIT).
-  https://huggingface.co/ggml-org/parakeet-GGUF
+- TinyASR and its EN/RU/UK and TinyLID model files. GPL-3.0-or-later.
+  https://github.com/dkaraush/tinyasr/tree/39021c5372df3d311c9968583c60331e03ab097b
+  https://huggingface.co/TelegramMessenger/TinyASR
+  Standalone tinyasr-cli. The corresponding source, build instructions, weights
+  and license are in TinyASR-source.zip. The separate CLI uses WAV input and JSON output.
+- Silero VAD. MIT. Copyright (c) 2020-present Silero Team.
+  https://github.com/snakers4/silero-vad
+  See LICENSE-Silero-VAD.txt in the accompanying TinyASR source archive.
 - Real-ESRGAN (realesrgan-ncnn-vulkan) and its models: BSD-3-Clause, https://github.com/xinntao/Real-ESRGAN
 
 Optional models for the editor and audio event detection

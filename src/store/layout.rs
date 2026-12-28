@@ -100,7 +100,7 @@ pub fn prepare(root: &Path) {
             false,
         );
     }
-    for (_, name, _, _) in crate::subs::MODELS {
+    for (name, _) in crate::subs::MODEL_SHA {
         relocate(
             root,
             &Path::new("tools/whisper").join(name),

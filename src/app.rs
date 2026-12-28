@@ -19,11 +19,11 @@ pub(crate) const VIDEO_TAB: usize = 3;
 pub(crate) const DESKTOP_TAB: usize = 4;
 const SETTINGS_TAB: usize = 5;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SettingsAnchor { #[default] Gpu, VideoTools, SubtitleSearch, Upscale, Review }
+pub(crate) enum SettingsAnchor { #[default] Gpu, VideoTools, Speech, SubtitleSearch, Upscale, Review }
 
 impl SettingsAnchor {
     fn page(self) -> usize {
-        match self { Self::Gpu => 0, Self::VideoTools => 3, Self::SubtitleSearch | Self::Upscale | Self::Review => 4 }
+        match self { Self::Gpu => 0, Self::VideoTools => 3, Self::Speech | Self::SubtitleSearch | Self::Upscale | Self::Review => 4 }
     }
 }
 
@@ -612,6 +612,7 @@ pub struct App {
     card_x: (f32, f32),
     /// Ник из приветственного окна и стример, у которого надо собрать клипы зрителей сразу после добавления.
     setup_models: bool,
+    speech_setup: bool,
     setup_nick: String,
     collect_after: Option<String>,
     /// Стример, у которого нажали крестик, и когда: второй клик за три секунды убирает его из списка.
@@ -652,6 +653,8 @@ impl App {
         if st.cfg.theme.starts_with("ny") && !w::ny_season() {
             st.cfg.theme = "dark".into();
         }
+        store::set_neural(st.cfg.neural_enabled, st.cfg.neural_cpu);
+        let components = components::Panel::startup(&store::tools_dir(), &mut st.cfg);
         let theme = st.cfg.theme.clone();
         let store: Shared = Arc::new(Mutex::new(st));
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -668,7 +671,6 @@ impl App {
             let st = store.lock().unwrap();
             crate::logo::NUDGE_ON.store(st.cfg.logo_nudge && !st.cfg.logo_calm, std::sync::atomic::Ordering::Relaxed);
         }
-        {let data=store.lock().unwrap(); store::set_neural(data.cfg.neural_enabled,data.cfg.neural_cpu);}
         crate::ff::GPU_ON.store(store.lock().unwrap().cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
         crate::ff::set_export_ffmpeg_path(&store.lock().unwrap().cfg.export_ffmpeg);
         crate::performance::start(&store.lock().unwrap().cfg.performance);
@@ -712,7 +714,7 @@ impl App {
             pal,
             theme,
             tab: 0,
-            components: Default::default(),
+            components,
             video_tools,
             storage_panel, storage_hold: None, draining_auxiliary: false,
             drops:Default::default(),
@@ -773,6 +775,7 @@ impl App {
             toast: None,
             card_x: (0.0, 0.0),
             setup_models:false,
+            speech_setup:false,
             setup_nick: String::new(),
             collect_after: None,
             remove_group: None,
@@ -952,11 +955,16 @@ impl App {
         self.events(now);
         self.video_tools_tick(ui, now);
         if let Some(anchor)=ui.ctx().data_mut(|d| d.remove_temp::<SettingsAnchor>(egui::Id::unique("dependency_settings_link"))) {
-            self.page=0;
-            self.desk.settings=anchor.page();
-            self.page_t0=now-TRANS;
-            self.settings_anchor=Some(anchor);
-            self.go_tab(SETTINGS_TAB,now);
+            if anchor == SettingsAnchor::Speech && ui.ctx().memory(|m| m.top_modal_layer().is_some()) {
+                // Keep the stream or recording dialog intact while setting up speech.
+                self.speech_setup = true;
+            } else {
+                self.page=0;
+                self.desk.settings=anchor.page();
+                self.page_t0=now-TRANS;
+                self.settings_anchor=Some(anchor);
+                self.go_tab(SETTINGS_TAB,now);
+            }
         } else if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("video_sources_link"))).unwrap_or(false) {
             self.go_tab(VIDEO_TAB,now);
         }
@@ -2034,10 +2042,14 @@ fn uninstall_profile_entries(
         }
     };
     if tools {
-        for root in [app.join("models"), app.join("tools")] {
+        let current = app.join("models");
+        if uninstall_plain_dir(&current) {
+            remove_entry(&current.join(crate::subs::tiny::FILE), &verified_model);
+        }
+        for root in [current, app.join("tools")] {
             let models = root.join("whisper");
             if !uninstall_plain_dir(&root) || !uninstall_plain_dir(&models) { continue; }
-            for (_,name,_,_) in crate::subs::MODELS {
+            for (name, _) in crate::subs::MODEL_SHA {
                 remove_entry(&models.join(name), &verified_model);
             }
         }

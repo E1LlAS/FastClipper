@@ -9,6 +9,24 @@ pub(super) fn dispatch(args: &[String], has_proxy: bool) -> bool {
     let [_, command, params @ ..] = args else {
         return false;
     };
+    // Speech diagnostics run before Store::load. They must use the selected
+    // profile, including its offline switch, without opening a writer.
+    if matches!(
+        (command.as_str(), params),
+        ("--subtest", [_, _, _, ..])
+            | ("--titletest" | "--titleflow" | "--selftest", [_, _, ..])
+    ) {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct SpeechSettings {
+            neural_enabled: bool,
+            neural_cpu: bool,
+        }
+        let config = crate::store::app_dir().join("config.json");
+        let prefs = crate::store::read_json::<SpeechSettings>(&config).unwrap_or_default();
+        crate::storage::init();
+        crate::store::set_neural(prefs.neural_enabled, prefs.neural_cpu);
+    }
     match (command.as_str(), params) {
         ("--edittest", [video, dir, ..]) => editor::edit_test(video, std::path::Path::new(dir)),
         ("--selftest", [out, rest @ ..]) => online::selftest(out, rest.first().map(String::as_str)),
@@ -44,6 +62,8 @@ fn normal_startup_and_incomplete_commands_use_the_window() {
         vec!["fc", "--camrender", "dir"],
         vec!["fc", "--movierun", "movie"],
         vec!["fc", "--subtest", "file", "quality"],
+        vec!["fc", "--titleflow", "out"],
+        vec!["fc", "--titletest", "out"],
         vec!["fc", "--stocktest", "topic", "dir"],
     ] {
         let args = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();

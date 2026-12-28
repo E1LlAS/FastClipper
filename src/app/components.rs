@@ -47,11 +47,6 @@ fn specs() -> Vec<Spec> {
             "whisper-cli.exe",
             "https://github.com/ggml-org/whisper.cpp/releases",
         ),
-        (
-            "Parakeet CLI",
-            "parakeet-cli.exe",
-            "https://github.com/ggml-org/whisper.cpp/releases",
-        ),
         ("Real-ESRGAN", REAL, crate::upscale::SETUP_URL),
     ] {
         out.push(Spec {
@@ -61,13 +56,10 @@ fn specs() -> Vec<Spec> {
             url,
         })
     }
+    out.push(models::tiny_spec());
     for &(name, hash) in subs::MODEL_SHA {
         out.push(Spec {
-            label: if name.contains("parakeet") {
-                "Речь · Parakeet"
-            } else {
-                "Речь · Whisper"
-            },
+            label: "Речь · Whisper",
             name,
             hash,
             url: "",
@@ -114,6 +106,27 @@ impl Spec {
     }
     fn download(self, dir: &Path, stop: &AtomicBool, step: &dyn Fn(String)) -> R<PathBuf> {
         fs::create_dir_all(dir).map_err(err)?;
+        if self.name == subs::tiny::FILE {
+            check(stop)?;
+            step("Устанавливаю TinyASR с этого компьютера…".into());
+            let path = dir.join(self.name);
+            let mut out = fs::File::create_new(&path).map_err(err)?;
+            let digest = if subs::tiny::INSTALLER.is_empty() {
+                let source = subs::tiny::bundled();
+                if !source.is_file() {
+                    return Err("Для установки нужен speech-tools/tinyasr-cli.exe рядом с FastClipper.".into());
+                }
+                stream(&source, &mut out, false, stop)?
+            } else {
+                let data = zstd::stream::read::Decoder::new(subs::tiny::INSTALLER).map_err(err)?;
+                hash_copy(data.take(subs::tiny::BYTES + 1), &mut out, false, stop)?
+            };
+            if digest != self.hash {
+                return Err("Файл TinyASR не прошёл проверку SHA-256.".into());
+            }
+            out.sync_all().map_err(err)?;
+            return Ok(path);
+        }
         if self.name == models::FACE {
             let path=dir.join(self.name);
             fs::File::create_new(&path).map_err(err)?.write_all(include_bytes!("../../assets/ultraface-rfb640.onnx")).map_err(err)?;
@@ -156,11 +169,13 @@ fn check(stop: &AtomicBool) -> R<()> {
         Ok(())
     }
 }
-fn stream(p: &Path, mut dst: impl Write, onnx: bool, stop: &AtomicBool) -> R<String> {
+fn stream(p: &Path, dst: impl Write, onnx: bool, stop: &AtomicBool) -> R<String> {
     if !local(p) || !p.is_file() {
         return Err("Нет локального файла".into());
     }
-    let mut file = fs::File::open(p).map_err(err)?;
+    hash_copy(fs::File::open(p).map_err(err)?, dst, onnx, stop)
+}
+fn hash_copy(mut file: impl Read, mut dst: impl Write, onnx: bool, stop: &AtomicBool) -> R<String> {
     let mut buf = vec![0; 256 * 1024];
     let mut hash = Sha256::new();
     let mut first = true;
@@ -248,7 +263,6 @@ fn inspect(spec: Spec, path: &Path, stop: &AtomicBool, installed: bool) -> R<Can
                     &[
                         "ggml",
                         "whisper.",
-                        "parakeet.",
                         "libomp",
                         "libgcc",
                         "libstdc++",
@@ -933,7 +947,7 @@ impl Panel {
                                 ui.label(match spec.name {
                                     "nudenet-320n-ir9.onnx" => "Скачать · 12 МБ",
                                     "nudenet-640m-ir9.onnx" => "Скачать · 104 МБ",
-                                    name if name.contains("parakeet") => "Скачать · 670 МБ",
+                                    subs::tiny::FILE => "Локально · 46,2 МБ",
                                     _ => "Скачать · 574 МБ",
                                 });
                             } else {

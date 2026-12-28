@@ -1,8 +1,31 @@
+#[path = "src/subs/tiny_release.rs"]
+mod tiny_release;
+
+// Native distribution can carry the unmodified standalone CLI as a compressed
+// installer resource. A source build can also use the verified sibling file.
+fn speech_installer(out: &std::path::Path) {
+    use sha2::{Digest, Sha256};
+    println!("cargo:rerun-if-env-changed=FC_TINYASR_CLI");
+    println!("cargo:rerun-if-changed=src/subs/tiny_release.rs");
+    let payload = if let Some(file) = std::env::var_os("FC_TINYASR_CLI") {
+        let path = std::path::PathBuf::from(file);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let data = std::fs::read(path).expect("FC_TINYASR_CLI is not readable");
+        assert_eq!(data.len() as u64, tiny_release::BYTES, "wrong TinyASR executable size");
+        assert_eq!(format!("{:x}", Sha256::digest(&data)), tiny_release::SHA256, "wrong TinyASR SHA-256");
+        zstd::bulk::compress(&data, 6).expect("TinyASR installer compression")
+    } else {
+        Vec::new()
+    };
+    std::fs::write(out.join("tinyasr-cli.exe.zst"), payload).unwrap();
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // Make small, immediately available swatches once, at build time.
     // The full-size wallpaper is decoded only when actually selected.
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    speech_installer(&out);
     for name in [
         "silk", "onyx", "tide", "platinum", "graphite", "wave", "sunset",
     ] {
