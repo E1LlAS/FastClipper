@@ -9,7 +9,7 @@
   <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe"><img src="docs/img/111/windows.svg" width="192" height="44" alt="Скачать FastClipper для Windows (EXE)"></a>&nbsp;&nbsp;<a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.zip"><img src="docs/img/111/zip.svg" width="76" height="44" alt="Скачать ZIP"></a>
 </p>
 <p align="center">
-  <a href="docs/guide.md">Как начать</a> · <a href="docs/CHANGELOG.md#111">Версия 1.1.1</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
+  <a href="docs/guide.md">Как начать</a> · <a href="docs/CHANGELOG.md#1111">Версия 1.1.1.1</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
 
 <p>
@@ -42,7 +42,9 @@
 
 <h3>Автосубтитры</h3>
 
-<p>Распознай речь. <b>Безопасные зоны</b> покажут, где кнопки Shorts, Reels или&nbsp;TikTok могут закрыть текст.</p>
+<p>Встроенная <b>TinyASR</b> распознаёт речь без интернета. Для шумных записей можно отдельно установить Whisper. <a href="docs/speech.md">Сравнение моделей</a></p>
+
+<p><b>Безопасные зоны</b> покажут, где кнопки Shorts, Reels или&nbsp;TikTok могут закрыть текст.</p>
 
 <p><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="100%" alt="Субтитры в вертикальном превью. Справа можно исправить реплику и время её показа."></a></p>
 
