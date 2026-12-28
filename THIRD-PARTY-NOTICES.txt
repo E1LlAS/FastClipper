@@ -37,10 +37,12 @@ Local adaptation for Windows ML: ONNX IR header changed from 10 to 9.
   https://github.com/dkaraush/tinyasr/tree/39021c5372df3d311c9968583c60331e03ab097b
   https://huggingface.co/TelegramMessenger/TinyASR
   Standalone tinyasr-cli. The corresponding source, build instructions, weights
-  and license are in TinyASR-source.zip. The separate CLI uses WAV input and JSON output.
+  and license are available at the following permanent link.
+  https://github.com/E1LlAS/FastClipper/tree/2a2ffba9b3f979ca98a8edaee21afe74289b186f
+  The separate CLI uses WAV input and JSON output.
 - Silero VAD. MIT. Copyright (c) 2020-present Silero Team.
   https://github.com/snakers4/silero-vad
-  See LICENSE-Silero-VAD.txt in the accompanying TinyASR source archive.
+  See LICENSE-Silero-VAD.txt in the TinyASR source tree linked above.
 - Real-ESRGAN (realesrgan-ncnn-vulkan) and its models: BSD-3-Clause, https://github.com/xinntao/Real-ESRGAN
 
 Optional models for the editor and audio event detection
