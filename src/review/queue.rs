@@ -41,6 +41,23 @@ impl State {
     fn pop(&mut self) -> Option<String> {
         self.todo.pop_front()
     }
+    fn complete(&mut self, id: String, result: Result<(), String>, replaced: bool) {
+        if replaced && !self.stop.load(Ordering::Acquire) && self.queued.contains(&id) {
+            // The old work item still owns this ID. Transfer it to the latest
+            // file without incrementing total or reporting a spurious failure.
+            self.todo.push_back(id);
+            return;
+        }
+        self.queued.remove(&id);
+        match result {
+            Ok(()) => self.progress.done += 1,
+            Err(e) => {
+                self.progress.skipped += 1;
+                self.progress.message = e;
+            }
+        }
+    }
+
     fn finish(&mut self, reason: Option<String>) {
         if let Some(reason) = reason {
             self.progress.message = reason;
@@ -54,18 +71,72 @@ impl State {
     }
 }
 
-fn target(store: &Store, original: &Clip) -> Option<usize> {
+const MEDIA_CHANGED: &str = "Клип изменился или удалён. Оценка не применена.";
+
+fn matching_row(store: &Store, original: &Clip) -> Option<usize> {
     if !enabled(&store.cfg) {
         return None;
     }
-    store.clips.iter().position(|c| {
-        c.id == original.id
-            && c.created == original.created
-            && c.src == original.src
-            && c.files == original.files
-            && c.source == original.source
-            && eligible(c)
+    store.clips.iter().position(|row| {
+        row.id == original.id
+            && row.created == original.created
+            && row.src == original.src
+            && row.files == original.files
+            && row.source == original.source
+            && eligible(row)
     })
+}
+
+fn target(store: &Store, original: &Clip) -> Option<usize> {
+    matching_row(store, original).filter(|&i| store.clips[i].video_revision() == original.video_revision())
+}
+
+// An imported file may be replaced while its old thumbnail stays on screen.
+// Resolve that change from the media we actually decoded. Two workers can
+// agree on a revision, but an older worker must never roll a newer one back.
+fn accept_sample(
+    store: &mut Store,
+    snapshot: &mut Clip,
+    revision: &str,
+    seconds: f64,
+    save: impl FnOnce(&Store) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let pos = matching_row(store, snapshot).ok_or(MEDIA_CHANGED)?;
+    if snapshot.tracked_video().is_none() {
+        return Ok(());
+    }
+    if snapshot.video_revision() != Some(revision)
+        || store.clips[pos].video_revision() != Some(revision)
+        || (snapshot.duration - seconds).abs() > 0.05
+    {
+        let outcome = store
+            .sync_video_with(snapshot, revision, seconds, save)
+            .map_err(|error| {
+                format!(
+                    "Не удалось обновить данные ролика. {}",
+                    crate::store::disk_hint(&error)
+                )
+            })?;
+        if outcome == crate::store::VideoSync::Stale || store.clips[pos].video_revision() != Some(revision) {
+            return Err(MEDIA_CHANGED.into());
+        }
+        *snapshot = store.clips[pos].clone();
+    }
+    Ok(())
+}
+
+fn replaced_video(store: &Store, original: &Clip) -> bool {
+    original.tracked_video().is_some()
+        && enabled(&store.cfg)
+        && store.clips.iter().any(|c| {
+            c.id == original.id
+                && c.src == original.src
+                && c.tracked_video() == original.tracked_video()
+                && c.video_revision().is_some()
+                && c.video_revision() != original.video_revision()
+                && c.neural_review.is_none()
+                && eligible(c)
+        })
 }
 
 impl Queue {
@@ -118,9 +189,9 @@ impl Queue {
                     queue.work(shared, model, &stop)
                 }));
                 if result.is_err() {
-                    queue.lock().finish(Some(
-                        "Разбор прервался. Сохранённые оценки не потеряны.".into(),
-                    ));
+                    queue
+                        .lock()
+                        .finish(Some("Разбор прервался. Сохранённые оценки не потеряны.".into()));
                 }
             })
             .is_err()
@@ -153,7 +224,7 @@ impl Queue {
                 };
                 id
             };
-            let (clip, gpu) = {
+            let (mut clip, gpu) = {
                 let s = shared.lock().unwrap();
                 if !enabled(&s.cfg) {
                     drop(s);
@@ -171,17 +242,14 @@ impl Queue {
                 return;
             }
             let result = clip
+                .as_mut()
                 .ok_or_else(|| "Клип недоступен.".to_owned())
-                .and_then(|clip| self.run_one(&shared, model, stop, &clip, gpu));
-            let mut s = self.lock();
-            s.queued.remove(&id);
-            match result {
-                Ok(()) => s.progress.done += 1,
-                Err(e) => {
-                    s.progress.skipped += 1;
-                    s.progress.message = e;
-                }
-            }
+                .and_then(|clip| self.run_one(&shared, model, stop, clip, gpu));
+            // Lock in catalog → queue order only for this hand-off. A concurrent
+            // replacement either joins this item or submits a new one after it.
+            let store = shared.lock().unwrap();
+            let replaced = clip.as_ref().is_some_and(|c| replaced_video(&store, c));
+            self.lock().complete(id, result, replaced);
         }
     }
     fn run_one(
@@ -189,32 +257,35 @@ impl Queue {
         shared: &Shared,
         model: Local,
         stop: &AtomicBool,
-        clip: &Clip,
+        clip: &mut Clip,
         gpu: bool,
     ) -> Result<(), String> {
-        let changed = "Клип изменился или удалён. Оценка не применена.";
         self.lock().progress.phase = "Кадры и речь";
         let (sample, file) = media::take(clip, stop)?;
-        if stop.load(Ordering::Acquire) || target(&shared.lock().unwrap(), clip).is_none() {
-            return Err(changed.into());
+        if stop.load(Ordering::Acquire) || !file.still_owned().unwrap_or(false) {
+            return Err(MEDIA_CHANGED.into());
         }
+        accept_sample(
+            &mut shared.lock().unwrap(),
+            clip,
+            &file.video_revision(),
+            sample.seconds,
+            Store::save_catalog,
+        )?;
         self.lock().progress.phase = "Оцениваю момент";
         let result = model.review(&sample, gpu, stop)?;
         if !file.still_owned().unwrap_or(false) {
-            return Err(changed.into());
+            return Err(MEDIA_CHANGED.into());
         }
         // No catalog or queue lock is held during decoding, speech recognition or inference.
         let mut store = shared.lock().unwrap();
-        let pos = target(&store, clip).ok_or(changed)?;
+        let pos = target(&store, clip).ok_or(MEDIA_CHANGED)?;
         if stop.load(Ordering::Acquire) {
-            return Err(changed.into());
+            return Err(MEDIA_CHANGED.into());
         }
-        store.commit_review(pos, result).map_err(|e| {
-            format!(
-                "Не удалось сохранить оценку. {}",
-                crate::store::disk_hint(&e)
-            )
-        })
+        store
+            .commit_review(pos, result)
+            .map_err(|e| format!("Не удалось сохранить оценку. {}", crate::store::disk_hint(&e)))
     }
 }
 
@@ -236,6 +307,50 @@ mod tests {
         assert!(q.lock().todo.is_empty());
     }
     #[test]
+    fn replacement_during_inference_gets_one_turn_and_cancellation_still_wins() {
+        let mut old = Clip {
+            id: "A".into(),
+            src: "a.mp4".into(),
+            files: vec!["a.mp4".into()],
+            source: "Файл".into(),
+            duration: 6.,
+            ..Default::default()
+        };
+        old.refresh_video("old", 6.);
+        let cfg = crate::store::Config {
+            neural_enabled: true,
+            rate_clips: true,
+            ..Default::default()
+        };
+        let mut store = Store {
+            cfg,
+            clips: vec![old.clone()],
+        };
+        let mut jobs = State::default();
+        jobs.push(vec![old.id.clone()]);
+        let active = jobs.pop().unwrap();
+        assert!(!replaced_video(&store, &old));
+        store.clips[0].refresh_video("new", 6.);
+        assert_eq!(jobs.push(vec![old.id.clone()]), 0);
+        assert!(target(&store, &old).is_none());
+        jobs.complete(active, Err("stale".into()), replaced_video(&store, &old));
+        assert_eq!(jobs.progress.skipped, 0);
+        assert_eq!(jobs.progress.total, 1);
+        assert!(jobs.progress.message.is_empty());
+        assert_eq!(jobs.pop().as_deref(), Some("A"));
+        jobs.complete(old.id.clone(), Ok(()), replaced_video(&store, &store.clips[0]));
+        assert!(jobs.pop().is_none());
+        assert_eq!(jobs.progress.done, 1);
+        jobs.push(vec![old.id.clone()]);
+        let active = jobs.pop().unwrap();
+        jobs.stop.store(true, Ordering::Release);
+        jobs.complete(active, Err("stop".into()), true);
+        assert!(jobs.pop().is_none());
+        store.clips.clear();
+        assert!(!replaced_video(&store, &old));
+    }
+
+    #[test]
     fn late_result_ignores_disabled_deleted_or_replaced_media_but_allows_a_rename() {
         let c = Clip {
             id: "same".into(),
@@ -255,5 +370,71 @@ mod tests {
         assert!(target(&s, &c).is_none());
         s.clips.clear();
         assert!(target(&s, &c).is_none());
+    }
+
+    fn local_review_pair() -> (Clip, Store) {
+        let mut clip = Clip {
+            id: "local".into(),
+            src: "a.mp4".into(),
+            files: vec!["a.mp4".into()],
+            source: "Файл".into(),
+            duration: 7.,
+            ..Default::default()
+        };
+        clip.refresh_video("first", 7.);
+        let cfg = crate::store::Config {
+            neural_enabled: true,
+            rate_clips: true,
+            ..Default::default()
+        };
+        (
+            clip.clone(),
+            Store {
+                cfg,
+                clips: vec![clip],
+            },
+        )
+    }
+
+    #[test]
+    fn rating_a_replaced_file_does_not_depend_on_the_thumbnail_worker() {
+        let (mut clip, mut store) = local_review_pair();
+        store.clips[0].title = "Наш заголовок".into();
+        accept_sample(&mut store, &mut clip, "next", 9., |rows| {
+            assert_eq!(rows.clips[0].video_revision(), Some("next"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(target(&store, &clip), Some(0));
+        assert_eq!(clip.duration, 9.);
+        assert_eq!(clip.title, "Наш заголовок");
+        assert!(!replaced_video(&store, &clip));
+        accept_sample(&mut store, &mut clip, "next", 9., |_| panic!("duplicate write")).unwrap();
+    }
+
+    #[test]
+    fn same_revision_joins_a_preview_but_older_probe_cannot_undo_a_new_import() {
+        let (clip, mut store) = local_review_pair();
+        store.clips[0].refresh_video("third", 8.);
+        let mut outdated = clip.clone();
+        let err = accept_sample(&mut store, &mut outdated, "second", 9., |_| panic!("replaced")).unwrap_err();
+        assert_eq!(err, MEDIA_CHANGED);
+        assert!(replaced_video(&store, &outdated));
+        assert_eq!(store.clips[0].video_revision(), Some("third"));
+        let mut same = clip;
+        accept_sample(&mut store, &mut same, "third", 8., |_| panic!("duplicate write")).unwrap();
+        assert_eq!(target(&store, &same), Some(0));
+    }
+
+    #[test]
+    fn failed_catalog_update_does_not_leave_the_queue_on_a_new_revision() {
+        let (mut clip, mut store) = local_review_pair();
+        let failed = accept_sample(&mut store, &mut clip, "changed", 8., |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(clip.video_revision(), Some("first"));
+        assert_eq!(store.clips[0].video_revision(), Some("first"));
+        assert!(!replaced_video(&store, &clip));
     }
 }

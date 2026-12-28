@@ -1,5 +1,5 @@
 //! Карточки YouTube. Каждый запрос получает свой канал, старый ответ не заменит новый.
-use crate::app::{fit_text, fmt_len, human};
+use crate::app::{fit_text, fmt_len, human, task::Job};
 use crate::extra::{self, YtVideo};
 use crate::store::{Clip, Shared};
 use crate::w::{self, Pal};
@@ -55,6 +55,7 @@ pub struct Preview {
     selected: Option<String>,
     covers: HashMap<String, egui::TextureHandle>,
     rx: Option<crossbeam_channel::Receiver<Message>>,
+    chat_frame: Option<Job<egui::ColorImage>>,
     stop: Arc<AtomicBool>,
     generation: u64,
     pub loading: bool,
@@ -152,6 +153,26 @@ impl Preview {
         }
     }
 
+    pub fn loading_chat_frame(&self) -> bool {
+        self.chat_frame.is_some()
+    }
+
+    pub fn cancel_chat_frame(&mut self) {
+        self.chat_frame = None;
+    }
+
+    pub fn request_chat_frame(&mut self, ctx: &egui::Context) -> bool {
+        let Some(url) = self.selected().map(|video| video.url.clone()) else { return false };
+        if !self.loading_chat_frame() {
+            self.chat_frame = Some(Job::run(ctx, move |stop| extra::yt_frame(&url, stop)));
+        }
+        true
+    }
+
+    pub fn take_chat_frame(&mut self) -> Option<Result<egui::ColorImage, String>> {
+        Job::take(&mut self.chat_frame)
+    }
+
     pub fn selected(&self) -> Option<&YtVideo> {
         let key = self.selected.as_ref()?;
         self.rows.iter().find(|row| row.id == *key)
@@ -183,7 +204,10 @@ impl Preview {
             for video in &self.rows {
                 let selected = self.selected.as_deref() == Some(&video.id);
                 let resp = video_card(ui, p, video, self.covers.get(&video.id), single, selected);
-                if resp.clicked() { self.selected = Some(video.id.clone()); }
+                if resp.clicked() && !selected {
+                    self.chat_frame = None;
+                    self.selected = Some(video.id.clone());
+                }
                 if resp.double_clicked() && !self.loading {
                     action = Action::Choose(video.url.clone());
                 }
@@ -213,7 +237,7 @@ impl Preview {
                 });
                 for (idx, c) in found.iter().enumerate() {
                     if clip_row(ui, p, c, idx) {
-                        action = Action::Edit(c.clone());
+                        action = Action::Edit(Box::new(c.clone()));
                     }
                 }
             }
@@ -250,7 +274,7 @@ impl Preview {
 pub enum Action {
     None,
     Choose(String),
-    Edit(Clip),
+    Edit(Box<Clip>),
 }
 
 fn video_card(ui: &mut Ui, p: &Pal, v: &YtVideo, cover: Option<&egui::TextureHandle>, single: bool, selected: bool) -> egui::Response {
@@ -303,7 +327,7 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
     if !ui.is_rect_visible(r) { return false; }
     let painter = ui.painter();
-    let base_fill = if idx % 2 == 0 { p.stripe } else { p.field };
+    let base_fill = if idx.is_multiple_of(2) { p.stripe } else { p.field };
     let row_fill = if resp.hovered() { p.soft_hover } else { base_fill };
     painter.rect_filled(r, CornerRadius::same(7), row_fill);
     let time = offset(clip).map(crate::app::fmt_offset).unwrap_or_else(|| "—".into());
@@ -326,6 +350,24 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_video_cancels_the_frame_and_rejects_late_replies() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::default();
+        let (go, wait) = crossbeam_channel::bounded(1);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        preview.chat_frame = Some(Job::run(&ctx, move |stop| {
+            wait.recv().unwrap();
+            tx.send(stop.load(Ordering::Relaxed)).unwrap();
+            Err("old".into())
+        }));
+        preview.clear();
+        go.send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(preview.take_chat_frame().is_none());
+        assert!(!preview.request_chat_frame(&ctx));
+    }
 
     #[test]
     #[ignore = "Requires public YouTube access and an isolated APPDATA"]

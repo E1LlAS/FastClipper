@@ -82,7 +82,7 @@ impl EditorUi {
                 if let Some(bounds)=edit::speech_trim::expand(self.verified_words(),self.e.a,self.e.b,self.e.dur) {
                     self.apply_speech_trim(Some(bounds));
                 } else {
-                    self.say(&format!("Не удалось проверить края: {err}"));
+                    self.say(format!("Не удалось проверить края: {err}"));
                 }
             }
         }

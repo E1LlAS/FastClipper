@@ -243,7 +243,7 @@ fn decode(
     } else {
         format!("scale={FW}:{FH}")
     };
-    let mut child = cmd
+    let mut child = crate::ff::spawn_owned(cmd
         .args([
             "-nostats",
             "-loglevel",
@@ -279,8 +279,7 @@ fn decode(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped()))
         .map_err(|_| "Не удалось запустить FFmpeg.")?;
     let mut out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();

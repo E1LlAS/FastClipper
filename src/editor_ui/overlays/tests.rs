@@ -386,11 +386,11 @@ fn magnet_respects_trim_paused_banners_and_subtitle_limits() {
     let d = LineDrag::Sub(0,2,0.);
     ed.magnet = ed.drag_marks(d);
     let t = 4.93+ed.snap_delta(d,4.93,0.,0.02,&pauses,0.,false);
-    ed.drag_sub(0,2,0.,t);
+    ed.drag_sub(0,2,t);
     assert_eq!(ed.e.subs[0].t1,5.);
     assert_eq!(ed.snap_guide(d),Some(7.));
     let t = 6.04+ed.snap_delta(d,6.04,0.,0.02,&pauses,1.,false);
-    ed.drag_sub(0,2,0.,t);
+    ed.drag_sub(0,2,t);
     assert_eq!(ed.e.subs[0].t1,5.);
     assert_eq!(ed.snap_guide(d),None);
     let banner = LineDrag::Banner(1,0,6.,0.,0.02);

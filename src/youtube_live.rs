@@ -171,15 +171,14 @@ struct Status {
 fn read_status(login: &str, page: &str) -> R<Option<Status>> {
     let player: Option<Value> = initial_json(page, "ytInitialPlayerResponse");
     let Some(player) = player else {
-        if let Some(data) = initial_json(page, "ytInitialData") {
-            if let Some(name) = data.pointer("/metadata/channelMetadataRenderer/title").and_then(nonempty) {
-                return Ok(Some(Status {
-                    user: UserInfo { login: login.into(), name: name.into(), ..Default::default() },
-                    start: None,
-                    hls: None,
-                }));
+        if let Some(data) = initial_json(page, "ytInitialData")
+            && let Some(name) = data.pointer("/metadata/channelMetadataRenderer/title").and_then(nonempty) {
+            return Ok(Some(Status {
+                user: UserInfo { login: login.into(), name: name.into(), ..Default::default() },
+                start: None,
+                hls: None,
+            }));
             }
-        }
         return Err("YouTube не вернул статус общедоступного эфира".into());
     };
 
@@ -229,11 +228,10 @@ fn status(login: &str) -> R<Option<Status>> {
     let login = parse_login(login).ok_or("Некорректная ссылка на канал или эфир YouTube")?;
     {
         let cache = CACHE.lock().unwrap();
-        if let Some((updated, value)) = cache.get(&login) {
-            if updated.elapsed() < STATUS_TTL {
-                return Ok(Some(value.clone()));
+        if let Some((updated, value)) = cache.get(&login)
+            && updated.elapsed() < STATUS_TTL {
+            return Ok(Some(value.clone()));
             }
-        }
     }
     let Some(page) = get_page(&agent(), &live_page(&login))? else { return Ok(None); };
     let value = read_status(&login, &page)?;
@@ -293,15 +291,14 @@ fn hls_choice(playlist: &str, max_h: u32) -> Option<Stream> {
     let mut audio = HashMap::new();
     for line in playlist.lines().filter_map(|line| line.strip_prefix("#EXT-X-MEDIA:")) {
         let attrs: HashMap<_, _> = attributes(line).collect();
-        if attrs.get("TYPE") == Some(&"AUDIO") {
-            if let (Some(group), Some(uri)) = (attrs.get("GROUP-ID"), attrs.get("URI").and_then(|v| media_uri(v))) {
-                if attrs.get("DEFAULT") == Some(&"YES") {
-                    audio.insert(*group, uri.to_string());
-                } else {
-                    audio.entry(*group).or_insert_with(|| uri.to_string());
-                }
+        if attrs.get("TYPE") == Some(&"AUDIO")
+            && let (Some(group), Some(uri)) = (attrs.get("GROUP-ID"), attrs.get("URI").and_then(|v| media_uri(v))) {
+            if attrs.get("DEFAULT") == Some(&"YES") {
+                audio.insert(*group, uri.to_string());
+            } else {
+                audio.entry(*group).or_insert_with(|| uri.to_string());
             }
-        }
+            }
     }
     let mut variant = None;
     for line in playlist.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -327,11 +324,11 @@ fn ytdlp_streams(page: &str, max_h: u32) -> R<Option<Stream>> {
     let binary = crate::extra::ensure_ytdlp(&|_| {})?;
     let mut command = Command::new(binary);
     crate::ff::hide(&mut command);
-    let mut child = command.args([
+    let mut child = crate::ff::spawn_owned(command.args([
         "--ignore-config", "--no-cache-dir", "--no-plugin-dirs", "--no-playlist",
         "--simulate", "--dump-single-json", "--socket-timeout", "6",
         "--retries", "0", "--extractor-retries", "0", "--", page
-    ]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    ]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()))
         .map_err(|_| "Не удалось запустить yt-dlp для просмотра эфира".to_string())?;
     let stdout = child.stdout.take().ok_or("Не удалось прочитать ответ yt-dlp")?;
     let reader = std::thread::spawn(move || {
@@ -382,16 +379,15 @@ fn choose_formats(value: &Value, max_h: u32) -> Option<Stream> {
 pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
     let status = status(login)?.ok_or("Эфир YouTube не найден")?;
     if !status.user.live { return Err("Эфир YouTube сейчас не идёт".into()); }
-    if let Some(master) = status.hls.as_deref() {
-        if let Some(playlist) = get_page(&agent(), master)? {
-            if let Some(chosen) = hls_choice(&playlist, max_h) {
-                return Ok((chosen.video, chosen.audio));
-            }
-            if playlist.starts_with("#EXTM3U") {
-                return Ok((Some(master.to_string()), None));
-            }
+    if let Some(master) = status.hls.as_deref()
+        && let Some(playlist) = get_page(&agent(), master)? {
+        if let Some(chosen) = hls_choice(&playlist, max_h) {
+            return Ok((chosen.video, chosen.audio));
         }
-    }
+        if playlist.starts_with("#EXTM3U") {
+            return Ok((Some(master.to_string()), None));
+        }
+        }
     let link = if video_id(&status.user.id) {
         format!("{HOME}/watch?v={}", status.user.id)
     } else {
@@ -481,7 +477,7 @@ pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &st
     while !stop.load(Ordering::Relaxed) {
         let mut response = agent.post(&endpoint)
             .header("Origin", HOME)
-            .send_json(&json!({"context": &context, "continuation": &token}))
+            .send_json(json!({"context": &context, "continuation": &token}))
             .map_err(|_| "Потеряно соединение с чатом YouTube".to_string())?;
         match response.status().as_u16() {
             200 => {}
@@ -503,9 +499,8 @@ pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &st
                 if !seen.insert(id.to_string()) { continue; }
                 order.push_back(id.to_string());
                 if !skip_history { on_message(author, &message, moderator); }
-                if order.len() > 2_048 {
-                    if let Some(old) = order.pop_front() { seen.remove(&old); }
-                }
+                if order.len() > 2_048
+                    && let Some(old) = order.pop_front() { seen.remove(&old); }
             }
         }
         skip_history = false;

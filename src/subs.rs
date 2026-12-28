@@ -183,9 +183,8 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
                 if ok {
                     let published=crate::store::publish_created(&tmp,&p);
                     let _=std::fs::remove_file(&tmp);
-                    if let Err(e)=published {
-                        if !verified_cached_model(&p){return Err(e.to_string());}
-                    }
+                    if let Err(e)=published
+                        && !verified_cached_model(&p){return Err(e.to_string());}
                     return Ok(p);
                 }
                 let _ = std::fs::remove_file(&tmp);
@@ -356,7 +355,7 @@ fn speech_run(
         let stderr = std::fs::File::create(&log).map_err(|e|e.to_string())?;
         let stdout = if parakeet {Stdio::from(stderr.try_clone().map_err(|e|e.to_string())?)} else {Stdio::null()};
         c.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
-        let mut child = c.spawn().map_err(|e|format!("программа распознавания не запустилась ({e})"))?;
+        let mut child = crate::ff::spawn_owned(&mut c).map_err(|e|format!("программа распознавания не запустилась ({e})"))?;
         let (t0, mut shown) = (std::time::Instant::now(), 0u64);
         let status = loop {
             let sec = t0.elapsed().as_secs();
@@ -397,7 +396,7 @@ fn poll_speech(child: &mut std::process::Child) -> R<Option<std::process::ExitSt
 
 fn whisper_words(cli:&Path, model:&Path, wav:&Path, out:&Path, a:f64, b:f64, quality:&str,
     code:&str, preset:&str, threads:usize, live_levels:Option<&[f64]>, stop:&AtomicBool, step:&dyn Fn(String))->R<Vec<Word>> {
-    let help = cli_help(&cli);
+    let help = cli_help(cli);
     // точная привязка слов ко времени есть только в свежих сборках whisper.cpp и не работает вместе с flash attention
     let dtw = help.contains("--dtw") && help.contains("--no-flash-attn") && help.contains("--output-json-full");
     let mut args: Vec<String> = ["-m", &model.to_string_lossy(), "-f", &wav.to_string_lossy(), "-l", code, "-t", &threads.to_string(), "-ml", "1", "-sow", "-of", &out.to_string_lossy(), "-np", "-mc", "0"]
@@ -510,7 +509,7 @@ fn parakeet(cli: &Path, model: &Path, wav: &Path, a: f64, threads: usize, stop: 
 
 /// Разбор вывода parakeet-cli -ps: строки вида «t0= 288 t1= 304 word_start=true "▁Е"», время в сотых секунды.
 fn parakeet_words(text: &str, a: f64) -> Vec<Word> {
-    let num = |line: &str, key: &str| -> Option<f64> { line.split(key).nth(1)?.trim_start().split_whitespace().next()?.parse().ok() };
+    let num = |line: &str, key: &str| -> Option<f64> { line.split(key).nth(1)?.split_whitespace().next()?.parse().ok() };
     let mut words: Vec<Word> = vec![];
     for line in text.lines() {
         let (Some(t0), Some(t1)) = (num(line, " t0="), num(line, " t1=")) else { continue };
@@ -598,7 +597,7 @@ pub(crate) fn envelope(wav: &Path) -> Vec<f64> {
     if start >= bytes.len() {
         return vec![];
     }
-    let s: Vec<f64> = bytes[start..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0).collect();
+    let s: Vec<f64> = bytes[start..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0).collect();
     let hop = 320;
     let raw: Vec<f64> = s.chunks(hop).map(|c| 10.0 * (c.iter().map(|x| x * x).sum::<f64>() / c.len().max(1) as f64 + 1e-10).log10()).collect();
     (0..raw.len()).map(|i| {
@@ -646,11 +645,10 @@ fn snap_onsets(words: &mut [Word], e: &[f64], a: f64) {
 fn cli_help(cli: &Path) -> String {
     static HELP: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
     let mut g = HELP.lock().unwrap();
-    if let Some((p, h)) = g.as_ref() {
-        if p == cli {
-            return h.clone();
+    if let Some((p, h)) = g.as_ref()
+        && p == cli {
+        return h.clone();
         }
-    }
     let mut c = Command::new(cli);
     ff::hide(&mut c);
     c.current_dir(cli.parent().unwrap_or(Path::new("."))).arg("-h").stdin(Stdio::null());
@@ -720,11 +718,10 @@ pub fn title_from(words: &[Word]) -> Option<String> {
     let mut sents: Vec<Vec<&Word>> = vec![];
     let mut cur: Vec<&Word> = vec![];
     for (i, w) in words.iter().enumerate() {
-        if let Some(prev) = i.checked_sub(1).map(|j| &words[j]) {
-            if w.t0 - prev.t1 > 0.7 && !cur.is_empty() {
-                sents.push(std::mem::take(&mut cur));
+        if let Some(prev) = i.checked_sub(1).map(|j| &words[j])
+            && w.t0 - prev.t1 > 0.7 && !cur.is_empty() {
+            sents.push(std::mem::take(&mut cur));
             }
-        }
         cur.push(w);
         if w.text.trim_end().ends_with(['.', '!', '?', '…']) {
             sents.push(std::mem::take(&mut cur));
@@ -819,43 +816,6 @@ pub fn chunk(words: &[Word], per: usize) -> Vec<Phrase> {
 pub fn stamp(sec: f64) -> String {
     let s = sec.max(0.0);
     format!("{}:{:05.2}", (s as u64) / 60, s % 60.0)
-}
-
-pub fn parse_time(t: &str) -> Option<f64> {
-    let t = t.trim().replace(',', ".");
-    if let Some((m, s)) = t.rsplit_once(':') {
-        Some(if m.is_empty() { 0.0 } else { m.parse::<f64>().ok()? } * 60.0 + s.parse::<f64>().ok()?)
-    } else {
-        t.parse().ok()
-    }
-}
-
-pub fn to_text(items: &[Phrase]) -> String {
-    items.iter().map(|x| format!("{} - {} | {}", stamp(x.t0), stamp(x.t1), x.text)).collect::<Vec<_>>().join("\n")
-}
-
-/// Разбирает строки «начало - конец | текст». Возвращает (фразы, сколько строк не понял).
-pub fn from_text(text: &str) -> (Vec<Phrase>, usize) {
-    let re = regex::Regex::new(r"^\s*([\d:.,]+)\s*[-–—]\s*([\d:.,]+)\s*\|(.*)$").unwrap();
-    let (mut out, mut bad) = (vec![], 0);
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let Some(m) = re.captures(line) else {
-            bad += 1;
-            continue;
-        };
-        let (Some(t0), Some(t1)) = (parse_time(&m[1]), parse_time(&m[2])) else {
-            bad += 1;
-            continue;
-        };
-        let body = m[3].trim().to_string();
-        if !body.is_empty() && t1 > t0 {
-            out.push(Phrase { t0: (t0 * 100.0).round() / 100.0, t1: (t1 * 100.0).round() / 100.0, text: body });
-        } else if !body.is_empty() {
-            bad += 1;
-        }
-    }
-    out.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
-    (out, bad)
 }
 
 #[cfg(test)]

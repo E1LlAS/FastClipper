@@ -667,7 +667,7 @@ impl Export<'_> {
     fn report(&self, label: &str, i: usize, total: usize, offset: usize, all: usize) -> Result<()> {
         check(self.stop)?;
         (self.frames)(offset.saturating_add(i), all);
-        if i == 1 || i % 15 == 0 || i == total {
+        if i == 1 || i.is_multiple_of(15) || i == total {
             (self.step)(format!("{label} · {i} из {total} кадров"));
         }
         Ok(())
@@ -873,6 +873,37 @@ mod tests {
         assert_eq!(t(1.5), 5.);
         assert_eq!(t(2.), 5.5);
     }
+    #[test]
+    fn studio_preview_and_render_use_the_same_black_borders() {
+        let mut e = Edit {
+            mode: "fit".into(),
+            size: (80, 40),
+            dur: 3.,
+            b: 3.,
+            ..Default::default()
+        };
+        e.studio.put_key(
+            Target::Frame(0),
+            Param::Scale,
+            Key { at: 0., value: 80., curve: Curve::Linear },
+        );
+        let mut renderer = Renderer::new(true).unwrap();
+        let frame = (80, 40, vec![215u8; 80 * 40 * 3]);
+        let stop = AtomicBool::new(false);
+        for blur in [true, false, true] {
+            e.set_blurred_edges(blur);
+            let scene = |preview| Scene::new(&e, 1., (90, 160), preview);
+            let a = renderer.frame(&scene(true), &frame, None, &stop).unwrap();
+            let b = renderer.frame(&scene(false), &frame, None, &stop).unwrap();
+            assert_eq!(a,b);
+            assert_eq!(a.2[(90 * 80 + 45) * 3], 215);
+            for y in [6, 155] {
+                let v = a.2[(90 * y + 45) * 3];
+                if blur { assert!(v > 100); } else { assert_eq!(v, 0); }
+            }
+        }
+    }
+
     #[test]
     fn camera_zoom_rotation_and_opacity_share_geometry() {
         let mut e = Edit::default();

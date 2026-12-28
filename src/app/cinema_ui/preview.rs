@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
 use players::Thumbnail;
 
 #[derive(Default)]

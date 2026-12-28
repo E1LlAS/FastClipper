@@ -156,7 +156,7 @@ impl EditorUi {
                 w::label(
                     ui,
                     p,
-                    &format!("{} / {}", self.e.scene + 1, self.e.scenes.len()),
+                    format!("{} / {}", self.e.scene + 1, self.e.scenes.len()),
                     w::T_HINT,
                     true,
                 );
@@ -290,16 +290,15 @@ impl EditorUi {
                 );
             }
         }
-        if begin && self.line_drag.is_none() && self.scene_drag.is_none() {
-            if let Some(pos) = origin.or(pointer) {
-                let edge = boundary(pos.x);
-                self.scene_drag = edge;
-                self.set_tool(0, ui.input(|i| i.time));
-                if edge.is_none() {
-                    self.seek_preview(time(pos.x));
-                }
+        if begin && self.line_drag.is_none() && self.scene_drag.is_none()
+            && let Some(pos) = origin.or(pointer) {
+            let edge = boundary(pos.x);
+            self.scene_drag = edge;
+            self.set_tool(0, ui.input(|i| i.time));
+            if edge.is_none() {
+                self.seek_preview(time(pos.x));
             }
-        }
+            }
         if let Some(i) = self
             .scene_drag
             .filter(|&i| i > 0 && i < self.e.scenes.len())

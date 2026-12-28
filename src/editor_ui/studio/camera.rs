@@ -120,11 +120,10 @@ impl EditorUi {
         }
         let ready = self.studio_progress(ui, p, Task::Follow, true);
         let in_range = at >= from && at < to;
-        if !in_range && found.is_none() {
-            if w::button(ui, p, "К началу отрезка", Kind::Soft).clicked() {
-                self.seek_preview(from);
+        if !in_range && found.is_none()
+            && w::button(ui, p, "К началу отрезка", Kind::Soft).clicked() {
+            self.seek_preview(from);
             }
-        }
         ui.horizontal_wrapped(|ui| {
             let title = if found.is_none() {
                 "Найти людей"

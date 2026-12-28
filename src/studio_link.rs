@@ -637,6 +637,10 @@ impl Panel {
         self.vault(true);
     }
 }
+
+pub(crate) fn layouts(c: &Clip) -> Vec<(f64, crate::camfind::Layout)> {
+    obs::layouts(c)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,8 +784,4 @@ mod tests {
             assert!(!c.contains(word));
         }
     }
-}
-
-pub(crate) fn layouts(c: &Clip) -> Vec<(f64, crate::camfind::Layout)> {
-    obs::layouts(c)
 }

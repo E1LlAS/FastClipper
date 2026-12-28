@@ -131,7 +131,7 @@ impl Detector {
             self.pairs = Some(false);
         }
         let mut output = Vec::new();
-        for input in images.chunks_exact(FRAME_BYTES) {
+        for input in images.as_chunks::<FRAME_BYTES>().0 {
             output.extend(self.predict(input, progress).map_err(|e| e.to_string())?);
         }
         if images.len() == FRAME_BYTES * 2
@@ -153,7 +153,7 @@ impl Detector {
             if let Some((_, both)) = time(true)
                 && both.len() == output.len()
                 && output
-                    .chunks_exact(BASE_OUTPUT)
+                    .as_chunks::<BASE_OUTPUT>().0.iter()
                     .zip(both.chunks_exact(BASE_OUTPUT))
                     .all(|(a, b)| compatible(a, b))
                 && let Some((single, _)) = time(false)
@@ -886,7 +886,7 @@ fn scan_video(
 
 fn downsample(buf: &[u8]) -> Vec<u8> {
     let mut out = vec![0; FRAME_BYTES];
-    for (i, pixel) in out.chunks_exact_mut(3).enumerate() {
+    for (i, pixel) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let j = (i / 320 * 1280 + i % 320 * 2) * 3;
         for c in 0..3 {
             pixel[c] = ((buf[j + c] as u16
@@ -1148,7 +1148,7 @@ fn scan_chunk(
 }
 fn pack_rgb(rgb: &[u8], image: &mut [f32]) {
     let plane = rgb.len() / 3;
-    for (i, pixel) in rgb.chunks_exact(3).enumerate() {
+    for (i, pixel) in rgb.as_chunks::<3>().0.iter().enumerate() {
         for c in 0..3 {
             image[c * plane + i] = pixel[c] as f32 / 255.;
         }
@@ -1282,7 +1282,7 @@ fn decode_chunk(
                 let base = &outputs[k * BASE_OUTPUT..(k + 1) * BASE_OUTPUT];
                 let mut hits = vec![];
                 if detailed {
-                    let candidates = boxes(&base, e.size, 0.045)?;
+                    let candidates = boxes(base, e.size, 0.045)?;
                     let recent = out.last().is_some_and(|s| !s.hits.is_empty());
                     if strict || recent || !candidates.is_empty() || n % 3 == 0 {
                         let large = verifier.as_deref_mut().ok_or("Модель 640 недоступна")?;
@@ -1327,7 +1327,7 @@ fn decode_chunk(
                         }
                     }
                 } else {
-                    hits = boxes(&base, e.size, 0.30)?
+                    hits = boxes(base, e.size, 0.30)?
                         .into_iter()
                         .map(|r| (r, true))
                         .collect();
@@ -1692,9 +1692,8 @@ impl EditorUi {
             true,
         );
         let mode=self.auto_blur.requested_mode();
-        if self.auto_blur.job.is_none() {
-            if let Some(note)=self.visual_review_note(mode) { w::wrap(ui,p,note,w::T_HINT,true); }
-        }
+        if self.auto_blur.job.is_none()
+            && let Some(note)=self.visual_review_note(mode) { w::wrap(ui,p,note,w::T_HINT,true); }
         if !self.auto_blur.message.is_empty() {
             w::wrap(ui, p, &self.auto_blur.message, w::T_TEXT, false);
         }

@@ -4,7 +4,7 @@ mod versions;
 
 enum Completion {
     Message(String),
-    Catalogue(R<versions::Report>),
+    Catalogue(R<Box<versions::Report>>),
 }
 
 pub(super) const FACE: &str = "ultraface-rfb640-8f4c6592.onnx";
@@ -41,11 +41,7 @@ fn catalog() -> Vec<Model> {
             _ => continue,
         };
         spec.label = label;
-        list.push(Model {
-            spec,
-            use_for,
-            bytes,
-        });
+        list.push(Model { spec, use_for, bytes });
     }
     list.push(Model {
         spec: Spec {
@@ -58,11 +54,7 @@ fn catalog() -> Vec<Model> {
         bytes: 1_588_012,
     });
     for (name, label, use_for) in [
-        (
-            SPEECH,
-            "Модули речи",
-            "Запускают Whisper и Parakeet на этом ПК",
-        ),
+        (SPEECH, "Модули речи", "Запускают Whisper и Parakeet на этом ПК"),
         (
             QWEN,
             "Qwen3‑VL 2B Instruct",
@@ -166,7 +158,7 @@ impl Manager {
         };
         match rx.try_recv() {
             Ok(Completion::Message(msg)) => self.message = msg,
-            Ok(Completion::Catalogue(Ok(report))) => self.versions = Some(report),
+            Ok(Completion::Catalogue(Ok(report))) => self.versions = Some(*report),
             Ok(Completion::Catalogue(Err(e))) => self.message = e,
             Err(mpsc::TryRecvError::Disconnected) => self.message = "Операция прервана".into(),
             Err(mpsc::TryRecvError::Empty) => return false,
@@ -218,17 +210,11 @@ impl Manager {
         self.version_action = true;
         std::thread::spawn(move || {
             let result = versions::scan(&store::tools_dir(), &progress);
-            let _ = tx.send(Completion::Catalogue(result));
+            let _ = tx.send(Completion::Catalogue(result.map(Box::new)));
             ctx.request_repaint();
         });
     }
-    fn run(
-        &mut self,
-        ctx: egui::Context,
-        items: Vec<Spec>,
-        delete: bool,
-        upgrade: Option<versions::Offer>,
-    ) {
+    fn run(&mut self, ctx: egui::Context, items: Vec<Spec>, delete: bool, upgrade: Option<versions::Offer>) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         self.job = Some((progress.clone(), rx));
@@ -350,7 +336,7 @@ impl Panel {
         }
         true
     }
-    pub(in crate::app) fn models_ui(&mut self, ui: &mut Ui, p: &Pal) {
+    pub(in crate::app) fn models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
         let root = store::tools_dir();
         self.progress_ui(ui, p, true);
         let busy = self.job.is_some() || self.models.job.is_some();
@@ -384,7 +370,8 @@ impl Panel {
                         }
                     } else {
                         w::label(ui, p, format!("≈ {}", size(m.bytes)), w::T_HINT, true);
-                        if !busy && w::button(ui, p, "Установить", Kind::Soft).clicked() {
+                        if enabled && !busy && w::button(ui, p, "Установить", Kind::Soft).clicked()
+                        {
                             action = Some(vec![spec]);
                         }
                     }
@@ -424,10 +411,7 @@ impl Panel {
         w::wrap(
             ui,
             p,
-            format!(
-                "Удалить {names} ({})? Клипы и исходники сохранятся.",
-                size(bytes)
-            ),
+            format!("Удалить {names} ({})? Клипы и исходники сохранятся.", size(bytes)),
             w::T_TEXT,
             false,
         );
@@ -440,17 +424,14 @@ impl Panel {
             }
         });
     }
-    pub(in crate::app) fn model_summary(&mut self, ui: &mut Ui, p: &Pal) {
+    pub(in crate::app) fn model_summary(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
         let root = store::tools_dir();
         let mut added = vec![];
         let mut missing = vec![];
         let mut disk = 0;
         let mut left = 0;
         for m in catalog() {
-            if self.models.external_qwen
-                && m.spec.name == QWEN
-                && installed(&root, m.spec).is_none()
-            {
+            if self.models.external_qwen && m.spec.name == QWEN && installed(&root, m.spec).is_none() {
                 continue;
             }
             if let Some(bytes) = installed(&root, m.spec) {
@@ -495,9 +476,18 @@ impl Panel {
         if self.job.is_some() || self.models.busy(ui, p) {
             return;
         }
+        if !enabled && !missing.is_empty() {
+            w::wrap(
+                ui,
+                p,
+                "Чтобы установить модели, включи «Использовать нейросети».",
+                w::T_HINT,
+                true,
+            );
+        }
         let mut scan = false;
         ui.horizontal_wrapped(|ui| {
-            if !missing.is_empty() && w::button(ui, p, "Установить все", Kind::Accent).clicked()
+            if enabled && !missing.is_empty() && w::button(ui, p, "Установить все", Kind::Accent).clicked()
             {
                 if free.is_some_and(|v| v < left) {
                     self.models.message = "Недостаточно места на диске".into();
@@ -506,12 +496,9 @@ impl Panel {
                 }
             }
             scan = w::button(ui, p, "Проверить версии", Kind::Soft)
-                .on_hover_text(
-                    "Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания.",
-                )
+                .on_hover_text("Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания.")
                 .clicked();
-            if !added.is_empty() && w::button(ui, p, "Удалить все", Kind::Danger).clicked()
-            {
+            if !added.is_empty() && w::button(ui, p, "Удалить все", Kind::Danger).clicked() {
                 self.models.all = true;
                 self.models.confirm = added;
             }
@@ -554,8 +541,7 @@ impl Panel {
         if self.models.version_action && !self.models.message.is_empty() {
             w::wrap(ui, p, &self.models.message, w::T_HINT, false);
         }
-        if w::button(ui, p, "Проверить обновления моделей", Kind::Soft).clicked()
-        {
+        if w::button(ui, p, "Проверить обновления моделей", Kind::Soft).clicked() {
             self.models.scan(ui.ctx().clone());
             ui.ctx().request_repaint();
             return;
@@ -564,15 +550,14 @@ impl Panel {
     }
 
     fn version_report(&mut self, ui: &mut Ui, p: &Pal, free: Option<u64>) {
-        if let Some(report) = &mut self.models.versions {
-            if let Some(offer) = report.display(ui, p, free) {
-                self.rows.clear();
-                self.summary.clear();
-                self.models
-                    .run(ui.ctx().clone(), vec![offer.next.spec], false, Some(offer));
-                ui.ctx().request_repaint();
+        if let Some(report) = &mut self.models.versions
+            && let Some(offer) = report.display(ui, p, free) {
+            self.rows.clear();
+            self.summary.clear();
+            self.models
+                .run(ui.ctx().clone(), vec![offer.next.spec], false, Some(offer));
+            ui.ctx().request_repaint();
             }
-        }
     }
 }
 #[test]
@@ -612,11 +597,7 @@ fn catalog_counts_shared_models_once() {
 fn model_lifecycle_is_local_and_selective() {
     let d = crate::live::SessionDir::new("model-manager").unwrap();
     let root = d.0.join("tools");
-    let s = catalog()
-        .into_iter()
-        .find(|m| m.spec.name == FACE)
-        .unwrap()
-        .spec;
+    let s = catalog().into_iter().find(|m| m.spec.name == FACE).unwrap().spec;
     let progress = Progress::default();
     let row = Row::new(s, &root, &progress);
     install_tracked(&root, &row, &progress.stop, &|_| {}, &|| false).unwrap();

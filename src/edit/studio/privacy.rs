@@ -256,6 +256,7 @@ impl Edit {
         );
         // All of the above geometry consists of serializable primitive fields.
         let mut bytes = serde_json::to_vec(&geometry).unwrap_or_default();
+        if !self.stable_edges().blurred() { bytes.extend_from_slice(b"/black-edges"); }
         if self.portrait_canvas() && self.scenes.iter().any(|shot|shot.framing.is_some()) {
             let current=self.framing();
             let layouts:Vec<_>=self.scenes.iter().enumerate().map(|(i,shot)| {

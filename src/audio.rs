@@ -50,11 +50,6 @@ pub struct Audio {
 }
 
 impl Audio {
-    /// Начинает готовить звук отрезка. Играть он начнёт после open_gate.
-    pub fn start(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64) -> Self {
-        Self::start_with(Some(path), from, dur, volume, false, speed, None, None)
-    }
-
     pub fn edited(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64, filter: Option<String>, track: Option<usize>) -> Self {
         Self::start_with(Some(path), from, dur, volume, false, speed, filter, track)
     }

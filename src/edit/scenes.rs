@@ -383,9 +383,8 @@ impl Edit {
                 let [x,y,right,bottom]=p.bounds;
                 let (w,h)=((right-x) as u32,(bottom-y) as u32);
                 let slot=p.slot;
-                let q=even(slot as f64/4.).max(32);
-                let shade=if r.shape.dim_backdrop() {"drawbox=color=black@0.14:t=fill,"}else{""};
-                parts.push(format!("[i{k}]{crop},{}split[base{k}][front{k}];[base{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,eq=brightness=-0.08,{shade}scale=1080:{slot}:flags=bilinear,setsar=1[back{k}]",skin(k)));
+                let bg = self.edges.filter((1080,slot), true, r.shape, 8);
+                parts.push(format!("[i{k}]{crop},{}split[base{k}][front{k}];[base{k}]{bg},setsar=1[back{k}]",skin(k)));
                 let mask_crop=r.shape.mask_aspect().map(|a|format!("crop='min(iw,ih*{a:.3})':'min(ih,iw/{a:.3})',")).unwrap_or_default();
                 let scale=format!("[front{k}]{mask_crop}scale={w}:{h}:flags=lanczos,setsar=1");
                 if r.shape==FrameShape::Rect {
@@ -422,21 +421,18 @@ impl Edit {
                     &format!("p{k}"),
                     (1080, h),
                     fit,
-                    true,
+                    &self.edges.filter((1080,h), true, r.shape, 6),
                     "(W-w)/2", if !r.free && panel.is_none() { "(H-h)/2" } else { oy },
                     panel.map(|_|(fw,fh)),
                 ));
             } else if r.free || fh<h {
                 let scale = if panel.is_some() {format!("{fw}:{fh}")}
                     else {format!("1080:{h}:force_original_aspect_ratio=decrease")};
-                // область целиком по центру, фон — она же: увеличена до краёв, отзеркалена и сильно размыта
-                // boxblur не берёт радиус больше половины меньшей стороны, поэтому фон не ниже 32 точек
-                let q = even(h as f64 / 4.0).max(32);
+                let bg = self.edges.filter((1080,h), true, r.shape, 8);
                 parts.push(format!(
-                            "[i{k}]{},{}split[fa{k}][fb{k}];[fa{k}]scale=270:{q}:force_original_aspect_ratio=increase,crop=270:{q},hflip,boxblur=8:2,scale=1080:{h}:flags=bilinear,eq=brightness=-0.08[bg{k}];[fb{k}]scale={scale}:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:{oy},setsar=1[p{k}]",
-                            crop,
-                            skin(k)
-                        ));
+                    "[i{k}]{crop},{}split[fa{k}][fb{k}];[fa{k}]{bg}[bg{k}];[fb{k}]scale={scale}:flags=lanczos[fg{k}];[bg{k}][fg{k}]overlay=(W-w)/2:{oy},setsar=1[p{k}]",
+                    skin(k)
+                ));
             } else {
                 parts.push(format!(
                     "[i{k}]{},{}scale=1080:{h}:flags=lanczos,setsar=1[p{k}]",

@@ -239,7 +239,7 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
         for pair in &mut chunk[offset..] {
             if cursor == next.len() && decoded < count {
                 next = decoder.next(work.stop)?.unwrap_or_default();
-                if next.len() % 8 != 0 {
+                if !next.len().is_multiple_of(8) {
                     return Err("Ошибка чтения аудиодорожки.".into());
                 }
                 cursor = 0;

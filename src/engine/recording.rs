@@ -344,7 +344,7 @@ fn one_sound(
 ) -> Result<Sound, String> {
     let (input, track) = src.input();
     let progress = |s: usize| {
-        if s % 10 == 0 {
+        if s.is_multiple_of(10) {
             let at = (begin + s).min(total);
             e.progress(
                 format!("Звук · {at} из {total} с"),
@@ -769,14 +769,12 @@ pub(super) fn vod(
         |cap| {
             score::rank_recording(
                 n,
-                history.as_ref().map(|x| x.accepted.as_slice()),
-                history.as_ref().map(|x| x.responses.as_slice()),
+                score::Chat::Messages {
+                    counts: history.as_ref().map(|x| x.accepted.as_slice()),
+                    reactions: history.as_ref().map(|x| x.responses.as_slice()),
+                },
                 levels.as_deref(),
-                cfg.sensitivity,
-                cfg.min_score as i32,
-                cap,
-                (cfg.pre as u64, cfg.post as u64, cfg.context),
-                true,
+                score::SelectionPolicy::from_config(cfg, cap),
                 Some((&map, weights)),
             )
         },
@@ -946,7 +944,6 @@ pub(super) fn youtube(
         map.attach(&source, &who, false);
         map.automatic_save(e, &source);
     }
-    let zeros = chat.as_ref().map(|v| vec![0; v.len()]);
     let batch = cp.key();
     Selection {
         e,
@@ -962,14 +959,9 @@ pub(super) fn youtube(
         |cap| {
             score::rank_recording(
                 n,
-                chat.as_deref(),
-                zeros.as_deref(),
+                score::Chat::Screen(chat.as_deref()),
                 levels.as_deref(),
-                cfg.sensitivity,
-                cfg.min_score as i32,
-                cap,
-                (cfg.pre as u64, cfg.post as u64, cfg.context),
-                false,
+                score::SelectionPolicy::from_config(cfg, cap),
                 Some((&map, weights)),
             )
         },
@@ -1092,10 +1084,7 @@ pub(super) fn movie(
                 n,
                 &cuts,
                 &levels,
-                cfg.sensitivity,
-                cfg.min_score as i32,
-                cap,
-                (cfg.pre as u64, cfg.post as u64, cfg.context),
+                score::SelectionPolicy::from_config(cfg, cap),
                 Some((&map, weights)),
             )
             .into_iter()
@@ -1147,6 +1136,9 @@ pub(super) fn movie(
                 }
                 .into(),
             );
+            if !online {
+                clip.remember_recording(&store::RecordingVersion::from_cache_id(&identity));
+            }
             clip.slug = format!("{batch}{}", c.event);
             clip.remember_source_audio(track);
             Ok(clip)

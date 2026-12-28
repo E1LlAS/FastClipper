@@ -1,0 +1,568 @@
+//! Подборка клипов и разбор отдельной записи.
+use super::*;
+
+impl App {
+    /// Открывает окно сбора клипов зрителей. `only` – из карточки стримера: отмечен только он.
+    pub(super) fn ask_ready(&mut self, only: Option<String>) {
+        let mut c = self.cfg(|c| c.clone());
+        c.streamers.retain(|s| !crate::youtube_live::is(&s.login));
+        if c.streamers.is_empty() {
+            self.say_hint("Для клипов зрителей добавь стримера с Twitch или Kick.");
+            return;
+        }
+        let remembered: Vec<&String> = if c.ready_remember {
+            c.ready_pick
+                .iter()
+                .filter(|l| c.streamers.iter().any(|s| &s.login == *l))
+                .collect()
+        } else {
+            vec![]
+        };
+        let list = c
+            .streamers
+            .iter()
+            .map(|s| {
+                let on = match &only {
+                    Some(o) => &s.login == o,
+                    None => remembered.is_empty() || remembered.contains(&&s.login),
+                };
+                (
+                    s.login.clone(),
+                    if s.name.is_empty() {
+                        s.login.clone()
+                    } else {
+                        s.name.clone()
+                    },
+                    on,
+                )
+            })
+            .collect();
+        self.ready_dlg = Some(ReadyDlg {
+            list,
+            period: c.ready_period,
+            top: c.ready_top.max(c.ready_keep),
+            keep: c.ready_keep,
+            quality: c.ready_quality,
+            min: c.ready_min,
+            remember: c.ready_remember,
+            smart: c.ready_smart,
+        });
+    }
+
+    fn shortlist_option(&self, ui: &mut Ui, p: &Pal, on: &mut bool) -> bool {
+        let installed = self.cfg(|c| c.neural_enabled)
+            && (self.model_check.state == crate::review::Availability::Ready
+                || crate::review::install::installed(&store::tools_dir(), crate::review::install::QWEN)
+                    .is_some());
+        if installed {
+            w::check(ui,p,on,"Отбирать с Qwen до сохранения")
+                .on_hover_text("Сравнить на этом компьютере до пяти кандидатов на место. В «Клипы» попадут только лучшие. Если оценка недоступна, сработает обычный отбор.");
+        } else {
+            *on = false;
+            if ui
+                .link("Настроить отбор с Qwen")
+                .on_hover_text("Настройки → Нейросети → Оценка клипов")
+                .clicked()
+            {
+                request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn ready_window(&mut self, ui: &mut Ui, p: &Pal) {
+        let Some(mut d) = self.ready_dlg.take() else {
+            return;
+        };
+        let (mut go, mut close) = (false, false);
+        egui::Modal::new(Id::unique("ready"))
+            .backdrop_color(w::backdrop(p))
+            .frame(w::card(p).inner_margin(22))
+            .show(ui.ctx(), |ui| {
+                const W: f32 = 760.0;
+                const LW: f32 = 230.0;
+                ui.set_width(W);
+                w::title(ui, p, "Клипы зрителей", w::T_TITLE);
+                ui.add_space(w::GAP_S);
+                let rw = W - LW - w::GAP_L;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = w::GAP_L;
+                    // слева стримеры: колонка строго в LW, список столбиком
+                    ui.allocate_ui_with_layout(
+                        vec2(LW, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            w::glass_group(
+                                ui,
+                                p,
+                                egui::Frame::new()
+                                    .fill(p.field)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(12),
+                                |ui| {
+                                    ui.set_width(LW - 24.0);
+                                    ui.set_min_height(360.0);
+                                    ui.horizontal(|ui| {
+                                        w::title(ui, p, "Каналы", w::T_TEXT);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let all = d.list.iter().all(|x| x.2);
+                                                if w::button(
+                                                    ui,
+                                                    p,
+                                                    if all {
+                                                        "Снять выбор"
+                                                    } else {
+                                                        "Выбрать все"
+                                                    },
+                                                    Kind::Soft,
+                                                )
+                                                .clicked()
+                                                {
+                                                    for x in d.list.iter_mut() {
+                                                        x.2 = !all;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    crate::frame_ui::scroll_hint(ui);
+                                    w::modal_scroll(300.0).id_salt("ready_list").show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(LW - 30.0);
+                                            for x in d.list.iter_mut() {
+                                                ui.horizontal(|ui| {
+                                                    w::platform_icon(ui, &x.0);
+                                                    let name = fit_text(
+                                                        ui.painter(),
+                                                        crate::kick::slug(&x.1),
+                                                        w::f(w::T_TEXT),
+                                                        ui.available_width() - 34.,
+                                                        false,
+                                                    );
+                                                    w::check(ui, p, &mut x.2, &name)
+                                                        .on_hover_text(crate::kick::slug(&x.0));
+                                                });
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+                        },
+                    );
+                    // справа настройки: подпись над полем, чтобы ничего не вылезало за окно
+                    ui.vertical(|ui| {
+                        ui.set_width(rw);
+                        ui.spacing_mut().slider_width = rw - 70.0;
+                        let head = |ui: &mut Ui, t: &str, hint: &str| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(t).font(w::f(w::T_TEXT)).color(p.text));
+                                if !hint.is_empty() {
+                                    ui.label(egui::RichText::new(hint).font(w::f(w::T_HINT)).color(p.muted));
+                                }
+                            });
+                        };
+                        head(ui, "За какой период", "");
+                        const PERIODS: [&str; 4] = ["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"];
+                        let mut i = PERIODS.iter().position(|x| *x == d.period).unwrap_or(0);
+                        if w::seg(
+                            ui,
+                            p,
+                            "rd_period",
+                            &["За сутки", "За неделю", "За месяц", "За всё время"],
+                            &mut i,
+                        ) {
+                            d.period = PERIODS[i].into();
+                        }
+                        ui.add_space(w::GAP_S);
+                        head(ui, "Проверить на каждом канале", "по числу просмотров");
+                        w::slider_u32(ui, &mut d.top, 5, 50, "");
+                        ui.add_space(w::GAP_S);
+                        head(ui, "Сохранить с каждого канала", "по оценке клипа");
+                        w::slider_u32(ui, &mut d.keep, 1, 20, "");
+                        close |= self.shortlist_option(ui, p, &mut d.smart);
+                        if d.keep > d.top {
+                            d.top = d.keep;
+                        }
+                        ui.add_space(w::GAP_S);
+                        head(ui, "Качество видео", "");
+                        let q = [480, 720, 1080, 1440, 0];
+                        let mut i = q.iter().position(|x| *x == d.quality).unwrap_or(4);
+                        if w::seg(ui, p, "rd_qual", &["480", "720", "1080", "2K", "Лучшее"], &mut i) {
+                            d.quality = q[i];
+                        }
+                        ui.add_space(w::GAP_S);
+                        head(ui, "Минимальная оценка", "");
+                        w::slider_u32(ui, &mut d.min, 0, 90, "");
+                        let g = crate::score::grade(d.min as i32);
+                        let gt = if d.min == 0 {
+                            "Любая оценка".to_string()
+                        } else {
+                            format!("От {} из 100 · {g} и выше", d.min)
+                        };
+                        ui.label(
+                            egui::RichText::new(gt)
+                                .font(w::f(w::T_HINT))
+                                .color(w::grade_color(p, g)),
+                        );
+                        if d.min >= 70 && d.period == "LAST_DAY" {
+                            ui.label(
+                                egui::RichText::new("Если клипов мало, увеличь период или снизь оценку.")
+                                    .font(w::f(w::T_HINT))
+                                    .color(w::grade_color(p, "Средний")),
+                            );
+                        }
+                        ui.add_space(w::GAP_S);
+                        ui.separator();
+                        let n = d.list.iter().filter(|x| x.2).count() as u32;
+                        if n == 0 {
+                            ui.label(
+                                egui::RichText::new("Выбери хотя бы один канал")
+                                    .font(w::fb(w::T_TEXT))
+                                    .color(p.muted),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Каналов — {n}  ·  Проверю до {}  ·  Сохраню до {}",
+                                    n * d.top,
+                                    n * d.keep
+                                ))
+                                .font(w::fb(w::T_TEXT))
+                                .color(p.text),
+                            );
+                            let mb = match d.quality {
+                                480 => 5,
+                                720 => 10,
+                                1080 => 20,
+                                _ => 25,
+                            } * n
+                                * d.top;
+                            let min = ((n * d.top * 5) as f32 / 60.0).ceil().max(1.0) as u32;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "На время проверки понадобится около {mb} МБ · ≈ {min} мин"
+                                ))
+                                .font(w::f(w::T_HINT))
+                                .color(p.muted),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(w::GAP_L);
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), w::CTL_H),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let any = d.list.iter().any(|x| x.2);
+                        if w::button_dim(ui, p, "Собрать", Kind::Accent, any, false).clicked() && any {
+                            go = true;
+                        }
+                        if w::button(ui, p, "Отмена", Kind::Soft).clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            close = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            w::check(ui, p, &mut d.remember, "Запомнить каналы");
+                        });
+                    },
+                );
+            });
+        if go {
+            let logins: Vec<String> = d.list.iter().filter(|x| x.2).map(|x| x.0.clone()).collect();
+            self.set_cfg(|c| {
+                c.ready_period = d.period.clone();
+                c.ready_top = d.top;
+                c.ready_keep = d.keep;
+                c.ready_smart = d.smart;
+                c.ready_quality = d.quality;
+                c.ready_min = d.min;
+                c.ready_remember = d.remember;
+                c.ready_pick = if d.remember { logins.clone() } else { vec![] };
+            });
+            self.collect_ready(logins);
+        } else if !close {
+            self.ready_dlg = Some(d);
+        }
+    }
+
+    /// Собрать клипы зрителей у этих стримеров.
+    pub(super) fn collect_ready(&mut self, logins: Vec<String>) {
+        if logins.is_empty() {
+            self.say_hint("Сначала добавь канал в панели «Стримеры».");
+            return;
+        }
+        self.say(if logins.len() == 1 {
+            format!("Собираю клипы зрителей · {}", crate::kick::show(&logins[0]))
+        } else {
+            "Собираю клипы зрителей на выбранных каналах…".to_string()
+        });
+        self.eng.fetch_ready(logins);
+    }
+
+    pub(super) fn ask_recording(&mut self, source: RecordingSource, title: String, duration: Option<f64>) {
+        self.cancel_editor_open();
+        let probe = if let RecordingSource::FileOrUrl(path) = &source {
+            if !path.starts_with("http") && !self.video_tools.missing() {
+                let id = rand::random::<u64>();
+                let path = path.clone();
+                let tx = self.eng.tx.clone();
+                std::thread::spawn(move || {
+                    let duration = crate::ff::video_duration_hint(&path).unwrap_or(0.0);
+                    let voices = crate::ff::editor_info(&path).2;
+                    let _ = tx.send(Event::RecordingMetadata(id, duration, voices));
+                });
+                Some(id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mode = if matches!(&source, RecordingSource::FileOrUrl(path) if !path.starts_with("http")) {
+            3
+        } else {
+            0
+        };
+        let pending = crate::engine::pending_recording(&source);
+        let mode = if pending.is_some() { 0 } else { mode };
+        self.recording_dlg = Some(RecordingDlg {
+            continuing: pending.is_some(),
+            pending,
+            source,
+            title,
+            duration: duration.filter(|n| *n > 0.0),
+            probe,
+            voices: vec![],
+            voice: 0,
+            cfg: self.eng.cfg(),
+            mode,
+            seconds: 60,
+            advanced: false,
+            transfer: None,
+        });
+    }
+
+    pub(super) fn recording_window(&mut self, ui: &mut Ui, p: &Pal) {
+        let Some(mut d) = self.recording_dlg.take() else {
+            return;
+        };
+        let online = d.online();
+        let busy = self.eng.is_busy();
+        let mut transcript = false;
+        let mut activity = None;
+        let mut ready = !busy;
+        let (mut go, mut cancel) = (false, false);
+        let modal = egui::Modal::new(Id::unique("recording"))
+            .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+            let area = ui.ctx().content_rect().size();
+            ui.set_width((area.x - 64.0).clamp(240.0, 520.0));
+            w::title(ui, p, "Разобрать видео", w::T_TITLE);
+            let source_label = match &d.source {
+                RecordingSource::Twitch(id) if crate::kick::is_vod(id) => "Запись Kick",
+                RecordingSource::Twitch(_) => "Запись Twitch",
+                RecordingSource::YouTube(_) => "YouTube",
+                RecordingSource::FileOrUrl(_) if online => "Ролик по ссылке",
+                RecordingSource::FileOrUrl(_) => "Файл",
+            };
+            ui.horizontal(|ui| {
+                w::label(ui, p, source_label, w::T_HINT, true);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(duration) = d.duration {
+                        w::label(ui, p, fmt_len(duration), w::T_HINT, true);
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(&d.title).font(w::f(w::T_HINT)).color(p.muted)).truncate())
+                        .on_hover_text(&d.title);
+                });
+            });
+            ui.add_space(w::GAP_S);
+            let old_mode=d.mode;
+            ui.vertical_centered(|ui| {
+                w::seg_padded(ui, p, "recording_mode", &["Лучшие моменты", "Клипы подряд", "Поиск по тексту", "Вся запись"], &mut d.mode, 8.0);
+            });
+            if old_mode==0 && d.mode!=0 && d.continuing {
+                d.cfg=self.eng.cfg();
+                d.transfer=None;
+            }
+            if d.mode == 2 { transcript=true; return; }
+            ui.add_space(w::GAP_S);
+            crate::frame_ui::scroll_hint(ui);
+            // Объём виден рядом с кнопкой запуска и не уезжает за край
+            // даже в развёрнутых параметрах на небольшом экране.
+            let footer = if !online { 0. } else if d.mode == 0 { 48. } else { 24. };
+            let reserve = 235. + footer + if busy { 24. } else { 0. };
+            w::modal_scroll((area.y - reserve).max(85.0)).id_salt("recording_controls").show(ui, |ui| {
+                if d.mode==0 && let Some(previous)=&d.pending {
+                    w::wrap(ui,p,previous.label(),w::T_TEXT,false);
+                    if w::check(ui,p,&mut d.continuing,"Продолжить с сохранёнными параметрами").changed() {
+                        d.cfg=self.eng.cfg();
+                        d.transfer=None;
+                    }
+                    if d.continuing {
+                        let voice=previous.apply(&mut d.cfg);
+                        if let Some(i)=voice {
+                            d.voice=i;
+                            if d.probe.is_none() && d.analysis_track()!=Some(i) {
+                                ready=false;
+                                w::wrap(ui,p,"Дорожка недоступна. Начни разбор заново.",w::T_HINT,true);
+                            }
+                        }
+                        let mut text=format!("До {} клипов · {} с до и {} с после",d.cfg.vod_top,d.cfg.pre,d.cfg.post);
+                        if let Some(i)=voice {text.push_str(&format!(" · дорожка {}",i+1));}
+                        if d.cfg.smart_selection {text.push_str(" · Qwen");}
+                        w::wrap(ui,p,text,w::T_HINT,true);
+                        return;
+                    }
+                    w::wrap(ui,p,"Новый разбор заменит сохранённый прогресс. Уже готовые клипы останутся.",w::T_HINT,true);
+                }
+                d.voice_picker(ui, p);
+                ui.horizontal_wrapped(|ui|{
+                    let map = w::button_dim(ui, p, "Тепловая карта", Kind::Soft, d.probe.is_none(), false)
+                        .on_disabled_hover_text("Проверяю звуковые дорожки…")
+                        .on_hover_text("Пики, отметки и выделение диапазона. Для онлайн-записи нужен звук.");
+                    if d.probe.is_none() && map.clicked() { activity=Some(false); }
+                    if w::button(ui,p,"Добавить в индекс",Kind::Soft).on_hover_text("Искать фразы в этой и других записях").clicked(){activity=Some(true);}
+                });
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(90.0);
+                let cfg = &mut d.cfg;
+                if d.mode == 0 {
+                    w::label(ui, p, "Максимум клипов", w::T_TEXT, false);
+                    w::slider_u32(ui, &mut cfg.vod_top, 1, 100, "");
+                    cancel |= self.shortlist_option(ui,p,&mut cfg.smart_selection);
+                    if cfg.smart_selection {
+                        w::wrap(ui,p,format!("До {} временных проб. Их загрузка и оценка займут дополнительное время.",cfg.vod_top.saturating_mul(5)),w::T_HINT,true);
+                    }
+                    if w::button(ui, p, if d.advanced { "Скрыть параметры поиска" } else { "Параметры поиска" }, Kind::Soft).clicked() {
+                        d.advanced = !d.advanced;
+                    }
+                    if d.advanced {
+                    let threshold = if cfg.min_score == 0 { "любая оценка" } else { crate::score::grade(cfg.min_score as i32) };
+                    ui.horizontal_wrapped(|ui| {
+                        w::label(ui, p, "Минимальная оценка", w::T_TEXT, false);
+                        let hint = if cfg.min_score == 0 { threshold.to_string() } else { format!("{threshold} и выше") };
+                        w::label(ui, p, hint, w::T_HINT, true);
+                    });
+                    ui.horizontal(|ui| { w::slider_u32(ui, &mut cfg.min_score, 0, 90, ""); w::help(ui,p,"С оценкой 45 останутся моменты от 45 баллов из 100. Укажи 0, чтобы снять ограничение."); });
+                        w::label(ui, p, "Чувствительность", w::T_TEXT, false);
+                        w::slider_u32(ui, &mut cfg.sensitivity, 1, 5, "");
+                        ui.horizontal_wrapped(|ui| {
+                            w::label(ui, p, "До момента", w::T_TEXT, false);
+                            crate::w::number(ui,egui::DragValue::new(&mut cfg.pre).range(3..=60).suffix(" с"));
+                            w::label(ui, p, "После", w::T_TEXT, false);
+                            crate::w::number(ui,egui::DragValue::new(&mut cfg.post).range(3..=30).suffix(" с"));
+                        });
+                        w::check(ui, p, &mut cfg.context, "Захватить фразу и реакцию целиком")
+                            .on_hover_text("С распознаванием речи проверю, не оборвалась ли фраза. При отборе с Qwen учту и соседнюю реплику, если в ней завязка или развязка шутки. Запас до 8 с с каждой стороны.");
+                    }
+                } else if d.mode == 1 {
+                    w::label(ui, p, "Длительность части", w::T_TEXT, false);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::w::number(ui,egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(" с"));
+                        let presets = [30, 60, 120, 300];
+                        let mut preset = presets.iter().position(|&s| s == d.seconds).unwrap_or(presets.len());
+                        if w::seg(ui, p, "recording_seconds", &["30 с", "1 мин", "2 мин", "5 мин"], &mut preset) {
+                            d.seconds = presets[preset];
+                        }
+                    });
+                    let details = slice_summary(d.duration, d.seconds);
+                    w::wrap(ui, p, details, w::T_HINT, true);
+                } else {
+                    w::wrap(ui,p,if online {
+                        "Видео скачается в папку «Записи» и откроется в редакторе."
+                    } else {
+                        "Оригинал останется на месте. Монтаж сохранится отдельным файлом."
+                    },w::T_TEXT,false);
+                    if !online { return; }
+                }
+                ui.add_space(w::GAP_S);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = w::GAP_L;
+                    if d.mode!=3 { ui.vertical(|ui| {
+                        w::label(ui, p, "Формат", w::T_TEXT, false);
+                        let formats = ["vertical", "horizontal", "both"];
+                        let mut format = formats.iter().position(|f| *f == cfg.format).unwrap_or(1);
+                        if w::seg(ui, p, "recording_format", &["9:16", "16:9", "Оба"], &mut format) {
+                            cfg.format = formats[format].into();
+                        }
+                    }); }
+                    if online {
+                        ui.vertical(|ui| {
+                            w::label(ui, p, "Качество загрузки", w::T_TEXT, false);
+                            let qualities = [480, 720, 1080, 1440];
+                            let mut quality = qualities.iter().position(|q| *q == cfg.quality).unwrap_or(2);
+                            if w::seg(ui, p, "recording_quality", &["480p", "720p", "1080p", "2K"], &mut quality) {
+                                cfg.quality = qualities[quality];
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(w::GAP_S);
+            if online { ready &= d.transfer_hint(ui,p); }
+            if d.mode == 0 && d.probe.is_some() { ready = false; }
+            if busy {
+                w::wrap(ui, p, "Дождись завершения текущей задачи.", w::T_HINT, true);
+            }
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let action = match d.mode {
+                    0 if d.continuing=>"Продолжить разбор",
+                    0 if d.pending.is_some()=>"Начать заново",
+                    0=>"Найти моменты", 1=>"Нарезать",
+                    _ if online && !d.transfer.as_ref().is_some_and(|t|t.result==Some(Transfer::Cached))=>"Скачать и открыть",
+                    _=>"Открыть в редакторе",
+                };
+                go = w::button_dim(ui, p, action, Kind::Accent, ready, false).clicked() && ready;
+                cancel |= w::button(ui, p, "Отмена", Kind::Soft).clicked();
+            });
+        });
+        let track = d.analysis_track();
+        if let Some(index) = activity {
+            self.activity
+                .open_source(&self.eng, d.source, d.title, index, track);
+        } else if transcript {
+            use crate::transcript::Source;
+            let source = match d.source {
+                RecordingSource::Twitch(id) => Source::Twitch(id),
+                RecordingSource::YouTube(url) => Source::YouTube(url),
+                RecordingSource::FileOrUrl(src) => Source::FileOrUrl(src),
+            };
+            let bytes = match d.transfer.as_mut().and_then(TransferEstimate::poll) {
+                Some(Transfer::Video { bytes, .. }) => Some(bytes),
+                _ => None,
+            };
+            self.transcript_dlg = Some(
+                crate::transcript::Dialog::new(source, d.title, &d.cfg).with_download_info(d.duration, bytes),
+            );
+        } else if go && d.mode == 3 && !online {
+            if let RecordingSource::FileOrUrl(file) = d.source {
+                self.open_local_video(file);
+            }
+        } else if go && d.mode == 3 {
+            self.say("Открываю полную запись…");
+            crate::full_recording::open(&self.eng, d.source, d.cfg);
+        } else if go {
+            if !matches!(d.source, RecordingSource::Twitch(_)) {
+                self.show_video_clips(ORIGINAL);
+            }
+            self.say(if d.mode == 0 {
+                "Ищу лучшие моменты…"
+            } else {
+                "Готовлю видео к нарезке…"
+            });
+            let resume = if d.mode == 0 && d.continuing {
+                d.pending
+            } else {
+                None
+            };
+            self.eng
+                .start_recording(d.source, d.cfg, (d.mode == 1).then_some(d.seconds), track, resume);
+        } else if !cancel && !modal.should_close() {
+            self.recording_dlg = Some(d);
+        }
+    }
+}

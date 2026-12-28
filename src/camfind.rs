@@ -295,7 +295,7 @@ pub(crate) fn track_window(path: &str, times: &[f64], bounds: Rect4, stop: &std:
         pixels.clear();
         for row in top..bottom {
             let from = (row*FW + left)*3;
-            pixels.extend(rgb[from..from+width*3].chunks_exact(3)
+            pixels.extend(rgb[from..from+width*3].as_chunks::<3>().0.iter()
                 .map(|p| ((299*p[0] as u32 + 587*p[1] as u32 + 114*p[2] as u32) / 1000) as u8));
         }
         let mut candidates = Vec::new();
@@ -359,7 +359,7 @@ fn lines(rows: usize, cols: usize, at: impl Fn(usize, usize) -> bool, min_len: u
 }
 
 fn pct30(v: &mut [f32]) -> f32 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(f32::total_cmp);
     v[(v.len() * 3) / 10]
 }
 
@@ -381,7 +381,7 @@ pub fn analyze_while(path: &str, dur: f64, current: impl Fn() -> bool) -> Layout
         if !current() || !crate::store::neural() { return Layout::Unknown; }
         let fi = gray.len();
         // лица на крупном кадре
-        let g8: Vec<u8> = big.chunks_exact(3).map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8).collect();
+        let g8: Vec<u8> = big.as_chunks::<3>().0.iter().map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8).collect();
         faces.extend(det.find(&g8,FW,FH,&current).into_iter().map(|f| Face{frame:fi,..f}));
         // яркость для краёв: уменьшаем до 640x360 усреднением
         let mut g = vec![0f32; W * H];
@@ -699,9 +699,8 @@ fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
         let f = people_in(&tracks, fi, n, [x0, y0, x1, y1]);
         let (fx0, fy0, fx1, fy1) = (f.x as usize, f.y as usize, (f.x + f.w) as usize, (f.y + f.h) as usize);
         let (w, h) = (x1 - x0, y1 - y0);
-        if score < 1.05 && h > w && f.center().1 - y0 as f32 > h as f32*0.54 {
-            if let Some(layout) = unframed(&tracks[fi..=fi], n) { return layout; }
-        }
+        if score < 1.05 && h > w && f.center().1 - y0 as f32 > h as f32*0.54
+            && let Some(layout) = unframed(&tracks[fi..=fi], n) { return layout; }
         let (dx, dy) = (w * 12 / 100 + 2, h * 12 / 100 + 2);
         let (ex, ey) = (w * 15 / 100 + 1, h * 15 / 100 + 1);
         // насколько линия продолжается за углами рамки
@@ -718,26 +717,22 @@ fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
         let own_h = |y: usize, a: usize, b: usize| hcov(y, a + (b - a) / 10, b - (b - a) / 10) >= 0.55 && ext_h(y, a, b) < 0.5;
         let own_v = |x: usize, a: usize, b: usize| vcov(x, a + (b - a) / 10, b - (b - a) / 10) >= 0.55 && ext_v(x, a, b) < 0.5;
         let group = f.w > tracks[fi].face.w*1.5;
-        if !group && (y0 == 0 || ext_h(y0, x0, x1) > 0.6) {
-            if let Some(y) = (y0 + 3..=(y0 + dy).min(fy0.saturating_sub(1))).find(|&y| own_h(y, x0, x1)) {
-                y0 = y;
+        if !group && (y0 == 0 || ext_h(y0, x0, x1) > 0.6)
+            && let Some(y) = (y0 + 3..=(y0 + dy).min(fy0.saturating_sub(1))).find(|&y| own_h(y, x0, x1)) {
+            y0 = y;
             }
-        }
-        if y1 == H - 1 || ext_h(y1, x0, x1) > 0.6 {
-            if let Some(y) = ((y1.saturating_sub(dy)).max(fy1 + 1)..y1.saturating_sub(2)).rev().find(|&y| own_h(y, x0, x1)) {
+        if (y1 == H - 1 || ext_h(y1, x0, x1) > 0.6)
+            && let Some(y) = ((y1.saturating_sub(dy)).max(fy1 + 1)..y1.saturating_sub(2)).rev().find(|&y| own_h(y, x0, x1)) {
                 y1 = y;
             }
-        }
-        if !group && (x0 == 0 || ext_v(x0, y0, y1) > 0.6) {
-            if let Some(x) = (x0 + 3..=(x0 + dx).min(fx0.saturating_sub(1))).find(|&x| own_v(x, y0, y1)) {
-                x0 = x;
+        if !group && (x0 == 0 || ext_v(x0, y0, y1) > 0.6)
+            && let Some(x) = (x0 + 3..=(x0 + dx).min(fx0.saturating_sub(1))).find(|&x| own_v(x, y0, y1)) {
+            x0 = x;
             }
-        }
-        if x1 == W - 1 || ext_v(x1, y0, y1) > 0.6 {
-            if let Some(x) = ((x1.saturating_sub(dx)).max(fx1 + 1)..x1.saturating_sub(2)).rev().find(|&x| own_v(x, y0, y1)) {
+        if (x1 == W - 1 || ext_v(x1, y0, y1) > 0.6)
+            && let Some(x) = ((x1.saturating_sub(dx)).max(fx1 + 1)..x1.saturating_sub(2)).rev().find(|&x| own_v(x, y0, y1)) {
                 x1 = x;
             }
-        }
         // Крупные элементы интерфейса (миникарта, плашка с именем) иногда
         // примыкают к камере. Уточняем сторону по локальному пику перепада.
         // В отличие от глобального списка линий, тут не нужен высокий ранг
@@ -784,9 +779,8 @@ fn detect(gray: &[Vec<f32>], faces: &[Face]) -> Layout {
         }
         let height = y1-y0;
         let (a,b) = (x0+(x1-x0)/12, x1-(x1-x0)/12);
-        if height > 130 && (cy-y0 as f32) > height as f32*0.36 {
-            if let Some(k) = edge(y0+7,(y0+height/8).min(fy0.saturating_sub(4)),a,b,true,0.94) {y0=k;}
-        }
+        if height > 130 && (cy-y0 as f32) > height as f32*0.36
+            && let Some(k) = edge(y0+7,(y0+height/8).min(fy0.saturating_sub(4)),a,b,true,0.94) {y0=k;}
         if y1 == H-1 || height > 130 {
             let top = if y1 == H-1 { y1-height/3 } else { y1-height/8 };
             let lo = top.max(fy1+(f.h*0.25) as usize);

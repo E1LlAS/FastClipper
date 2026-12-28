@@ -108,6 +108,11 @@ fn recut(
     {
         return Err("Добавь время в начало или конец клипа.".into());
     }
+    let origin = if let Source::Local(path, ..) = &source {
+        Some((old.check_recording(path)?, path.clone()))
+    } else {
+        None
+    };
     let recording = match source {
         Source::Local(path, ..) => {
             if !Path::new(&path).is_file() {
@@ -134,6 +139,12 @@ fn recut(
     )?;
     let mut clip=old.clone();
     clip.clear_ownership();
+    // A longer clip needs an independent review, even if the peak is the same.
+    clip.neural_review = None;
+    if let Some((version, path)) = origin {
+        version.verify(&path)?;
+        clip.remember_recording(&version);
+    }
     clip.id = format!("{:016x}", rand::random::<u64>());
     clip.created.clear();
     clip.files = files;
@@ -165,12 +176,11 @@ fn recut(
     for path in clip.files.clone(){
         use std::io::Write;
         let txt=std::path::Path::new(&path).with_extension("txt");
-        if let Ok(mut f)=std::fs::File::create_new(&txt) {
-            if f.write_all(clip.desc.as_bytes()).and_then(|_|f.sync_all()).is_ok(){
-                drop(f);
-                let _=clip.claim_created_file(&txt);
+        if let Ok(mut f)=std::fs::File::create_new(&txt)
+            && f.write_all(clip.desc.as_bytes()).and_then(|_|f.sync_all()).is_ok(){
+            drop(f);
+            let _=clip.claim_created_file(&txt);
             }
-        }
     }
     Ok(clip)
 }
@@ -181,6 +191,7 @@ enum Probe {
 }
 
 pub struct Dialog {
+    recording: crate::store::RecordingCheck,
     clip: Clip,
     cfg: Config,
     initial: Range,
@@ -202,8 +213,9 @@ impl Drop for Dialog {
 }
 
 impl Dialog {
-    pub fn new(clip: Clip, config: Config) -> Option<Self> {
+    pub fn new(mut clip: Clip, config: Config) -> Option<Self> {
         let (source, initial) = original(&clip)?;
+        let recording = clip.check_for_dialog(&source);
         let cfg = output_config(&clip, config);
         let quality = cfg.quality;
         let total = clip
@@ -227,6 +239,7 @@ impl Dialog {
             });
         }
         Some(Self {
+            recording,
             clip,
             cfg,
             initial,
@@ -340,7 +353,11 @@ impl Dialog {
                 } else {
                     "Потребуется загрузка отрезка. Сервис не сообщил размер.".into()
                 };
-                w::wrap(ui, p, info, w::T_HINT, true);
+                if let Some(warning) = self.recording.notice() {
+                    w::wrap(ui, p, warning, w::T_TEXT, false);
+                } else {
+                    w::wrap(ui, p, info, w::T_HINT, true);
+                }
                 w::wrap(
                     ui,
                     p,
@@ -350,7 +367,7 @@ impl Dialog {
                 );
                 ui.add_space(w::GAP_M);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_save = range.length() > self.initial.length() + 0.001 && !eng.is_busy();
+                    let can_save = self.recording.allowed() && range.length() > self.initial.length() + 0.001 && !eng.is_busy();
                     if w::button_dim(ui, p, "Сохранить копию", Kind::Accent, can_save, false)
                         .clicked()
                         && can_save

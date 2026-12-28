@@ -65,13 +65,13 @@ impl App {
                 self.eng.reviews.cancel();
             }
             w::title(ui, p, "Оценивать новые клипы", w::T_TEXT);
-            w::help(ui, p, review::RULES);
+            w::help(ui, p, review::REVIEW_HELP);
             if active
                 && rating_on
                 && cfg.rate_clips
                 && !current.running
                 && w::button(ui, p, "Оценить сохранённые", Kind::Soft)
-                    .on_hover_text("Пропустит полные записи и клипы, у которых уже есть оценка ИИ.")
+                    .on_hover_text("Оценит новые клипы и обновит прежние оценки. Полные записи и актуальные оценки пропустит.")
                     .clicked()
             {
                 let ids = self
@@ -80,7 +80,7 @@ impl App {
                     .unwrap()
                     .clips
                     .iter()
-                    .filter(|c| review::eligible(c) && c.neural_review.is_none())
+                    .filter(|c| review::eligible(c) && c.neural_review.as_ref().is_none_or(review::Review::legacy))
                     .map(|c| c.id.clone())
                     .collect::<Vec<_>>();
                 self.start_rating(ids);
@@ -194,12 +194,26 @@ impl App {
                     .filter(|c| c.neural_review.is_none() && review::eligible(c))
                     .map(|c| c.id.clone())
                     .collect::<Vec<_>>();
+                let old = clips
+                    .iter()
+                    .filter(|c| c.neural_review.as_ref().is_some_and(review::Review::legacy) && review::eligible(c))
+                    .map(|c| c.id.clone())
+                    .collect::<Vec<_>>();
                 if !sel.is_empty()
                     && ui
                         .fc_button(format!("Оценить выбранные ({})", sel.len()))
                         .clicked()
                 {
                     self.start_rating(sel);
+                    ui.close();
+                }
+                if !old.is_empty()
+                    && ui
+                        .fc_button(format!("Обновить старые оценки ({})", old.len()))
+                        .on_hover_text("Повторно разберёт клипы из этого списка по новой шкале. Если файл недоступен, прежняя оценка сохранится.")
+                        .clicked()
+                {
+                    self.start_rating(old);
                     ui.close();
                 }
                 if !fresh.is_empty()

@@ -28,15 +28,14 @@ fn parse_silence(log: &str, duration: f64) -> Vec<(f64, f64)> {
         let read = |key| line.split_once(key).and_then(|(_, tail)| tail.split_whitespace().next())
             .and_then(|x| x.parse::<f64>().ok()).filter(|v| v.is_finite());
         if let Some(a) = read("silence_start:") { start = Some(a); }
-        if let Some(b) = read("silence_end:") {
-            if let Some(a) = start.take() {
-                let (a, b) = (a.max(0.), b.min(duration));
-                // Keep natural breaths and never offer to erase an entirely silent clip.
-                if b - a >= 0.8 && b - a < duration - 0.1 {
-                    cuts.push((a + 0.12, b - 0.12));
-                }
+        if let Some(b) = read("silence_end:")
+            && let Some(a) = start.take() {
+            let (a, b) = (a.max(0.), b.min(duration));
+            // Keep natural breaths and never offer to erase an entirely silent clip.
+            if b - a >= 0.8 && b - a < duration - 0.1 {
+                cuts.push((a + 0.12, b - 0.12));
             }
-        }
+            }
     }
     cuts
 }

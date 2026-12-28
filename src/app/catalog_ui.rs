@@ -544,10 +544,7 @@ impl App {
         let mut counts = [0usize; 4];
         {
             let store = self.store.lock().unwrap();
-            for c in store
-                .clips
-                .iter()
-                .chain(self.editor.recording_drafts())
+            for c in library_clips(&store.clips, self.editor.recording_drafts())
                 .filter(|c| self.in_library(c, mode))
             {
                 counts[self.clip_kind(c)] += 1;
@@ -657,7 +654,7 @@ impl App {
             })
             .response
             .on_hover_text(format!("Записи канала {name}"));
-        let refresh = w::button_dim(ui, p, "Обновить", Kind::Soft, !self.vods_loading, true)
+        let refresh = w::button_dim(ui, p, "Обновить", Kind::Soft, self.vod_job.is_none(), true)
             .on_hover_text("Обновить список записей выбранного стримера");
         if refresh.clicked() {
             self.load_vods();
@@ -772,7 +769,7 @@ impl App {
                 "Выбери запись эфира",
                 "Добавь стримера или вставь ссылку на запись Twitch или Kick через Ctrl+V.",
             )
-        } else if self.vods_loading {
+        } else if self.vod_job.is_some() {
             (Empty::Loading, "Загружаю записи…", "")
         } else if self.vods_failed {
             (
@@ -788,7 +785,7 @@ impl App {
             )
         };
         blank(ui, p, kind, title, description, |ui| {
-            if self.vods_loading {
+            if self.vod_job.is_some() {
                 return;
             }
             if self.vod_login.is_empty() {
@@ -828,7 +825,7 @@ impl App {
             self.vod_login = logins.first().cloned().unwrap_or_default();
             if self.vod_login.is_empty() {
                 self.vods_for.clear();
-                self.vods_loading = false;
+                self.vod_job = None;
                 self.vods_failed = false;
                 self.vods.clear();
                 self.vod_sel = None;

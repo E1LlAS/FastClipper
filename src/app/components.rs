@@ -634,7 +634,7 @@ fn install_tracked(
                     store::write_json(&stage.join("files.json"), &src.files).map_err(err)?;
                 }
             } else if spec.model() {
-                spec.download(&stage, stop, step)?;
+                spec.download(stage, stop, step)?;
             } else {
                 return Err("Нужен проверенный источник".into());
             }

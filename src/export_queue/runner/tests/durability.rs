@@ -180,6 +180,20 @@ fn offline_media_needs_review_and_replacement_after_review_is_rejected() {
     assert!(stored.lock_assets(&Progress::default()).is_ok());
     std::fs::write(&path,b"replaced-after-approval-too").unwrap();
     assert!(stored.lock_assets(&Progress::default()).is_err());
+
+    // A user can correct a mistaken approval without rebuilding the whole job.
+    let old = owner.index.jobs[0].fragments_key([7; 32]);
+    owner.index.jobs[0].status = Status::Failed;
+    owner.action(Action::AcceptMedia(77));
+    assert_eq!(owner.index.jobs[0].status, Status::Failed);
+    owner.action(Action::ReviewMedia(77));
+    assert!(owner.index.jobs[0].review.is_some());
+    owner.action(Action::AcceptMedia(77));
+    let row = &owner.index.jobs[0];
+    assert_eq!(row.status, Status::Waiting);
+    assert_ne!(old, row.fragments_key([7; 32]));
+    let (fresh, _) = render::Stored::load(&folder, row).unwrap();
+    assert!(fresh.lock_assets(&Progress::default()).is_ok());
 }
 
 #[test]

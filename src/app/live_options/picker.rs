@@ -185,19 +185,18 @@ impl Picker {
             self.errors = [None; 3];
             if text.trim().is_empty() {
                 *self = Default::default();
-            } else if explicit_site(text) && self.sites.len() > 1 {
-                if let Some(login) = twitch::parse_login(text) {
-                    let site = crate::kick::site(&login);
-                    let handle = crate::kick::slug(&login);
-                    if site != "YouTube" || login.starts_with("yt:@") {
-                        if let Some(i) = SITES.iter().position(|&s|s==site) {
-                            if !self.sites.contains(&i) {self.sites.push(i);}
-                            self.nicks[i].clear();
-                            *text = handle.trim_start_matches('@').to_string();
-                        }
+            } else if explicit_site(text) && self.sites.len() > 1
+                && let Some(login) = twitch::parse_login(text) {
+                let site = crate::kick::site(&login);
+                let handle = crate::kick::slug(&login);
+                if site != "YouTube" || login.starts_with("yt:@") {
+                    if let Some(i) = SITES.iter().position(|&s|s==site) {
+                        if !self.sites.contains(&i) {self.sites.push(i);}
+                        self.nicks[i].clear();
+                        *text = handle.trim_start_matches('@').to_string();
                     }
                 }
-            }
+                }
         }
         if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("focus_first_login"))).unwrap_or(false){r.request_focus();}
         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));

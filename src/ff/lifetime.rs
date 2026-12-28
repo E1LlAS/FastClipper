@@ -1,5 +1,5 @@
 //! Windows closes a process's non-inherited handles even after a hard crash.
-//! The private job contains only FFmpeg processes launched by this instance.
+//! The private job contains only media helpers launched by this instance.
 //! Its lifetime is the host process, not that of an individual decoder.
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -44,7 +44,7 @@ pub(super) fn attach(child: &Child) {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             crate::diagnostics::record(format_args!(
-                "Windows не приняла FFmpeg в группу процессов. Используется обычная остановка."
+                "Windows не приняла программу обработки видео в группу процессов. Используется обычная остановка."
             ))
         });
     }

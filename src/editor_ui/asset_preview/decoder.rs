@@ -49,7 +49,7 @@ fn capture(
         .stdin(Stdio::null())
         .stderr(if probe { Stdio::piped() } else { Stdio::null() })
         .stdout(if probe { Stdio::null() } else { Stdio::piped() });
-    let mut child = cmd.spawn().map_err(|_| "Не удалось запустить FFmpeg.")?;
+    let mut child = crate::ff::spawn_owned(&mut cmd).map_err(|_| "Не удалось запустить FFmpeg.")?;
     let pipe: Option<Box<dyn Read + Send>> = if probe {
         child.stderr.take().map(|p| Box::new(p) as _)
     } else {

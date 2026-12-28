@@ -775,7 +775,17 @@ impl EditorUi {
         let discard=ui.push_id("splice_inline",|ui|board.controls(ui,p,&self.e,&self.keys,&mut full)).inner;
         if full {self.toggle_cinema();}
         if !discard { self.board = Some(board); }
-        else {ui.ctx().request_repaint();}
+        else {
+            drop(board);
+            self.resume_after_board();
+        }
+    }
+
+    pub(super) fn resume_after_board(&mut self) {
+        // Opening the splice view cancels any in-flight still request. A
+        // repaint alone can leave the old image under the new playhead.
+        self.seek_preview(self.player.now_pos());
+        self.ctx.request_repaint();
     }
 }
 impl Board {

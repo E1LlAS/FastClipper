@@ -218,12 +218,11 @@ fn publication(clip:&Clip, e:&Edit, desc:&str, dur:f64, out:&Path, publication_i
     let mut description = description;
     let mut credited = std::collections::HashSet::new();
     for banner in &e.banners {
-        if let Some(credit)=crate::library::credit_for(&banner.path) {
-            if credited.insert(credit.clone()) {
-                description.push_str("\n\nGIF · Openverse\n");
-                description.push_str(credit.trim());
+        if let Some(credit)=crate::library::credit_for(&banner.path)
+            && credited.insert(credit.clone()) {
+            description.push_str("\n\nGIF · Openverse\n");
+            description.push_str(credit.trim());
             }
-        }
     }
     let mut rest = serde_json::Map::new();
     for &key in PUBLIC_METADATA {

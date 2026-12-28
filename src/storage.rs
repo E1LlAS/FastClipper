@@ -19,6 +19,7 @@ mod checked;
 mod inventory;
 pub(crate) mod model_versions;
 mod panel;
+mod render_work;
 mod roots;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ mod transfer;
 
 pub(crate) use inventory::remember;
 pub(crate) use panel::Panel;
+pub(crate) use render_work::RenderWork;
 pub(crate) use roots::{cache, for_tools, init, models, transcripts};
 
 type R<T> = Result<T, String>;

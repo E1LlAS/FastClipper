@@ -233,10 +233,8 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         };
     progress.check()?;
     let (fin, fout) = (work.join("up_in"), work.join("up_out"));
-    let _ = std::fs::remove_dir_all(&fin);
-    let _ = std::fs::remove_dir_all(&fout);
-    std::fs::create_dir_all(&fin).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&fout).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&fin).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&fout).map_err(|e| e.to_string())?;
     step("Чёткость: разбираю клип на кадры…".into());
     let (sss, ts) = (format!("{ss:.3}"), format!("{t:.3}"));
     let pat_in = fin.join("%06d.jpg").to_string_lossy().to_string();
@@ -259,7 +257,7 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     crate::ff::ai_priority(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("нейросеть не запустилась: {e}"))?;
+    let mut child = crate::ff::spawn_owned(&mut cmd).map_err(|e| format!("нейросеть не запустилась: {e}"))?;
     let errors=child.stderr.take().map(|pipe|std::thread::spawn(move ||error_tail(pipe)));
     let status = loop {
         if progress.cancelled() || !crate::store::neural() {
@@ -317,8 +315,6 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
             r=progress.ffmpeg(Stage::Assemble,t,&a);
         }
     progress.check()?;
-    let _ = std::fs::remove_dir_all(&fin);
-    let _ = std::fs::remove_dir_all(&fout);
     if !crate::ff::ok(&r) || !up.is_file() {
         return Err(format!("клип не собрался обратно: {}", crate::ff::err_text(&r)));
     }

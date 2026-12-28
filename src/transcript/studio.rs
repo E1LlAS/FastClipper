@@ -198,22 +198,18 @@ impl Studio {
                 if self.open
                     && self.tab == HEAT
                     && let Some(media) = media
-                {
-                    if let Err(error) = map.set_media(media, at, false) {
-                        self.error = error;
+                    && let Err(error) = map.set_media(media, at, false) {
+                    self.error = error;
                     }
-                }
                 self.map = Some(map);
             }
             Ok(Done::Media(media, at, play)) => {
                 if self.open
                     && self.tab == HEAT
                     && let Some(view) = self.map.as_mut()
-                {
-                    if let Err(error) = view.set_media(media, at, play) {
-                        self.error = error;
+                    && let Err(error) = view.set_media(media, at, play) {
+                    self.error = error;
                     }
-                }
             }
             Ok(Done::Clip(Outcome::Pending(item), edit)) => {
                 self.retry.push((item, edit));

@@ -470,7 +470,7 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
     let spec=&r.forecast;
     let mut choice=None;
     let snap=row.snapshot();
-    let title=row_title(&r.title,r.ordinal,r.output.as_deref());
+    let title=row_title(&r.title,r.ordinal,r.published_path());
     ui.add(egui::Label::new(RichText::new(&title).font(w::fb(w::T_TEXT)).color(p.text)).truncate()).on_hover_text(title);
     let status=snap.as_ref().filter(|_|r.status==Status::Running).map(|p|p.stage.title()).unwrap_or_else(||r.status.title());
     let mut info=format!("{status} · {} · {} × {} · {}",spec.format.extension().to_uppercase(),spec.size.0,spec.size.1,crate::app::media_duration(spec.duration));
@@ -508,7 +508,8 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
         ui.add_space(ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
     }
     if !r.error.is_empty(){warning(ui,p,&r.error);}
-    let needs_media=r.status==Status::Failed && !r.missing.is_empty() && r.approved.is_empty();
+    let can_review = r.status == Status::Failed && !r.missing.is_empty();
+    let needs_media = can_review && (r.approved.is_empty() || r.review.is_some());
     if needs_media {
         for path in &r.missing {
             w::wrap(ui,p,path,w::T_HINT,false);
@@ -540,6 +541,9 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
                 }
             }
             Status::Failed|Status::Interrupted|Status::Paused=>{
+                if can_review && w::button(ui,p,"Проверить файлы",Kind::Soft).clicked() {
+                    choice=Some(Action::ReviewMedia(id));
+                }
                 if r.resumable() && w::button(ui,p,if r.status==Status::Failed{"Повторить"}else{"Продолжить"},Kind::Accent).clicked(){
                     choice=Some(Action::Continue(id));
                 }
@@ -589,6 +593,29 @@ pub(crate) fn request_shutdown()->Result<(),String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_attempts_do_not_claim_reused_version_numbers() {
+        let request = testkit::request(Path::new("prompt"), "Part");
+        let mut row = Record {
+            id: 9, ordinal: 9, batch: 1, status: Status::Failed,
+            forecast: forecast::Spec::from(&request), single_pass:false, saved_frames:0,
+            title: "Момент".into(), source_id:"x".into(), error:String::new(),
+            approved:vec![], review:None, media:vec![], missing:vec![],
+            output:Some("Момент_edit11.mp4".into()), project:None,
+            publication:Some("attempt".into()), superseded:false,
+        };
+        for state in [Status::Failed,Status::Interrupted,Status::Paused,Status::Cancelled,Status::Waiting,Status::Running] {
+            row.status=state;
+            assert_eq!(row_title(&row.title, row.ordinal, row.published_path()),"№9 · Момент");
+        }
+        for state in [Status::Done,Status::FileOnly] {
+            row.status=state;
+            assert_eq!(row_title(&row.title, row.ordinal, row.published_path()),"Версия 11 · Момент");
+        }
+        row.release_attempt();
+        assert!(row.output.is_none() && row.publication.is_none());
+    }
 
     #[test]
     fn discard_prompt_protects_fragments_before_the_index_has_caught_up() {

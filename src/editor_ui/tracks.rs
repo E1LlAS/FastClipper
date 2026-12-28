@@ -122,7 +122,7 @@ impl EditorUi {
                 rows.push(Row{kind,index,rect,track:None});
                 return;
             }
-            let height = if kind == Lane::Sub {32.} else {24.};
+            let height = if kind == Lane::Sub {32. + self.caption_layout().extra_height()} else {24.};
             let rect = Rect::from_min_max(pos2(r.left()+8.,y),pos2(r.right()-8.,y+height));
             if auto { auto_lane=Some(rect); }
             rows.push(Row { kind, index, rect, track });
@@ -154,7 +154,8 @@ impl EditorUi {
             self.e.banners.is_empty() as usize + self.e.texts.is_empty() as usize
         } else { 0 };
         let collapsed=self.e.blurs.iter().filter(|b|b.auto).count().saturating_sub(1);
-        base_height(!self.e.subs.is_empty()) + 28. * (self.e.texts.len()+self.e.blurs.len()-collapsed+self.e.banners.len()
+        base_height(!self.e.subs.is_empty()) + self.caption_layout().extra_height()
+            + 28. * (self.e.texts.len()+self.e.blurs.len()-collapsed+self.e.banners.len()
             +self.e.music.is_some() as usize + empty + self.has_scene_lane() as usize + self.studio_lane_count()) as f32
     }
 

@@ -1,5 +1,5 @@
 //! Public cover images only. No stream playback or account credentials.
-use super::{App, cards};
+use super::{App, cards, task::Job};
 use crate::{twitch, w::Pal};
 use egui::{Id, Ui};
 use std::collections::HashMap;
@@ -160,16 +160,72 @@ impl Covers {
     }
 }
 impl App {
+    pub(super) fn load_vods(&mut self) {
+        let login = self.vod_login.clone();
+        if login.is_empty() {
+            self.say_hint("Сначала добавь канал в панели «Стримеры».");
+            return;
+        }
+        self.vods_for = login.clone();
+        self.vod_covers = Default::default();
+        self.vods_failed = false;
+        self.vods.clear();
+        self.vod_sel = None;
+        self.say(format!("{login}: загружаю список записей…"));
+        // A → B → A may leave two requests for A in flight. Only the
+        // receiver for the current selection may change cards or status.
+        self.vod_job = Some(Job::run(self.editor.ctx(), move |_| {
+            twitch::list_vods(&login, 15)
+        }));
+    }
+
+    pub(super) fn poll_vods(&mut self) {
+        if self.vod_job.is_none() {
+            return;
+        }
+        if self.vods_for != self.vod_login {
+            self.vod_job = None;
+            self.vods_for.clear();
+            if self.status.ends_with("загружаю список записей…") {
+                self.status.clear();
+            }
+            return;
+        }
+        let Some(result) = Job::take(&mut self.vod_job) else {
+            return;
+        };
+        self.vods_failed = result.is_err();
+        match result {
+            Ok(vods) => {
+                if self.status.ends_with("загружаю список записей…") {
+                    self.status = if vods.is_empty() {
+                        format!(
+                            "{}: сохранённых записей нет. Поищи ролик в разделе «Видео».",
+                            self.vod_login
+                        )
+                    } else {
+                        String::new()
+                    };
+                }
+                self.vods = vods;
+            }
+            Err(error) => self.say_err(format!("Записи не загрузились: {error}")),
+        }
+    }
+
     // Reuse thumbnail textures from the isolated FC_TEST profile. Do not query
     // a real channel or load a remote cover for the designer screenshot tour.
     #[cfg(debug_assertions)]
     pub(crate) fn test_local_recordings(&mut self, rows: bool) {
         self.vod_login = self.cfg(|c| {
-            c.streamers.iter().find(|s| !crate::youtube_live::is(&s.login))
-                .map(|s| s.login.clone()).unwrap_or_default()
+            c.streamers
+                .iter()
+                .find(|s| !crate::youtube_live::is(&s.login))
+                .map(|s| s.login.clone())
+                .unwrap_or_default()
         });
         self.vods_for = self.vod_login.clone();
-        self.vods_loading = false;
+        self.vod_job = None;
         self.vods_failed = false;
         self.vod_rows = rows;
         self.vod_sel = None;
@@ -181,8 +237,10 @@ impl App {
         }
         for (i, c) in self.visible(0).into_iter().take(7).enumerate() {
             let id = (200_000_000 + i).to_string();
-            if let Some(super::Thumb::Ready(texture)) = self.thumbs.get(&c.id) {
-                self.vod_covers.entries.insert(id.clone(), Entry::Ready(texture.clone()));
+            if let Some(super::Thumb::Ready(texture, _)) = self.thumbs.get(&c.id) {
+                self.vod_covers
+                    .entries
+                    .insert(id.clone(), Entry::Ready(texture.clone()));
             }
             self.vods.push(twitch::Vod {
                 id,
@@ -237,8 +295,13 @@ impl App {
                     self.vod_sel = Some(v.id.clone());
                     open = resp.double_clicked();
                 }
+                let views = if v.views > 0 {
+                    format!("  ·  Просмотры {}", super::human(v.views))
+                } else {
+                    String::new()
+                };
                 resp.on_hover_text(format!(
-                    "{title}\n{meta}\nДвойной клик открывает разбор записи"
+                    "{title}\n{meta}{views}\nДвойной клик открывает разбор записи"
                 ));
             },
         );
@@ -251,12 +314,8 @@ mod tests {
     use super::*;
     #[test]
     fn supported_cover_hosts_and_sizes() {
-        assert!(public_url(
-            "https://static-cdn.jtvnw.net/cf_vods/v/test.jpg"
-        ));
-        assert!(public_url(
-            "https://images.kick.com/video_thumbnails/123.webp"
-        ));
+        assert!(public_url("https://static-cdn.jtvnw.net/cf_vods/v/test.jpg"));
+        assert!(public_url("https://images.kick.com/video_thumbnails/123.webp"));
         assert!(!public_url("http://images.kick.com/test.png"));
         assert!(!public_url("https://example.com/image.jpg"));
         let mut buf = std::io::Cursor::new(Vec::new());

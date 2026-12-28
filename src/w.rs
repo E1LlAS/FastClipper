@@ -10,7 +10,6 @@ pub const GAP_XS: f32 = 4.0;
 pub const GAP_S: f32 = 8.0;
 pub const GAP_M: f32 = 12.0;
 pub const GAP_L: f32 = 16.0;
-pub const GAP_XL: f32 = 24.0;
 /// Высота любого элемента управления: кнопка, поле, сегменты, список.
 pub const CTL_H: f32 = 32.0;
 /// Кегли: подсказка, обычный текст и кнопки, заголовок блока, заголовок окна.
@@ -357,7 +356,7 @@ pub fn garland_glow(now: f64, k: usize, n: usize) -> f32 {
             // красные и зелёные по очереди
             0 => {
                 let ph = (t / 0.85).fract();
-                let on = ((t / 0.85) as usize + k) % 2 == 0;
+                let on = ((t / 0.85) as usize + k).is_multiple_of(2);
                 let edge = (ph / 0.18).min(1.0);
                 if on { 0.12 + 0.88 * edge } else { 1.0 - 0.88 * edge }
             }
@@ -1164,12 +1163,6 @@ pub(crate) fn icon_hover_for(
     paint_ui_icon(ui, center, base, size, col, Some((id, hovered)));
 }
 
-// Compatibility for the folder-tile follow-up while it is applied independently.
-pub(crate) fn icon_hover(ui: &Ui, center: egui::Pos2, base: char, size: f32, col: Color32, hovered: bool) {
-    let id = ui.next_auto_id().with("folder_tile_icon");
-    icon_hover_for(ui, center, base, size, col, id, hovered);
-}
-
 /// Compact route pickers preserve the native selectable row and reserve a fixed
 /// icon slot. Drawing after the response makes the whole row a hover target.
 pub(crate) fn menu_icon_label(ui: &mut Ui, p: &Pal, current: bool, text: &str) -> Response {
@@ -1197,6 +1190,7 @@ pub(crate) fn menu_icon_label(ui: &mut Ui, p: &Pal, current: bool, text: &str) -
 
 pub mod ui_fonts;
 
+#[cfg(test)]
 pub fn setup_fonts(ctx: &egui::Context) { ui_fonts::setup(ctx,"auto"); }
 
 pub fn f(size: f32) -> FontId {
@@ -1469,7 +1463,7 @@ fn glide_retargets_without_jumps_and_obeys_reduced_motion(){
     let ctx=egui::Context::default();
     let sample=|time:f64,goal:f32,enabled:bool|{
         let mut v=-1.;
-        let _=ctx.run_ui(egui::RawInput{time:Some(time),focused:true,..Default::default()},|ui|{
+        ctx.run_ui(egui::RawInput{time:Some(time),focused:true,..Default::default()},|ui|{
             ui.style_mut().animation_time=if enabled {0.2}else{0.};
             v=glide(ui,Id::unique("rail_test"),goal,0.2);
         }).textures_delta.clear();
@@ -2112,12 +2106,11 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
         let focused = ui.memory(|m| m.has_focus(hid));
         let mut txt = if focused { ui.data(|d| d.get_temp::<String>(hid)).unwrap_or_default() } else { format!("#{}", to_hex(*col)) };
         let r = edit_field(ui,p,true,egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).align(egui::Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
-        if r.changed() {
-            if let Some(c) = parse_hex(&txt) {
-                *col = c;
-                changed = true;
+        if r.changed()
+            && let Some(c) = parse_hex(&txt) {
+            *col = c;
+            changed = true;
             }
-        }
         ui.data_mut(|d| d.insert_temp(hid, txt));
         label(ui, p, "код цвета, например #9146ff", T_HINT, true);
     });
@@ -2284,10 +2277,6 @@ pub fn dot(ui: &Ui, c: egui::Pos2, r: f32, col: Color32) {
     ui.painter().circle_filled(c, r, col);
 }
 
-pub fn outline(ui: &Ui, r: Rect, col: Color32, w: f32, rad: u8) {
-    ui.painter().rect_stroke(r, CornerRadius::same(rad), Stroke::new(w, col), StrokeKind::Inside);
-}
-
 /// Кнопка, которая может быть выключенной на вид: тусклая и без подсветки. Нажатие всё равно приходит,
 /// чтобы показать подсказку, чего не хватает. compact — сжать до иконки, как в `button_compact`.
 pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, compact: bool) -> Response {
@@ -2313,6 +2302,7 @@ pub fn button_exact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, width: f32) ->
     resp
 }
 
+#[cfg(test)]
 pub(crate) fn static_editor_icons<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> R {
     ui_icons::Skin::with_hover_policy(ui, true, draw)
 }
@@ -2637,7 +2627,7 @@ fn glass_segments_have_one_moving_lens_and_no_backing_strip() {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                seg_row(ui, &p, Id::new("optical-tabs"), &["Клипы", "Записи"],
+                seg_row(ui, &p, Id::unique("optical-tabs"), &["Клипы", "Записи"],
                     &mut active, &[90., 90.], false, false);
             });
             // No renderer is attached to this layout-only context.
@@ -2839,7 +2829,7 @@ mod feature_controls_tests {
                 let mut center = egui::Pos2::ZERO;
                 let mut visible = false;
                 let input = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
-                let _ = ctx.run_ui(input, |ui| {
+                ctx.run_ui(input, |ui| {
                     let r = help(ui, &p, "Чувствительность");
                     center = r.rect.center();
                     visible = r.is_tooltip_open();

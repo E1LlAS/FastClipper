@@ -47,11 +47,10 @@ impl Studio {
                     w::T_TEXT,
                     true,
                 );
-                if w::button(ui, p, "Выбрать видео", Kind::Accent).clicked() {
-                    if let Some(info) = pick_files().into_iter().next() {
-                        self.analyze(eng, info, false, 0.);
+                if w::button(ui, p, "Выбрать видео", Kind::Accent).clicked()
+                    && let Some(info) = pick_files().into_iter().next() {
+                    self.analyze(eng, info, false, 0.);
                     }
-                }
             }
             return;
         };
@@ -102,7 +101,7 @@ impl Studio {
                     self.query=Query{text:self.query.text.clone(),..Default::default()};
                     self.error.clear();
                     self.results=Default::default();
-                    submit=!self.query.text.trim().is_empty();
+                    submit = !self.query.text.trim().is_empty();
                 }
             });
             if self.query.mode==2 {

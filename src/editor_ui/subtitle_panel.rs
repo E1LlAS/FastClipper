@@ -546,7 +546,7 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::epaint::Shape::Text(t)
-            if t.galley.text().contains("По ширине кадра"))));
+            if t.galley.text().contains("Размер текста уменьшен"))));
     }
 
     #[test]

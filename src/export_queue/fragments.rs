@@ -131,59 +131,6 @@ impl Workspace {
     }
 }
 
-// Container timestamps may include AAC priming and the final rounded video
-// frame. Neither grows with the length of the project.
-const TIMESTAMP_TOLERANCE:f64=0.1;
-
-pub(crate) fn duration_matches(planned:f64,actual:f64)->bool {
-    planned.is_finite() && planned>0. && actual.is_finite() && actual>0. &&
-        (planned-actual).abs()<=TIMESTAMP_TOLERANCE
-}
-
-fn frames_match(planned:u64,decoded:u64,exact:bool)->bool {
-    // The single-pass clock can round the input and output frame boundaries
-    // independently. Reassembled slices always have an exact frame plan.
-    planned>0 && decoded>0 && decoded.abs_diff(planned)<=if exact {0} else {2}
-}
-
-pub(crate) fn verify(path:&Path,seconds:f64,exact:bool,audio_end:Option<f64>,progress:&Progress) -> Result<(),String>{
-    progress.check()?;
-    let target=(seconds*30.).round() as u64;
-    if !seconds.is_finite() || target==0 || audio_end.is_some_and(|t|!t.is_finite() || t<=0. || t>seconds) {
-        return Err("Не удалось определить длительность дорожек. Проверь монтаж.".into());
-    }
-    let path=path.to_string_lossy();
-    let audio_map=if audio_end.is_some() {"0:a"} else {"0:a?"};
-    let result=progress.ffmpeg(Stage::Verify,seconds,&[
-        "-xerror","-abort_on","empty_output_stream","-err_detect","explode","-i",&path,
-        "-map","0:v:0","-map",audio_map,"-fps_mode","passthrough","-f","null","-"
-    ]);
-    progress.check()?;
-    let frames=progress.snapshot().frame_count;
-    if !ff::ok(&result) || frames==0 {
-        return Err("Полная проверка декодирования не пройдена. Неполное видео не опубликовано.".into());
-    }
-    if !frames_match(target,frames,exact) {
-        let next=if exact {"Выбери «С начала», чтобы собрать клип за один проход."} else {"Проверь исходник и границы монтажа."};
-        return Err(format!("Число кадров не совпало с планом ({frames} вместо {target}). {next}"));
-    }
-    if let Some(end)=audio_end {
-        // A valid video stream can mask an absent or truncated audio tail.
-        // Require an actual decoded audio frame near its own planned end,
-        // which may be earlier than the picture for a banner-only mix.
-        let tail=format!("{:.6}",(end-TIMESTAMP_TOLERANCE).max(0.));
-        let audio=ff::run_stoppable(&[
-            "-xerror","-abort_on","empty_output","-ss",&tail,"-i",&path,
-            "-map","0:a:0","-frames:a","1","-f","null","-",
-        ],&progress.stop,std::time::Duration::from_secs(12));
-        progress.check()?;
-        if !ff::ok(&audio) {
-            return Err("Звуковая дорожка закончилась раньше времени. Проверь источник звука и монтаж.".into());
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Result<f64,String> {
     if !eligible(e) {return Err("С этим монтажом безопасно работать только за один проход. Выбери «С начала».".into());}
     let folder=&work.folder;
@@ -218,7 +165,7 @@ pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Re
             let (pending,handle)=store::PendingFile::create(&file,"mp4").map_err(|err|store::disk_hint(&err))?;
             drop(handle);
             section.render_to(pending.path(),&|_|{},progress)?;
-            verify(pending.path(),duration,true,None,progress)?;
+            verification::verify(pending.path(), duration, true, None, progress)?;
             let (digest,bytes)=signature(&read_locked(pending.path()).map_err(|e|store::disk_hint(&e))?,progress)?;
             let receipt=Receipt {
                 binding:work.binding,
@@ -293,20 +240,6 @@ pub(super) fn clean(dir:&Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn verification_tolerance_does_not_scale_with_duration() {
-        assert!(duration_matches(120.,120.023));
-        assert!(duration_matches(14_400.,14_399.967));
-        for (planned,actual) in [(120.,119.6),(14_400.,14_340.),(60.,60.4),(1.,0.),(1.,f64::NAN)] {
-            assert!(!duration_matches(planned,actual));
-        }
-        assert!(frames_match(3600,3599,false));
-        assert!(!frames_match(3600,3599,true));
-        assert!(!frames_match(3600,3588,false));
-        assert!(!frames_match(432_000,430_200,false));
-        assert!(!frames_match(2,0,false));
-    }
-
     #[test]
     fn audio_expectations_follow_music_banner_speed_and_cuts() {
         let mut edit=Edit{has_audio:false,a:0.,b:20.,dur:20.,speed:2.,..Default::default()};

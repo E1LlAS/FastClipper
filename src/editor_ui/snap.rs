@@ -83,12 +83,11 @@ impl EditorUi {
                 }
             }
         }
-        if !matches!(drag,Music(..) | A(_)) {
-            if let Some(m) = e.music.as_ref() {
-                source(a+m.at);
-                if a+m.at+m.plays() < b { source(a+m.at+m.plays()); }
+        if !matches!(drag,Music(..) | A(_))
+            && let Some(m) = e.music.as_ref() {
+            source(a+m.at);
+            if a+m.at+m.plays() < b { source(a+m.at+m.plays()); }
             }
-        }
         for (i,item) in e.banners.iter().enumerate() {
             if Some(i)==banner || matches!(drag,A(_)) { continue; }
             let mut start = (a+item.t).min(b)+e.shift(i);
@@ -152,12 +151,11 @@ impl EditorUi {
             if right && (mode!=0 || len<=0. || !len.is_finite()) { continue; }
             let raw = if right {edge+len} else {edge};
             let screen = if matches!(drag,LineDrag::Banner(..)) {raw} else {inserted_time(raw,self.e.a,pauses)};
-            if let Some(lock) = previous {
-                if lock.right==right && now < lock.until && (lock.mark.screen-screen).abs() <= near*1.75 {
-                    self.magnet.caught = Some(lock);
-                    return lock.mark.time-raw;
+            if let Some(lock) = previous
+                && lock.right==right && now < lock.until && (lock.mark.screen-screen).abs() <= near*1.75 {
+                self.magnet.caught = Some(lock);
+                return lock.mark.time-raw;
                 }
-            }
             let marks = &self.magnet.marks;
             let at = marks.partition_point(|m| m.screen < screen);
             for &mark in &marks[at.saturating_sub(1)..(at+1).min(marks.len())] {

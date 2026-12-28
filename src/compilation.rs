@@ -50,9 +50,14 @@ pub struct Dialog {
 }
 
 impl Dialog {
-    pub fn new(clips: Vec<Clip>, cfg: &Config) -> Result<Self, String> {
+    pub fn new(clips: Vec<Clip>, cfg: &Config, has_draft: impl Fn(&str) -> bool) -> Result<Self, String> {
         if clips.len() < 2 {
             return Err("Для подборки выбери хотя бы два клипа.".into());
+        }
+        // The compiler only reads rendered files. Draft sources might even
+        // contain parts the editor deliberately cut or covered.
+        if clips.iter().any(|clip| has_draft(&clip.id)) {
+            return Err("В подборке есть черновики. Сначала экспортируй их и выбери видео во вкладке «Готовые», чтобы сохранить монтаж.".into());
         }
         if let Some(clip) = clips.iter().find(|c| c.file().is_none()) {
             return Err(format!("Нет файла клипа «{}». Сначала восстанови его.", clip.title));
@@ -181,15 +186,14 @@ impl Dialog {
                 if let Some(from) = self.dragging {
                     if let Some(pos) = ui.ctx().pointer_hover_pos() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        if let Some(&(to, row)) = row_rects.iter().find(|(_, r)| r.contains(pos)) {
-                            if from != to {
-                                let y = if to > from { row.bottom() } else { row.top() };
-                                ui.painter().hline(row.x_range(), y, egui::Stroke::new(2.0, p.accent));
-                                if ui.input(|i| i.pointer.any_released()) {
-                                    move_item = Some((from, to));
-                                }
+                        if let Some(&(to, row)) = row_rects.iter().find(|(_, r)| r.contains(pos))
+                            && from != to {
+                            let y = if to > from { row.bottom() } else { row.top() };
+                            ui.painter().hline(row.x_range(), y, egui::Stroke::new(2.0, p.accent));
+                            if ui.input(|i| i.pointer.any_released()) {
+                                move_item = Some((from, to));
                             }
-                        }
+                            }
                     }
                     if !ui.input(|i| i.pointer.primary_down()) {
                         self.dragging = None;
@@ -259,6 +263,7 @@ const SAMPLE_RATE: u32 = 48_000;
 
 struct Input {
     path: String,
+    version: store::RecordingVersion,
     dimensions: (u32, u32),
     frames: u64,
     start: f64,
@@ -297,10 +302,12 @@ fn default_audio(voices: &[crate::cinema::Voice]) -> Option<usize> {
 
 fn clip_inputs(clip: &Clip) -> Vec<Input> {
     clip.files.iter().filter(|file| Path::new(file).is_file()).filter_map(|path| {
+        let version = store::RecordingVersion::capture(path).ok()?;
         let (container_duration, dimensions, voices) = crate::ff::editor_info(path);
         let duration = crate::ff::video_duration_hint(path).unwrap_or(container_duration);
         (duration.is_finite() && duration > 0.0 && dimensions.0 > 0 && dimensions.1 > 0).then(|| Input {
             path: path.clone(),
+            version,
             dimensions,
             frames: frames(duration), start: 0.,
             audio_track: default_audio(&voices),
@@ -322,7 +329,8 @@ fn closest_input(inputs: &[Input], size: (u32, u32)) -> &Input {
 fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     let (width, height) = size;
     let frames = input.frames;
-    let samples = frames * u64::from(SAMPLE_RATE / FPS);
+    input.version.verify(&input.path)?;
+    let samples = frames.checked_mul(u64::from(SAMPLE_RATE / FPS)).ok_or("Недопустимая длина фрагмента.")?;
     let video = format!("fps={FPS}:start_time=0,scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=PTS-STARTPTS");
     let audio = format!("aformat=channel_layouts=stereo,aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB");
 
@@ -343,13 +351,18 @@ fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool
     args.push(out.to_string_lossy().into_owned());
     let output = crate::ff::run_monitored(&args, stop, Duration::from_secs(2 * 60 * 60), Some((seconds(frames), progress)));
     if crate::ff::ok(&output) {
-        Ok(())
+        input.version.verify(&input.path)
     } else {
         Err(crate::ff::err_text(&output))
     }
 }
 
 /// Each part already uses the same dimensions, FPS and PCM format. Encode AAC once for the final file.
+fn frame_count<'a>(inputs: impl Iterator<Item = &'a Input>) -> Result<u64, String> {
+    inputs.map(|input| input.frames).try_fold(0u64, u64::checked_add)
+        .filter(|&n| n > 0).ok_or_else(|| "Некорректная длительность подборки.".into())
+}
+
 fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
     let list = work.join("clips.ffconcat");
     let mut contents = String::from("ffconcat version 1.0\n");
@@ -357,7 +370,7 @@ fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, 
         contents.push_str(&format!("file part_{i:06}.nut\nduration {:.9}\n", seconds(input.frames)));
     }
     std::fs::write(&list, contents).map_err(|e| e.to_string())?;
-    let duration = seconds(inputs.iter().map(|input| input.frames).sum());
+    let duration = seconds(frame_count(inputs.iter().copied())?);
     let args = ["-f", "concat", "-safe", "1", "-i", &list.to_string_lossy(),
         "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart", &out.to_string_lossy()];
@@ -371,8 +384,15 @@ fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, 
 
 pub(crate) fn assemble(parts:&[crate::editor_ui::sequence::Part], size:(u32,u32), out:&Path, stop:&AtomicBool, mut progress:impl FnMut(f64)) -> Result<(),String>{
     let work=Workspace::new(out.parent().ok_or("Недоступен каталог монтажа")?)?;
-    let inputs:Vec<_>=parts.iter().map(|p| Input{path:p.path.clone(),dimensions:size,frames:p.len,start:seconds(p.start),audio_track:p.audio}).collect();
-    let total=inputs.iter().map(|p|p.frames).sum::<u64>().max(1) as f64;
+    let inputs: Vec<_> = parts.iter().map(|p| Ok::<_, String>(Input {
+        version: store::RecordingVersion::capture(&p.path)?,
+        path: p.path.clone(),
+        dimensions: size,
+        frames: p.len,
+        start: seconds(p.start),
+        audio_track: p.audio,
+    })).collect::<Result<_, _>>()?;
+    let total = frame_count(inputs.iter())? as f64;
     let mut done=0.;
     for (i,input) in inputs.iter().enumerate(){
         if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
@@ -433,7 +453,7 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
     let mut completed: Vec<(PathBuf, PathBuf, f64)> = Vec::new();
     for (i, size) in formats.iter().copied().enumerate() {
         let inputs: Vec<_> = prepared.iter().map(|inputs| closest_input(inputs, size)).collect();
-        let total_frames: u64 = inputs.iter().map(|input| input.frames).sum();
+        let total_frames = frame_count(inputs.iter().copied())?;
         let mut processed_frames = 0;
         let output_folder = work.0.join(format!("mode_{i}"));
         std::fs::create_dir(&output_folder).map_err(|e| e.to_string())?;
@@ -457,8 +477,8 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
             report("Подборка: сохраняю видео".into(), overall(0.85 + 0.15 * value));
         })?;
         let duration = crate::ff::video_duration_hint(&stage.to_string_lossy()).unwrap_or_else(|| crate::ff::media_duration(&stage.to_string_lossy()));
-        if duration <= 0.0 {
-            return Err("Собранное видео не открылось.".into());
+        if !crate::export_queue::verification::duration_matches(seconds(total_frames), duration) {
+            return Err("Длительность подборки не совпала с монтажом. Проверь исходные файлы.".into());
         }
         let suffix = if size.1 > size.0 { "_9x16" } else { "" };
         completed.push((stage, folder.join(format!("{batch}{suffix}.mp4")), duration));
@@ -477,6 +497,14 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
         ..Default::default()
     };
     clip.rest.insert("compilation".into(), true.into());
+    // One card represents one snapshot. Recheck even the inputs that were
+    // only used by the first format, before committing either output.
+    for size in formats {
+        for alternatives in &prepared {
+            let input = closest_input(alternatives, size);
+            input.version.verify(&input.path)?;
+        }
+    }
     publish_outputs(&mut clip, &completed)?;
     for file in clip.files.clone() {
         let description = Path::new(&file).with_extension("txt");
@@ -558,7 +586,25 @@ mod tests {
             assert!((845. ..=885.).contains(&frequency), "joined {frequency:.1} Hz instead of default 864 Hz");
             assert!(pcm_at("0.92").iter().all(|p| p.unsigned_abs() < 20));
         }
+
+        // Replace clip 1 after the first cut. No format of the second batch should escape.
+        let replaced = std::cell::Cell::new(false);
+        let result = compile(&eng, &clips, "Разные исходники", Format::Both, &cfg, &|step, _| {
+            if step.contains("клип 2 из 2") && !replaced.replace(true) {
+                std::fs::copy(&clips[1].files[0], &clips[0].files[0]).unwrap();
+            }
+        });
+        assert!(replaced.get());
+        assert!(result.err().is_some_and(|s| s.contains("изменилась")));
+        assert_eq!(std::fs::read_dir(work.0.join("Подборки")).unwrap().count(), 4);
     }
+    #[test]
+    fn compilation_refuses_drafts_in_mixed_selection_before_reading_sources() {
+        let clips = ["done", "draft"].map(|id| Clip { id: id.into(), ..Default::default() });
+        let result = Dialog::new(clips.into(), &Config::default(), |id| id == "draft");
+        assert!(result.err().is_some_and(|hint| hint.contains("Готовые")));
+    }
+
     #[test]
     fn compilation_publication_does_not_overwrite_a_collision_and_rolls_back_owned_first_file() {
         let work = Workspace::new(&std::env::temp_dir()).unwrap();

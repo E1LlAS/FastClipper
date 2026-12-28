@@ -2,6 +2,7 @@
 use crate::store::{Clip, Config};
 use serde::{Deserialize, Serialize};
 
+mod context;
 pub(crate) mod install;
 mod media;
 mod ollama;
@@ -9,7 +10,6 @@ mod portable;
 mod queue;
 mod rubric;
 mod speech;
-mod context;
 pub(crate) use context::ClipEdge;
 pub(crate) use media::spoken_text;
 #[cfg(test)]
@@ -21,6 +21,7 @@ pub(crate) const MODEL: &str = "qwen3-vl:2b-instruct";
 pub(crate) const NAME: &str = "Qwen3‑VL 2B Instruct";
 pub(crate) const MAX_SECONDS: f64 = 180.;
 pub(crate) const RULES: &str = "Событие — до 35 баллов, развязка или реакция — до 25, понятность и завершённость — по 15, темп — до 10. У проходных и оборванных моментов есть потолок. Громкость, название и просмотры баллов не добавляют.";
+pub(crate) const REVIEW_HELP: &str = "Кадры и речь оцениваются отдельно. Если доступны оба разбора, более сильный даёт 85% оценки, второй — 15%. Если доступен один, используется его балл. Громкость и просмотры баллов не добавляют.";
 
 pub(crate) fn enabled(cfg: &Config) -> bool {
     cfg.neural_enabled && cfg.rate_clips
@@ -30,25 +31,38 @@ pub(crate) fn enabled(cfg: &Config) -> bool {
 /// same Review field on the final clip and will not submit it a second time.
 pub(crate) struct Shortlist(portable::Session);
 impl Shortlist {
-    pub(crate) fn open(stop:&std::sync::atomic::AtomicBool)->Result<Self,String>{
+    pub(crate) fn open(stop: &std::sync::atomic::AtomicBool) -> Result<Self, String> {
         crate::store::require_neural()?;
-        if stop.load(std::sync::atomic::Ordering::Acquire){return Err("Остановлено.".into());}
-        let session=portable::Session::open(ollama::Local::default(),stop)?;
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Остановлено.".into());
+        }
+        let session = portable::Session::open(ollama::Local::default(), stop)?;
         session.model.ready()?;
         Ok(Self(session))
     }
-    pub(crate) fn evaluate(&self,path:&std::path::Path,event:Option<u64>,gpu:bool,
-                           stop:&std::sync::atomic::AtomicBool,transcript:Option<String>)->Result<Review,String>{
+    pub(crate) fn evaluate(
+        &self,
+        path: &std::path::Path,
+        event: Option<u64>,
+        gpu: bool,
+        stop: &std::sync::atomic::AtomicBool,
+        transcript: Option<String>,
+    ) -> Result<Review, String> {
         use std::sync::atomic::Ordering;
         crate::store::require_neural()?;
-        let mut clip=Clip{src:path.to_string_lossy().into_owned(),..Default::default()};
-        if let Some(at)=event {
-            clip.rest.insert("moment_offset".into(),at.into());
-            clip.rest.insert("source_offset".into(),0.into());
+        let mut clip = Clip {
+            src: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        if let Some(at) = event {
+            clip.rest.insert("moment_offset".into(), at.into());
+            clip.rest.insert("source_offset".into(), 0.into());
         }
-        let (sample,file)=media::take_with_transcript(&clip,transcript,stop)?;
-        if stop.load(Ordering::Acquire) {return Err("Остановлено.".into());}
-        let review=self.0.model.review(&sample,gpu,stop)?;
+        let (sample, file) = media::take_with_transcript(&clip, transcript, stop)?;
+        if stop.load(Ordering::Acquire) {
+            return Err("Остановлено.".into());
+        }
+        let review = self.0.model.review(&sample, gpu, stop)?;
         if stop.load(Ordering::Acquire) || !file.still_owned().unwrap_or(false) {
             return Err("Исходный фрагмент изменился.".into());
         }
@@ -68,18 +82,33 @@ pub(crate) fn eligible(c: &Clip) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Review {
     marks: [u8; 5],
+    #[serde(default = "legacy_scale")]
+    scale: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_marks: Option<[u8; 5]>,
     evidence: String,
     speech: bool,
     #[serde(default)]
     from_speech: bool,
     frames: u8,
 }
+fn legacy_scale() -> u8 {
+    rubric::LEGACY
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum VisualKind {
+    Test,
+    Talk,
+    Routine,
+    Event,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
-    evidence: String,
-    #[serde(default)]
-    basis: String,
+    action: String,
+    basis: Option<VisualKind>,
     event: u8,
     payoff: u8,
     context: u8,
@@ -87,10 +116,50 @@ struct Reply {
     pace: u8,
 }
 
+const ACTION_LIMIT: usize = 110;
+
+// The model can run into its schema limit in the middle of a word.
+// Reject runaway repetitions instead of saving them in the clip tooltip.
+fn observation(raw: &str) -> Result<String, String> {
+    let words: Vec<_> = raw.split_whitespace().collect();
+    if raw.chars().count() > ACTION_LIMIT
+        || words.iter().any(|w| w.chars().count() > 45)
+        || words.windows(4).any(|w| w.iter().all(|word| word == &w[0]))
+    {
+        return Err("Модель не смогла кратко описать событие.".into());
+    }
+    let mut action = words.join(" ");
+    if raw.chars().count() == ACTION_LIMIT
+        && action.ends_with(char::is_alphanumeric)
+        && let Some(space) = action.rfind(' ')
+    {
+        action.truncate(space);
+        action.push('…');
+    }
+    Ok(action)
+}
+
 impl Review {
-    pub(crate) fn points(&self)->i32 { rubric::points(self.marks).unwrap_or_default() }
+    // Both the shortlist and the saved card must use the same result.
+    fn checked_points(&self) -> Option<i32> {
+        let main = rubric::points(self.marks, self.scale)?;
+        let Some(marks) = self.other_marks else {
+            return Some(main);
+        };
+        let other = rubric::points(marks, self.scale)?;
+        if self.scale != rubric::SCALE || !self.speech || other > main {
+            return None;
+        }
+        Some(rubric::combine(main, other))
+    }
+    pub(crate) fn points(&self) -> i32 {
+        self.checked_points().unwrap_or_default()
+    }
+    pub(crate) fn legacy(&self) -> bool {
+        self.scale == rubric::LEGACY
+    }
     fn valid(&self) -> bool {
-        rubric::points(self.marks).is_some()
+        self.checked_points().is_some()
             && (1..=16).contains(&self.frames)
             && self.evidence.chars().count() <= 240
             && self.evidence.chars().filter(|c| c.is_alphabetic()).count() >= 5
@@ -98,18 +167,30 @@ impl Review {
     }
     fn parse(raw: &str, speech: bool, frames: u8) -> Result<Self, String> {
         let v: Reply = serde_json::from_str(raw).map_err(|_| "Модель вернула неполный разбор.")?;
-        match v.basis.as_str() {
-            "visual" => {}
-            "speech" | "" if speech => {}
-            "speech" | "insufficient" if !speech => return Err(
-                "По кадрам мало данных. Для разбора речи установи распознавание в «Нейросетях»."
-                    .into(),
-            ),
-            _ => return Err("Недостаточно данных для оценки этого момента.".into()),
+        let mut marks = [v.event, v.payoff, v.context, v.ending, v.pace];
+        if marks.iter().any(|&v| v > rubric::SCALE) {
+            return Err("Модель вернула балл за пределами шкалы.".into());
+        }
+        // A changing test pattern is not an event. Constrain inconsistent marks
+        // using the observed scene type, before comparing the two channels.
+        match (speech, v.basis) {
+            (false, Some(VisualKind::Test)) => marks = [0; 5],
+            (false, Some(VisualKind::Talk)) => {
+                marks[0] = marks[0].min(2);
+                marks[1] = 0;
+            }
+            (false, Some(VisualKind::Routine)) => {
+                marks[0] = marks[0].min(4);
+                marks[1] = marks[1].min(2);
+            }
+            (false, Some(VisualKind::Event)) | (true, None) => {}
+            _ => return Err("Модель вернула разбор не того типа.".into()),
         }
         let review = Self {
-            marks: [v.event, v.payoff, v.context, v.ending, v.pace],
-            evidence: v.evidence.split_whitespace().collect::<Vec<_>>().join(" "),
+            marks,
+            scale: rubric::SCALE,
+            other_marks: None,
+            evidence: observation(&v.action)?,
             speech,
             from_speech: speech,
             frames,
@@ -128,24 +209,52 @@ impl Review {
     }
     pub(crate) fn detail(&self, first: i32) -> String {
         let [a, b, c, d, e] = self.marks;
-        let inputs = if self.from_speech {
-            "сильнее реплика"
-        } else if self.speech {
-            "сильнее событие в кадре"
+        let scale = self.scale;
+        let main = if self.from_speech {
+            "Речь"
         } else {
-            "по кадрам"
+            "Кадры"
+        };
+        let inputs = if self.legacy() {
+            "Прежняя оценка. Обновить можно в меню «Оценка ИИ».".to_owned()
+        } else if let Some(other) = self.other_marks {
+            let second = if self.from_speech {
+                "Кадры"
+            } else {
+                "Речь"
+            };
+            let strong = rubric::points(self.marks, scale).unwrap_or_default();
+            let weak = rubric::points(other, scale).unwrap_or_default();
+            format!(
+                "{main} {strong} × 85% + {second} {weak} × 15% ≈ {}",
+                self.points()
+            )
+        } else {
+            format!("Только {} · {} из 100", main.to_lowercase(), self.points())
         };
         format!(
-            "{NAME} · {inputs}\n{}\n\nСобытие {a}/4 · Развязка {b}/4 · Контекст {c}/4\nЗавершённость {d}/4 · Темп {e}/4\n\n{RULES}\nПервичная оценка — {first} из 100.",
+            "{NAME}\n{inputs}\n{}\n\n{main} · Событие {a}/{scale} · Развязка {b}/{scale}\nКонтекст {c}/{scale} · Завершённость {d}/{scale} · Темп {e}/{scale}\n\n{RULES}\nПервичная оценка — {first} из 100.",
             self.evidence
         )
     }
 }
 impl Clip {
+    /// The catalog must distinguish an actual zero from no assessment.
+    /// Full recordings and fixed-length slices never show a clip score.
+    pub(crate) fn displayed_rating(&self) -> Option<i32> {
+        if self.is_slice() || self.is_full_recording() {
+            return None;
+        }
+        self.neural_review
+            .as_ref()
+            .and_then(Review::checked_points)
+            .or_else(|| (self.score > 0 || !self.why.trim().is_empty()).then_some(self.score))
+    }
+
     pub(crate) fn rating(&self) -> i32 {
         self.neural_review
             .as_ref()
-            .and_then(|r| rubric::points(r.marks))
+            .and_then(Review::checked_points)
             .unwrap_or(self.score)
     }
     pub(crate) fn rating_grade(&self) -> &str {
@@ -171,17 +280,18 @@ impl Clip {
         }
     }
 }
-// Either channel can carry a complete moment. A webcam with little motion should
-// not dilute a joke, and an unrelated shout should not drown out an on-screen win.
-fn better(visual: Option<Review>, speech: Option<Review>) -> Option<Review> {
-    let heard = speech.is_some();
-    let score = |r: &Review| rubric::points(r.marks).unwrap_or_default();
-    let mut best = match (visual, speech) {
-        (Some(v), Some(s)) if score(&s) > score(&v) => s,
-        (Some(v), _) => v,
-        (_, s) => s?,
-    };
-    best.from_speech = best.speech;
-    best.speech = heard;
-    Some(best)
+// The stronger channel supplies the explanation. Keep the second score too:
+// identical marks in one channel used to erase every difference in the other.
+fn combine_reviews(visual: Option<Review>, speech: Option<Review>) -> Option<Review> {
+    match (visual, speech) {
+        (Some(v), Some(s)) if v.marks == [0; 5] => Some(s),
+        (Some(v), Some(s)) => {
+            let (mut best, other) = if s.points() > v.points() { (s, v) } else { (v, s) };
+            best.from_speech = best.speech;
+            best.speech = true;
+            best.other_marks = Some(other.marks);
+            Some(best)
+        }
+        (v, s) => v.or(s),
+    }
 }

@@ -12,6 +12,8 @@ pub(crate) struct Framing {
     fill_x: f64,
     placements: [Option<[f32; 3]>; 3],
     center_stack: bool,
+    #[serde(default, skip_serializing_if = "EdgeFill::blurred")]
+    pub(super) edges: EdgeFill,
 }
 
 fn portrait(mode: &str) -> bool {
@@ -23,6 +25,7 @@ impl Framing {
         if !portrait(&self.mode) { return; }
         edit.mode.clone_from(&self.mode);
         edit.shape = self.shape;
+        edit.edges = self.edges;
         edit.crop = self.crop;
         edit.alternate_crop = self.alternate_crop;
         edit.fill_x = self.fill_x;
@@ -42,7 +45,7 @@ impl Edit {
             mode: self.mode.clone(), shape: self.shape, crop: self.crop,
             alternate_crop: self.alternate_crop,
             fill_x: self.fill_x, placements: std::array::from_fn(|i| self.placements[i]),
-            center_stack: self.center_stack,
+            center_stack: self.center_stack, edges: self.edges,
         }
     }
 
@@ -77,7 +80,8 @@ impl Edit {
     pub(super) fn scene_geometry(&self, index: usize) -> Option<Edit> {
         let view = self.other_view(index)?;
         // The common case is a moving webcam with only its UVs changing.
-        if self.mode == "split" && view.mode == "split" && self.center_stack == view.center_stack {
+        if self.mode == "split" && view.mode == "split" && self.center_stack == view.center_stack
+            && self.edges == view.edges {
             return None;
         }
         let mut shot = Edit {
@@ -107,6 +111,25 @@ impl Edit {
             return shot.rects.get(index).map(|r| r.shape).unwrap_or_default();
         }
         self.other_view(i).map_or_else(|| self.frame_shape(index), |s| s.shape)
+    }
+
+    /// Batch presets can copy geometry without the edge treatment, or the reverse.
+    pub(crate) fn apply_edges_from(&mut self, original: &Edit) {
+        self.edges = original.edges;
+        for shot in &mut self.scenes {
+            if let Some(view) = &mut shot.framing {
+                let i = original.scene_at(shot.at);
+                view.edges = original.other_view(i).map_or(original.edges, |old| old.edges);
+            }
+        }
+        if let Some(view) = self.scenes.get(self.scene).and_then(|s| s.framing.as_ref())
+            && self.portrait_canvas() {
+            self.edges = view.edges;
+        }
+    }
+
+    pub(crate) fn stable_edges(&self) -> EdgeFill {
+        self.other_view(0).map_or(self.edges, |first| first.edges)
     }
 
     pub(crate) fn crop_at(&self, at: f64) -> Option<Rect4> {
@@ -253,7 +276,7 @@ mod tests {
         e.set_framing("fit");
         assert!(!e.same_camera_shot(0,1));
         e.set_framing("split");
-        e.center_stack=!e.center_stack;
+        e.center_stack = !e.center_stack;
         assert!(!e.same_camera_shot(0,1));
     }
 

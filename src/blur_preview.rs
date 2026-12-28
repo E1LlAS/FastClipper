@@ -3,7 +3,7 @@
 use crate::edit::{Edit, FrameShape, Src};
 use crate::frame_ui;
 use crate::edit::studio::privacy::Style as PrivacyStyle;
-use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2, vec2};
+use egui::{ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2, vec2};
 use std::sync::Arc;
 
 type Frame = (usize, usize, Vec<u8>);
@@ -13,8 +13,7 @@ type Pixel = [u8; 3];
 #[derive(Clone)]
 pub enum Op {
     Image { rect: Rect, rgba: Arc<image::RgbaImage>, alpha: f32 },
-    Region(usize),
-    RegionAt(usize,f64),
+    RegionAt(usize, f64),
     Privacy([f64;4],PrivacyStyle,f64),
     Full,
 }
@@ -90,7 +89,7 @@ fn valid(f: &Frame) -> bool {
 impl Plan {
     #[cfg(test)]
     fn new(edit: &Edit, frame: &Frame, active: &[usize], density: f32) -> Self {
-        let ops: Vec<_> = active.iter().copied().map(Op::Region).collect();
+        let ops: Vec<_> = active.iter().map(|&i| Op::RegionAt(i, edit.mapped_time(0.))).collect();
         Self::ordered(edit,frame,rect([0.,0.,1.,1.]),&ops,density)
     }
 
@@ -124,16 +123,16 @@ impl Plan {
                     }
                     continue;
                 }
-                Op::Region(idx)|Op::RegionAt(idx,_) => {
+                Op::RegionAt(idx, clock) => {
                     let source=source_at.unwrap_or(edit.a);
-                    let clock=match op{Op::RegionAt(_,at)=>*at,_=>edit.mapped_time(source-edit.a)};
+                    let clock = *clock;
                     let Some(blur) = edit.animated_blur(*idx,source,clock) else { continue };
                     let Some((bounds,pad)) = blur.patch(w,h) else { continue };
                     let feather = (pad>0).then(|| (rect(blur.pixel_rect(w,h).unwrap().map(|v|v as f32)),pad as f32));
                     (rect(bounds.map(|v| v as f32)),blur.radius(w,h) as usize,feather)
                 }
                 Op::Privacy([l,t,r,b],effect,strength)=>{
-                    style=*effect;
+                    style = *effect;
                     let roi=rect([(*l*w as f64).floor() as f32-1.,(*t*h as f64).floor() as f32-1.,(*r*w as f64).ceil() as f32+1.,(*b*h as f64).ceil() as f32+1.]).intersect(canvas);
                     if !roi.is_positive(){continue}
                     let radius=(*strength*w.min(h) as f64/1800.).round() as usize;
@@ -377,21 +376,6 @@ fn composite(plan: &Plan, frame: &Frame, stock: Option<&Frame>) -> Vec<Vec<Pixel
 impl BlurPreview {
     pub fn invalidate(&mut self) {self.key=None;}
 
-    pub fn paint(&mut self, pnt: &Painter, r: Rect, edit: &Edit, frame: &Frame,
-                 stock: Option<&Frame>, active: &[usize]) {
-        let ops: Vec<_> = active.iter().copied().map(Op::Region).collect();
-        for (_, texture, dst) in self.paint_ordered(pnt, r, edit, frame, stock, &ops) {
-            pnt.image(texture,dst,rect([0.,0.,1.,1.]),Color32::WHITE);
-        }
-    }
-
-    /// Подготавливает только текстуры размытия. Редактор сам вставляет их
-    /// между резкими слоями в указанных позициях.
-    pub fn paint_ordered(&mut self, pnt: &Painter, r: Rect, edit: &Edit, frame: &Frame,
-                         stock: Option<&Frame>, ops: &[Op]) -> Vec<(usize,egui::TextureId,Rect)> {
-        self.paint_ordered_at(pnt,r,edit,frame,stock,ops,None)
-    }
-
     /// Keep CPU-composited blur registered to the same animated camera crop
     /// that the result painter uses, including a paused playhead.
     pub fn paint_ordered_at(&mut self, pnt:&Painter, r:Rect, edit:&Edit, frame:&Frame,
@@ -488,11 +472,11 @@ mod tests {
             blurs:vec![blur([0.5,0.,1.,1.])],..Edit::default()};
         let screen = rect([80.,40.,112.,56.]);
         let ops = [
-            Op::Region(999),
+            Op::RegionAt(999,0.),
             image_op(rect([96.,40.,98.,56.]),[255,0,0,255],1.),
-            Op::Region(0),
+            Op::RegionAt(0,0.),
             image_op(screen,[0,200,0,128],0.5),
-            Op::Region(0),
+            Op::RegionAt(0,0.),
             image_op(screen,[0,0,255,255],1.),
         ];
         let plan = Plan::ordered(&edit,&frame,screen,&ops,1.);
@@ -512,7 +496,7 @@ mod tests {
         for (x,_,p) in img.enumerate_pixels_mut() {
             if x>=16 {*p=image::Rgba([0,0,255,0]);}
         }
-        let ops=[Op::Image{rect:rect([0.,8.,32.,16.]),rgba:Arc::new(img),alpha:1.},Op::Region(0)];
+        let ops=[Op::Image{rect:rect([0.,8.,32.,16.]),rgba:Arc::new(img),alpha:1.},Op::RegionAt(0,0.)];
         let plan=Plan::ordered(&edit,&frame,screen,&ops,1.);
         assert!(composite(&plan,&frame,None)[0].iter().all(|px|*px==[0,100,0]));
     }
@@ -537,7 +521,7 @@ mod tests {
     #[test]
     fn box_reflects_only_inside_selection_and_layers_accumulate() {
         let mut frame = (16,8,vec![0u8;16*8*3]);
-        for row in frame.2.chunks_exact_mut(16*3) {
+        for row in frame.2.as_chunks_mut::<{ 16*3 }>().0 {
             row[..8*3].fill(255);
             row[8*3] = 255;
         }
@@ -555,8 +539,8 @@ mod tests {
     #[test]
     fn split_camera_shape_and_stock_use_final_coordinates() {
         let mut frame = (64,32,vec![0u8;64*32*3]);
-        for row in frame.2.chunks_exact_mut(64*3) {
-            for (i,pixel) in row.chunks_exact_mut(3).enumerate() {pixel[(i>=32) as usize]=240;}
+        for row in frame.2.as_chunks_mut::<{ 64*3 }>().0 {
+            for (i,pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {pixel[(i>=32) as usize]=240;}
         }
         let stock = (16,9,[0u8,0,220].repeat(16*9));
         let mut edit = Edit {mode:"split".into(),size:(64,32),sdvg:true,sdvg_top:false,sdvg_h:480,

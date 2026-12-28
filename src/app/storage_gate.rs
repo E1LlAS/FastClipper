@@ -142,8 +142,9 @@ impl App {
         if saving_obs && !self.draining_auxiliary {
             self.say_hint("Завершаю сохранение повтора и настроек OBS перед выходом…");
         }
+        let importing = self.poll_desktop_import();
         self.draining_auxiliary =
-            saving_obs || !activity || self.storage_panel.active() || self.drops.preparing();
+            importing || saving_obs || !activity || self.storage_panel.active() || self.drops.preparing();
         if self.draining_auxiliary {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }

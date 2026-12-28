@@ -312,16 +312,15 @@ impl App {
             ui.ctx().request_repaint();
         }
         pick |= file;
-        if pick {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Видео", EXTENSIONS)
-                .pick_file()
+        if pick
+            && let Some(path) = rfd::FileDialog::new()
+            .add_filter("Видео", EXTENSIONS)
+            .pick_file()
             {
-                self.youtube.clear();
-                self.video.set_input(path.to_string_lossy().into_owned());
-                go = true;
+            self.youtube.clear();
+            self.video.set_input(path.to_string_lossy().into_owned());
+            go = true;
             }
-        }
         if go || enter {
             self.submit_video(ui.ctx());
         }
@@ -358,16 +357,9 @@ impl App {
             d.title = video.title.clone();
             d.duration = (video.length > 0).then_some(video.length as f64);
         }
-        let count = self
-            .store
-            .lock()
-            .unwrap()
-            .clips
-            .iter()
-            .chain(self.editor.recording_drafts())
-            .filter(|c| Filter::All.includes(c))
-            .count();
-        let start = !self.video.results && count == 0;
+        let has_videos = library_clips(&self.store.lock().unwrap().clips, self.editor.recording_drafts())
+            .any(|c| Filter::All.includes(c));
+        let start = !self.video.results && !has_videos;
         if start {
             let frame = ui.available_rect_before_wrap();
             let size = vec2((frame.width() - 24.).min(820.), 200.);
@@ -425,7 +417,7 @@ impl App {
                 if w::button(
                     ui,
                     p,
-                    if count > 0 {
+                    if has_videos {
                         "К моим клипам"
                     } else {
                         "Назад"
@@ -434,6 +426,7 @@ impl App {
                 )
                 .clicked()
                 {
+                    self.youtube.cancel_chat_frame();
                     self.video.results = false;
                 }
                 w::label(

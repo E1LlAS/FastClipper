@@ -141,7 +141,16 @@ fn settled(ed: &mut EditorUi) -> egui::FullOutput {
 }
 
 fn click(ed: &mut EditorUi, label: &str) {
-    let pos = visible(&settled(ed), label);
+    let output = settled(ed);
+    let pos = if label == "Отменить" {
+        // The compact header paints a glyph. Hit the actual, visible button
+        // in this pass and keep the same pointer-down/up and undo assertions.
+        let bounds = w::test_button_rect(&ed.ctx, label).expect("undo button not visible");
+        assert!(bounds.width() >= w::CTL_H && bounds.height() >= w::CTL_H - 1.);
+        bounds.center()
+    } else {
+        visible(&output, label)
+    };
     for pressed in [true, false] {
         frame(
             ed,

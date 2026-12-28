@@ -508,6 +508,7 @@ fn in_args(src: &str) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 /// Перекодирует границы с точностью до кадра, включая клипы между ключевыми кадрами.
 pub fn cut_exact(src: &str, start: f64, duration: f64, out: &Path, stop: &AtomicBool) -> Output {
     cut_exact_on_track(src, start, duration, out, stop, None)
@@ -594,12 +595,12 @@ fn slice_probe(file: &Path, intervals: &str, stop: &AtomicBool) -> Option<SliceP
     if stop.load(Ordering::Relaxed) { return None; }
     let exe = ffmpeg()?.with_file_name("ffprobe.exe");
     let exe = if exe.is_file() { exe } else { which("ffprobe.exe")? };
-    let mut child = hide(&mut Command::new(exe)).args([
+    let mut child = crate::ff::spawn_owned(hide(&mut Command::new(exe)).args([
         "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
         "-read_intervals", intervals, "-show_entries",
         "packet=pts,dts,duration,size,pos,flags:stream=codec_name,codec_tag_string,start_pts,time_base,duration_ts,nb_frames,field_order,has_b_frames,nal_length_size,is_avc,pix_fmt:format=format_name,start_time",
         "-of", "json", "-i",
-    ]).arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    ]).arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())).ok()?;
     let stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
     let reader = std::thread::spawn(move || {
@@ -676,7 +677,7 @@ impl SliceCopy {
     fn verify(&self, out: &Path, first: &SlicePacket, ticks: u64, stop: &AtomicBool) -> Option<()> {
         // Проверяем только готовую часть. Один лишний пакет, преролл или пропуск → перекодирование.
         let count = ticks / self.step;
-        if count == 0 || count > 24_000 || ticks % self.step != 0 { return None; }
+        if count == 0 || count > 24_000 || !ticks.is_multiple_of(self.step) { return None; }
         let result = slice_probe(out, &format!("%+#{}", count + 1), stop)?;
         let track = result.streams.first()?;
         if track["time_base"] != format!("1/{}", self.timescale) || track["start_pts"] != 0
@@ -711,7 +712,8 @@ impl SliceCopy {
         if ok(&result) && result.stderr.is_empty() && self.verify(out, first, ticks, stop).is_some() {
             return true;
         }
-        let _ = std::fs::remove_file(out);
+        // The caller owns a reserved staging file. Keep its file identity
+        // through a retry that re-encodes instead of copying packets.
         false
     }
 }
@@ -926,15 +928,15 @@ pub fn export_probe(path:&str, stop:&AtomicBool) -> (f64,(u32,u32),bool) {
 pub(crate) fn probe_info(err:&str, fallback:(u32,u32)) -> (f64,(u32,u32),bool) {
     let dur = regex::Regex::new(r"Duration: (\d+):(\d+):([\d.]+)")
         .unwrap()
-        .captures(&err)
+        .captures(err)
         .map(|m| m[1].parse::<f64>().unwrap_or(0.0) * 3600.0 + m[2].parse::<f64>().unwrap_or(0.0) * 60.0 + m[3].parse::<f64>().unwrap_or(0.0))
         .unwrap_or(0.0);
     let size = regex::Regex::new(r"Video:.*?, (\d{2,5})x(\d{2,5})")
         .unwrap()
-        .captures(&err)
+        .captures(err)
         .and_then(|m| Some((m[1].parse().ok()?, m[2].parse().ok()?)))
         .unwrap_or(fallback);
-    let audio = regex::Regex::new(r"Stream #.*Audio:").unwrap().is_match(&err);
+    let audio = regex::Regex::new(r"Stream #.*Audio:").unwrap().is_match(err);
     (dur, size, audio)
 }
 
@@ -971,9 +973,31 @@ pub fn video_duration_hint(path: &str) -> Option<f64> {
     duration_hint(path,None)
 }
 
-/// На внешнем диске чтение заголовка тоже может задержаться.
-pub fn export_duration(path:&str, stop:&AtomicBool) -> f64 {
-    duration_hint(path,Some(stop)).unwrap_or_else(||export_probe(path,stop).0)
+/// The process monitor can stop a perfectly good file. Report that as a
+/// resource or time limit rather than evidence of broken media.
+pub(crate) fn inspection_failure(out: &Output) -> Option<&'static str> {
+    if memory_error(out.status.code(), &out.stderr) {
+        Some("Не хватило памяти для проверки видео. Снизь число одновременных экспортов и повтори попытку.")
+    } else if out.stderr.starts_with("ffmpeg не запустился".as_bytes()) {
+        Some("Не удалось запустить FFmpeg для проверки. Проверь установку FFmpeg.")
+    } else if stalled(out) || out.stderr.ends_with(PROCESS_TIMEOUT.as_bytes()) {
+        Some("Время проверки видео истекло. Файл не опубликован. Дождись завершения других задач и повтори экспорт.")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn export_duration(path: &str, stop: &AtomicBool) -> Result<f64, String> {
+    if let Some(duration) = duration_hint(path, Some(stop)) {
+        return Ok(duration);
+    }
+    if stop.load(Ordering::Acquire) { return Err("остановлено".into()); }
+    let out = run_stoppable(&["-loglevel", "info", "-i", path], stop, Duration::from_secs(30));
+    if let Some(error) = inspection_failure(&out) { return Err(error.into()); }
+    // With no destination FFmpeg exits unsuccessfully even for a valid header.
+    let seconds = probe_info(&String::from_utf8_lossy(&out.stderr), (0, 0)).0;
+    (seconds.is_finite() && seconds > 0.).then_some(seconds)
+        .ok_or_else(|| "Не удалось прочитать длительность сохранённого видео.".into())
 }
 
 /// Check the declared bounds of our seekable, non-fragmented FFmpeg exports.
@@ -1029,98 +1053,32 @@ fn complete_mkv(mut file: std::fs::File, bytes: u64) -> bool {
     segment > 0 && file.stream_position().ok().and_then(|p|p.checked_add(segment)) == Some(bytes)
 }
 
-// Retry only a timeout issued by our monitor with no preceding decoder
-// errors. Both attempts use the same strict decoder and the same timestamp.
-fn decode_export_edge(position: &str, stop: &AtomicBool, mut check: impl FnMut(Duration) -> Output) -> bool {
-    for limit in [12, 35] {
-        if stop.load(Ordering::Acquire) { return false; }
-        let started = Instant::now();
-        let result = check(Duration::from_secs(limit));
-        let cancelled = stop.load(Ordering::Acquire);
-        if !cancelled && ok(&result) {
-            if limit == 35 {
-                crate::diagnostics::record(format_args!("Проверка кадра | секунда={position} | повтор успешен"));
-            }
-            return true;
-        }
-        let timeout = clean_timeout(&result);
-        let retry = !cancelled && timeout && limit == 12;
-        let reason = if cancelled { "отмена" }
-            else if timeout { "истекло время проверки" }
-            else if memory_error(result.status.code(), &result.stderr) { "нехватка памяти" }
-            else if result.stderr.starts_with("ffmpeg не запустился".as_bytes()) { "ошибка запуска FFmpeg" }
-            else { "ошибка чтения или декодирования" };
-        crate::diagnostics::record(format_args!(
-            "Проверка кадра | секунда={position} | {reason} | код={:?} | {:.2} с из {limit} с | повтор={retry}",
-            result.status.code(), started.elapsed().as_secs_f64()));
-        if !retry { return false; }
+pub(crate) fn complete_container(path: &Path, stop: &AtomicBool) -> bool {
+    if stop.load(Ordering::Acquire) { return false; }
+    let Ok(file) = std::fs::File::open(path) else { return false; };
+    let Ok(metadata) = file.metadata() else { return false; };
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")) {
+        complete_mkv(file, metadata.len())
+    } else {
+        bounded_mp4(file, metadata.len(), stop)
     }
-    false
-}
-
-/// Check the expected bounds and decode two samples. This is not a full scan.
-pub(crate) fn decodes_export_edges(path: &str, duration: f64, stop: &AtomicBool) -> bool {
-    if !duration.is_finite() || duration <= 0.0 || stop.load(Ordering::Acquire) { return false; }
-    let complete = std::fs::File::open(path).ok().and_then(|file| {
-        let bytes = file.metadata().ok()?.len();
-        Some(if path.ends_with(".mkv") { complete_mkv(file, bytes) } else { bounded_mp4(file, bytes, stop) })
-    }).unwrap_or(false);
-    if !complete {
-        crate::diagnostics::record(format_args!("Проверка видео | неполный или нечитаемый контейнер"));
-        return false;
-    }
-    let tail = duration - 0.25_f64.min(duration * 0.5);
-    for position in [0.0, tail] {
-        if stop.load(Ordering::Acquire) { return false; }
-        let position = format!("{position:.6}");
-        let args = [
-            "-xerror", "-abort_on", "empty_output", "-threads", "2",
-            "-ss", &position, "-i", path, "-map", "0:v:0", "-frames:v", "1",
-            "-f", "null", "-",
-        ];
-        if !decode_export_edge(&position, stop, |limit| run_stoppable(&args, stop, limit)) {
-            return false;
-        }
-    }
-    true
 }
 
 #[test]
-fn export_edge_check_retries_only_a_clean_timeout_once() {
-    let stop = AtomicBool::new(false);
-    let failed = |message: String| Output {
-        status: failed_status(), stdout: vec![], stderr: message.into_bytes(),
-    };
-    for recover in [true, false] {
-        let mut limits = vec![];
-        let result = decode_export_edge("3.750000", &stop, |limit| {
-            limits.push(limit.as_secs());
-            if recover && limits.len() == 2 {
-                Output { status: Default::default(), stdout: vec![], stderr: vec![] }
-            } else {
-                failed(format!("\n{PROCESS_TIMEOUT}"))
-            }
-        });
-        assert_eq!(result, recover);
-        assert_eq!(limits, [12, 35]);
+fn inspection_failure_distinguishes_time_and_resource_limits_from_corruption() {
+    let check = |stderr: &str| inspection_failure(&Output {
+        status: failed_status(), stdout: vec![], stderr: stderr.as_bytes().to_vec(),
+    });
+    for note in [PROCESS_TIMEOUT, STALLED] {
+        assert!(check(&format!("\n{note}")).unwrap().contains("Время проверки"));
     }
-    for error in [
-        "Invalid data found".to_owned(), "Cannot allocate memory".into(),
-        "ffmpeg не запустился".into(), format!("corrupt packet\n{PROCESS_TIMEOUT}"),
-    ] {
-        let mut calls = 0;
-        assert!(!decode_export_edge("0", &stop, |_| { calls += 1; failed(error.clone()) }));
-        assert_eq!(calls, 1);
-    }
-    assert!(!decode_export_edge("0", &stop, |_| {
-        stop.store(true, Ordering::Release);
-        failed(format!("\n{PROCESS_TIMEOUT}"))
-    }));
-    assert!(!decode_export_edge("0", &stop, |_| panic!("cancelled before launch")));
+    assert!(check("Cannot allocate memory").unwrap().contains("памяти"));
+    assert!(check("ffmpeg не запустился").unwrap().contains("запустить"));
+    assert_eq!(check("Invalid data found"), None);
 }
 
 #[test]
-fn export_edge_check_rejects_faststart_mp4_with_missing_payload() {
+fn container_rejects_faststart_mp4_with_missing_payload() {
     let Some(probe)=ffmpeg().map(|f| f.with_file_name("ffprobe.exe")).filter(|f| f.is_file())
         .or_else(|| which("ffprobe.exe")) else { return; };
     let dir = crate::live::SessionDir::new("mp4-integrity").unwrap();
@@ -1143,18 +1101,18 @@ fn export_edge_check_rejects_faststart_mp4_with_missing_payload() {
         + last["size"].as_str().unwrap().parse::<usize>().unwrap();
     std::fs::write(&missing_tail,&bytes[..end]).unwrap();
     let stop=AtomicBool::new(false);
-    let secs=export_duration(&clean.to_string_lossy(), &stop);
+    let secs=export_duration(&clean.to_string_lossy(), &stop).unwrap();
     assert!((secs-3.0).abs()<0.01);
-    assert!((export_duration(&torn.to_string_lossy(), &stop)-secs).abs()<0.01);
-    assert!(decodes_export_edges(&clean.to_string_lossy(),secs,&stop));
-    assert!(!decodes_export_edges(&torn.to_string_lossy(),secs,&stop));
-    assert!((export_duration(&missing_tail.to_string_lossy(), &stop)-secs).abs()<0.01);
+    assert!((export_duration(&torn.to_string_lossy(), &stop).unwrap()-secs).abs()<0.01);
+    assert!(complete_container(&clean,&stop));
+    assert!(!complete_container(&torn,&stop));
+    assert!((export_duration(&missing_tail.to_string_lossy(), &stop).unwrap()-secs).abs()<0.01);
     let sample=run(&["-xerror","-abort_on","empty_output","-threads","2","-ss","2.75","-i",&missing_tail.to_string_lossy(),
         "-map","0:v:0","-frames:v","1","-f","null","-"]);
     assert!(ok(&sample),"old video sample was meant to succeed: {}", err_text(&sample));
-    assert!(!decodes_export_edges(&missing_tail.to_string_lossy(),secs,&stop));
+    assert!(!complete_container(&missing_tail,&stop));
     stop.store(true,Ordering::Release);
-    assert!(!decodes_export_edges(&clean.to_string_lossy(),secs,&stop));
+    assert!(!complete_container(&clean,&stop));
 }
 
 #[test]
@@ -1187,7 +1145,7 @@ fn duration_hint(path:&str, stop:Option<&AtomicBool>) -> Option<f64> {
         ]).stdin(Stdio::null());
         let bytes = if let Some(flag)=stop {
             if flag.load(Ordering::Acquire) { return None; }
-            let mut child=cmd.stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+            let mut child=spawn_owned(cmd.stderr(Stdio::null()).stdout(Stdio::piped())).ok()?;
             let mut pipe=child.stdout.take()?;
             let reader=std::thread::spawn(move || {
                 let mut out=Vec::new();
@@ -1258,11 +1216,10 @@ pub fn video_duration_stoppable(path: &str, stop: &AtomicBool) -> f64 {
                 }
             } else if !line.starts_with('#') {
                 let mut fields = line.split(',').skip(2).map(str::trim);
-                if let (Some(pts), Some(len)) = (fields.next(), fields.next()) {
-                    if let (Ok(pts), Ok(len)) = (pts.parse::<f64>(), len.parse::<f64>()) {
-                        last_end = last_end.max(pts + len);
+                if let (Some(pts), Some(len)) = (fields.next(), fields.next())
+                    && let (Ok(pts), Ok(len)) = (pts.parse::<f64>(), len.parse::<f64>()) {
+                    last_end = last_end.max(pts + len);
                     }
-                }
             }
         }
         last_end * time_base
@@ -1311,11 +1268,10 @@ fn read_metadata<T: Send + 'static>(
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line);
-            if let Some(value) = parse(&line) {
-                if tx.send(value).is_err() {
-                    break;
+            if let Some(value) = parse(&line)
+                && tx.send(value).is_err() {
+                break;
                 }
-            }
         }
     });
     let mut last = Instant::now();
@@ -1516,8 +1472,7 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
     }
     let horiz = PathBuf::from(format!("{}.mp4", out_base.to_string_lossy()));
     let vert = PathBuf::from(format!("{}_9x16.mp4", out_base.to_string_lossy()));
-    let (source, handle) = crate::store::PendingFile::create(&horiz, "mp4").map_err(|e| e.to_string())?;
-    drop(handle);
+    let source = crate::store::PendingFile::video(&horiz).map_err(|e| e.to_string())?;
     let source_path = source.path().to_string_lossy().into_owned();
     let mut a = pre;
     a.extend(in_args(src));
@@ -1533,17 +1488,26 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
         return Err("Имя клипа уже занято. Исходный файл не изменён.".into());
     }
     let mut files = vec![];
-    if vertical {
-        let (output, handle) = crate::store::PendingFile::create(&vert, "mp4").map_err(|e| e.to_string())?;
-        drop(handle);
+    let portrait = if vertical {
+        let output = crate::store::PendingFile::video(&vert).map_err(|e| e.to_string())?;
         render_vertical(&source_path, &output.path().to_string_lossy(), mode, true, stop)?;
-        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) { return Err("остановлено".into()); }
-        output.publish_new(&vert).map_err(|e| format!("Не удалось сохранить вертикальный клип: {e}"))?;
         files.push(vert.to_string_lossy().into_owned());
+        Some(output)
+    } else {
+        None
+    };
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err("остановлено".into());
     }
-    if fmt != "vertical" {
-        source.publish_new(&horiz).map_err(|e| format!("Не удалось сохранить клип: {e}"))?;
-        files.push(horiz.to_string_lossy().into_owned());
+    match portrait {
+        Some(output) if fmt == "vertical" => {
+            output.publish_new(&vert).map_err(|e| format!("Не удалось сохранить вертикальный клип: {e}"))?;
+        }
+        other => {
+            source.publish_video(&horiz, other.map(|output| (output, vert.as_path())))
+                .map_err(|e| format!("Не удалось сохранить клип: {e}"))?;
+            files.push(horiz.to_string_lossy().into_owned());
+        }
     }
     Ok(files)
 }
@@ -1578,11 +1542,6 @@ pub fn chat_motion(src: &str, rect: [f32; 4], stop: Option<&AtomicBool>, mut on_
     }
     let quiet = crate::score::median(&frames);
     frames.chunks(4).map(|c| (c.iter().map(|f| (f - quiet).max(0.0)).sum::<f64>() * 2.0).round() as u32).collect()
-}
-
-/// Путь для параметра фильтра ffmpeg: прямые слэши, двоеточие и кавычка экранированы.
-pub fn filter_path(p: &str) -> String {
-    p.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'")
 }
 
 

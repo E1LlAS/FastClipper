@@ -174,7 +174,7 @@ fn tokens(value: &str) -> Vec<String> {
 
 enum Finished {
     Text(Result<(Transcript, bool, SourceVersion), String>),
-    Clip(Result<Outcome, String>),
+    Clip(Result<Box<Outcome>, String>),
 }
 
 const RESULTS_PER_PAGE: usize = 100;
@@ -289,11 +289,13 @@ impl Dialog {
                 self.cached = cached;
                 self.refresh_query();
             }
-            Ok(Finished::Clip(Ok(Outcome::Added(clip)))) => {
-                self.retry=None;
-                self.saved=Some(clip);
-            }
-            Ok(Finished::Clip(Ok(Outcome::Pending(retry)))) => self.retry=Some(retry),
+            Ok(Finished::Clip(Ok(outcome))) => match *outcome {
+                Outcome::Added(clip) => {
+                    self.retry = None;
+                    self.saved = Some(clip);
+                }
+                Outcome::Pending(retry) => self.retry = Some(retry),
+            },
             Ok(Finished::Text(Err(err)) | Finished::Clip(Err(err))) => {
                 if err==STALE_SOURCE {self.index=None;self.source_version=None;self.refresh_query();}
                 self.error=err;
@@ -369,7 +371,7 @@ impl Dialog {
             if let Err(err) = &result {
                 e.log(format!("Клип из текста: {err}"));
             }
-            let _ = tx.send(Finished::Clip(result));
+            let _ = tx.send(Finished::Clip(result.map(Box::new)));
         });
     }
 }
@@ -483,14 +485,13 @@ impl Dialog {
                                                 ui.painter().rect_stroke(response.rect, 8, egui::Stroke::new(1.0, p.muted), egui::StrokeKind::Inside);
                                             }
                                         }
-                                        if response.clicked() && !working {
-                                            if !active {
-                                                self.selected = Some(hit);
-                                                self.saved = None;
-                                                self.preview = None;
-                                                self.preview_error = "";
+                                        if response.clicked() && !working
+                                            && !active {
+                                            self.selected = Some(hit);
+                                            self.saved = None;
+                                            self.preview = None;
+                                            self.preview_error = "";
                                             }
-                                        }
                                     }
                                 });
                         }
@@ -603,7 +604,7 @@ impl Dialog {
             let (tx,rx)=mpsc::channel();
             self.job=Some(rx);
             *self.progress.lock().unwrap()=("Обновляю библиотеку".into(),0.);
-            eng.start(move |e|{let _=tx.send(Finished::Clip(Ok(item.register(&e))));});
+            eng.start(move |e|{let _=tx.send(Finished::Clip(Ok(Box::new(item.register(&e)))));});
         }
         !(close || (!working && modal.should_close()))
     }
@@ -772,6 +773,9 @@ fn save_labeled_clip(eng:&Engine,source:&Source,version:&SourceVersion,cfg:&Conf
         ]),
         ..Default::default()
     };
+    if source.local_file().is_some() {
+        clip.remember_recording(&store::RecordingVersion::from_cache_id(&version.key));
+    }
     clip.remember_source_audio(track);
     claim_search_outputs(&mut clip)?;
 

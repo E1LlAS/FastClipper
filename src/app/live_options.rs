@@ -388,14 +388,13 @@ impl App {
                         }
                     }
                     d.platforms.show(ui,p,&mut d.channels[0],&all);
-                    if !d.editing && s.login != d.channels[0].login {
-                        if let Some(saved) = all.iter().find(|r| r.login == d.channels[0].login) {
-                            d.inherit = saved.live.is_none();
-                            d.live = saved.live.clone().unwrap_or_else(|| common.clone());
-                            d.editing = true;
-                            d.original = saved.login.clone();
+                    if !d.editing && s.login != d.channels[0].login
+                        && let Some(saved) = all.iter().find(|r| r.login == d.channels[0].login) {
+                        d.inherit = saved.live.is_none();
+                        d.live = saved.live.clone().unwrap_or_else(|| common.clone());
+                        d.editing = true;
+                        d.original = saved.login.clone();
                         }
-                    }
                     ui.separator();
                 }
                 if d.channels.len()>1 {

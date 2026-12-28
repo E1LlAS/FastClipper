@@ -29,11 +29,10 @@ fn unpack(bytes: &[u8]) -> Result<Animation, String> {
         || !obj["layers"].as_array().is_some_and(|a| !a.is_empty() && a.len()<=1024) {
         return Err("Нужен квадратный стикер TGS длительностью до 4 секунд.".into());
     }
-    if let Some(assets) = obj["assets"].as_array() {
-        if assets.len()>1024 || assets.iter().any(|a| a.get("p").is_some() || a.get("u").is_some()) {
+    if let Some(assets) = obj["assets"].as_array()
+        && (assets.len()>1024 || assets.iter().any(|a| a.get("p").is_some() || a.get("u").is_some())) {
             return Err("Внешние изображения в TGS не поддерживаются.".into());
         }
-    }
     if obj["fonts"].is_object() || json.contains(&0) { return Err("В TGS нужны только векторные слои.".into()); }
     // Передаём тот же набор проверенных полей без дубликатов ключей.
     let json = serde_json::to_vec(&obj).map_err(|_| "Повреждённый стикер.")?;

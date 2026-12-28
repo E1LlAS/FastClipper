@@ -96,7 +96,7 @@ impl EditorUi {
         }else{
             self.e.markers.push(t);
             self.e.markers.sort_by(f64::total_cmp);
-            self.say(&format!("Маркер · {}",t_fmt(t)));
+            self.say(format!("Маркер · {}",t_fmt(t)));
         }
     }
     pub(super) fn duplicate_layer(&mut self){

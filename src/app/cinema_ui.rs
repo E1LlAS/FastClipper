@@ -8,52 +8,13 @@ use crate::cinema::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::task::Job;
 use std::time::Duration;
 mod chapters;
 mod preview;
 mod qa;
 mod widgets;
 use widgets::*;
-
-struct Job<T> {
-    rx: Receiver<Result<T, String>>,
-    stop: Arc<AtomicBool>,
-}
-impl<T> Drop for Job<T> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-impl<T: Send + 'static> Job<T> {
-    fn run(
-        ctx: &egui::Context,
-        work: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
-    ) -> Self {
-        let ctx = ctx.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::spawn(move || {
-            let r = work(&flag);
-            if tx.send(r).is_ok() {
-                ctx.request_repaint();
-            }
-        });
-        Self { rx, stop }
-    }
-    fn take(job: &mut Option<Self>) -> Option<Result<T, String>> {
-        let item = match job.as_ref()?.rx.try_recv() {
-            Ok(item) => item,
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                Err("Загрузка прервалась. Попробуй ещё раз.".into())
-            }
-            _ => return None,
-        };
-        *job = None;
-        Some(item)
-    }
-}
 
 #[derive(Default)]
 struct Covers {
@@ -1504,8 +1465,10 @@ mod tests {
                         ok = true;
                     }
                     Event::CinemaReady(Err(e)) => panic!("{e}"),
-                    Event::SliceFinished(r) => {
-                        assert_eq!(r.unwrap(), (3, 3));
+                    Event::ClipJobFinished(report) => {
+                        assert_eq!(report.outcome, crate::engine::Outcome::Complete);
+                        assert_eq!((report.saved, report.planned), (3, Some(3)));
+                        assert_eq!(report.destination, crate::engine::Destination::Video);
                         ok = true;
                     }
                     _ => {}

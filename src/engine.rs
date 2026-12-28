@@ -4,7 +4,7 @@ use crate::ff;
 use crate::live::{self, Pending};
 use crate::score;
 use crate::store::{self, Clip, Shared, Streamer};
-use crate::twitch::{self, UserInfo, Vod};
+use crate::twitch::{self, UserInfo};
 use crossbeam_channel::Sender;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -13,9 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod checkpoint;
+mod completed;
+mod input_jobs;
+mod viewer_jobs;
+pub(crate) use completed::{ClipReport, Destination, Outcome};
 mod recording;
 pub(crate) use recording::download_for_editor;
 mod shortlist;
+mod titles;
 pub(crate) use checkpoint::Resume;
 pub(crate) fn pending_recording(source:&RecordingSource)->Option<Resume>{checkpoint::find(source)}
 
@@ -49,11 +54,9 @@ pub enum Event {
     ClipAdded,
     Clips,
     Status,
-    Vods(String, Result<Vec<Vod>, String>),
     RecordingMetadata(u64, f64, Vec<crate::cinema::Voice>),
-    SliceFinished(Result<(usize, usize), String>),
-    Added(Result<UserInfo, String>, bool),
-    YtFrame(Result<(PathBuf, u64), String>),
+    ClipJobFinished(ClipReport),
+    Added(Result<UserInfo, String>),
     Token(Result<Option<twitch::TokenInfo>, String>),
     Stock(Result<PathBuf, String>,u64,Option<String>),
     Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
@@ -95,6 +98,7 @@ pub struct Engine {
     pub stop: Arc<AtomicBool>,
     pub busy: Arc<AtomicUsize>,
     pub(crate) reviews: crate::review::Queue,
+    titles: Arc<Mutex<titles::Queue>>,
     pub(crate) exports: crate::export_queue::Queue,
     shutdown:Arc<AtomicBool>,
     finishing:Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
@@ -215,6 +219,7 @@ impl Engine {
             tx,
             stop: Arc::new(AtomicBool::new(false)),
             reviews: Default::default(),
+            titles: Default::default(),
             exports: Default::default(),
             files: Default::default(),
             busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),
@@ -281,7 +286,9 @@ impl Engine {
             let e2 = e.clone();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job(e2)));
             if r.is_err() {
-                e.log("Задача упала с ошибкой, подробности не сохранились");
+                let problem = "Работа прервалась из-за внутренней ошибки. Проверь журнал и повтори попытку.";
+                e.log(problem);
+                e.emit(Event::Notice(Notice::Error(problem.into())));
             }
             if e.busy.fetch_sub(1, Ordering::SeqCst) == 1 {
                 if e.stopped() {
@@ -347,98 +354,6 @@ impl Engine {
         }
     }
 
-    /// Очередь названий по речи: сначала быстрая модель для всех новых клипов (секунды),
-    /// потом точная проходит их ещё раз в фоне. Один поток на всё: модели не делят процессор.
-    fn title_queue(&self, c: Clip) {
-        use std::collections::VecDeque;
-        static QUEUE: Mutex<(VecDeque<Clip>, VecDeque<(Clip, String)>, bool)> = Mutex::new((VecDeque::new(), VecDeque::new(), false));
-        let Some(files)=self.files.processing() else { return };
-        let mut q = QUEUE.lock().unwrap();
-        q.0.push_back(c);
-        if q.2 {
-            return;
-        }
-        q.2 = true;
-        drop(q);
-        let e = self.clone();
-        std::thread::spawn(move || loop {
-            let _files=&files;
-            let job = {
-                let mut q = QUEUE.lock().unwrap();
-                if let Some(c) = q.0.pop_front() {
-                    Some((c, None))
-                } else if let Some((c, fast)) = q.1.pop_front() {
-                    Some((c, Some(fast)))
-                } else {
-                    q.2 = false;
-                    None
-                }
-            };
-            let Some((c, fast)) = job else { return };
-            match fast {
-                // первый проход: быстрая модель, если есть; точную ставим в очередь следом
-                None if c.rest.contains_key("speech_fast") => {
-                    if crate::subs::have_model("Точнее") {
-                        let t = c.title.clone();
-                        QUEUE.lock().unwrap().1.push_back((c, t));
-                    }
-                }
-                None => {
-                    let quick = crate::subs::have_model("Быстро");
-                    let acc = crate::subs::have_model("Точнее");
-                    let got = if quick { e.speech_title(&c, "Быстро", None) } else { None };
-                    if acc {
-                        QUEUE.lock().unwrap().1.push_back((c, got.unwrap_or_default()));
-                    }
-                }
-                // второй проход: точная модель меняет название, только если его не трогали после быстрого
-                Some(fast) => {
-                    e.speech_title(&c, "Точнее", Some(&fast));
-                }
-            }
-        });
-    }
-
-    /// Ставит клипу название по речи моделью `q`. `only_if` – менять, только если сейчас стоит это название
-    /// (пустое – если быстрого прохода не было: тогда только если название ещё исходное).
-    fn speech_title(&self, c: &Clip, q: &str, only_if: Option<&str>) -> Option<String> {
-        let file = if !c.src.is_empty() && Path::new(&c.src).is_file() { c.src.clone() } else { c.files.first().cloned().unwrap_or_default() };
-        if file.is_empty() {
-            return None;
-        }
-        static NEVER: AtomicBool = AtomicBool::new(false);
-        let words = crate::subs::transcribe(&file, 0.0, c.duration.max(1.0), q, "auto", &NEVER, &|_| {}).ok()?;
-        let title = crate::subs::title_from(&words)?;
-        {
-            let mut s = self.store.lock().unwrap();
-            let k = s.clips.iter_mut().find(|k| k.id == c.id)?;
-            let expect = match only_if {
-                Some(f) if !f.is_empty() => f.to_string(),
-                _ => c.title.clone(),
-            };
-            // человек уже переименовал клип: его название главнее
-            if k.title != expect {
-                return None;
-            }
-            // описание начинается с названия: меняем и его, если человек его ещё не трогал
-            if k.desc.starts_with(&k.title) {
-                k.desc = format!("{title}{}", &k.desc[k.title.len()..]);
-                for f in &k.files {
-                    let path = Path::new(f).with_extension("txt");
-                    // Preserve notes and older unknown sidecars rather than deriving ownership.
-                    let _ = store::write_description(&path, &k.desc);
-                }
-            }
-            k.title = title.clone();
-            if let Err(err)=s.save_catalog() {
-                drop(s);
-                self.log(format!("Заголовок не сохранился на диске. {}",store::disk_hint(&err)));
-            }
-        }
-        self.emit(Event::Clips);
-        Some(title)
-    }
-
     /// Куда класть клип: общая папка / категория (Клипы, Записи, YouTube, Фильмы) / кто / файл.
     fn out_base(&self, cat: &str, login: &str, tag: &str) -> PathBuf {
         Self::output_base(&self.cfg(), cat, login, tag)
@@ -470,14 +385,6 @@ impl Engine {
             return Ok((files.into_iter().filter(|f| *f != horiz).collect(), source));
         }
         Ok((files, horiz))
-    }
-
-    pub fn write_desc(files: &[String], desc: &str) {
-        for f in files {
-            if let Err(err) = store::write_description(&Path::new(f).with_extension("txt"), desc) {
-                crate::diagnostics::record(format_args!("Описание клипа не сохранено. {}", store::disk_hint(&err)));
-            }
-        }
     }
 
     // ----- эфир -----
@@ -533,6 +440,7 @@ impl Engine {
     pub(crate) fn resume_after_cleanup(&mut self) {
         // Old sessions keep their own cancelled tokens.
         self.shutdown = Default::default();
+        self.titles = Default::default();
         self.stop.store(false,Ordering::Release);
         self.status.lock().unwrap().retain(|_,s| !s.rec);
         self.sync_watchers();
@@ -559,472 +467,6 @@ impl Engine {
     pub fn set_status(&self, login: &str, f: impl FnOnce(&mut LiveStatus)) {
         f(self.status.lock().unwrap().entry(login.into()).or_default());
         self.emit(Event::Status);
-    }
-
-    // ----- готовые клипы -----
-
-    pub fn fetch_ready(&self, logins: Vec<String>) {
-        self.start(move |e| e.ready_job(logins));
-    }
-
-    fn ready_job(&self, logins: Vec<String>) {
-        let cfg = self.cfg();
-        // сервер клипов уже не ответил у прошлого стримера: следующего проверяем одним клипом, а не всем списком
-        let mut down: Option<String> = None;
-        let all = logins.len();
-        for (li, login) in logins.into_iter().enumerate() {
-            if self.stopped() {
-                return;
-            }
-            self.progress(format!("{login}: ищу самые просматриваемые клипы"), 0.0);
-            let clips = match twitch::top_clips(&login, &cfg.ready_period, cfg.ready_top) {
-                Ok(c) => c,
-                Err(err) => {
-                    self.log(format!("{login}: не получилось собрать клипы зрителей ({err})"));
-                    continue;
-                }
-            };
-            let known: HashSet<String> = self.store.lock().unwrap().clips.iter().map(|c| c.slug.clone()).collect();
-            let clips: Vec<_> = clips.into_iter().filter(|c| !known.contains(&c.slug)).collect();
-            if clips.is_empty() {
-                self.log(format!("{login}: новых клипов зрителей нет"));
-                continue;
-            }
-            let work = store::tmp_dir().join("ready").join(&login);
-            let _ = std::fs::remove_dir_all(&work);
-            let _ = std::fs::create_dir_all(&work);
-            let mut scored = vec![];
-            let total = clips.len();
-            // сетевые сбои подряд: род причины и (название клипа, причина); строки о них пишем, только если дело не в сервере
-            let mut streak_key = String::new();
-            let mut held: Vec<(String, String)> = vec![];
-            let mut gave_up = false;
-            for (i, c) in clips.into_iter().enumerate() {
-                if self.stopped() {
-                    // остановили посреди сбора: скачанное во временной папке больше не нужно
-                    let _ = std::fs::remove_dir_all(&work);
-                    return;
-                }
-                self.progress(format!("{login}: смотрю клип {} из {total}", i + 1), 0.95 * i as f64 / total as f64);
-                let slug: String = c.slug.chars().take(40).collect();
-                let path = work.join(format!("{}.mp4", store::safe_name(&slug)));
-                let dl = twitch::clip_download_url_q(&c.slug, cfg.ready_quality).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |_| {}));
-                if let Err(err) = dl {
-                    if self.stopped() {
-                        continue;
-                    }
-                    let title: String = c.title.chars().take(30).collect();
-                    let Some(short) = net_fail(&err) else {
-                        self.log(format!("{login}: клип «{title}» не скачался ({err})"));
-                        continue;
-                    };
-                    let key = net_key(&short);
-                    if streak_key != key {
-                        for (t, why) in held.drain(..) {
-                            self.log(format!("{login}: клип «{t}» не скачался ({why})"));
-                        }
-                        streak_key = key;
-                    }
-                    held.push((title, short.clone()));
-                    if down.is_some() {
-                        // второй стример подряд с той же бедой: дальше ждать нечего
-                        let left = all - li - 1;
-                        let tail = if left > 0 { format!(" Остальных стримеров ({left}) пропускаю.") } else { String::new() };
-                        self.log(format!("{login}: клипы зрителей по-прежнему не скачиваются ({short}). Остановил.{tail}"));
-                        let _ = std::fs::remove_dir_all(&work);
-                        self.progress("Клипы зрителей не скачались: сервер клипов недоступен", 0.0);
-                        return;
-                    }
-                    if held.len() >= 3 {
-                        self.log(format!("{login}: клипы зрителей не скачиваются, сервер клипов недоступен ({short}). Остановил, чтобы не ждать впустую. {}.", crate::twitch::net_hint()));
-                        down = Some(short);
-                        gave_up = true;
-                        break;
-                    }
-                    continue;
-                }
-                // скачалось: сервер жив, прежние сбои были случайными
-                down = None;
-                for (t, why) in held.drain(..) {
-                    self.log(format!("{login}: клип «{t}» не скачался ({why})"));
-                }
-                let lv = ff::levels(&path.to_string_lossy(), None, None, Some(&self.stop), |_| {});
-                let age = chrono::DateTime::parse_from_rfc3339(&c.created)
-                    .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 3600.0)
-                    .unwrap_or(24.0);
-                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, &lv);
-                scored.push((sc, why, c, path, None));
-            }
-            if !gave_up {
-                for (t, why) in held.drain(..) {
-                    self.log(format!("{login}: клип «{t}» не скачался ({why})"));
-                }
-            }
-            if self.stopped() {
-                let _ = std::fs::remove_dir_all(&work);
-                return;
-            }
-            if gave_up && scored.is_empty() {
-                let _ = std::fs::remove_dir_all(&work);
-                continue;
-            }
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
-            shortlist::review_viewers(self,&cfg,&mut scored);
-            let mut kept = 0;
-            let n = scored.len();
-            let want = scored.iter().filter(|s| s.0 >= cfg.ready_min as i32).count().min(cfg.ready_keep as usize);
-            for (sc, why, c, path, neural_review) in scored {
-                if kept >= cfg.ready_keep as usize || sc < cfg.ready_min as i32 {
-                    continue;
-                }
-                // «Стоп» во время сохранения: уже сохранённые клипы остаются, остальные не делаем
-                if self.stopped() {
-                    break;
-                }
-                self.progress(format!("{login}: сохраняю клип {} из {want}", kept + 1), 0.95 + 0.05 * kept as f64 / want.max(1) as f64);
-                let tag = format!("{}_{sc}", crate::kick::file_tag(&c.created, &c.slug));
-                match self.save_clip(&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)), None, None) {
-                    Ok((files, src)) => {
-                        let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
-                        let mut clip = Clip {
-                            files,
-                            src,
-                            desc,
-                            login: login.clone(),
-                            source: "Клип зрителей".into(),
-                            neural_review,
-                            title: c.title.clone(),
-                            duration: c.duration.round(),
-                            score: sc,
-                            why,
-                            slug: c.slug.clone(),
-                            url: c.url.clone(),
-                            ..Default::default()
-                        };
-                        add_viewer_time(&mut clip,&c);
-                        clip.rest.insert("views".into(), c.views.into());
-                        if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
-                        if let Err(error)=self.add_owned_clip(clip) {
-                            self.log(&error);
-                            self.progress(error,0.0);
-                            let _=std::fs::remove_dir_all(&work);
-                            return;
-                        }
-                        kept += 1;
-                    }
-                    Err(err) => self.log(format!("{login}: клип не сохранился ({err})")),
-                }
-            }
-            let _ = std::fs::remove_dir_all(&work);
-            if self.stopped() {
-                self.log(format!("{login}: остановлено, клипов зрителей сохранено {kept}"));
-                return;
-            }
-            self.log(format!("{login}: из {n} клипов зрителей оставил {kept} лучших"));
-        }
-        if down.is_some() {
-            self.progress("Клипы зрителей не скачались: сервер клипов недоступен", 0.0);
-        } else {
-            self.progress("Готово", 1.0);
-        }
-    }
-
-    /// Готовый клип Twitch по ссылке: скачивается и попадает в список, дальше его можно открыть в редакторе.
-    pub fn add_twitch_clip(&self, slug: String) {
-        self.start(move |e| e.clip_link_job(slug));
-    }
-
-    fn clip_link_job(&self, slug: String) {
-        let site = crate::kick::clip_site(&slug);
-        self.progress(format!("Клип {site}: узнаю, что это за клип"), 0.05);
-        let info = match twitch::clip_info(&slug) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                self.log(format!("Клип {site}: такого клипа нет. Проверь ссылку."));
-                self.progress("Клип не найден", 0.0);
-                return;
-            }
-            Err(err) => {
-                self.log(format!("Клип {site}: не получилось узнать про клип ({err})"));
-                self.progress(format!("Не получилось: {err}"), 0.0);
-                return;
-            }
-        };
-        if self.store.lock().unwrap().clips.iter().any(|c| c.slug == info.0.slug) {
-            self.log(format!("Клип «{}» уже есть в списке.", info.0.title.chars().take(40).collect::<String>()));
-            self.progress("Этот клип уже в списке", 1.0);
-            return;
-        }
-        let (c, login) = info;
-        let work = store::tmp_dir().join("cliplink");
-        let _ = std::fs::create_dir_all(&work);
-        if self.stopped(){return;}
-        let path=work.join(format!("{:032x}.mp4",rand::random::<u128>()));
-        self.progress(format!("Клип {site}: скачиваю"), 0.1);
-        let dl = twitch::clip_download_url(&c.slug).and_then(|u| twitch::download(&u, &path, Some(&self.stop), |p| self.progress(format!("Клип {site}: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)));
-        if let Err(err) = dl {
-            let _=std::fs::remove_file(&path);
-            self.log(format!("Клип {site}: не скачался ({err})"));
-            self.progress(format!("Не скачался: {err}"), 0.0);
-            return;
-        }
-        if self.stopped(){let _=std::fs::remove_file(&path);return;}
-        self.progress(format!("Клип {site}: сохраняю"), 0.85);
-        let tag = crate::kick::file_tag(&c.created, &c.slug);
-        match Self::save_clip_with_config(&self.cfg(),&path.to_string_lossy(), &self.out_base("Клипы", &login, &store::safe_name(&tag)),(None,None),Some(&self.stop)) {
-            Ok((files, src)) => {
-                let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
-                // клип по ссылке оценивается так же, как собранные клипы зрителей: раньше у него стоял ноль
-                let lv = ff::levels(&src, None, None, Some(&self.stop), |_| {});
-                let age = chrono::DateTime::parse_from_rfc3339(&c.created)
-                    .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 3600.0)
-                    .unwrap_or(24.0);
-                let (sc, why) = score::score_ready_clip(c.views, age, c.duration, &c.title, &c.stream_title, &lv);
-                let mut clip = Clip {
-                    files,
-                    src,
-                    desc,
-                    login: login.clone(),
-                    source: "Клип зрителей".into(),
-                    title: c.title.clone(),
-                    duration: c.duration.round(),
-                    score: sc,
-                    why,
-                    slug: c.slug.clone(),
-                    url: c.url.clone(),
-                    ..Default::default()
-                };
-                add_viewer_time(&mut clip,&c);
-                clip.rest.insert("views".into(), c.views.into());
-                if let Ok(meta) = path.metadata() { clip.rest.insert("download_bytes".into(), meta.len().into()); }
-                if self.stopped(){
-                    for f in clip.files.iter().chain(std::iter::once(&clip.src)){let _=std::fs::remove_file(f);}
-                    let _=std::fs::remove_file(&path);
-                    return;
-                }
-                match self.add_owned_clip(clip) {
-                    Ok(_) => {
-                        self.log(format!("{login}: клип «{}» добавлен по ссылке", c.title.chars().take(40).collect::<String>()));
-                        self.progress("Клип добавлен, он в списке «Клипы»", 1.0);
-                    }
-                    Err(error) => { self.log(&error); self.progress(error,0.0); }
-                }
-            }
-            Err(err) => {
-                self.log(format!("Клип {site}: не сохранился ({err})"));
-                self.progress(format!("Не сохранился: {err}"), 0.0);
-            }
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// Без длины части запускает поиск моментов. Настройки относятся только к этой работе.
-    pub fn cut_recording(&self, source: RecordingSource, cfg: store::Config, part_seconds: Option<u32>) {
-        self.cut_recording_on_track(source, cfg, part_seconds, None);
-    }
-
-    pub(crate) fn cut_recording_on_track(&self, source: RecordingSource, cfg: store::Config, part_seconds: Option<u32>, track: Option<usize>) {
-        self.start_recording(source,cfg,part_seconds,track,None);
-    }
-
-    pub(crate) fn start_recording(&self, source:RecordingSource, cfg:store::Config, part_seconds:Option<u32>,
-                                  track:Option<usize>, resume:Option<Resume>) {
-        self.start(move |e| {
-            if let Some(seconds)=part_seconds {e.slice_recording(source,&cfg,seconds);return;}
-            let began=Instant::now();
-            let work=store::tmp_dir().join("recording").join(format!("{:032x}",rand::random::<u128>()));
-            let outcome=(|| ->Result<usize,String>{
-                std::fs::create_dir_all(&work).map_err(|why|store::disk_hint(&why))?;
-                let continuing=resume.is_some();
-                let mut cp=checkpoint::Checkpoint::begin(&source,&cfg,track,resume)?;
-                if continuing {e.log("Продолжаю разбор записи с сохранённого этапа.");}
-                let count=match &source {
-                    RecordingSource::Twitch(id)=>recording::vod(&e,id,&cfg,&mut cp,&work),
-                    RecordingSource::YouTube(url)=>recording::youtube(&e,url,&cfg,&mut cp,&work),
-                    RecordingSource::FileOrUrl(path)=>recording::movie(&e,path,&cfg,track,&mut cp,&work),
-                }?;
-                if e.stopped(){return Err("остановлено".into());}
-                cp.complete()?;
-                Ok(count)
-            })();
-            let _=std::fs::remove_dir_all(&work);
-            match outcome {
-                Ok(count)=>{
-                    e.log(format!("Разбор завершён. Сохранено клипов: {count}."));
-                    crate::logo::milestones::analyzed(began.elapsed());
-                    e.progress("Готово",1.);
-                }
-                Err(_) if e.stopped()=>{
-                    if checkpoint::find(&source).is_some(){
-                        e.log("Разбор остановлен. Открой эту запись и нажми «Продолжить разбор».");
-                    }
-                }
-                Err(reason)=>{
-                    e.log(format!("Не удалось завершить разбор. {reason}"));
-                    e.progress(reason,0.);
-                }
-            }
-        });
-    }
-
-    pub(crate) fn slice_recording(&self, source: RecordingSource, cfg: &store::Config, seconds: u32) {
-        let batch = format!("{:016x}", rand::random::<u64>());
-        let work = store::tmp_dir().join("slice").join(&batch);
-        let result = std::fs::create_dir_all(&work)
-            .map_err(|err| err.to_string())
-            .and_then(|_| self.slice_job(source, cfg, seconds.max(1), &batch, &work));
-        if let Err(err) = &result {
-            if !self.stopped() {
-                self.log(format!("Нарезка: {err}"));
-            }
-        }
-        let _ = std::fs::remove_dir_all(&work);
-        self.emit(Event::SliceFinished(result));
-    }
-
-    fn slice_job(&self, source: RecordingSource, cfg: &store::Config, seconds: u32, batch: &str, work: &Path) -> Result<(usize, usize), String> {
-        self.progress("Нарезка: открываю видео", 0.02);
-        let download = |url: &str| {
-            extra::download_video(url, work, cfg.quality, &self.stop, |p| {
-                self.progress(format!("Нарезка: скачиваю видео {:.0}%", p * 100.0), 0.02 + p * 0.33);
-            })
-        };
-        let (file, title, login, home, page) = match source {
-            RecordingSource::Twitch(id) => {
-                let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
-                let file = work.join("source.mkv");
-                self.progress(if crate::kick::is_vod(&id) { "Нарезка: скачиваю запись Kick" } else { "Нарезка: скачиваю запись Twitch" }, 0.05);
-                recording::download_vod(self, &id, cfg.quality, &file, info.length)?;
-                (file, info.title, info.login, "Клипы", twitch::vod_page(&id))
-            }
-            RecordingSource::YouTube(url) => {
-                let info = extra::yt_info(&url)?;
-                let file = download(&url)?;
-                (file, info.title, info.channel, "YouTube", url)
-            }
-            RecordingSource::FileOrUrl(src) if src.starts_with("http") => {
-                let info = extra::yt_info(&src)?;
-                let file = download(&src)?;
-                let title = info.title;
-                let login = title.chars().take(30).collect();
-                (file, title, login, "Фильмы", src)
-            }
-            RecordingSource::FileOrUrl(src) => {
-                let file = PathBuf::from(src);
-                let title = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Видео").to_string();
-                let login = title.chars().take(30).collect();
-                (file, title, login, "Фильмы", String::new())
-            }
-        };
-        let src = file.to_string_lossy();
-        let duration = ff::video_duration_stoppable(&src, &self.stop);
-        if duration <= 0.0 {
-            return Err("не удалось определить длительность видео".into());
-        }
-        let total = slice_count(duration, seconds);
-        let digits = total.to_string().len().max(2);
-        let short_title: String = title.chars().take(70).collect();
-        let login: String = login.chars().take(30).collect();
-        let progress_start = if page.is_empty() { 0.02 } else { 0.35 };
-        let vertical = matches!(cfg.format.as_str(), "vertical" | "both");
-        let mut gpu = cfg.gpu_encode;
-        let began = Instant::now();
-        let mut copy = if cfg.format == "horizontal" {
-            ff::SliceCopy::plan(&file, seconds, total, duration, &self.stop)
-        } else { None };
-        let mut saved = 0;
-        for i in 0..total {
-            if self.stopped() {
-                break;
-            }
-            let (start, len) = slice_range(duration, seconds, i);
-            let number = i + 1;
-            let base = Self::output_base(cfg, "Нарезки", &login, &format!("{batch}_{number:0digits$}"));
-            let horiz = if cfg.format == "vertical" {
-                let keep = base.parent().unwrap_or(Path::new(".")).join("исходники");
-                std::fs::create_dir_all(&keep).map_err(|e| e.to_string())?;
-                keep.join(format!("{}.mp4", base.file_name().unwrap_or_default().to_string_lossy()))
-            } else {
-                PathBuf::from(format!("{}.mp4", base.display()))
-            };
-            let vert = PathBuf::from(format!("{}_9x16.mp4", base.display()));
-            let mut last = 0.0_f64;
-            let mut report = |fraction: f64| {
-                last = last.max(fraction);
-                let done = (start + last * len) / duration;
-                let elapsed = began.elapsed().as_secs_f64();
-                let eta = if elapsed >= 4.0 && done > 0.01 && done < 0.999 {
-                    let left = (elapsed * (1.0 - done) / done).ceil() as u64;
-                    format!(" · осталось ≈ {}:{:02}", left / 60, left % 60)
-                } else { String::new() };
-                self.progress(format!("Нарезка: часть {number} из {total} · {:.0}%{eta}", last * 100.0),
-                    progress_start + (1.0 - progress_start) * done);
-            };
-            report(0.0);
-            let was_gpu = gpu;
-            let result = if copy.as_ref().is_some_and(|plan|
-                plan.try_part(i, (start, len), &horiz, &self.stop, &mut report)) {
-                Ok(())
-            } else {
-                if self.stopped() { break; }
-                if copy.take().is_some() {
-                    self.log("Нарезка: не удалось подтвердить точность копирования, продолжаю с перекодированием.");
-                }
-                ff::slice_exact(&src, (start, len), &horiz, vertical.then_some((&vert, cfg.vertical_mode.as_str())),
-                    &mut gpu, &self.stop, &mut report)
-            };
-            if was_gpu && !gpu {
-                self.log("Нарезка: аппаратный кодировщик не принял видео, продолжаю на процессоре.");
-            }
-            match result {
-                Ok(()) => {
-                    let src = horiz.to_string_lossy().into_owned();
-                    let out_duration = ff::video_duration(&src);
-                    if out_duration <= 0.0 || (vertical && ff::video_duration(&vert.to_string_lossy()) <= 0.0) {
-                        let _ = std::fs::remove_file(&horiz);
-                        let _ = std::fs::remove_file(&vert);
-                        self.log(format!("Нарезка: в части {number} нет кадров видео"));
-                        continue;
-                    }
-                    let mut files = vec![];
-                    if vertical {
-                        files.push(vert.to_string_lossy().into_owned());
-                    }
-                    if cfg.format != "vertical" {
-                        files.push(src.clone());
-                    }
-                    report(1.0);
-                    let part_title = format!("Часть {number:0digits$}/{total} · {short_title}");
-                    self.add_owned_clip(Clip {
-                        files,
-                        src,
-                        login: login.clone(),
-                        source: "Нарезка".into(),
-                        title: part_title.clone(),
-                        desc: part_title,
-                        duration: out_duration,
-                        url: page.clone(),
-                        rest: serde_json::Map::from_iter([
-                            ("slice_batch".into(), batch.into()),
-                            ("source_offset".into(), start.into()),
-                            ("recording_duration".into(), duration.into()),
-                            ("recording_quality".into(), cfg.quality.into()),
-                            ("source_length".into(), len.into()),
-                            ("source_path".into(), if page.is_empty() { file.to_string_lossy().into_owned() } else { String::new() }.into()),
-                            ("movie".into(), (home == "Фильмы").into()),
-                            ("home".into(), home.into()),
-                        ]),
-                        ..Default::default()
-                    })?;
-                    saved += 1;
-                }
-                Err(err) if !self.stopped() => self.log(format!("Нарезка: часть {number} не сохранилась ({err})")),
-                Err(_) => break,
-            }
-        }
-        let msg = format!("Нарезка: сохранено {saved} из {total} частей");
-        self.log(&msg);
-        Ok((saved, total))
     }
 
 
@@ -1376,12 +818,11 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                 for (i,&v) in lv.iter().enumerate() {
                     audio.push_back((at+(seg.end-seg.start)*i as f64/lv.len() as f64,v));
                 }
-                if let Some(hit)=audio_hit(&audio,at,opts.sensitivity) {
-                    if t-last_moment>45.0 && t-last_sound>45.0 {
-                        pending.push(Pending::new(hit,"звук",None,&opts));
-                        last_sound=hit;
+                if let Some(hit)=audio_hit(&audio,at,opts.sensitivity)
+                    && t-last_moment>45.0 && t-last_sound>45.0 {
+                    pending.push(Pending::new(hit,"звук",None,&opts));
+                    last_sound=hit;
                     }
-                }
             }
         }
         while audio.front().is_some_and(|a| t-a.0>400.0) { audio.pop_front(); }
@@ -1522,16 +963,31 @@ fn dense_chat_thousand_authors() {
 
 /// Время громкого всплеска в свежем куске или None.
 fn audio_hit(audio: &VecDeque<(f64, f64)>, seg_time: f64, sens: u32) -> Option<f64> {
-    let thr = score::audio_threshold(sens);
-    let hist: Vec<f64> = audio.iter().filter(|(t, v)| seg_time - 180.0 < *t && *t < seg_time && *v > -80.0).map(|x| x.1).collect();
-    let fresh: Vec<(f64, f64)> = audio.iter().copied().filter(|(t, _)| *t >= seg_time).collect();
-    if hist.len() < 30 || fresh.len() < 2 {
+    let history: Vec<_> = audio.iter()
+        .filter(|&&(t, v)| seg_time - 180. < t && t < seg_time && v.is_finite() && v > -80.)
+        .map(|&(_, v)| v)
+        .collect();
+    if history.len() < 30 {
         return None;
     }
-    let base = score::median(&hist);
-    let best = (0..fresh.len() - 1).max_by(|a, b| (fresh[*a].1 + fresh[*a + 1].1).partial_cmp(&(fresh[*b].1 + fresh[*b + 1].1)).unwrap())?;
-    let loud = (fresh[best].1 + fresh[best + 1].1) / 2.0;
-    (loud > -40.0 && loud - base >= thr).then_some(fresh[best].0)
+    let fresh: Vec<_> = audio.iter().copied().filter(|(t, _)| t.is_finite() && *t >= seg_time).collect();
+    let (at, loud) = fresh.windows(2)
+        .filter_map(|pair| {
+            let average = (pair[0].1 + pair[1].1) / 2.;
+            average.is_finite().then_some((pair[0].0, average))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let base = score::median(&history);
+    (loud > -40. && loud - base >= score::audio_threshold(sens)).then_some(at)
+}
+
+#[test]
+fn unavailable_level_does_not_create_a_peak_across_a_gap() {
+    let mut audio: VecDeque<_> = (0..40).map(|t| (t as f64, -48.)).collect();
+    audio.extend([(40., -6.), (41., f64::NAN), (42., -5.), (43., f64::INFINITY)]);
+    assert_eq!(audio_hit(&audio, 40., 50), None);
+    audio.extend([(44., -3.), (45., -4.)]);
+    assert_eq!(audio_hit(&audio, 40., 50), Some(44.));
 }
 
 fn audio_over(audio: &[(f64, f64)], event: f64) -> f64 {
@@ -1547,10 +1003,10 @@ fn audio_over(audio: &[(f64, f64)], event: f64) -> f64 {
 #[test]
 fn live_spikes_need_adjacent_seconds() {
     let mut audio=(0..60).map(|t|(t as f64,-40.)).collect::<Vec<_>>();
-    audio[48].1=-5.;
-    audio[54].1=-6.;
+    audio[48].1 = -5.;
+    audio[54].1 = -6.;
     assert_eq!(audio_over(&audio,50.),0.);
-    audio[49].1=-19.;
+    audio[49].1 = -19.;
     assert_eq!(audio_over(&audio,50.),21.);
 }
 

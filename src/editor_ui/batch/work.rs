@@ -89,7 +89,7 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
         e.studio.remap_blurs(&indices);
         e.track_order.retain_mut(|track|{
             if let crate::edit::VideoTrack::Blur(i)=track {
-                if let Some(Some(n))=indices.get(*i) {*i=*n;} else {return false;}
+                if let Some(Some(n))=indices.get(*i) {*i = *n;} else {return false;}
             }
             true
         });
@@ -98,6 +98,7 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
     }
     check(stop)?;
     e.save_scene();
+    e.check_export_length()?;
     if e.out_dur()<0.5 || !e.out_dur().is_finite() {return Err("После обрезки осталось меньше половины секунды.".into());}
     step("Готовлю кадр из монтажа…".into());
     let image=match preview(&e,stop,step) {

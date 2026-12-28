@@ -121,7 +121,7 @@ mod tests {
                     assert!(contrast_ratio(selected,surface) >= PRIMARY, "selected {theme} {id} {value} frame {step}: {primary:?} {selected:?}");
                     if let Some(ink) = stable { assert_eq!(selected, ink); }
                 }
-                if id != "" && id != "mono" {
+                if !id.is_empty() && id != "mono" {
                     // Direction of dominant hue must survive contrast adjustment.
                     let rgb = |c: Color32| [c.r(),c.g(),c.b()];
                     let src = rgb(p.accent);

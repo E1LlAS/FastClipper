@@ -6,6 +6,8 @@ use crate::editor_ui::file_drop::{self,Payload,Stamp,Target};
 use std::path::PathBuf;
 use std::sync::mpsc::{self,TryRecvError};
 
+const DROP_CHOICE: &str = "Сначала подтверди или отмени добавление предыдущего файла.";
+
 struct Request {
     target:Target,
     files:Vec<PathBuf>,
@@ -84,7 +86,8 @@ fn paint(ui:&Ui,p:&Pal,zone:Rect,action:&str,ok:bool){
 impl App {
     pub(super) fn import_clip_files(&mut self,ui:&Ui,paths:Vec<PathBuf>){
         if paths.is_empty(){return}
-        if self.drops.active(){self.say_hint("Дождись завершения импорта.");return}
+        if self.drops.prompting(){self.say_hint(DROP_CHOICE);return}
+        if self.drops.preparing(){self.say_hint("Дождись завершения импорта.");return}
         self.run_files(ui,Request{target:Target::Clips,files:unique(paths),stamp:None,confirm:None,selected:0});
     }
     pub(super) fn file_drops(&mut self,ui:&mut Ui,p:&Pal,rect:Rect,now:f64){
@@ -110,7 +113,9 @@ impl App {
             ui.input(|i|i.raw.hovered_files.iter().filter_map(|f|f.path.clone()).collect())
         });
         let mut skipped = 0;
-        let result=if self.drops.active() || self.opening_editor.is_some() || self.video_tools.prompting(){
+        let result=if self.drops.prompting(){
+            Err(DROP_CHOICE.into())
+        }else if self.drops.preparing() || self.opening_editor.is_some() || self.video_tools.prompting(){
             Err("Дождись завершения импорта.".into())
         }else if ui.ctx().memory(|m|m.top_modal_layer()).is_some_and(|layer|self.tab!=1 || !self.editor.drop_modal_allowed(layer,base)){
             Err("Закрой открытое окно перед импортом.".into())
@@ -179,10 +184,16 @@ impl App {
                     cancel=w::button(ui,p,"Отмена",Kind::Soft).clicked();
                 });
             });
+        if !accept && !cancel && !modal.should_close(){
+            self.drops.prompt=Some(req);
+            return;
+        }
+        if self.status==DROP_CHOICE {self.status.clear();}
+        if self.toast.as_ref().is_some_and(|t|t.text==DROP_CHOICE){self.toast=None;}
         if accept{
             if select{req.files=vec![req.files.remove(req.selected)];}
             self.run_files(ui,req);
-        }else if !cancel && !modal.should_close(){self.drops.prompt=Some(req)}
+        }
     }
 
     fn run_files(&mut self,ui:&Ui,req:Request){
@@ -243,7 +254,7 @@ impl App {
                 if changed{self.say_hint(format!("{msg}. Текущий проект остался открыт."));return}
                 if self.tab==1 && open{
                     if files.len()==1{self.open_editor(files.first().cloned(),now)}
-                    else if let Err(message)=self.editor.open_many(&files){self.say_err(message);return}
+                    else { self.open_editor_group(files, now); return; }
                 }
                 self.say_ok(msg)
             }
@@ -284,16 +295,16 @@ fn catalog(engine:&Engine,files:Vec<PathBuf>)->Result<Ready,String>{
     if rows.is_empty(){return Err(video_error(single.as_deref(),true))}
     let keys=crate::store::ImportKeys::for_batch(&engine.store,&rows);
     if engine.stopped(){return Err("Импорт отменён.".into())}
-    let (clips,new)={
-        let mut s=engine.store.lock().unwrap();
-        let before=s.clips.len();
-        let ids=s.import_batch(rows,&keys).map_err(|e|format!("Не удалось сохранить импорт. {}",store::disk_hint(&e)))?;
-        let new=s.clips[..s.clips.len().saturating_sub(before)].iter().map(|c|c.id.clone()).collect::<Vec<_>>();
-        let clips=ids.iter().filter_map(|id|s.clips.iter().find(|c|&c.id==id).cloned()).collect::<Vec<_>>();
-        (clips,new)
+    let (clips, batch) = {
+        let mut s = engine.store.lock().unwrap();
+        let batch = s.import_batch(rows, &keys)
+            .map_err(|e|format!("Не удалось сохранить импорт. {}",store::disk_hint(&e)))?;
+        let by_id: std::collections::HashMap<_,_> = s.clips.iter().map(|c| (&c.id, c)).collect();
+        let clips = batch.ids.iter().filter_map(|id| by_id.get(id).copied().cloned()).collect();
+        (clips, batch)
     };
-    let added=new.len();
-    engine.reviews.submit(&engine.store,new);
+    let added = batch.added;
+    engine.reviews.submit(&engine.store, batch.review);
     engine.emit(Event::Clips);
     Ok(Ready::Clips{files:clips,added,invalid})
 }

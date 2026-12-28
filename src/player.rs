@@ -464,7 +464,7 @@ impl Player {
             Some(filter)
         };
         c.arg(&self.path);
-        self.spare = c.stdin(std::process::Stdio::null()).spawn().ok().map(|child| (child, filter));
+        self.spare = crate::ff::spawn_owned(c.stdin(std::process::Stdio::null())).ok().map(|child| (child, filter));
     }
 
     pub fn stop(&mut self) {
@@ -559,11 +559,10 @@ impl Player {
                 return Some(f);
             }
             // первый кадр готов: теперь можно пускать звук, они начнут вместе
-            if let Some(a) = &self.audio {
-                if !a.gate_open() {
-                    a.open_gate();
+            if let Some(a) = &self.audio
+                && !a.gate_open() {
+                a.open_gate();
                 }
-            }
             let now = self.clock_now();
             // пока звук не пошёл, часы стоят на начале: первый кадр показывается сразу, второй ждёт звук
             if f.pos > now + 0.02 {

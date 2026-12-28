@@ -24,9 +24,8 @@ impl App {
         self.set_cfg(|cfg| {
             next = remove(&mut cfg.streamers, owner, selected);
             cfg.desktop.replace_channel(owner,next.as_deref());
-            if cfg.folded_cards.remove(owner) {
-                if let Some(key)=&next { cfg.folded_cards.insert(key.clone()); }
-            }
+            if cfg.folded_cards.remove(owner)
+                && let Some(key)=&next { cfg.folded_cards.insert(key.clone()); }
         });
         self.eng.sync_watchers();
         if selected.contains(&self.vod_login) {

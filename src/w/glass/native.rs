@@ -179,93 +179,6 @@ impl GlassCombo for egui::ComboBox<'_> {
     }
 }
 
-#[cfg(test)]
-mod arrow_tests {
-    use super::*;
-
-    #[test]
-    fn arrow_keeps_its_slot_and_points_to_the_requested_side() {
-        let ctx = egui::Context::default();
-        let center = pos2(43.25, 30.5);
-        let arrow = MenuArrow {
-            painter: ctx.layer_painter(egui::LayerId::background()),
-            rect: Rect::from_center_size(center, Vec2::splat(14.)),
-            ink: Color32::WHITE,
-        };
-        let points = |hover, turn| {
-            let Shape::Path(path) = arrow.shape(hover, turn) else { panic!("expected triangle") };
-            assert_eq!(path.points.len(), 3);
-            assert_eq!(path.fill, arrow.ink);
-            assert!(path.points.iter().all(|&pt| arrow.rect.contains(pt)));
-            path.points
-        };
-        for i in 0..=20 {
-            let hover = i as f32 / 20.;
-            for step in 0..=50 {
-                points(hover, Some(step as f32 / 50.));
-            }
-            let down = points(hover, Some(0.))[2] - center;
-            let up = points(hover, Some(1.))[2] - center;
-            let right = points(hover, None)[2] - center;
-            assert!(down.y > 0. && up.y < 0. && (up + down).length() < 0.001);
-            assert!(right.x > 0. && right.y.abs() < 0.001);
-        }
-        assert!(points(0.5, Some(0.))[2].y > points(0., Some(0.))[2].y + 0.5);
-    }
-
-    #[test]
-    fn arrow_hover_and_open_are_independent_and_reduced_motion_snaps() {
-        let ctx = egui::Context::default();
-        let frame = |time, over, open, duration| {
-            let mut pose = (0., None);
-            let input = egui::RawInput { time: Some(time), focused: true, ..Default::default() };
-            ctx.run_ui(input, |ui| {
-                ui.style_mut().animation_time = duration;
-                pose = MenuArrow::pose(ui, Id::unique("first"), true, over, Some(open));
-                let other = MenuArrow::pose(ui, Id::unique("second"), true, false, Some(false));
-                assert_eq!(other, (0., Some(0.)));
-            }).textures_delta.clear();
-            pose
-        };
-        assert_eq!(frame(0., false, false, 0.2), (0., Some(0.)));
-        frame(0.01, true, false, 0.2);
-        assert_eq!(frame(0.3, true, false, 0.2), (1., Some(0.)));
-        frame(0.31, true, true, 0.2);
-        let turn = frame(0.36, true, true, 0.2).1.unwrap();
-        assert!(turn > 0. && turn < 1.);
-        assert_eq!(frame(0.37, true, true, 0.), (0., Some(1.)));
-        assert_eq!(frame(0.38, true, false, 0.), (0., Some(0.)));
-    }
-
-    #[test]
-    fn native_and_animated_arrow_widgets_have_identical_ids_and_hit_areas() {
-        for theme in ["dark", "light", "glass_dark", "glass_light"] {
-            let ctx = egui::Context::default();
-            crate::w::apply_style(&ctx, &crate::w::palette_with(theme, "", ""));
-            let frame = |custom| {
-                let mut hits = Vec::new();
-                ctx.run_ui(egui::RawInput::default(), |ui| {
-                    hits.clear();
-                    let combo = egui::ComboBox::from_id_salt("fields").selected_text("Пример").width(176.);
-                    let out = if custom { combo.show_combo(ui, |_| ()) } else { combo.show_ui(ui, |_| ()) };
-                    hits.push((out.response.id, out.response.rect));
-                    let label = "Цветная метка";
-                    let button = if custom {
-                        let atom = MenuArrow::submenu_atom(ui.spacing().icon_width, Rc::default());
-                        egui::Button::new(label).right_text(atom)
-                    } else {
-                        egui::containers::menu::SubMenuButton::new(label).button
-                    };
-                    let response = ui.add(button);
-                    hits.push((response.id, response.rect));
-                }).textures_delta.clear();
-                hits
-            };
-            assert_eq!(frame(false), frame(true), "{theme}");
-        }
-    }
-}
-
 pub(crate) trait GlassUi {
     fn fc_button<'a>(&mut self, text: impl egui::IntoAtoms<'a>) -> Response;
     fn fc_menu<'a, R>(
@@ -496,5 +409,92 @@ pub(crate) fn paint_overlay_surfaces(ctx: &egui::Context, p: &Pal) {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod arrow_tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keeps_its_slot_and_points_to_the_requested_side() {
+        let ctx = egui::Context::default();
+        let center = pos2(43.25, 30.5);
+        let arrow = MenuArrow {
+            painter: ctx.layer_painter(egui::LayerId::background()),
+            rect: Rect::from_center_size(center, Vec2::splat(14.)),
+            ink: Color32::WHITE,
+        };
+        let points = |hover, turn| {
+            let Shape::Path(path) = arrow.shape(hover, turn) else { panic!("expected triangle") };
+            assert_eq!(path.points.len(), 3);
+            assert_eq!(path.fill, arrow.ink);
+            assert!(path.points.iter().all(|&pt| arrow.rect.contains(pt)));
+            path.points
+        };
+        for i in 0..=20 {
+            let hover = i as f32 / 20.;
+            for step in 0..=50 {
+                points(hover, Some(step as f32 / 50.));
+            }
+            let down = points(hover, Some(0.))[2] - center;
+            let up = points(hover, Some(1.))[2] - center;
+            let right = points(hover, None)[2] - center;
+            assert!(down.y > 0. && up.y < 0. && (up + down).length() < 0.001);
+            assert!(right.x > 0. && right.y.abs() < 0.001);
+        }
+        assert!(points(0.5, Some(0.))[2].y > points(0., Some(0.))[2].y + 0.5);
+    }
+
+    #[test]
+    fn arrow_hover_and_open_are_independent_and_reduced_motion_snaps() {
+        let ctx = egui::Context::default();
+        let frame = |time, over, open, duration| {
+            let mut pose = (0., None);
+            let input = egui::RawInput { time: Some(time), focused: true, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.style_mut().animation_time = duration;
+                pose = MenuArrow::pose(ui, Id::unique("first"), true, over, Some(open));
+                let other = MenuArrow::pose(ui, Id::unique("second"), true, false, Some(false));
+                assert_eq!(other, (0., Some(0.)));
+            }).textures_delta.clear();
+            pose
+        };
+        assert_eq!(frame(0., false, false, 0.2), (0., Some(0.)));
+        frame(0.01, true, false, 0.2);
+        assert_eq!(frame(0.3, true, false, 0.2), (1., Some(0.)));
+        frame(0.31, true, true, 0.2);
+        let turn = frame(0.36, true, true, 0.2).1.unwrap();
+        assert!(turn > 0. && turn < 1.);
+        assert_eq!(frame(0.37, true, true, 0.), (0., Some(1.)));
+        assert_eq!(frame(0.38, true, false, 0.), (0., Some(0.)));
+    }
+
+    #[test]
+    fn native_and_animated_arrow_widgets_have_identical_ids_and_hit_areas() {
+        for theme in ["dark", "light", "glass_dark", "glass_light"] {
+            let ctx = egui::Context::default();
+            crate::w::apply_style(&ctx, &crate::w::palette_with(theme, "", ""));
+            let frame = |custom| {
+                let mut hits = Vec::new();
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    hits.clear();
+                    let combo = egui::ComboBox::from_id_salt("fields").selected_text("Пример").width(176.);
+                    let out = if custom { combo.show_combo(ui, |_| ()) } else { combo.show_ui(ui, |_| ()) };
+                    hits.push((out.response.id, out.response.rect));
+                    let label = "Цветная метка";
+                    let button = if custom {
+                        let atom = MenuArrow::submenu_atom(ui.spacing().icon_width, Rc::default());
+                        egui::Button::new(label).right_text(atom)
+                    } else {
+                        egui::containers::menu::SubMenuButton::new(label).button
+                    };
+                    let response = ui.add(button);
+                    hits.push((response.id, response.rect));
+                }).textures_delta.clear();
+                hits
+            };
+            assert_eq!(frame(false), frame(true), "{theme}");
+        }
     }
 }

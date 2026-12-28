@@ -25,13 +25,12 @@ pub const COLORS: &[(&str, [u8; 3])] = &[
 
 /// Цвет по названию из списка или свой цвет в виде «#rrggbb» (из палитры).
 pub fn color(name: &str) -> [u8; 3] {
-    if let Some(h) = name.strip_prefix('#') {
-        if h.len() == 6 {
-            if let Ok(v) = u32::from_str_radix(h, 16) {
-                return [(v >> 16) as u8, (v >> 8) as u8, v as u8];
-            }
+    if let Some(h) = name.strip_prefix('#')
+        && h.len() == 6 {
+        if let Ok(v) = u32::from_str_radix(h, 16) {
+            return [(v >> 16) as u8, (v >> 8) as u8, v as u8];
         }
-    }
+        }
     COLORS.iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or([255, 255, 255])
 }
 
@@ -342,51 +341,6 @@ pub fn font(name: &str) -> Option<Arc<FontVec>> {
     f
 }
 
-#[cfg(test)]
-mod import_tests {
-    use super::*;
-
-    struct Tmp(PathBuf);
-    impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-
-    #[test]
-    fn imports_two_different_faces_with_the_same_file_name_without_replacing_either() {
-        let temp = Tmp(std::env::temp_dir().join(format!("fc-font-import-{:016x}", rand::random::<u64>())));
-        for name in ["one", "two"] { std::fs::create_dir_all(temp.0.join(name)).unwrap(); }
-        let mut candidates = egui::FontDefinitions::default().font_data.into_values().filter(|data| {
-            ab_glyph::FontRef::try_from_slice(data.font.as_ref().as_ref()).is_ok()
-        });
-        let a = candidates.next().unwrap();
-        let b = candidates.find(|data| data.font.as_ref().as_ref() != a.font.as_ref().as_ref()).unwrap();
-        let f1 = temp.0.join("one/face.ttf");
-        let f2 = temp.0.join("two/face.ttf");
-        let dest = temp.0.join("owned");
-        std::fs::write(&f1, a.font.as_ref().as_ref()).unwrap();
-        std::fs::write(&f2, b.font.as_ref().as_ref()).unwrap();
-        let p1 = import_copy(&dest, &f1).unwrap();
-        let p2 = import_copy(&dest, &f2).unwrap();
-        assert_ne!(p1, p2);
-        assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&f1).unwrap());
-        assert_eq!(std::fs::read(&p2).unwrap(), std::fs::read(&f2).unwrap());
-        assert_eq!(import_copy(&dest, &f1).unwrap(), p1);
-        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
-        let entries = &mut vec![];
-        scan_dir(&dest, 1, true, entries);
-        assert_eq!(entries.len(), 2);
-    }
-
-    #[test]
-    fn refreshing_the_render_font_list_clears_stale_hits_and_remembered_misses() {
-        let key = (PathBuf::from("face.ttf"), 1, false);
-        let mut state = FontState::default();
-        state.loaded.insert(key, None);
-        state.refresh(vec![]);
-        assert!(state.loaded.is_empty());
-        assert_eq!(state.generation, 1);
-        assert!(state.list.as_ref().unwrap().is_empty());
-    }
-}
-
 /// Ширина строки в пикселях.
 pub fn width(f: &FontVec, size: f32, text: &str) -> f32 {
     let sf = f.as_scaled(PxScale::from(size));
@@ -560,5 +514,50 @@ pub fn fill_rounded(img: &mut RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, r: 
                 blend(img, x, y, [c[0], c[1], c[2]], a * c[3] as f32 / 255.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn imports_two_different_faces_with_the_same_file_name_without_replacing_either() {
+        let temp = Tmp(std::env::temp_dir().join(format!("fc-font-import-{:016x}", rand::random::<u64>())));
+        for name in ["one", "two"] { std::fs::create_dir_all(temp.0.join(name)).unwrap(); }
+        let mut candidates = egui::FontDefinitions::default().font_data.into_values().filter(|data| {
+            ab_glyph::FontRef::try_from_slice(data.font.as_ref().as_ref()).is_ok()
+        });
+        let a = candidates.next().unwrap();
+        let b = candidates.find(|data| data.font.as_ref().as_ref() != a.font.as_ref().as_ref()).unwrap();
+        let f1 = temp.0.join("one/face.ttf");
+        let f2 = temp.0.join("two/face.ttf");
+        let dest = temp.0.join("owned");
+        std::fs::write(&f1, a.font.as_ref().as_ref()).unwrap();
+        std::fs::write(&f2, b.font.as_ref().as_ref()).unwrap();
+        let p1 = import_copy(&dest, &f1).unwrap();
+        let p2 = import_copy(&dest, &f2).unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&f1).unwrap());
+        assert_eq!(std::fs::read(&p2).unwrap(), std::fs::read(&f2).unwrap());
+        assert_eq!(import_copy(&dest, &f1).unwrap(), p1);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+        let entries = &mut vec![];
+        scan_dir(&dest, 1, true, entries);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn refreshing_the_render_font_list_clears_stale_hits_and_remembered_misses() {
+        let key = (PathBuf::from("face.ttf"), 1, false);
+        let mut state = FontState::default();
+        state.loaded.insert(key, None);
+        state.refresh(vec![]);
+        assert!(state.loaded.is_empty());
+        assert_eq!(state.generation, 1);
+        assert!(state.list.as_ref().unwrap().is_empty());
     }
 }

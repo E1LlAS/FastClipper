@@ -126,7 +126,7 @@ impl EditorUi {
             // Use wider detected bounds only when they contain this crop.
             // A manually selected second webcam never inherits the first one.
             if cam[0]<=base[0] && cam[1]<=base[1] && cam[2]>=base[2] && cam[3]>=base[3] {
-                limit=*cam;
+                limit = *cam;
             }
         }
         let (tx,result)=std::sync::mpsc::channel();

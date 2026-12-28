@@ -450,7 +450,7 @@ impl Track {
         }
         self.overlay_source_commands(source, track);
         if self.has_chat && self.points.iter().any(|p| p.chat_missing) {
-            engine.log("История чата загружена частично. Пропуски отмечены на карте.".to_owned());
+            engine.log("История чата загружена частично. Пропуски отмечены на карте.");
         }
         if self.has_audio && !self.has_model && engine.cfg().live_for(&self.login).weights.neural {
             self.warning = "Анализ YAMNet не выполнен. Доступны измерения громкости.".into();
@@ -663,7 +663,7 @@ mod tests {
             marker_only: true,
         };
         let source = Source::Twitch("123".into());
-        map.overlay_marks(&source, &[mark.clone()]);
+        map.overlay_marks(&source, std::slice::from_ref(&mark));
         assert_eq!(map.peaks(Layers::default(), &Weights::default())[0].0, 30);
         assert!(
             map.peaks(

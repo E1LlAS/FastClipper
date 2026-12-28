@@ -126,6 +126,7 @@ pub(super) fn visual_layout_key(e:&Edit)->String {
     // No dependence on the current playhead/selected scene or authored masks.
     let (mode,shape,crop,x,placements,center)=e.stable_framing();
     let mut layout=format!("{:?}",(e.size,mode,shape,crop,(x,placements,center),frames,&e.scenes,e.sdvg,e.sdvg_top,e.sdvg_h,e.sdvg_pan,&e.stock));
+    if !e.stable_edges().blurred() {layout.push_str("/black-edges");}
     if e.studio.needs_frames(){layout.push_str(&format!("/studio/{:016x}",e.studio.fingerprint(true)));}
     format!("{:x}", Sha256::digest(layout))
 }

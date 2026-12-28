@@ -1,0 +1,589 @@
+use super::*;
+use egui::{
+    Event as Input, Modifiers, PointerButton, RawInput,
+    epaint::{ClippedShape, Shape},
+};
+
+#[test]
+fn subsecond_clock_distinguishes_the_export_boundary_and_a_single_frame() {
+    assert_eq!(clock_time(1. / 30., 1. / 30.), "0:00.033");
+    assert_eq!(clock_time(0.4999, 0.4999), "0:00.499");
+    assert_eq!(clock_time(0.5, 0.5), "0:00.500");
+    assert_eq!(clock_time(0.0, 0.5), "0:00.000");
+    assert_eq!(clock_time(0.5, 120.), "0:00.5");
+}
+
+#[test]
+fn older_drafts_remain_reachable_without_a_catalog_row_or_history() {
+    let mut editor = test_editor();
+    let make = || Draft {
+        recording: None,
+        source: None,
+        edit: Edit {
+            path: "D:/clips/session.mp4".into(),
+            dur: 9.,
+            a: 0.,
+            b: 9.,
+            markers: vec![5.],
+            ..Default::default()
+        },
+        desc: String::new(),
+        baseline: String::new(),
+        position: 0.,
+        sub_per: 2,
+    };
+    editor.drafts.clear();
+    editor.drafts.insert("old".into(), make());
+    editor.drafts.insert("listed".into(), make());
+    let catalog = [Clip {
+        id: "listed".into(),
+        ..Default::default()
+    }];
+    super::projects::recover_missing_cards(&mut editor.drafts, &catalog);
+    let mut cards = editor.recording_drafts();
+    let detached = cards.next().unwrap();
+    assert_eq!(detached.id, "old");
+    assert_eq!(detached.title, "session");
+    assert_eq!(detached.src, "D:/clips/session.mp4");
+    assert!(cards.next().is_none());
+    assert_eq!(editor.drafts["old"].edit.markers, [5.0]);
+    assert!(editor.drafts["listed"].recording.is_none());
+}
+
+#[test]
+fn successful_resets_are_reconciled_per_item_and_after_a_retry() {
+    let mut editor = test_editor();
+    editor.drafts.clear();
+    editor.draft_result("done", Ok(()));
+    editor.draft_result("locked", Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(editor.take_removed_drafts(), ["done".to_owned()].into());
+    editor.draft_result("locked", Ok(()));
+    assert_eq!(editor.take_removed_drafts(), ["locked".to_owned()].into());
+    assert!(editor.take_removed_drafts().is_empty());
+}
+
+#[test]
+fn group_selection_keeps_old_queue_until_a_readable_clip_opens() {
+    let d = crate::live::SessionDir::new("open-group").unwrap();
+    let file = d.0.join("b.mp4");
+    std::fs::write(&file, b"local video").unwrap();
+    let mut editor = test_editor();
+    let row = |id: &str| {
+        let path = d.0.join(format!("{id}.mp4")).display().to_string();
+        Clip {
+            id: id.into(),
+            src: path.clone(),
+            files: vec![path],
+            ..Default::default()
+        }
+    };
+    editor.queue = vec![row("old")];
+    let selection = vec![row("a"), row("b")];
+    assert!(editor.group_start(&selection[..1]).is_none());
+    let (clip, path) = editor.group_start(&selection).unwrap();
+    assert_eq!(clip.id, "b");
+    assert_eq!(std::path::Path::new(&path), file);
+    assert_eq!(editor.queue[0].id, "old");
+    assert!(editor.commit_queue(clip, Some(selection)));
+    assert_eq!(editor.queue[0].id, "a");
+    assert_eq!(editor.queue[1].id, "b");
+}
+
+#[test]
+fn overlapping_imports_drag_without_jumping_or_resizing_other_cues() {
+    let mut ed = test_editor();
+    ed.e.subs = vec![
+        Phrase {
+            t0: 0.63,
+            t1: 1.7,
+            text: "A".into(),
+        },
+        Phrase {
+            t0: 0.63,
+            t1: 4.6,
+            text: "B".into(),
+        },
+    ];
+    ed.held_caption_rows = ed.caption_layout().freeze();
+    ed.line_drag = Some(LineDrag::Sub(1, 0, 0.));
+    ed.drag_sub(1, 0, 0.70);
+    assert_eq!(ed.e.subs[1].t0, 0.70);
+    assert!((ed.e.subs[1].t1 - 4.67).abs() < 1e-8);
+    ed.line_drag = None;
+    ed.drag_sub(0, 2, 1.9);
+    assert_eq!(ed.e.subs[0].t1, 1.9);
+    assert_eq!(ed.e.subs[1].t0, 0.70);
+    ed.drag_sub(0, 1, 2.);
+    assert!(ed.e.subs[0].t0 <= ed.e.subs[1].t0);
+}
+
+fn test_editor() -> EditorUi {
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    let store = Arc::new(std::sync::Mutex::new(store::Store {
+        cfg: Default::default(),
+        clips: vec![],
+    }));
+    let mut ed = EditorUi::new(
+        store.clone(),
+        Engine::new(store, crossbeam_channel::unbounded().0),
+        ctx,
+    );
+    ed.e.dur = 10.;
+    ed.e.b = 10.;
+    ed.e.path = "responsive-editor-fixture.mp4".into();
+    ed.e.size = (1920, 1080);
+    ed.clip = Some(Clip {
+        id: "responsive-editor-fixture".into(),
+        title: "Тестовый клип".into(),
+        ..Default::default()
+    });
+    ed.draft_baseline = draft_stamp(&ed.e, &ed.desc);
+    ed
+}
+
+fn frame(ed: &mut EditorUi, width: f32, events: Vec<Input>) -> egui::FullOutput {
+    let ctx = ed.ctx.clone();
+    let p = w::palette("dark");
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.))),
+        events,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| ed.show(ui, &p, false));
+    // Headless input test: render commands are inspected, no GPU painter owns the textures.
+    out.textures_delta.clear();
+    out
+}
+
+fn locate(shapes: &[ClippedShape], candidate: &str) -> Option<Pos2> {
+    fn find(shape: &Shape, clip: Rect, candidate: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.job.text.contains(candidate) => {
+                let center = t.pos + t.galley.rect.center().to_vec2();
+                clip.contains(center).then_some(center)
+            }
+            Shape::Vec(group) => group.iter().find_map(|s| find(s, clip, candidate)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|s| find(&s.shape, s.clip_rect, candidate))
+}
+
+fn click(ed: &mut EditorUi, width: f32, at: Pos2) -> egui::FullOutput {
+    let button = |pressed| Input::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(ed, width, vec![Input::PointerMoved(at), button(true)]);
+    frame(ed, width, vec![Input::PointerMoved(at), button(false)])
+}
+
+#[test]
+fn inline_board_has_one_view_local_history_and_safe_escape() {
+    let mut ed = test_editor();
+    ed.e.path.clear(); // Never address an actual decoder or a real file.
+    ed.active_source =
+        Some(serde_json::from_value(serde_json::json!({"sha256":vec![0u8;32],"bytes":20})).unwrap());
+    ed.player.pos = 4.;
+    ed.start_board();
+    let original = ed.undo.len();
+    let key = |key, modifiers| {
+        vec![
+            Input::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+            Input::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
+        ]
+    };
+    for width in [320., 460., 680., 780., 980., 1240.] {
+        let view = frame(&mut ed, width, vec![]);
+        for name in ["Выйти", "Применить", "Ещё", "0:04.0 / 0:10.0"] {
+            assert!(locate(&view.shapes, name).is_some(), "missing {name} at {width}");
+        }
+        for name in ["Экспорт", "Что получится", "Результат"] {
+            assert!(locate(&view.shapes, name).is_none(), "stale {name} at {width}");
+        }
+        assert!(ed.ctx.memory(|m| m.top_modal_layer()).is_none());
+    }
+    frame(&mut ed, 680., key(egui::Key::S, Modifiers::NONE));
+    assert!(ed.background_jobs_active());
+    assert!(ed.export_request().is_none());
+    frame(&mut ed, 680., key(egui::Key::Z, Modifiers::CTRL));
+    assert!(!ed.background_jobs_active());
+    frame(&mut ed, 680., key(egui::Key::Y, Modifiers::CTRL));
+    assert!(ed.background_jobs_active());
+    assert!(!ed.can_leave_board());
+    let question = frame(&mut ed, 680., vec![]);
+    assert!(locate(&question.shapes, "Продолжить монтаж").is_some());
+    frame(&mut ed, 680., key(egui::Key::Escape, Modifiers::NONE));
+    assert!(ed.on_board());
+    let active = frame(&mut ed, 680., vec![]);
+    assert!(locate(&active.shapes, "Продолжить монтаж").is_none());
+    let at = locate(&active.shapes, "Выйти").unwrap();
+    click(&mut ed, 680., at);
+    let question = frame(&mut ed, 680., vec![]);
+    let close = locate(&question.shapes, "Закрыть без сохранения").unwrap();
+    click(&mut ed, 680., close);
+    assert!(!ed.on_board());
+    assert_eq!(ed.undo.len(), original);
+}
+
+#[test]
+fn editor_transport_always_has_clock_but_only_changed_output_has_summary() {
+    let mut ed = test_editor();
+    for width in [460., 680., 960., 1240.] {
+        let view = frame(&mut ed, width, vec![]);
+        assert!(
+            locate(&view.shapes, "0:00.0 / 0:10.0").is_some(),
+            "no timer at {width}"
+        );
+        assert!(locate(&view.shapes, "Сейчас ").is_none());
+        assert!(locate(&view.shapes, "Итог ").is_none());
+    }
+    ed.e.speed = 2.;
+    let view = frame(&mut ed, 1240., vec![]);
+    assert!(locate(&view.shapes, "Итог ").is_some());
+}
+
+#[test]
+fn narrow_editor_tabs_keep_clip_and_controls_accessible() {
+    let mut ed = test_editor();
+    let width = 680.;
+    let first = frame(&mut ed, width, vec![]);
+    assert!(locate(&first.shapes, "Экспорт MP4").is_some());
+    assert_eq!(ed.narrow_page, 0);
+    assert!(locate(&first.shapes, "Смотреть").is_some());
+    let at = locate(&first.shapes, "Инструменты").expect("visible tools tab");
+    let tools = click(&mut ed, width, at);
+    assert_eq!(ed.narrow_page, 1);
+    assert!(locate(&tools.shapes, "Рамки").is_some());
+    let at = locate(&tools.shapes, "Итоговый кадр").expect("visible contextual result");
+    let other = click(&mut ed, width, at);
+    assert_eq!(ed.narrow_tool_view, Some((0, 1)));
+    assert_eq!(ed.narrow_page, 1);
+    let at = locate(&other.shapes, "Результат").expect("visible result tab");
+    let result = click(&mut ed, width, at);
+    assert_eq!(ed.narrow_page, 2);
+    assert!(locate(&result.shapes, "Что получится").is_some());
+    assert!(locate(&result.shapes, "Экспорт MP4").is_some());
+    let wide = frame(&mut ed, 1240., vec![]);
+    assert!(locate(&wide.shapes, "Что получится").is_some());
+    assert!(locate(&wide.shapes, "Развернуть дорожки").is_none());
+    let view = locate(&wide.shapes, "Вид").expect("visible view menu");
+    click(&mut ed, 1240., view);
+    let menu = frame(&mut ed, 1240., vec![]);
+    assert!(locate(&menu.shapes, "Развернуть дорожки").is_some());
+    click(&mut ed, 1240., view);
+    let narrow_again = frame(&mut ed, width, vec![]);
+    assert!(locate(&narrow_again.shapes, "Монтаж").is_some());
+    assert_eq!(ed.narrow_page, 2);
+    assert_eq!(ed.e.path, "responsive-editor-fixture.mp4");
+    assert_eq!(ed.e.b, 10.);
+}
+
+#[test]
+fn escape_dismisses_one_layer_at_a_time_in_the_full_editor() {
+    let mut ed = test_editor();
+    let width = 1360.;
+    let key = |pressed| {
+        vec![Input::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    ed.toggle_cinema();
+    frame(&mut ed, width, vec![]);
+    assert!(ed.full_window());
+    let id = egui::Id::unique("focused-note");
+    let ctx = ed.ctx.clone();
+    let mut text_frame = ctx.run_ui(RawInput::default(), |ui| {
+        ui.add(egui::TextEdit::singleline(&mut String::new()).id(id))
+            .request_focus();
+    });
+    text_frame.textures_delta.clear();
+    assert!(ctx.text_edit_focused());
+    ed.screen.text_focus = Some(id);
+    frame(&mut ed, width, key(true));
+    assert!(!ctx.text_edit_focused());
+    assert!(ed.full_window(), "dismissing text must not also exit editing");
+    frame(&mut ed, width, key(false));
+    ed.preview_mode(Some(1));
+    frame(&mut ed, width, key(true));
+    assert!(ed.large_preview.is_none());
+    assert!(
+        ed.full_window(),
+        "Esc in the enlarged monitor returns to both panels"
+    );
+    frame(&mut ed, width, key(false));
+    frame(&mut ed, width, key(true));
+    assert!(!ed.full_window());
+}
+
+#[test]
+fn compact_toolbar_keeps_primary_actions_and_keyboard_focus() {
+    let mut ed = test_editor();
+    ed.e.has_audio = true;
+    let width = 680.;
+    let key = |key| {
+        vec![Input::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let base = frame(&mut ed, width, vec![]);
+    for label in ["Смотреть", "Вырезать кусок", "Звук", "Ещё"] {
+        assert!(locate(&base.shapes, label).is_some(), "missing visible {label}");
+    }
+    for label in ["Убрать звук", "Громкость клипа", "Найти паузы", "1.5×"]
+    {
+        assert!(
+            locate(&base.shapes, label).is_none(),
+            "{label} leaked out of groups"
+        );
+    }
+
+    let ctx = ed.ctx.clone();
+    let audio_key = ed.timeline_tools.keys[1].unwrap();
+    ctx.memory_mut(|m| m.request_focus(audio_key));
+    frame(&mut ed, width, key(egui::Key::Space));
+    assert!(
+        ed.timeline_tools.open == Some(TimelineGroup::Audio),
+        "Space must open the focused group, not playback"
+    );
+    let audio_ui = frame(&mut ed, width, vec![]);
+    let close_focus = ctx.memory(|m| m.focused());
+    assert!(close_focus.is_some() && close_focus != Some(audio_key));
+    assert!(locate(&audio_ui.shapes, "Громкость клипа").is_some());
+    assert!(locate(&audio_ui.shapes, "Найти паузы").is_none());
+    frame(&mut ed, width, key(egui::Key::Tab));
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        close_focus,
+        "Tab must enter Audio controls"
+    );
+    let more = ed.timeline_tools.keys[2].unwrap();
+    frame(&mut ed, width, key(egui::Key::Escape));
+    frame(&mut ed, width, vec![]);
+    assert!(ed.timeline_tools.open.is_none());
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(audio_key),
+        "Escape returns to the opener"
+    );
+    ctx.memory_mut(|m| m.request_focus(more));
+    frame(&mut ed, width, key(egui::Key::Enter));
+    let more_ui = frame(&mut ed, width, vec![]);
+    assert!(ed.timeline_tools.open == Some(TimelineGroup::More));
+    assert!(locate(&more_ui.shapes, "Найти паузы").is_some());
+    let target = locate(&more_ui.shapes, "1.5×").expect("speed choice is visible in More");
+    click(&mut ed, width, target);
+    assert_eq!(ed.e.speed, 1.5);
+    frame(&mut ed, width, key(egui::Key::Escape));
+    let idle = frame(&mut ed, width, vec![]);
+    let at = locate(&idle.shapes, "Звук").unwrap();
+    click(&mut ed, width, at);
+    let audio = frame(&mut ed, width, vec![]);
+    let at = locate(&audio.shapes, "Убрать звук").unwrap();
+    click(&mut ed, width, at);
+    assert_eq!(ed.e.ranges.len(), 1);
+    assert!(!ed.e.ranges[0].cut);
+    assert!(ed.timeline_tools.open.is_none());
+}
+
+#[test]
+fn closed_toolbar_processes_pause_search_and_only_review_can_add_ranges() {
+    let mut ed = test_editor();
+    ed.e.has_audio = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    ed.pause_scan = Some((ed.silence_key(), rx, Arc::new(AtomicBool::new(false))));
+    tx.send(Ok(vec![(2.0, 3.0)])).unwrap();
+    let width = 680.;
+    let idle = frame(&mut ed, width, vec![]);
+    assert!(ed.timeline_tools.open.is_none());
+    assert!(ed.pause_scan.is_none() && ed.pause_review.is_some());
+    assert!(ed.e.ranges.is_empty());
+    click(&mut ed, width, locate(&idle.shapes, "Ещё").unwrap());
+    let review = frame(&mut ed, width, vec![]);
+    click(
+        &mut ed,
+        width,
+        locate(&review.shapes, "Добавить вырезки: 1").unwrap(),
+    );
+    assert_eq!(ed.e.ranges.len(), 1);
+    assert!(ed.e.ranges[0].cut);
+}
+
+#[test]
+fn compact_actions_and_ruler_remain_visible_with_a_tall_track_stack() {
+    let mut ed = test_editor();
+    ed.timeline_zoom = 2.0;
+    ed.e.banners = vec![ed.bn_next.clone(); 16];
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(735.0, 480.0));
+    let ctx = ed.ctx.clone();
+    let p = w::palette("dark");
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        },
+        |ui| ed.show(ui, &p, false),
+    );
+    out.textures_delta.clear();
+    for label in ["Смотреть", "Вырезать кусок", "Звук", "Ещё", "0:"] {
+        assert!(
+            locate(&out.shapes, label).is_some_and(|at| viewport.contains(at)),
+            "{label} needs to stay visible"
+        );
+    }
+    assert!(ed.timeline_tools.keys[..3].iter().all(Option::is_some));
+}
+
+#[test]
+fn export_error_leaves_the_transport_visible_on_a_short_screen() {
+    let mut ed = test_editor();
+    ed.export_id = ed.clip.as_ref().unwrap().id.clone();
+    ed.e.banners = vec![ed.bn_next.clone(); 4];
+    ed.e.subs.push(Phrase { t0: 0., t1: 1., text: "Подпись".into() });
+    let _ = ed.finish_export(Err("Нет добавленного аудио.".into()));
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1036., 500.));
+    let ctx = ed.ctx.clone();
+    let p = w::palette("dark");
+    let mut out = ctx.run_ui(RawInput {screen_rect: Some(viewport), ..Default::default()}, |ui| ed.show(ui, &p, false));
+    out.textures_delta.clear();
+    assert!(locate(&out.shapes, "Скопировать диагностику").is_some());
+    let play = locate(&out.shapes, "Смотреть").expect("play button");
+    assert!(play.y + w::CTL_H / 2. <= viewport.bottom() + 1., "{play:?}");
+}
+
+#[test]
+fn medium_editor_keeps_timeline_and_inspector_side_by_side() {
+    let mut ed = test_editor();
+    let width = 820.;
+    let first = frame(&mut ed, width, vec![]);
+    let source = locate(&first.shapes, "Исходник").expect("preview toggle");
+    let inspector = locate(&first.shapes, "Инструменты").expect("inspector toggle");
+    assert!(inspector.x > source.x + 300.);
+    assert!(locate(&first.shapes, "Экспорт MP4").is_some());
+    // The middle arrangement discloses clip settings while the timeline stays put.
+    let at = locate(&first.shapes, "Клип").expect("clip settings toggle");
+    let output = click(&mut ed, width, at);
+    assert_eq!(ed.tracks_sidebar_tab, 1);
+    assert_eq!(ed.tracks_preview, 1);
+    assert!(locate(&output.shapes, "Исходник").is_some());
+    assert!(locate(&output.shapes, "Название и хештеги").is_some());
+    ed.export_id = ed.clip.as_ref().unwrap().id.clone();
+    let _ = ed.finish_export(Err("Не хватает места.".into()));
+    for w in [1240., 820., 680.] {
+        let failure = frame(&mut ed, w, vec![]);
+        assert!(locate(&failure.shapes, "Экспорт не завершён").is_some());
+        assert!(locate(&failure.shapes, "Скопировать диагностику").is_some());
+    }
+}
+
+#[test]
+fn header_reveals_current_export_in_wide_and_narrow_views() {
+    let mut ed = test_editor();
+    let temp = crate::live::SessionDir::new("editor-reveal").unwrap();
+    let file = temp.0.join("Готовый клип.mkv");
+    std::fs::write(&file, b"fixture").unwrap();
+    let path = file.to_string_lossy().to_string();
+    ed.clip.as_mut().unwrap().files = vec!["source.mp4".into()];
+    assert!(ed.exported_file().is_none());
+    ed.export_id = ed.clip.as_ref().unwrap().id.clone();
+    let result = RenderedClip {
+        clip: Clip {
+            files: vec![path.clone()],
+            source: "Редактор".into(),
+            ..Default::default()
+        },
+        has_recovery_record: false,
+        description_warning: None,
+    };
+    ed.finish_export_with(Ok(result), |_, c| Ok(c));
+    assert_eq!(ed.exported_file(), Some(path.as_str()));
+    for width in [680., 940., 1366.] {
+        let view = frame(&mut ed, width, vec![]);
+        assert!(locate(&view.shapes, "В папке").is_some());
+        assert!(locate(&view.shapes, "Экспорт MP4").is_some());
+    }
+    ed.finish_export_with(Err("Ошибка".into()), |_, c| Ok(c));
+    assert!(ed.exported_file().is_none());
+}
+
+#[test]
+fn rendered_file_without_catalog_commit_is_warning_not_ready() {
+    let temp = crate::live::SessionDir::new("editor-catalog-warning").unwrap();
+    let file = temp.0.join("rendered.mp4");
+    std::fs::write(&file, b"local synthetic artifact").unwrap();
+    let mut ed = test_editor();
+    let id = ed.clip.as_ref().unwrap().id.clone();
+    ed.export_id = id.clone();
+    ed.saved_ok = true; // pre-existing green state must not survive the failure
+    let artifact = |has_recovery_record| RenderedClip {
+        clip: Clip {
+            files: vec![file.to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+        has_recovery_record,
+        description_warning: None,
+    };
+    let reject = |_: &Shared, _: Clip| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    let pending = ed.finish_export_with(Ok(artifact(true)), reject);
+    assert!(matches!(pending, Notice::Warning(ref msg) if msg.contains("Запись восстановления есть")));
+    assert!(!ed.just_exported() && !ed.saved_ids.contains(&id));
+    let problem = ed.export_error.as_ref().unwrap();
+    assert_eq!(problem.title(), "Видео создано, но не в библиотеке");
+    assert_eq!(problem.pending_output.as_deref(), file.to_str());
+    assert_eq!(ed.exported_file(), file.to_str());
+    let view = frame(&mut ed, 820., vec![]);
+    assert!(locate(&view.shapes, "Видео создано, но не в библиотеке").is_some());
+    assert!(locate(&view.shapes, "Клип сохранён").is_none());
+    let unknown = ed.finish_export_with(Ok(artifact(false)), reject);
+    assert!(
+        matches!(unknown, Notice::Warning(ref msg) if msg.contains("Автоматическое восстановление не подтверждено"))
+    );
+    assert!(file.is_file());
+}
+
+#[test]
+fn header_can_cancel_export_with_sidebar_closed_and_stays_visible_in_large_preview() {
+    let mut ed = test_editor();
+    ed.tracks_expanded = true;
+    ed.tracks_sidebar = false;
+    let width = 1240.;
+    let job = Arc::new(crate::export_progress::Progress::default());
+    ed.export_id = ed.clip.as_ref().unwrap().id.clone();
+    ed.exporting = Some(job.clone());
+    let layout = frame(&mut ed, width, vec![]);
+    let at = locate(&layout.shapes, "Остановить экспорт").expect("global stop");
+    assert!(!job.cancelled());
+    let stopping = click(&mut ed, width, at);
+    assert!(job.cancelled());
+    assert!(locate(&stopping.shapes, "Останавливаю").is_some());
+    ed.exporting = None;
+    ed.preview_mode(Some(1));
+    for w in [1240., 680.] {
+        let view = frame(&mut ed, w, vec![]);
+        assert!(locate(&view.shapes, "К дорожкам").is_some());
+        assert!(locate(&view.shapes, "Экспорт MP4").is_some());
+    }
+}

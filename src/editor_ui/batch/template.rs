@@ -53,6 +53,9 @@ pub(super) fn apply(e:&mut Edit,settings:&Settings) -> Result<(),String> {
     }
     let missing=e.apply_preset_with_audio(&p,flags.audio);
     if !missing.is_empty() {return Err(format!("Для шаблона не найдено · {}",missing.join(", ")));}
+    let template_edges = (!flags.layout && flags.backdrop).then(|| Edit {
+        mode: e.mode.clone(), edges: e.edges, scenes: e.scenes.clone(), scene: e.scene, ..Default::default()
+    });
     if !flags.aspect {e.mode=before.mode.clone();}
     if !flags.layout {
         e.rects=before.rects.clone();
@@ -68,7 +71,9 @@ pub(super) fn apply(e:&mut Edit,settings:&Settings) -> Result<(),String> {
         e.crop=before.crop;
         e.fill_x=before.fill_x;
     }
+    if let Some(source) = template_edges { e.apply_edges_from(&source); }
     if !flags.backdrop {
+        e.apply_edges_from(&before);
         if e.mode=="fit" && before.mode!="fit" {e.mode="fill".into();}
         else if e.mode=="fill" && before.mode=="fit" {e.mode="fit".into();}
     } else if matches!(e.mode.as_str(),"fill"|"fit") && matches!(p.mode.as_str(),"fill"|"fit") {
@@ -129,7 +134,7 @@ fn watermark(e:&mut Edit,settings:&Settings)->Result<(),String> {
     let span=e.span();
     e.banners.push(Banner{
         path,aspect,video:false,pause:false,t:0.,d:span,max:span,
-        x:if settings.corner%2==0{x}else{1.-x},
+        x:if settings.corner.is_multiple_of(2){x}else{1.-x},
         y:if settings.corner<2{y}else{1.-y},w:width,
         anim:"Без анимации".into(),out:"Без анимации".into(),chroma:None,
         vol:0.,sound:false,blur:false,

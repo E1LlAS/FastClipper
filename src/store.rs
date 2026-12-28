@@ -9,6 +9,8 @@ mod credential;
 mod background;
 mod document;
 mod unlink;
+mod recording;
+pub(crate) use recording::{RecordingCheck, RecordingVersion};
 pub(crate) use unlink::remove_verified_group;
 mod output;
 pub(crate) use document::{folder_id,verify_project_files,expect_draft,remove_document,read_connection,observed_connection,remove_matching,verify_document};
@@ -84,7 +86,7 @@ pub fn tools_dir() -> PathBuf {
     app_dir().join("tools")
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(PartialEq, Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Streamer {
     pub login: String,
     #[serde(default)]
@@ -121,7 +123,7 @@ fn deserialize_config_rest<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Ma
     Ok(rest)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     #[serde(default,skip_serializing_if="crate::bindings::Bindings::empty")]
@@ -411,13 +413,12 @@ impl Config {
     }
 
     pub fn live_for(&self, login: &str) -> &crate::live::Settings {
-        if !self.shared_live {
-            if let Some(channel) = self.streamers.iter().find(|s| s.login == login) {
-                let profile = channel.linked_to.as_ref()
-                    .and_then(|key| self.streamers.iter().find(|s| &s.login == key)).unwrap_or(channel);
-                if let Some(settings) = &profile.live { return settings; }
+        if !self.shared_live
+            && let Some(channel) = self.streamers.iter().find(|s| s.login == login) {
+            let profile = channel.linked_to.as_ref()
+                .and_then(|key| self.streamers.iter().find(|s| &s.login == key)).unwrap_or(channel);
+            if let Some(settings) = &profile.live { return settings; }
             }
-        }
         &self.live
     }
 
@@ -476,6 +477,7 @@ pub(crate) fn publication_link(value:&str)->String {
     parsed.into()
 }
 
+const VIDEO_REVISION_KEY: &str = "local_media_revision";
 const OWNED_MEDIA_KEY: &str = "fastclipper_created_files_v1";
 
 /// Ownership is explicit, never inferred from filenames, output folders,
@@ -488,7 +490,26 @@ pub(crate) struct OwnedMedia {
     modified: (u64, u32),
 }
 
+pub(crate) fn note_catalog_error(error: &io::Error) {
+    if let Ok(mut notice) = SAVE_ERROR.lock() {
+        *notice = Some(format!("Список клипов не сохранился. {}", disk_hint(error)));
+    }
+}
+
+/// A read-only version for display and analysis. It never grants ownership.
+pub(crate) fn media_revision(identity: (u64, u64), size: u64, modified: (u64, u32)) -> String {
+    let (volume, index) = identity;
+    let (seconds, nanos) = modified;
+    format!("{volume}:{index}:{size}:{seconds}:{nanos}")
+}
+
 impl OwnedMedia {
+    pub(crate) fn bytes(&self) -> u64 { self.size }
+
+    pub(crate) fn video_revision(&self) -> String {
+        media_revision(self.identity, self.size, self.modified)
+    }
+
     pub(crate) fn inspect(path: &Path) -> io::Result<Self> {
         if !path.symlink_metadata()?.file_type().is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -510,11 +531,21 @@ impl OwnedMedia {
         })
     }
 
+    /// Capture the proof *before* publication. Updating the name preserves the file ID.
+    fn staged_output(staged: &Path, target: &Path) -> io::Result<Self> {
+        if staged.parent() != target.parent() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut media = Self::inspect(staged)?;
+        media.path = Path::new(&media.path).with_file_name(name).into_os_string()
+            .into_string().map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok(media)
+    }
+
     /// Index a specific local recording, not another file subsequently put in its place.
     pub(crate) fn cache_key(&self) -> String {
-        let (volume, index) = self.identity;
-        let (seconds, nanos) = self.modified;
-        format!("file2:{volume}:{index}:{}:{seconds}:{nanos}:{}", self.size, self.path)
+        format!("file2:{}:{}", self.video_revision(), self.path)
     }
 
     pub(crate) fn remove_owned(&self) -> io::Result<bool> {
@@ -540,6 +571,16 @@ pub(crate) fn media_identity(_: &std::fs::File, meta: &std::fs::Metadata) -> io:
 
 #[cfg(windows)]
 pub(crate) fn media_identity(file: &std::fs::File, _: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    let (volume, index) = file_identity(file)?;
+    // A zero index cannot establish ownership for destructive operations.
+    if index == 0 {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    Ok((volume, index))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct Identity {
@@ -559,12 +600,13 @@ pub(crate) fn media_identity(file: &std::fs::File, _: &std::fs::Metadata) -> io:
         fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Identity) -> i32;
     }
     let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: File keeps the handle live. Identity matches BY_HANDLE_FILE_INFORMATION.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: Windows initialized the whole structure on the success path above.
     let info = unsafe { info.assume_init() };
     let index = (u64::from(info.index_hi) << 32) | u64::from(info.index_lo);
-    if index == 0 { return Err(io::Error::from(io::ErrorKind::Unsupported)); }
     Ok((u64::from(info.volume), index))
 }
 
@@ -610,6 +652,7 @@ impl Clip {
     pub(crate) fn replace_editor_source(&mut self, path: &str) {
         if self.rest.get("source_path").and_then(Value::as_str) != Some(path) {
             self.rest.remove("source_audio_track");
+            self.rest.remove("recording_revision");
         }
         self.src = path.to_owned();
         self.rest.insert("source_path".into(), path.into());
@@ -627,11 +670,23 @@ impl Clip {
     }
 
     /// Call only after a producer has successfully published a new file.
-    pub(crate) fn clear_ownership(&mut self){self.rest.remove(OWNED_MEDIA_KEY);}
+    pub(crate) fn clear_ownership(&mut self) {
+        self.rest.remove(OWNED_MEDIA_KEY);
+        self.rest.remove(VIDEO_REVISION_KEY);
+    }
+
+    // Only the video itself starts a new playback revision. A description,
+    // a poster or an input recording can also have an ownership receipt.
+    fn stamp_video(&mut self, path: &Path, media: &OwnedMedia) {
+        if self.tracked_video().is_some_and(|file| Path::new(file) == path) {
+            self.rest.insert(VIDEO_REVISION_KEY.into(), media.video_revision().into());
+        }
+    }
     pub(crate) fn claim_created_file(&mut self, path: &Path) -> io::Result<()> {
         let media = OwnedMedia::inspect(path)?;
         let mut list = self.owned_media();
         if !list.iter().any(|entry| path_key(Path::new(&entry.path)) == path_key(Path::new(&media.path))) {
+            self.stamp_video(path, &media);
             list.push(media);
         }
         self.rest.insert(OWNED_MEDIA_KEY.into(), serde_json::to_value(list)?);
@@ -639,13 +694,11 @@ impl Clip {
     }
 
     pub(crate) fn claim_staged_output(&mut self, staged:&Path, target:&Path)->io::Result<()> {
-        if target.parent()!=staged.parent() || !self.owned_media().is_empty() {
+        if !self.owned_media().is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let name=target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut media=OwnedMedia::inspect(staged)?;
-        media.path=Path::new(&media.path).with_file_name(name).into_os_string()
-            .into_string().map_err(|_|io::ErrorKind::InvalidData)?;
+        let media = OwnedMedia::staged_output(staged, target)?;
+        self.stamp_video(target, &media);
         self.rest.insert(OWNED_MEDIA_KEY.into(),serde_json::to_value([media])?);
         Ok(())
     }
@@ -728,7 +781,7 @@ impl Clip {
         } else if let Some(sec) = self.rest.get("source_offset").and_then(Value::as_f64) {
             let ms = (sec.max(0.0) * 1000.0).round() as u64;
             let mut time = clock(ms / 1000);
-            if ms % 1000 > 0 { time += format!(".{:03}", ms % 1000).trim_end_matches('0'); }
+            if !ms.is_multiple_of(1000) { time += format!(".{:03}", ms % 1000).trim_end_matches('0'); }
             format!("Начало в записи {time}")
         } else if matches!(self.source.as_str(), "Запись стрима" | "YouTube" | "Фильм" | "Редактор") {
             let part = self.title.trim_end_matches(" · правка").rsplit_once(" · ")?.1;
@@ -785,6 +838,88 @@ impl Clip {
     pub fn edited(&self) -> bool {
         self.source == "Редактор"
     }
+
+    pub(crate) fn local_import(&self) -> bool {
+        self.source == "Файл" && !self.src.is_empty() && self.files.len() == 1 && self.files[0] == self.src
+    }
+    /// The main playback file is also the source of the cover and model input.
+    /// No filesystem calls here. The table asks about every visible card each frame.
+    /// An editor render may point back at a completely different original.
+    pub(crate) fn tracked_video(&self) -> Option<&String> {
+        if self.edited() {
+            return match self.files.as_slice() {
+                [render] if !render.is_empty() => Some(render),
+                _ => None,
+            };
+        }
+        if self.src.is_empty() || self.files.is_empty() || self.files.len() > 2 {
+            return None;
+        }
+        if self.files.contains(&self.src) {
+            return Some(&self.src);
+        }
+        // In vertical-only mode the matching horizontal clip lives separately
+        // in «исходники». Never treat an unrelated long recording as the clip.
+        if self.generated() && let [portrait] = self.files.as_slice() {
+            let main = Path::new(&self.src);
+            let name = main.file_stem()?.to_str()?;
+            let paired = Path::new(portrait).file_stem()?.to_str()?.strip_suffix("_9x16")?;
+            if name == paired && main.parent()?.file_name()? == "исходники" {
+                return Some(&self.src);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn alternate_video(&self) -> Option<&String> {
+        let main = self.tracked_video()?;
+        self.files.iter().find(|file| !file.is_empty() && *file != main)
+    }
+
+    pub(crate) fn video_revision(&self) -> Option<&str> {
+        self.rest.get(VIDEO_REVISION_KEY)?.as_str()
+    }
+    /// Ownership is independent of observed revisions. Replacing a render
+    /// never grants the application permission to delete the replacement.
+    fn playback_changed(&self, key: &str, duration: f64) -> bool {
+        if let Some(old) = self.video_revision() {
+            return old != key;
+        }
+        // Older releases stored a creation receipt but no playback stamp.
+        // Match it by path so a TXT sidecar cannot be mistaken for a clip.
+        if let Some(path) = self.tracked_video()
+            && let Some(original) = self.owned_media().iter().find(|entry| {
+                path_key(Path::new(path)) == path_key(Path::new(&entry.path))
+            })
+        {
+            return original.video_revision() != key;
+        }
+        (self.duration - duration).abs() > 0.05
+    }
+
+    /// Only metadata belongs to the new bytes. Keep the project ID, title
+    /// and draft link so the editor can check its own saved source proof.
+    pub(crate) fn refresh_video(&mut self, key: &str, duration: f64) -> bool {
+        if self.tracked_video().is_none() || !duration.is_finite() || duration <= 0. || key.is_empty() {
+            return false;
+        }
+        let old_key = self.video_revision();
+        let changed = self.playback_changed(key, duration);
+        if !changed && old_key.is_some() && (self.duration - duration).abs() <= 0.05 {
+            return false;
+        }
+        if changed {
+            // Both the first pass and the model describe the previous video.
+            // Clearing only the model would reveal the old audio score again.
+            self.score = 0;
+            self.grade.clear();
+            self.why.clear();
+            self.neural_review = None;
+        }
+        self.duration = duration;
+        self.rest.insert(VIDEO_REVISION_KEY.into(), key.into());
+        true
+    }
     /// Клип из файла или видео по ссылке, включая монтаж.
     pub fn is_movie(&self) -> bool {
         self.source == "Фильм" || self.rest.get("movie").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -835,11 +970,185 @@ fn bulk_import_deduplicates_and_rolls_back() {
     assert!(store.import_batch_at(batch(),&dir.0,&ImportKeys::default()).is_err());
     assert!(store.clips.is_empty());
     let ids=store.import_batch_at(batch(),&dir.0.join("clips.json"),&ImportKeys::default()).unwrap();
-    assert_eq!(ids[0],ids[500]);
+    assert_eq!(ids.ids[0],ids.ids[500]);
+    assert_eq!(ids.added,500);
     assert_eq!(store.clips.len(),500);
 }
 
 pub type Shared = Arc<Mutex<Store>>;
+
+/// A late thumbnail or editor event must not revert a newer catalog probe.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VideoSync {
+    Stale,
+    Unchanged,
+    Saved { review: bool },
+}
+
+impl Store {
+    pub(crate) fn sync_video(
+        &mut self,
+        observed: &Clip,
+        revision: &str,
+        seconds: f64,
+    ) -> io::Result<VideoSync> {
+        self.sync_video_with(observed, revision, seconds, Store::save_catalog)
+    }
+
+    pub(crate) fn sync_video_with(
+        &mut self,
+        observed: &Clip,
+        revision: &str,
+        seconds: f64,
+        save: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<VideoSync> {
+        let Some(index) = self.clips.iter().position(|row| {
+            row.id == observed.id && row.src == observed.src && row.source == observed.source && row.files == observed.files
+                && row.tracked_video().is_some() && row.tracked_video() == observed.tracked_video()
+        }) else {
+            // History may outlive its catalog entry. Never resurrect a removed row.
+            return Ok(VideoSync::Unchanged);
+        };
+        let row = &mut self.clips[index];
+        if row.video_revision() != observed.video_revision() && row.video_revision() != Some(revision) {
+            return Ok(VideoSync::Stale);
+        }
+        let mut next = row.clone();
+        if !next.refresh_video(revision, seconds) {
+            return Ok(VideoSync::Unchanged);
+        }
+        let changed = row.playback_changed(revision, seconds);
+        let review = changed && crate::review::eligible(&next);
+        self.commit_row_with(index, next, save)?;
+        Ok(VideoSync::Saved { review })
+    }
+
+    /// Keep a failed disk write from becoming the next job's input.
+    pub(crate) fn commit_row_with(
+        &mut self,
+        index: usize,
+        next: Clip,
+        save: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let row = self.clips.get_mut(index)
+            .filter(|row| row.id == next.id)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let old = std::mem::replace(row, next);
+        if let Err(error) = save(self) {
+            self.clips[index] = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn replacing_a_render_refreshes_playback_without_adopting_the_new_file() {
+    let dir = crate::live::SessionDir::new("edited-replacement").unwrap();
+    let output = dir.0.join("render.mp4");
+    std::fs::write(&output, b"saved by app").unwrap();
+    let name = output.to_string_lossy().to_string();
+    let mut snapshot = Clip {
+        id:"render-id".into(), source:"Редактор".into(), title:"Обрезка".into(),
+        src:"original-long-recording.mp4".into(), files:vec![name.clone()], duration:7.32,
+        ..Default::default()
+    };
+    snapshot.claim_created_file(&output).unwrap();
+    let receipts = snapshot.owned_media();
+    assert_eq!(snapshot.tracked_video(), Some(&name));
+    std::fs::write(&output, b"user replacement").unwrap();
+    let key = OwnedMedia::inspect(&output).unwrap().video_revision();
+    assert!(snapshot.playback_changed(&key, 7.32));
+    let mut store = Store {cfg:Default::default(), clips:vec![snapshot.clone()]};
+    store.sync_video_with(&snapshot, &key, 5.50, |_| Ok(())).unwrap();
+    let row = &store.clips[0];
+    assert_eq!(row.duration, 5.5);
+    assert_eq!(row.src, snapshot.src);
+    assert_eq!(row.owned_media(), receipts);
+    assert!(!row.owned_media()[0].remove_owned().unwrap());
+    assert_eq!(std::fs::read(&output).unwrap(), b"user replacement");
+    let mut unrelated = row.clone();
+    unrelated.files = vec!["another.mp4".into()];
+    store.sync_video_with(&unrelated, "bad", 10., |_| panic!("different video")).unwrap();
+    assert_eq!(store.clips[0].duration,5.5);
+}
+
+#[test]
+fn replacing_a_cut_discards_all_scores_even_at_the_same_duration() {
+    let dir = crate::live::SessionDir::new("replaced-cut").unwrap();
+    let output = dir.0.join("fragment.mp4");
+    let note = dir.0.join("fragment.txt");
+    std::fs::write(&output, b"loud").unwrap();
+    std::fs::write(&note, b"description").unwrap();
+    let name = output.to_string_lossy().to_string();
+    let mut cut = Clip {
+        id:"cut".into(), source:"Фильм".into(), src:name.clone(), files:vec![name.clone()],
+        score:55, grade:"хорошо".into(), why:"+37 дБ".into(), duration:8.,
+        ..Default::default()
+    };
+    cut.rest.insert("source_path".into(), "long-movie.mp4".into());
+    cut.claim_created_file(&output).unwrap();
+    let first = cut.video_revision().unwrap().to_owned();
+    cut.claim_created_file(&note).unwrap();
+    assert_eq!(cut.video_revision(),Some(first.as_str()));
+    assert!(!cut.playback_changed(&first, 8.08));
+    let owned = cut.owned_media();
+    std::fs::rename(&output, dir.0.join("old.mp4")).unwrap();
+    std::fs::write(&output,b"mute").unwrap();
+    let now = OwnedMedia::inspect(&output).unwrap().video_revision();
+    for kind in ["Фильм","Эфир","Запись стрима","Клип зрителей","YouTube"] {
+        for legacy in [true,false] {
+            let mut row = cut.clone();
+            row.source = kind.into();
+            if legacy {row.rest.remove(VIDEO_REVISION_KEY);}
+            assert!(row.refresh_video(&now,8.));
+            assert_eq!(row.score,0);
+            assert!(row.why.is_empty() && row.grade.is_empty() && row.neural_review.is_none());
+            assert_eq!(row.rest.get("source_path").unwrap(), "long-movie.mp4");
+            assert_eq!(row.owned_media(),owned);
+            assert!(!row.owned_media()[0].still_owned().unwrap_or(false));
+        }
+    }
+    cut.src="long-movie.mp4".into();
+    assert!(cut.tracked_video().is_none());
+    cut.files.push("backup.mp4".into());
+    assert!(cut.tracked_video().is_none());
+}
+
+#[test]
+fn editor_and_thumbnail_apply_the_same_probe_only_once() {
+    let mut snapshot = Clip {
+        id:"test".into(), files:vec!["a.mp4".into()], src:"a.mp4".into(),
+        duration:6., source:"Файл".into(), ..Default::default()
+    };
+    snapshot.refresh_video("blue",6.);
+    let mut store = Store {cfg:Default::default(), clips:vec![snapshot.clone()]};
+    let failed = store.sync_video_with(&snapshot, "bars", 9., |_| Err(io::Error::other("full")));
+    assert!(failed.is_err());
+    assert_eq!(store.clips[0].duration,6.);
+    let update = store.sync_video_with(&snapshot,"bars",9., |s| {
+        assert_eq!(s.clips[0].video_revision(),Some("bars"));
+        Ok(())
+    });
+    assert_eq!(update.unwrap(),VideoSync::Saved { review:true });
+    assert_eq!(store.clips[0].duration,9.);
+    let duplicate = store.sync_video_with(&snapshot,"bars",9., |_| panic!("duplicate write"));
+    assert_eq!(duplicate.unwrap(),VideoSync::Unchanged);
+    let stale = store.sync_video_with(&snapshot,"blue",6., |_| panic!("stale write"));
+    assert_eq!(stale.unwrap(),VideoSync::Stale);
+    assert_eq!(store.clips[0].duration,9.);
+    store.clips.clear();
+    store.sync_video_with(&snapshot,"bars",9., |_| panic!("removed")).unwrap();
+    assert!(store.clips.is_empty());
+}
+
+/// Keep the order the user dropped the files in, independent of catalog order.
+/// Only new or replaced media can need an automatic review.
+pub(crate) struct ImportBatch {
+    pub ids: Vec<String>,
+    pub added: usize,
+    pub review: Vec<String>,
+}
 
 /// Resolve aliases on the import worker, never on a drag-hover frame or
 /// while holding the library mutex. Keep the first path spelling in the UI.
@@ -864,6 +1173,51 @@ impl ImportKeys {
     }
 }
 #[test]
+fn local_replacement_keeps_the_project_but_forgets_old_media_results() {
+    let dir = crate::live::SessionDir::new("local-replacement").unwrap();
+    let path = dir.0.join("one.mp4").display().to_string();
+    let catalog = dir.0.join("clips.json");
+    let mut clip = Clip {
+        id:"original".into(), files:vec![path.clone()], src:path, source:"Файл".into(),
+        title:"Не менять".into(), duration:5., ..Default::default()
+    };
+    assert!(clip.refresh_video("A", 5.));
+    clip.score = 52;
+    clip.grade = "B".into();
+    clip.why = "Перепад громкости 19 дБ".into();
+    clip.neural_review = Some(serde_json::from_value(serde_json::json!({
+        "marks":[4,3,4,4,4],"evidence":"Событие","frames":12,"speech":false
+    })).unwrap());
+    let shared = Arc::new(Mutex::new(Store {cfg:Default::default(), clips:vec![clip.clone()]}));
+    let keys = ImportKeys::for_batch(&shared,std::slice::from_ref(&clip));
+    let mut s = shared.lock().unwrap();
+    let mut incoming = clip.clone();
+    incoming.title = "перезаписано".into();
+    assert!(s.import_batch_at(vec![incoming.clone()], &catalog, &keys).unwrap().review.is_empty());
+    assert!(s.clips[0].neural_review.is_some());
+    assert!(incoming.refresh_video("B",5.));
+    assert!(s.import_batch_at(vec![incoming.clone()],&dir.0,&keys).is_err());
+    assert_eq!(s.clips[0].video_revision(),Some("A"));
+    assert_eq!(s.clips[0].score, 52);
+    assert!(s.clips[0].why.contains("19 дБ"));
+    assert!(s.clips[0].neural_review.is_some());
+    let replacement = s.import_batch_at(vec![incoming.clone()], &catalog, &keys).unwrap();
+    assert_eq!(replacement.ids, ["original"]);
+    assert_eq!(replacement.added, 0);
+    assert_eq!(replacement.review, ["original"]);
+    assert!(s.clips[0].neural_review.is_none());
+    assert_eq!(s.clips[0].rating(), 0);
+    assert!(s.clips[0].grade.is_empty() && s.clips[0].why.is_empty());
+    assert!(incoming.refresh_video("C",7.5));
+    s.import_batch_at(vec![incoming], &catalog, &keys).unwrap();
+    let saved: Vec<Clip> = serde_json::from_slice(&std::fs::read(catalog).unwrap()).unwrap();
+    assert_eq!(saved.len(),1);
+    assert_eq!(saved[0].title, "Не менять");
+    assert_eq!(saved[0].duration,7.5);
+    assert_eq!(saved[0].video_revision(),Some("C"));
+}
+
+#[test]
 fn import_aliases_keep_first_spelling_and_order_without_duplicate_rows() {
     let dir=crate::live::SessionDir::new("alias-import").unwrap();
     let shared=Arc::new(Mutex::new(Store{cfg:Default::default(),clips:vec![]}));
@@ -875,7 +1229,7 @@ fn import_aliases_keep_first_spelling_and_order_without_duplicate_rows() {
     let row=|p:&Path| Clip{files:vec![p.display().to_string()],..Default::default()};
     let save=|batch:Vec<Clip>|{
         let keys=ImportKeys::for_batch(&shared,&batch);
-        shared.lock().unwrap().import_batch_at(batch,&catalog,&keys).unwrap()
+        shared.lock().unwrap().import_batch_at(batch,&catalog,&keys).unwrap().ids
     };
     let ids=save(vec![row(&original),row(&alias),row(&dir.0.join("two.mp4"))]);
     assert_eq!(ids[0],ids[1]);assert_ne!(ids[0],ids[2]);
@@ -1095,6 +1449,26 @@ impl PendingFile {
 
     pub fn path(&self) -> &Path { &self.0 }
 
+    /// FFmpeg writes to the reserved name, never to the final name.
+    pub(crate) fn video(target: &Path) -> io::Result<Self> {
+        let (staged, file) = Self::create(target, "mp4")?;
+        drop(file);
+        Ok(staged)
+    }
+
+    /// The two formats of a clip belong together. If the second name was
+    /// taken, roll back only the exact first file that we just published.
+    pub(crate) fn publish_video(self, target: &Path, other: Option<(Self, &Path)>) -> io::Result<()> {
+        let Some((secondary, second_target)) = other else { return self.publish_new(target); };
+        let proof = OwnedMedia::staged_output(self.path(), target)?;
+        self.publish_new(target)?;
+        if let Err(error) = secondary.publish_new(second_target) {
+            let _ = proof.remove_owned();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Для видео и описания публикация не должна заменить существующий файл.
     pub fn publish_new(self, target: &Path) -> io::Result<()> {
         publish_created(&self.0, target)
@@ -1274,7 +1648,7 @@ fn create_publication(dir: &Path, clip: &Clip) -> io::Result<()> {
     // Keep only provenance required by the recovered clip. Never copy a
     // producer's transient links or an arbitrary blob from an older project.
     entry.rest.retain(|name,_| matches!(name.as_str(),
-        OWNED_MEDIA_KEY | "source_path" | "source_offset" | "source_length" | "source_clock"
+        OWNED_MEDIA_KEY | VIDEO_REVISION_KEY | "source_path" | "recording_revision" | "source_offset" | "source_length" | "source_clock"
         | "recording_quality" | "recording_duration" | "moment_offset" | "moment_clock"
         | "moment_trigger" | "voice_command" | "chat_command" | "clip_clock"
         | "viewer_mark" | "viewer_mark_id" | "viewer_votes" | "views" | "download_bytes"
@@ -1474,34 +1848,47 @@ impl Store {
         (after.map_or(0, |i| i + 1), c)
     }
 
-    pub(crate) fn import_batch(&mut self, incoming: Vec<Clip>, keys:&ImportKeys) -> io::Result<Vec<String>> {
+    pub(crate) fn import_batch(&mut self, incoming: Vec<Clip>, keys:&ImportKeys) -> io::Result<ImportBatch> {
         self.ensure_catalog_removal()?;
         self.import_batch_at(incoming, &app_dir().join("clips.json"), keys)
     }
 
-    fn import_batch_at(&mut self, incoming: Vec<Clip>, catalog: &Path, keys:&ImportKeys) -> io::Result<Vec<String>> {
+    fn import_batch_at(&mut self, incoming: Vec<Clip>, catalog: &Path, keys:&ImportKeys) -> io::Result<ImportBatch> {
         let mut known=std::collections::HashMap::new();
-        for c in &self.clips { known.entry(keys.group(c)).or_insert_with(||c.id.clone()); }
+        for (i,c) in self.clips.iter().enumerate() { known.entry(keys.group(c)).or_insert_with(||(c.id.clone(),Some(i))); }
         let mut fresh=Vec::new();
+        let mut previous=Vec::new();
         let mut ids=Vec::new();
         for c in incoming {
-            let id=known.entry(keys.group(&c)).or_insert_with(|| {
+            let group = keys.group(&c);
+            if let Some((id, index)) = known.get(&group) {
+                if let Some(index) = index && c.local_import() && let Some(key) = c.video_revision() {
+                    let old = &mut self.clips[*index];
+                    let before = old.clone();
+                    if old.refresh_video(key, c.duration) { previous.push((*index,before)); }
+                }
+                ids.push(id.clone());
+            } else {
                 let (_, clip)=self.prepared_clip(c);
-                let id=clip.id.clone();
+                known.insert(group, (clip.id.clone(), None));
+                ids.push(clip.id.clone());
                 fresh.push(clip);
-                id
-            });
-            ids.push(id.clone());
+            }
         }
-        let count=fresh.len();
-        if count>0 {
+        let count = fresh.len();
+        let review = fresh.iter()
+            .chain(previous.iter().map(|(index, _)| &self.clips[*index]))
+            .filter(|c| c.neural_review.is_none() && crate::review::eligible(c))
+            .map(|c| c.id.clone()).collect();
+        if count>0 || !previous.is_empty() {
             self.clips.splice(..0, fresh.into_iter().rev());
             if let Err(e)=write_json(catalog,&self.clips) {
                 self.clips.drain(..count);
+                for (i, old) in previous.into_iter().rev() {self.clips[i] = old;}
                 return Err(e);
             }
         }
-        Ok(ids)
+        Ok(ImportBatch { ids, added: count, review })
     }
 
     /// A retry from the same producer can reuse a committed row, but
@@ -1528,7 +1915,8 @@ impl Store {
         next.duration=clip.duration;
         next.source=clip.source;
         next.title=clip.title;
-        for key in ["download_bytes", OWNED_MEDIA_KEY] {
+        next.rest.remove(VIDEO_REVISION_KEY);
+        for key in ["download_bytes", "recording_revision", OWNED_MEDIA_KEY, VIDEO_REVISION_KEY] {
             if let Some(value)=clip.rest.get(key) {next.rest.insert(key.into(),value.clone());}
         }
         let old=std::mem::replace(&mut self.clips[pos],next.clone());
@@ -1619,9 +2007,8 @@ impl Store {
         })();
         if let Err(error) = commit {
             for (receipt, backup, owner) in staged.into_iter().rev() {
-                if owner.still_owned().unwrap_or(false) && receipt.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound) {
-                    if move_file(&backup,&receipt).is_ok() { let _ = sync_parent(&receipt); }
-                }
+                if owner.still_owned().unwrap_or(false) && receipt.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)
+                    && move_file(&backup,&receipt).is_ok() { let _ = sync_parent(&receipt); }
             }
             return Err(error);
         }
@@ -1662,20 +2049,6 @@ impl Store {
         document::check_profile(&dir)?;
         std::fs::create_dir_all(dir)
     }
-}
-
-pub fn copy_dir(a: &Path, b: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(b)?;
-    for e in std::fs::read_dir(a)? {
-        let e = e?;
-        let to = b.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &to)?;
-        } else {
-            std::fs::copy(e.path(), to)?;
-        }
-    }
-    Ok(())
 }
 
 /// Папки внутри общей папки FastClipper: по вкладкам программы и для заготовок редактора.
@@ -1759,6 +2132,7 @@ impl ExportFormat {
     }
 }
 
+#[cfg(test)]
 pub fn new_edit_path(root: &Path, login: &str, stem: &str, format: ExportFormat) -> Result<PathBuf, String> {
     new_edit_path_reserved(root, login, stem, format, "", |_| false)
 }
@@ -1788,80 +2162,7 @@ pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, forma
 }
 
 #[cfg(test)]
-mod save_tests {
-    use super::*;
-    use std::fs;
-
-    fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fc_save_{:016x}", rand::random::<u64>()));
-        fs::create_dir(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn repeated_json_saves_replace_only_their_destination() {
-        let dir = temp();
-        let stale = dir.join("config.json.tmp");
-        fs::write(&stale, b"unrelated").unwrap();
-        for name in ["config.json", "clips.json"] {
-            let path = dir.join(name);
-            for n in 1..=3 {
-                let expected = serde_json::json!({"version": n, "name": "Проверка"});
-                write_json(&path, &expected).unwrap();
-                assert_eq!(read_json::<serde_json::Value>(&path).unwrap(), expected);
-            }
-        }
-        assert_eq!(fs::read(&stale).unwrap(), b"unrelated");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn locked_settings_survive_failed_save() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = temp();
-        let path = dir.join("config.json");
-        write_json(&path, &1u32).unwrap();
-        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let err = write_json(&path, &2u32).unwrap_err();
-        assert!(!disk_hint(&err).contains("config.json"));
-        drop(lock);
-        assert_eq!(read_json::<u32>(&path).unwrap(), 1);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        write_json(&path, &3u32).unwrap();
-        assert_eq!(read_json::<u32>(&path).unwrap(), 3);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn export_skips_existing_files_and_reserved_windows_names() {
-        assert_eq!(safe_name("CON.txt"), "_CON.txt");
-        assert_eq!(safe_name("lpt³.mp4"), "_lpt³.mp4");
-        assert_eq!(safe_name("NUL"), "NUL_");
-        assert_eq!(safe_name(".."), "_");
-        let dir = temp();
-        let stem = "🎬 Ролик".repeat(75);
-        let next = || new_edit_path(&dir, "aux.txt", &stem, ExportFormat::Mp4).unwrap();
-        let first = next();
-        assert!(first.to_string_lossy().encode_utf16().count() <= 250);
-        let notes = first.with_extension("txt");
-        write_description(&notes, "original").unwrap();
-        assert!(write_description(&notes, "replacement").is_err());
-        assert_eq!(fs::read_to_string(&notes).unwrap(), "original");
-        let second = next();
-        assert_ne!(second, first);
-        let (tmp, mut file) = PendingFile::create(&second, "mp4").unwrap();
-        file.write_all(b"new").unwrap();
-        drop(file);
-        fs::write(&second, b"original").unwrap();
-        assert!(tmp.publish_new(&second).is_err());
-        assert_eq!(fs::read(&second).unwrap(), b"original");
-        assert_ne!(next(), second);
-        assert_eq!(fs::read_dir(second.parent().unwrap()).unwrap().count(), 2);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod save_tests;
 
 
 impl Config {
@@ -1937,278 +2238,7 @@ fn catalog_delete_retains_publication_receipt_when_catalog_write_fails() {
 }
 
 #[cfg(test)]
-mod profile_integrity_tests {
-    use super::*;
-    fn case() -> PathBuf {
-        let path = std::env::temp_dir().join(format!("fc-profile-fixture-{:016x}", rand::random::<u64>()));
-        std::fs::create_dir(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn one_writer_per_profile_different_profiles_independent_and_reopen_uses_fresh_data() {
-        let root = case();
-        let profile = root.join("one");
-        let other_profile = root.join("two");
-        let first = ProfileWriter::acquire_at(&profile).unwrap();
-        assert_eq!(ProfileWriter::acquire_at(&profile).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        let other = ProfileWriter::acquire_at(&other_profile).unwrap();
-        std::fs::create_dir(&profile).unwrap();
-        let path = profile.join("clips.json");
-        write_json(&path, &vec![Clip { id: "first".into(), ..Default::default() }]).unwrap();
-        drop(first);
-        let reopened = ProfileWriter::acquire_at(&profile).unwrap();
-        assert_eq!(read_user_json::<Vec<Clip>>(&path).unwrap()[0].id, "first");
-        drop(reopened);
-        drop(other);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn migration_preserves_old_tree_and_marks_only_complete_copy() {
-        let root = case();
-        let old = root.join("TwitchClipper");
-        let dir = root.join("FastClipper");
-        std::fs::create_dir_all(old.join("drafts")).unwrap();
-        std::fs::write(old.join("drafts/example.json"), "example draft").unwrap();
-        std::fs::write(old.join("config.json"), r#"{"theme":"light"}"#).unwrap();
-        let bad_parent = root.join("ordinary-file");
-        std::fs::write(&bad_parent, b"cannot create child here").unwrap();
-        assert!(prepare_profile(&old, &bad_parent.join("FastClipper")).is_err());
-        assert!(!old.join(MIGRATED_MARK).exists());
-        prepare_profile(&old, &dir).unwrap();
-        assert_eq!(std::fs::read(dir.join("drafts/example.json")).unwrap(), b"example draft");
-        assert_eq!(std::fs::read(old.join("config.json")).unwrap(), br#"{"theme":"light"}"#);
-        assert_eq!(read_user_json::<Value>(&dir.join("config.json")).unwrap()["theme"], "light");
-        assert!(old.join(MIGRATED_MARK).is_file());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn managed_assets_with_same_display_name_keep_both_original_versions() {
-        let root = case();
-        let a = root.join("first");
-        let b = root.join("second");
-        let out = root.join("managed");
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
-        let a = a.join("video.mp4");
-        let b = b.join("video.mp4");
-        std::fs::write(&a, b"old edit uses this file").unwrap();
-        std::fs::write(&b, b"new edit uses the other copy").unwrap();
-        let old = import_asset(&a, &out).unwrap();
-        let new = import_asset(&b, &out).unwrap();
-        assert_ne!(old, new);
-        assert_eq!(std::fs::read(&old).unwrap(), b"old edit uses this file");
-        assert_eq!(std::fs::read(&new).unwrap(), b"new edit uses the other copy");
-        assert_eq!(import_asset(&b, &out).unwrap(), new);
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn published_media_is_recovered_once_without_consuming_a_draft() {
-        let root = case();
-        let file = root.join("output.mp4");
-        let draft = root.join("draft.json");
-        std::fs::write(&file, b"record of completed synthetic export").unwrap();
-        std::fs::write(&draft, b"unsaved project").unwrap();
-        let mut c = Clip {
-            id: "0123456789abcdef".into(),
-            source: "Редактор".into(),
-            files: vec![file.to_string_lossy().into_owned()],
-            ..Default::default()
-        };
-        c.claim_created_file(&file).unwrap();
-        c.rest.insert("recording_id".into(), "9977".into());
-        c.rest.insert("recording_url".into(), "https://example.invalid/?key=private".into());
-        c.rest.insert("broadcast_start".into(), 1798216700.into());
-        create_publication(&root, &c).unwrap();
-        let mut clips = Vec::new();
-        recover_publications(&root, &mut clips).unwrap();
-        assert_eq!(clips.len(), 1);
-        assert_eq!(clips[0].rest["recording_id"], "9977");
-        assert_eq!(clips[0].rest["recording_url"], "https://www.twitch.tv/videos/9977");
-        assert_eq!(clips[0].broadcast_start(), Some(1798216700));
-        assert!(read_json::<Vec<Clip>>(&root.join("clips.json")).is_some());
-        assert_eq!(std::fs::read(&draft).unwrap(), b"unsaved project");
-        // Even a receipt left behind at the end of the last process is harmless.
-        create_publication(&root, &c).unwrap();
-        recover_publications(&root, &mut clips).unwrap();
-        assert_eq!(clips.len(), 1);
-        assert!(!receipt_path(&root, &c.id).unwrap().exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn search_map_and_obs_receipts_require_every_output_to_match() {
-        let root=case();
-        let mut clips=vec![];
-        for (index,source) in ["Поиск по тексту","Карта активности","OBS"].into_iter().enumerate() {
-            let horizontal=root.join(format!("{index}-horizontal.mp4"));
-            let vertical=root.join(format!("{index}-vertical.mp4"));
-            std::fs::write(&horizontal,b"horizontal").unwrap();
-            std::fs::write(&vertical,b"vertical").unwrap();
-            let mut c=Clip{id:format!("{index:016x}"),source:source.into(),
-                files:vec![vertical.display().to_string()],src:horizontal.display().to_string(),..Default::default()};
-            c.claim_created_file(&vertical).unwrap();
-            c.claim_created_file(&horizontal).unwrap();
-            create_publication(&root,&c).unwrap();
-            if source=="Карта активности" {std::fs::write(&horizontal,b"replaced").unwrap();}
-        }
-        recover_publications(&root,&mut clips).unwrap();
-        assert_eq!(clips.len(),2);
-        assert!(clips.iter().all(|c|c.source!="Карта активности" && c.intact_outputs()));
-        recover_publications(&root,&mut clips).unwrap();
-        assert_eq!(clips.len(),2);
-        assert!(receipt_path(&root,"0000000000000001").unwrap().exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn receipt_retries_are_idempotent_and_preserve_unrelated_files() {
-        let root=case();
-        let file=root.join("one.mp4");
-        std::fs::write(&file,b"media").unwrap();
-        let mut clip=Clip{id:"000000000000000c".into(),source:"OBS".into(),
-            files:vec![file.to_string_lossy().into_owned()],..Default::default()};
-        clip.claim_created_file(&file).unwrap();
-        create_publication(&root,&clip).unwrap();
-        create_publication(&root,&clip).unwrap();
-        let mut different=clip.clone();
-        different.files=vec!["other.mp4".into()];
-        assert!(create_publication(&root,&different).is_err());
-        retire_publication(&root,&different).unwrap();
-        let path=receipt_path(&root,&clip.id).unwrap();
-        assert!(is_our_receipt(&path,&clip));
-        retire_publication(&root,&clip).unwrap();
-        assert!(!path.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn prepared_export_recovers_description_after_atomic_rename_only() {
-        let root=case();
-        let file=root.join("preview.mp4");
-        let (staged,mut handle)=PendingFile::create(&file,"mp4").unwrap();
-        handle.write_all(b"verified synthetic result").unwrap();
-        drop(handle);
-        let mut clip=Clip{id:"000000000000000b".into(),source:"Редактор".into(),
-            files:vec![file.to_string_lossy().into_owned()],desc:"Название\nФоновое видео\nАвтор".into(),
-            ..Default::default()};
-        clip.rest.insert("sidecar_pending".into(),true.into());
-        clip.claim_staged_output(staged.path(),&file).unwrap();
-        create_publication(&root,&clip).unwrap();
-        let mut clips=vec![];
-        recover_publications(&root,&mut clips).unwrap();
-        assert!(clips.is_empty() && !file.with_extension("txt").exists());
-        staged.publish_new(&file).unwrap();
-        recover_publications(&root,&mut clips).unwrap();
-        assert_eq!(clips.len(),1);
-        assert!(clips[0].intact_outputs() && !clips[0].sidecar_pending());
-        assert_eq!(std::fs::read_to_string(file.with_extension("txt")).unwrap(),clip.desc);
-        assert_eq!(clips[0].owned_media().len(),2);
-        recover_publications(&root,&mut clips).unwrap();
-        assert_eq!(clips.len(),1);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn recovery_never_claims_an_unrelated_video_or_description() {
-        let root=case();
-        let mut clips=vec![];
-        for id in 0..2 {
-            let video=root.join(format!("{id}.mov"));
-            let (staged,mut handle)=PendingFile::create(&video,"mov").unwrap();
-            handle.write_all(b"new").unwrap();
-            drop(handle);
-            let mut clip=Clip{id:format!("{id:016x}"),source:"Редактор".into(),
-                files:vec![video.display().to_string()],desc:"My caption".into(),..Default::default()};
-            clip.rest.insert("sidecar_pending".into(),true.into());
-            clip.claim_staged_output(staged.path(),&video).unwrap();
-            create_publication(&root,&clip).unwrap();
-            if id==0 {
-                std::fs::write(&video,b"different file").unwrap();
-                assert!(staged.publish_new(&video).is_err());
-            } else {
-                staged.publish_new(&video).unwrap();
-                std::fs::write(video.with_extension("txt"),b"customer notes").unwrap();
-            }
-        }
-        recover_publications(&root,&mut clips).unwrap();
-        assert_eq!(clips.len(),1);
-        assert_eq!(clips[0].id,"0000000000000001");
-        assert!(clips[0].sidecar_pending());
-        assert_eq!(clips[0].owned_media().len(),1);
-        assert_eq!(std::fs::read(root.join("1.txt")).unwrap(),b"customer notes");
-        assert!(!root.join("0.txt").exists());
-        assert_eq!(std::fs::read(root.join("0.mov")).unwrap(),b"different file");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn recorder_receipts_recover_all_producers_without_private_links() {
-        let root=case();
-        let sources=["Эфир","Клип зрителей","Запись стрима","YouTube","Фильм","Нарезка","Подборка","OBS"];
-        for (i,source) in sources.iter().enumerate() {
-            let path=root.join(format!("{i}.mp4"));
-            std::fs::write(&path,b"recording").unwrap();
-            let mut c=Clip{id:format!("{i:016x}"),source:source.to_string(),src:path.display().to_string(),
-                title:"old".into(),files:vec![path.display().to_string()],
-                edit_url:"https://example.org/edit/secret".into(),url:"https://example.org/vod?token=secret".into(),
-                ..Default::default()};
-            c.rest.insert("private_value".into(),"secret".into());
-            c.claim_created_file(&path).unwrap();
-            create_publication(&root,&c).unwrap();
-            let raw=std::fs::read_to_string(receipt_path(&root,&c.id).unwrap()).unwrap();
-            assert!(!raw.contains("secret"));
-        }
-        let mut store=Store{cfg:Config::default(),clips:vec![]};
-        recover_publications(&root,&mut store.clips).unwrap();
-        assert_eq!(store.clips.len(),sources.len());
-        let mut again=store.clips[0].clone();
-        store.clips[0].title="manual".into();
-        let catalog=root.join("clips.json");
-        assert_eq!(store.add_clip_checked_at(again.clone(),&catalog).unwrap().title,"manual");
-        assert_eq!(store.clips.len(),sources.len());
-        again.files=vec!["unrelated.mp4".into()];
-        assert!(store.add_clip_checked_at(again,&catalog).is_err());
-        assert_eq!(store.clips.len(),sources.len());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn restoration_rolls_back_both_new_and_existing_rows_on_failure() {
-        let root=case();
-        let site=root.join("unwritable");
-        std::fs::create_dir(&site).unwrap();
-        let old=Clip{id:"live".into(),title:"old".into(),src:"before.mp4".into(),..Default::default()};
-        let mut store=Store{cfg:Config::default(),clips:vec![old.clone()]};
-        for id in ["live","new"]{
-            let change=Clip{id:id.into(),src:"after.mp4".into(),title:"new".into(),..Default::default()};
-            assert!(store.commit_restoration_at(change,&site).is_err());
-            assert_eq!(store.clips,vec![old.clone()]);
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn checked_publication_rolls_back_catalog_on_failure_then_writes_retry() {
-        let root = case();
-        let blocked = root.join("not-a-directory");
-        std::fs::write(&blocked, b"existing content").unwrap();
-        let clip = || Clip { id: "new".into(), ..Default::default() };
-        let mut store = Store { cfg: Config::default(), clips: vec![Clip { id: "old".into(), ..Default::default() }] };
-        assert!(store.add_clip_checked_at(clip(), &blocked.join("clips.json")).is_err());
-        assert_eq!(store.clips.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["old"]);
-        assert_eq!(std::fs::read(&blocked).unwrap(), b"existing content");
-        let catalog = root.join("clips.json");
-        store.add_clip_checked_at(clip(), &catalog).unwrap();
-        let on_disk: Vec<Clip> = read_user_json(&catalog).unwrap();
-        assert_eq!(on_disk.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod profile_integrity_tests;
 
 #[cfg(test)]
 mod credential_tests;

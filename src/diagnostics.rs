@@ -1,4 +1,7 @@
 //! Только технические события. Не пишем команды, stderr, имена файлов и ссылки.
+mod network;
+pub(crate) use network::network_report;
+
 use std::{
     fs,
     io::{self, Write},

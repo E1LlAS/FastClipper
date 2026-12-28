@@ -76,11 +76,10 @@ pub(super) fn start(r: Arc<Runtime>, eng: Engine) {
         while r.running() {
             while unsafe { PeekMessageW(&mut msg, win, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool()
             {
-                if msg.wParam.0 == 1 && r.running() {
-                    if let Err(msg) = r.enqueue(Replay::new(None)) {
-                        eng.emit(Event::Notice(crate::engine::Notice::Warning(msg.into())));
+                if msg.wParam.0 == 1 && r.running()
+                    && let Err(msg) = r.enqueue(Replay::new(None)) {
+                    eng.emit(Event::Notice(crate::engine::Notice::Warning(msg.into())));
                     }
-                }
             }
             std::thread::sleep(Duration::from_millis(80));
         }

@@ -238,7 +238,7 @@ fn dropped_overlays_use_one_relative_start_even_after_seeking() {
     assert!(ed.drop_stamp() == snapshot);
     let overlays = ["a.png", "b.gif"]
         .into_iter()
-        .map(|name| Overlay::test_image(name))
+        .map(Overlay::test_image)
         .collect();
     ed.set_drop_pending(false);
     ed.apply_drop(Payload::Overlays(overlays, vec![], 0), Some(snapshot));

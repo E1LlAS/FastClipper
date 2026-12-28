@@ -36,7 +36,7 @@ fn dimensions(model: Model, h: u32, w: u32) -> Option<(usize, usize, [i64; 4])> 
         Model::UltraFace if (h, w) == (480, 640) => (3, 17640 * 6),
         Model::Person if (h, w) == (416, 416) => (3, 3549 * 85),
         Model::Portrait
-            if (32..=512).contains(&h) && (32..=512).contains(&w) && h % 32 == 0 && w % 32 == 0 =>
+            if (32..=512).contains(&h) && (32..=512).contains(&w) && h % 32 == 0 && w.is_multiple_of(32) =>
         {
             (3, (h * w) as usize)
         }

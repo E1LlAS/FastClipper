@@ -147,11 +147,10 @@ pub fn analyze(
         let mut events = vec![];
         let mut no_audio_stream = false;
         let mut expected = None;
-        if let Source::Twitch(id) = &source {
-            if let Ok(Some(v)) = crate::twitch::vod_info(id) {
-                expected = Some(v.length as f64);
+        if let Source::Twitch(id) = &source
+            && let Ok(Some(v)) = crate::twitch::vod_info(id) {
+            expected = Some(v.length as f64);
             }
-        }
         let audio = if cfg.use_audio || source.local_file().is_some() || expected.is_none() {
             super::audio_source(engine, &source, &tmp.0, &|stage, p| task.report(stage, p))
         } else {
@@ -220,11 +219,10 @@ pub fn analyze(
     track.overlay_source_commands(&source, selected);
     task.wait()?;
     version.verify(&source)?;
-    if !cached {
-        if let Err(err) = track.save_version(&version.key, selected) {
-            track.warning = format!("Карта не сохранена · {err}");
+    if !cached
+        && let Err(err) = track.save_version(&version.key, selected) {
+        track.warning = format!("Карта не сохранена · {err}");
         }
-    }
     Ok(Analysis {
         info,
         version,

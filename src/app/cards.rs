@@ -15,14 +15,6 @@ fn geometry(available: f32) -> (usize, f32, f32) {
     (cols, width, height)
 }
 
-/// Local imports start with score=0 and may already have the default grade
-/// "Слабый". Only show a zero when the analysis produced an explanation.
-pub(super) fn has_rating(c: &crate::store::Clip) -> bool {
-    !c.is_slice()
-        && !c.is_full_recording()
-        && (c.neural_review.is_some() || c.score > 0 || !c.why.trim().is_empty())
-}
-
 /// Keep the grade recognisable while meeting the same text-contrast target
 /// on a white sheet, a painted selection and alternating list rows.
 pub(super) fn rating_ink(ink: Color32, background: Color32) -> Color32 {
@@ -427,12 +419,12 @@ fn an_unrated_local_import_has_no_fabricated_grade() {
         grade: "Слабый".into(),
         ..Default::default()
     };
-    assert!(!has_rating(&c));
+    assert!(c.displayed_rating().is_none());
     c.why = "Только звук".into();
-    assert!(has_rating(&c));
+    assert!(c.displayed_rating().is_some());
     c.why.clear();
     c.score = 63;
-    assert!(has_rating(&c));
+    assert!(c.displayed_rating().is_some());
 }
 
 #[test]

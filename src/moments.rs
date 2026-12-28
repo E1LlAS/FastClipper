@@ -94,8 +94,7 @@ pub fn model_controls(ui: &mut egui::Ui, p: &Pal, eng: &Engine, active:bool) {
             .clicked()
                 && ready
                 && !RUNNING.swap(true, Ordering::AcqRel)
-            {
-                if !eng.edit_model(move |e| {
+                && !eng.edit_model(move |e| {
                     struct Reset;
                     impl Drop for Reset {
                         fn drop(&mut self) {
@@ -113,7 +112,6 @@ pub fn model_controls(ui: &mut egui::Ui, p: &Pal, eng: &Engine, active:bool) {
                         }));
                     }
                 }) { RUNNING.store(false,Ordering::Release); }
-            }
             if installed {
                 let path=yamnet::path();
                 let key = ui.scope_id().with(("remove_yamnet",&path));

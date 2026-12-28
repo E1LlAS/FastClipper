@@ -105,7 +105,7 @@ impl App {
                 w::label(
                     ui,
                     p,
-                    &format!("Скачиваю и проверяю версию {version}…"),
+                    format!("Скачиваю и проверяю версию {version}…"),
                     w::T_HINT,
                     true,
                 );

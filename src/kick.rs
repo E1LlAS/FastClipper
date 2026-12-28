@@ -55,11 +55,6 @@ pub fn file_tag(created: &str, slug: &str) -> String {
     }
 }
 
-/// Ник без «@kick» для показа и ссылка на канал.
-pub fn channel_url(login: &str) -> String {
-    format!("https://kick.com/{}", slug(login))
-}
-
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
@@ -132,11 +127,10 @@ fn post_json(url: &str, body: &Value) -> R<Value> {
     let parse = |t: &str| serde_json::from_str::<Value>(t).map_err(|_| "Kick ответил не тем, что ожидалось".to_string());
     if !VIA_CURL.load(Ordering::Relaxed) {
         let r = crate::twitch::agent().post(url).header("Accept", "application/json").header("Content-Type", "application/json").header("Origin", "https://kick.com").send(text.as_str());
-        if let Ok(mut r) = r {
-            if r.status().as_u16() == 200 {
-                return parse(&r.body_mut().read_to_string().map_err(|e| e.to_string())?);
+        if let Ok(mut r) = r
+            && r.status().as_u16() == 200 {
+            return parse(&r.body_mut().read_to_string().map_err(|e| e.to_string())?);
             }
-        }
     }
     let mut c = std::process::Command::new(curl_exe());
     crate::ff::hide(&mut c);

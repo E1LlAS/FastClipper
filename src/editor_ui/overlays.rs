@@ -156,9 +156,8 @@ impl EditorUi {
         ui.horizontal_wrapped(|ui| {
             play = w::button(ui,p,"Показать",Kind::Soft).on_hover_text("Проиграть с начала эффекта").clicked();
             if matches!(layer, Layer::Text(_)) && w::button(ui,p,"По центру",Kind::Soft)
-                .on_hover_text("Выровнять надпись по горизонтали").clicked() {
-                if let Layer::Text(i) = layer { self.e.texts[i].x = 0.5; }
-            }
+                .on_hover_text("Выровнять надпись по горизонтали").clicked()
+                && let Layer::Text(i) = layer { self.e.texts[i].x = 0.5; }
             let compact = ui.available_size_before_wrap().x < w::button_width(ui,"Удалить");
             if w::button_compact(ui,p,"Удалить",Kind::Ghost,compact).on_hover_text("Удалить выбранный слой · Delete").clicked() {
                 self.delete_selected();
@@ -238,13 +237,12 @@ impl EditorUi {
         });
         w::wrap(ui,p,"Обведи участок на превью результата. Тяни за середину, чтобы переместить, за края — чтобы изменить размер.", w::T_HINT,true);
         w::wrap(ui,p,"Размываются видео и дорожки ниже этой области. Перетащи надпись выше, чтобы она осталась чёткой.",w::T_HINT,true);
-        if self.large_preview == Some(0)
-            || (self.large_preview.is_none() && self.tracks_expanded && self.tracks_preview == 0) {
-            if w::button(ui,p,"Показать результат",Kind::Soft).clicked() {
+        if (self.large_preview == Some(0)
+            || (self.large_preview.is_none() && self.tracks_expanded && self.tracks_preview == 0))
+            && w::button(ui,p,"Показать результат",Kind::Soft).clicked() {
                 if self.large_preview.is_some() { self.preview_mode(Some(1)); }
                 else { self.tracks_preview = 1; }
             }
-        }
         if let Some(i) = selected {
             w::line(ui,p);
             ui.horizontal(|ui| {
@@ -285,8 +283,8 @@ impl EditorUi {
         let hovered = resp.hover_pos().and_then(hit);
         let (pressed,down,cursor,origin) = ui.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_down(),
             i.pointer.interact_pos(),i.pointer.press_origin()));
-        if (pressed && resp.is_pointer_button_down_on()) || (resp.drag_started() && self.blur_drag.is_none()) {
-            if let Some(pos) = origin.or(cursor).filter(|pos| r.contains(*pos)) {
+        if ((pressed && resp.is_pointer_button_down_on()) || (resp.drag_started() && self.blur_drag.is_none()))
+            && let Some(pos) = origin.or(cursor).filter(|pos| r.contains(*pos)) {
                 let pick = hit(pos);
                 if self.watching() { self.seek_preview(self.player.now_pos()); }
                 let drag = if let Some((i,part)) = pick {
@@ -297,17 +295,15 @@ impl EditorUi {
                 };
                 self.blur_drag = Some(drag);
             }
-        }
         let release = !down || resp.drag_stopped();
         if let (Some(d),Some(pos)) = (self.blur_drag,cursor) {
             let pos = pos.clamp(r.min,r.max);
             if let Some(i) = d.index {
-                if let Some(b) = self.e.blurs.get_mut(i) {
-                    if pos.distance(d.origin) > 0.1 || resp.dragged() || resp.drag_stopped() {
+                if let Some(b) = self.e.blurs.get_mut(i)
+                    && (pos.distance(d.origin) > 0.1 || resp.dragged() || resp.drag_stopped()) {
                         let rect = region_drag(screen(d.initial),d.part,pos-d.origin,r);
                         b.rect = norm(rect);
                     }
-                }
             } else {
                 let draft = Rect::from_two_pos(d.origin,pos);
                 if draft.width() >= 5. && draft.height() >= 5. {
@@ -321,15 +317,14 @@ impl EditorUi {
             ui.ctx().request_repaint();
         }
         if release { self.blur_drag = None; }
-        if !self.watching() {
-            if let Some(b) = selected.and_then(|i| self.e.blurs.get(i)) {
-                let rect = screen(b.rect);
-                frame_stroke(&painter,rect,p.accent,1.5);
-                for (i,c) in [rect.left_top(),rect.right_top(),rect.left_bottom(),rect.right_bottom()].into_iter().enumerate() {
-                    handle(&painter,c,vec2(8.,8.),p,hovered.is_some_and(|(_,part)|part==Part::Corner(i)));
-                }
+        if !self.watching()
+            && let Some(b) = selected.and_then(|i| self.e.blurs.get(i)) {
+            let rect = screen(b.rect);
+            frame_stroke(&painter,rect,p.accent,1.5);
+            for (i,c) in [rect.left_top(),rect.right_top(),rect.left_bottom(),rect.right_bottom()].into_iter().enumerate() {
+                handle(&painter,c,vec2(8.,8.),p,hovered.is_some_and(|(_,part)|part==Part::Corner(i)));
             }
-        }
+            }
         if resp.hovered() || self.blur_drag.is_some() {
             let part = match self.blur_drag {
                 Some(d) => d.index.map(|_|d.part),

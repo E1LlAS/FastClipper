@@ -1,8 +1,12 @@
 //! The model only supplies observations. One scale is shared by every clip source.
 pub(super) const WEIGHTS: [i32; 5] = [35, 25, 15, 15, 10];
+pub(super) const SCALE: u8 = 10;
+pub(super) const LEGACY: u8 = 4;
 
-pub(super) fn points(marks: [u8; 5]) -> Option<i32> {
-    if marks.iter().any(|&v| v > 4) {
+// A clip saved by 1.1.1 carries scores out of four. Keep exactly that
+// interpretation until a fresh review succeeds, including the old caps.
+pub(super) fn points(marks: [u8; 5], scale: u8) -> Option<i32> {
+    if !matches!(scale, LEGACY | SCALE) || marks.iter().any(|&v| v > scale) {
         return None;
     }
     let weighted: i32 = marks
@@ -10,42 +14,77 @@ pub(super) fn points(marks: [u8; 5]) -> Option<i32> {
         .zip(WEIGHTS)
         .map(|(&v, w)| i32::from(v) * w)
         .sum();
-    let [event, payoff, context, ending, pace] = marks;
+    let [event, payoff, context, ending, pace] =
+        marks.map(|v| i32::from(v) * 100 / i32::from(scale));
     // A neat cut of a loading screen still has no event. A real, quiet, self-contained
     // joke needs neither yelling nor a visible face to get all the points.
     let ceiling = [
         match event {
             0 => 24,
-            1 => 44,
-            2 => 74,
+            1..=25 => 44,
+            26..=50 => 74,
             _ => 100,
         },
         match payoff {
             0 => 49,
-            1 => 64,
+            1..=25 => 64,
             _ => 100,
         },
         match context {
             0 => 54,
-            1 => 69,
+            1..=25 => 69,
             _ => 100,
         },
         match ending {
             0 => 59,
-            1 => 74,
+            1..=25 => 74,
             _ => 100,
         },
-        if event <= 1 && payoff == 0 { 34 } else { 100 },
+        if event <= 25 && payoff == 0 { 34 } else { 100 },
         if pace == 0 { 69 } else { 100 },
     ]
     .into_iter()
     .min()?;
-    Some(((weighted + 2) / 4).min(ceiling))
+    let scale = i32::from(scale);
+    Some(((weighted + scale / 2) / scale).min(ceiling))
+}
+
+// Keep a self-contained moment strong even if the other channel is quiet.
+// Missing evidence is unknown, not a vote of zero.
+pub(super) fn combine(stronger: i32, other: i32) -> i32 {
+    (85 * stronger + 15 * other + 50) / 100
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn points(marks: [u8; 5]) -> Option<i32> {
+        super::points(marks, super::LEGACY)
+    }
+
+    #[test]
+    fn fine_scale_keeps_the_anchors_and_orders_intermediate_scores() {
+        assert_eq!(super::points([0; 5], 10), Some(0));
+        assert_eq!(super::points([5; 5], 10), Some(50));
+        assert_eq!(super::points([10; 5], 10), Some(100));
+        assert_eq!(super::points([10, 10, 8, 8, 10], 10), Some(94));
+        assert_eq!(super::points([11; 5], 10), None);
+        assert_eq!(super::points([0; 5], 0), None);
+        for mut idx in 0..11usize.pow(5) {
+            let marks = std::array::from_fn(|_| {
+                let digit = (idx % 11) as u8;
+                idx /= 11;
+                digit
+            });
+            let score = super::points(marks, 10).unwrap();
+            for i in 0..5 {
+                if marks[i] < 10 {
+                    let mut next = marks;
+                    next[i] += 1;
+                    assert!(super::points(next, 10).unwrap() >= score);
+                }
+            }
+        }
+    }
     #[test]
     fn quiet_joke_beats_loud_routine_even_with_zero_initial_rating() {
         let joke = points([4, 4, 3, 3, 4]);

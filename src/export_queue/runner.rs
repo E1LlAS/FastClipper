@@ -16,6 +16,22 @@ struct Index {
     disk_digest:Option<[u8;32]>,
 }
 
+impl Record {
+    // The immutable request omits fingerprints for missing assets. Bind any
+    // resumable render to the versions the user subsequently approved as well.
+    fn fragments_key(&self, request: [u8; 32]) -> [u8; 32] {
+        if self.approved.is_empty() { return request; }
+        let mut hash = Sha256::new();
+        hash.update(request);
+        for item in &self.approved {
+            let key = item.cache_key();
+            hash.update((key.len() as u64).to_le_bytes());
+            hash.update(key.as_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
 impl Index {
     fn next_ordinal(&self) -> Result<u64,String> {
         self.jobs.iter().map(|r| r.ordinal).max().unwrap_or(0).checked_add(1)
@@ -62,6 +78,10 @@ impl Index {
             }
             if !ids.insert(row.id) || !row.forecast.valid() {
                 return Err("Повреждён индекс очереди. Исходный файл оставлен без изменений.".into());
+            }
+            // Older versions kept uncommitted attempt paths in these states.
+            if matches!(row.status, Status::Failed | Status::Paused | Status::Waiting) {
+                row.release_attempt();
             }
             if row.status==Status::Cancelling {
                 row.status=Status::Cancelled;
@@ -326,12 +346,15 @@ impl Runner {
 
     fn media_review(&mut self,id:u64,accept:bool) {
         let Some(row)=self.index.jobs.iter_mut().find(|r|r.id==id && r.status==Status::Failed &&
-            !r.missing.is_empty() && r.approved.is_empty()) else {return;};
+            !r.missing.is_empty()) else {return;};
         if accept {
             let Some(assets)=row.review.take() else {return;};
             if assets.len()!=row.missing.len() || !assets.iter().all(|asset|asset.still_owned().unwrap_or(false)) {
                 row.error="Медиа изменились. Проверь файлы ещё раз.".into();
                 return;
+            }
+            if row.approved != assets {
+                row.saved_frames = 0;
             }
             row.approved=assets;
             self.action(Action::Continue(id));
@@ -407,8 +430,7 @@ impl Runner {
                     row.batch=self.index.batch;
                     row.status=Status::Waiting;
                     row.error.clear();
-                    row.output=None;
-                    row.publication=None;
+                    row.release_attempt();
                     row.review=None;
                     self.pending_completion=true;
                 }
@@ -449,7 +471,9 @@ impl Runner {
         }
         let out=self.destination(&stored.request)?;
         let estimate=self.index.history.estimate(&row.forecast);
-        let mut workspace=row.resumable().then(||fragments::Workspace::new(folder.clone(),id,digest));
+        let mut workspace = row.resumable().then(|| {
+            fragments::Workspace::new(folder.clone(), id, row.fragments_key(digest))
+        });
         self.index.jobs[slot].project=Some(digest);
         let publication_id=format!("{:016x}",rand::random::<u64>());
         self.index.jobs[slot].publication=Some(publication_id.clone());
@@ -457,8 +481,7 @@ impl Runner {
         self.index.jobs[slot].output=Some(out.clone());
         if !self.persist() {
             self.index.jobs[slot].status=Status::Waiting;
-            self.index.jobs[slot].output=None;
-            self.index.jobs[slot].publication=None;
+            self.index.jobs[slot].release_attempt();
             return Ok(());
         }
         let progress=Arc::new(Progress::default());
@@ -497,6 +520,7 @@ impl Runner {
                 self.index.finish_revision(slot);
                 let row=&mut self.index.jobs[slot];
                 row.status=Status::Failed;
+                row.release_attempt();
                 row.error=error.clone();
                 let _=self.events.send(Event::Edited{superseded:row.superseded,source_id:row.source_id.clone(),stamp:String::new(),result:Err(error),catalog_error:None});
                 if !self.persist() {break;}
@@ -529,6 +553,9 @@ impl Runner {
         row.saved_frames=worker.progress.saved_frames();
         let mut result=done.result;
         let mut catalog_error=None;
+        if result.is_err() {
+            row.release_attempt();
+        }
         if let Ok(artifact)=&mut result {
             if artifact.description_warning.is_some() {self.view.disarm();}
             // The output and recovery receipt already exist. A failed

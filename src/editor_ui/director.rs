@@ -54,7 +54,7 @@ impl Drop for Job {
 
 enum Stage {
     Working(String),
-    Done(Proposal),
+    Done(Box<Proposal>),
 }
 
 #[derive(Default)]
@@ -81,9 +81,8 @@ fn audio_suggestions(log: &str, span: f64) -> (Vec<(f64, f64)>, Option<f32>) {
     let (mut mean, mut peak) = (None, None);
     for line in log.lines() {
         if let Some(t) = finite_value(line, "silence_start:") { start = Some(t); }
-        if let Some(end) = finite_value(line, "silence_end:") {
-            if let Some(begin) = start.take() { silences.push((begin, end)); }
-        }
+        if let Some(end) = finite_value(line, "silence_end:")
+            && let Some(begin) = start.take() { silences.push((begin, end)); }
         mean = finite_value(line, "mean_volume:").or(mean);
         peak = finite_value(line, "max_volume:").or(peak);
     }
@@ -301,7 +300,7 @@ impl EditorUi {
                         step("Распознаю выбранную дорожку…".into());
                         match subs::transcribe_track(&e.path,e.a,e.b,q,lang,&running,&report,e.audio_track) {
                             Ok(words) => {
-                                answer.speech_checked=!words.is_empty();
+                                answer.speech_checked = !words.is_empty();
                                 if words.is_empty() { answer.warnings.push("модель не распознала речь"); }
                                 answer.words = Some((origin, words));
                             }
@@ -353,7 +352,7 @@ impl EditorUi {
                 answer.motion=None;
             }
             }
-            if !running.load(Ordering::Relaxed) { let _ = tx.send(Stage::Done(answer)); ctx.request_repaint(); }
+            if !running.load(Ordering::Relaxed) { let _ = tx.send(Stage::Done(Box::new(answer))); ctx.request_repaint(); }
         });
         self.director.note = "Готовлю анализ…".into();
         self.director.job = Some(Job {rx,stop,path,id,baseline,words,speech_origin,mode,source_stamp});
@@ -372,7 +371,7 @@ impl EditorUi {
             }
             match job.rx.try_recv() {
                 Ok(Stage::Working(text)) => self.director.note=text,
-                Ok(Stage::Done(result)) => break result,
+                Ok(Stage::Done(result)) => break *result,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.director.job.take();

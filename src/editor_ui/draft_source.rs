@@ -31,34 +31,10 @@ impl FileState {
         }
         #[cfg(unix)] use std::os::unix::fs::MetadataExt;
         #[cfg(unix)] let identity=(m.dev(),m.ino());
-        #[cfg(windows)] let identity=windows_id(file)?;
+        #[cfg(windows)] let identity=crate::store::file_identity(file)?;
         #[cfg(not(any(unix,windows)))] let identity=(0,0);
         Ok(Self {bytes:m.len(),modified:m.modified()?,created:m.created().ok(),identity,
             #[cfg(unix)] change:(m.ctime(),m.ctime_nsec())})
-    }
-}
-
-#[cfg(windows)]
-fn windows_id(file:&File)->io::Result<(u64,u64)> {
-    use std::{mem::MaybeUninit,os::windows::io::AsRawHandle};
-    #[repr(C)]
-    struct Info {
-        attributes:u32, creation:[u32;2], access:[u32;2], write:[u32;2],
-        volume:u32, size_high:u32, size_low:u32, nlinks:u32, index_high:u32, index_low:u32,
-    }
-    #[link(name="kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle:*mut std::ffi::c_void, info:*mut Info)->i32;
-    }
-    let mut info=MaybeUninit::<Info>::uninit();
-    // SAFETY: File retains the handle; the repr(C) record matches the Win32
-    // layout; only read it after the OS reports a successful write.
-    unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(),info.as_mut_ptr())==0 {
-            return Err(io::Error::last_os_error());
-        }
-        let info=info.assume_init();
-        Ok((u64::from(info.volume),(u64::from(info.index_high)<<32)|u64::from(info.index_low)))
     }
 }
 
@@ -70,7 +46,7 @@ pub(crate) fn lock_source(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool
     lock_source_tracked(path,expected,stop,&|_|{})
 }
 pub(crate) fn lock_source_tracked(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool,advance:&dyn Fn(f64))->Result<File,String>{
-    let message="Исходник изменился или недоступен. Черновик сохранён. Открой проект заново.".to_owned();
+    let message="Исходник изменился или недоступен. Верни прежний файл и повтори попытку.".to_owned();
     let mut options=std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)] {
@@ -134,13 +110,13 @@ pub(crate) struct PreparedMedia {
 impl PreparedMedia {
     pub(crate) fn read(path:&str,chosen:bool,stop:&AtomicBool)->Result<Self,String> {
         let proof=Proof::read(Path::new(path),stop)
-            .map_err(|error|format!("Не удалось проверить исходник. Черновик не изменён: {error}."))?;
+            .map_err(|error|format!("Не удалось проверить исходник: {error}."))?;
         let (opened,voices)=Edit::from_probe(path,crate::ff::editor_info_tracked(path,stop));
         if stop.load(Ordering::Acquire) || !proof.is_current(Path::new(path)) {
-            return Err("Проверка исходника отменена или файл изменился. Черновик сохранён.".into());
+            return Err("Проверка исходника отменена или файл изменился.".into());
         }
         if !opened.dur.is_finite() || opened.dur<=0. {
-            return Err("Не удалось открыть видео. Проверь файл и наличие FFmpeg. Черновик сохранён.".into());
+            return Err("Не удалось открыть видео. Проверь файл и наличие FFmpeg.".into());
         }
         Ok(Self{opened,voices,proof,chosen,clean:false})
     }
@@ -148,6 +124,12 @@ impl PreparedMedia {
     pub(crate) fn path(&self)->&str { &self.opened.path }
     pub(crate) fn was_chosen(&self)->bool { self.chosen }
     pub(crate) fn duration(&self)->f64 { self.opened.dur }
+
+    pub(crate) fn media_revision(&self) -> Option<String> {
+        let state = &self.proof.state;
+        let time = state.modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(crate::store::media_revision(state.identity, state.bytes, (time.as_secs(), time.subsec_nanos())))
+    }
     pub(crate) fn source(&self)->&SourceId { &self.proof.id }
     pub(super) fn is_current(&self)->bool { self.proof.is_current(Path::new(self.path())) }
 

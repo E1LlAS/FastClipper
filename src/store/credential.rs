@@ -29,7 +29,7 @@ impl Login {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Envelope {
     format: String,
@@ -37,7 +37,7 @@ pub(crate) struct Envelope {
 }
 impl Envelope {
     fn to_bytes(&self) -> io::Result<Vec<u8>> {
-        if self.format != VERSION || self.data.is_empty() || self.data.len() > MAX_BLOB * 2 || self.data.len() % 2 != 0 {
+        if self.format != VERSION || self.data.is_empty() || self.data.len() > MAX_BLOB * 2 || !self.data.len().is_multiple_of(2) {
             return Err(invalid());
         }
         let nibble = |b| match b { b'0'..=b'9' => Ok(b - b'0'), b'a'..=b'f' => Ok(b - b'a' + 10), _ => Err(invalid()) };
@@ -52,7 +52,7 @@ impl Envelope {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(PartialEq, Clone, Default)]
 pub(crate) enum Status {
     #[default]
     Empty,

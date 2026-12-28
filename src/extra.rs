@@ -123,6 +123,8 @@ fn kill_tree(child: &mut std::process::Child) {
 
 /// Запускает yt-dlp. Строки прогресса «PROG done/total» уходят в progress, остальное собирается в ответ.
 fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<String> {
+    let cancelled = || stop.is_some_and(|s| s.load(Ordering::Acquire));
+    if cancelled() { return Err("остановлено".into()); }
     let exe = ensure_ytdlp(&|_| {})?;
     let mut c = Command::new(exe);
     ff::hide(&mut c);
@@ -133,7 +135,8 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
     c.args(["--socket-timeout", "20", "--retries", "2", "--fragment-retries", "3", "--extractor-retries", "1"]);
     c.args(["--no-warnings", "--no-playlist", "--newline", "--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s"]);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+    if cancelled() { return Err("остановлено".into()); }
+    let mut child = ff::spawn_owned(&mut c).map_err(|e| format!("yt-dlp не запустился: {e}"))?;
     let err = child.stderr.take();
     let mut out = String::new();
     // сторож: «Стоп» и молчание дольше IDLE секунд. Чтение вывода само этого не заметит, пока yt-dlp молчит.
@@ -190,11 +193,10 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
                 last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
                 if let Some(rest) = line.strip_prefix("PROG ") {
                     let mut it = rest.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(0.0));
-                    if let (Some(a), Some(b)) = (it.next(), it.next()) {
-                        if b > 0.0 {
-                            progress((a / b).min(1.0));
+                    if let (Some(a), Some(b)) = (it.next(), it.next())
+                        && b > 0.0 {
+                        progress((a / b).min(1.0));
                         }
-                    }
                 } else {
                     out.push_str(&line);
                     out.push(char::from(10));
@@ -400,22 +402,8 @@ pub fn section_bytes(url: &str, seconds: f64, max_h: u32, stop: &AtomicBool) -> 
     (total > 0.0).then_some(total.ceil() as u64)
 }
 
-/// Один кадр ролика в момент at, чтобы показать, где чат. Возвращает (путь, длина ролика).
-pub fn yt_frame(url: &str, at: u64, out: &Path) -> R<(PathBuf, u64)> {
-    let o = ytdlp(&["-f".into(), "bv*[height<=720]/b[height<=720]/b".into(), "--print".into(), "duration".into(), "-g".into(), "--".into(), url.into()], None, |_| {})?;
-    let mut lines = o.lines().map(str::trim).filter(|l| !l.is_empty());
-    let first = lines.next().unwrap_or("");
-    let (dur, src) = if first.starts_with("http") { (0.0, first.to_string()) } else { (first.parse::<f64>().unwrap_or(0.0), lines.next().unwrap_or("").to_string()) };
-    if !src.starts_with("http") {
-        return Err("YouTube не отдал видео".into());
-    }
-    let r = ff::run(&["-ss", &at.to_string(), "-user_agent", ff::UA, "-i", &src, "-frames:v", "1", "-q:v", "3", &out.to_string_lossy()]);
-    if !ff::ok(&r) || !out.exists() {
-        return Err("кадр не получился".into());
-    }
-    Ok((out.to_path_buf(), dur as u64))
-}
-
+mod chat_frame;
+pub(crate) use chat_frame::yt_frame;
 
 /// Параллельно обрабатывает список в `threads` потоках, сохраняя порядок.
 pub fn par_map<T: Send + Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {

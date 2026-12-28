@@ -12,7 +12,7 @@ impl Selection {
     pub(super) fn clear(&mut self){self.objects.clear();self.anchor=None;self.many=false;}
     pub(super) fn single(&mut self, hit:Option<(Track,Object)>){self.clear();if let Some((track,object))=hit{self.objects.insert(object);self.anchor=Some((track,object));}}
     pub(super) fn highlight(&self,object:Object)->bool{self.many&&self.objects.contains(&object)}
-    pub(super) fn all(&mut self,track:Track,objects:Vec<Object>){self.anchor=self.anchor.filter(|(t,key)|*t==track&&objects.contains(key)).or_else(||objects.first().copied().map(|key|(track,key)));self.many=!objects.is_empty();self.objects=objects.into_iter().collect();}
+    pub(super) fn all(&mut self,track:Track,objects:Vec<Object>){self.anchor=self.anchor.filter(|(t,key)|*t==track&&objects.contains(key)).or_else(||objects.first().copied().map(|key|(track,key)));self.many = !objects.is_empty();self.objects=objects.into_iter().collect();}
     pub(super) fn modify(&mut self,mode:Mode,track:Track,object:Object,order:&[Object]){
         let Some(hit)=order.iter().position(|&x|x==object) else{return}; self.many=true;
         match mode {

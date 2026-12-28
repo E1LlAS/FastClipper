@@ -28,13 +28,19 @@ enum Job {
 }
 enum Message {
     Info(String),
-    Done(R<(String, Option<Confirmation>)>, Option<Inventory>),
+    Done(Box<Completion>),
+}
+struct Completion {
+    result: R<(String, Option<Confirmation>)>,
+    inventory: Option<Arc<Inventory>>,
 }
 
 pub(super) fn verified(path: &Path, size: u64, sum: &str, stop: &AtomicBool) -> R<Stamp> {
     let bad = "Файл не удалось подтвердить, он сохранён. Нажми «Показать файл», перенеси его в другую папку, затем нажми «Обновить список» и «Установить».";
     let (mut file, stamp) = checked::read(path).map_err(|_| bad)?;
-    if stamp.size != size || checked::digest(&mut file, stop)? != sum || checked::stamp(&file).ok() != Some(stamp)
+    if stamp.size != size
+        || checked::digest(&mut file, stop)? != sum
+        || checked::stamp(&file).ok() != Some(stamp)
     {
         return Err(bad.into());
     }
@@ -87,7 +93,9 @@ fn run_job(
                 stop,
                 |stage, done, total| {
                     let now = Instant::now();
-                    if stage != phase || last.is_none_or(|t| now.duration_since(t) > Duration::from_millis(150)) {
+                    if stage != phase
+                        || last.is_none_or(|t| now.duration_since(t) > Duration::from_millis(150))
+                    {
                         last = Some(now);
                         phase = stage.into();
                         info(format!("{stage} · {} из {}", human(done), human(total)));
@@ -99,7 +107,9 @@ fn run_job(
         Job::Review(i, rows) => {
             let plan = inventory::preview(&state, &rows.buckets[i].candidates, &protected, stop)?;
             if plan.is_empty() {
-                return Err("Все файлы этой категории используются, изменились или не прошли проверку.".into());
+                return Err(
+                    "Все файлы этой категории используются, изменились или не прошли проверку.".into(),
+                );
             }
             return Ok((
                 "Проверь список перед очисткой.".into(),
@@ -128,7 +138,10 @@ fn run_job(
                 return Err("Модель используется проектом. Удаление недоступно.".into());
             }
             let stamp = verified(&path, model.size(), model.digest(), stop)?;
-            let note = format!("{} · размер и SHA-256 совпадают с текущей поставкой.", model.label());
+            let note = format!(
+                "{} · размер и SHA-256 совпадают с текущей поставкой.",
+                model.label()
+            );
             return Ok((
                 note,
                 remove.then_some(Confirmation::Model(VerifiedModel { model, path, stamp })),
@@ -155,8 +168,10 @@ fn run_job(
             if checked::absent(&root) {
                 fs::create_dir(&root).map_err(|e| store::disk_hint(&e))?;
             }
-            let _guard =
-                checked::locked_directory(&root, checked::directory(&root).map_err(|e| store::disk_hint(&e))?)?;
+            let _guard = checked::locked_directory(
+                &root,
+                checked::directory(&root).map_err(|e| store::disk_hint(&e))?,
+            )?;
             let saved = model.download(stop, &info)?;
             if saved != path {
                 return Err("Папка моделей изменилась. Проверь установленный файл.".into());
@@ -216,7 +231,8 @@ impl Panel {
     }
     pub fn needs_paths(&self) -> bool {
         self.rx.is_none()
-            && (self.pending.is_some() || self.auto.is_some() && self.retry.is_none_or(|t| t <= Instant::now()))
+            && (self.pending.is_some()
+                || self.auto.is_some() && self.retry.is_none_or(|t| t <= Instant::now()))
     }
     pub fn dispatch(&mut self, paths: R<Vec<String>>) {
         if !self.needs_paths() {
@@ -232,7 +248,10 @@ impl Panel {
                 return;
             }
         };
-        let job = self.pending.take().or_else(|| self.auto.take().map(Job::Automatic));
+        let job = self
+            .pending
+            .take()
+            .or_else(|| self.auto.take().map(Job::Automatic));
         if let Some(job) = job {
             self.run(job, paths);
         }
@@ -279,7 +298,10 @@ impl Panel {
             } else {
                 None
             };
-            let _ = tx.send(Message::Done(result, inventory));
+            let _ = tx.send(Message::Done(Box::new(Completion {
+                result,
+                inventory: inventory.map(Arc::new),
+            })));
         });
     }
     pub fn tick(&mut self, ui: &egui::Ui) {
@@ -296,9 +318,10 @@ impl Panel {
             loop {
                 match rx.try_recv() {
                     Ok(Message::Info(text)) => self.status = text,
-                    Ok(Message::Done(result, rows)) => {
-                        if let Some(rows) = rows {
-                            self.rows = Some(Arc::new(rows));
+                    Ok(Message::Done(completion)) => {
+                        let Completion { result, inventory } = *completion;
+                        if let Some(rows) = inventory {
+                            self.rows = Some(rows);
                         }
                         self.rx = None;
                         self.exclusive = false;
@@ -387,7 +410,13 @@ impl Panel {
             );
         }
         if active {
-            w::wrap(ui, p, "Изменения доступны после завершения обработки.", w::T_HINT, true);
+            w::wrap(
+                ui,
+                p,
+                "Изменения доступны после завершения обработки.",
+                w::T_HINT,
+                true,
+            );
         }
     }
 
@@ -402,8 +431,11 @@ impl Panel {
         self.header(ui, p, active);
         let busy = active || self.active();
         if let Some(rows) = self.rows.clone() {
-            let total = rows.buckets.iter().fold(0u64, |sum, b| sum.saturating_add(b.size));
-            w::title(ui, p, &format!("На диске · {}", human(total)), w::T_HEAD);
+            let total = rows
+                .buckets
+                .iter()
+                .fold(0u64, |sum, b| sum.saturating_add(b.size));
+            w::title(ui, p, format!("На диске · {}", human(total)), w::T_HEAD);
             for (i, label) in CATEGORIES.iter().enumerate() {
                 let group = &rows.buckets[i];
                 ui.push_id(i, |ui| {
@@ -440,7 +472,8 @@ impl Panel {
                 .show_rows(ui, 20., files.len(), |ui, range| {
                     for n in range {
                         let path = files[n].path.display().to_string();
-                        ui.add(egui::Label::new(path.as_str()).truncate()).on_hover_text(path);
+                        ui.add(egui::Label::new(path.as_str()).truncate())
+                            .on_hover_text(path);
                     }
                 });
             ui.horizontal_wrapped(|ui| {
@@ -466,14 +499,20 @@ impl Panel {
         let state = roots::current();
         w::title(ui, p, "Обновления моделей", w::T_TEXT);
         w::wrap(
-            ui, p,
+            ui,
+            p,
             concat!(
-                "Сверка по SHA-256 с каталогом FastClipper ", env!("CARGO_PKG_VERSION"),
+                "Сверка по SHA-256 с каталогом FastClipper ",
+                env!("CARGO_PKG_VERSION"),
                 " без интернета. Для прежних наборов Whisper можно установить новую модель рядом."
             ),
-            w::T_HINT, true,
+            w::T_HINT,
+            true,
         );
-        updates(ui, self.exclusive() || state.offline(true) || state.error.is_some());
+        updates(
+            ui,
+            self.exclusive() || state.offline(true) || state.error.is_some(),
+        );
         ui.separator();
         w::title(ui, p, "Автоочистка при запуске", w::T_TEXT);
         limits.age = limits.age.min(3);
@@ -492,7 +531,8 @@ impl Panel {
         if self.auto.is_some() {
             self.auto = (limits.max_gb > 0 || limits.age > 0).then(|| limits.clone());
         }
-        for (model, title) in [(false, "Перенести кэш"), (true, "Перенести модели")] {
+        for (model, title) in [(false, "Перенести кэш"), (true, "Перенести модели")]
+        {
             ui.push_id(("storage-root", model), |ui| {
                 ui.separator();
                 w::title(
@@ -523,7 +563,10 @@ impl Panel {
                     {
                         *input = base.to_string_lossy().to_string();
                     }
-                    if editable && !input.trim().is_empty() && w::button(ui, p, title, w::Kind::Accent).clicked() {
+                    if editable
+                        && !input.trim().is_empty()
+                        && w::button(ui, p, title, w::Kind::Accent).clicked()
+                    {
                         let base = PathBuf::from(input.trim().trim_matches('"'));
                         self.request(Job::Move(base, model));
                     }

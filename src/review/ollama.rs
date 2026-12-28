@@ -63,23 +63,35 @@ pub(super) fn available(port: u16) -> Result<bool, String> {
         })
         .ok_or_else(|| OFFLINE.to_owned())
 }
-pub(super) fn request(s: &Sample, gpu: bool) -> Value {
-    let mark = json!({"type":"integer","enum":[0,1,2,3,4]});
-    let schema = json!({"type":"object","properties":{
-        "evidence":{"type":"string"},
-        "basis":{"type":"string","enum":["visual","insufficient"]},
+fn rating_schema(visual: bool) -> Value {
+    let mark = json!({"type":"integer","enum":(0..=super::rubric::SCALE).collect::<Vec<_>>()});
+    // Keep the factual observation ahead of the marks and bound it so the
+    // local model still has room to produce every mandatory numeric field.
+    let mut schema = json!({"type":"object","properties":{
+        "action":{"type":"string","maxLength":super::ACTION_LIMIT},
         "event":mark,"payoff":mark,"context":mark,"ending":mark,"pace":mark},
-        "required":["evidence","basis","event","payoff","context","ending","pace"],
+        "required":["action","event","payoff","context","ending","pace"],
         "additionalProperties":false});
+    if visual {
+        schema["properties"]["basis"] = json!({"type":"string","enum":["test","talk","routine","event"]});
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!("basis"));
+    }
+    schema
+}
+
+pub(super) fn request(s: &Sample, gpu: bool) -> Value {
     let prompt = format!(
         "Кадров — {}, длительность {:.1} с. Читай слева направо, сверху вниз. Расшифровки нет.",
         s.count, s.seconds
     );
     let mut body = json!({
         "model":MODEL, "system":INSTRUCTIONS,"prompt":prompt,
-        "images":[crate::kick::b64(&s.jpeg)],"format":schema,
+        "images":[crate::kick::b64(&s.jpeg)],"format":rating_schema(true),
         "stream":false,"keep_alive":0,
-        "options":{"temperature":0,"seed":42,"num_ctx":4096,"num_predict":210}
+        "options":{"temperature":0,"seed":42,"num_ctx":4096,"num_predict":256}
     });
     if !gpu {
         body["options"]["num_gpu"] = 0.into();
@@ -88,17 +100,11 @@ pub(super) fn request(s: &Sample, gpu: bool) -> Value {
 }
 
 pub(super) fn speech_request(s: &Sample, gpu: bool) -> Value {
-    let mark = json!({"type":"integer","enum":[0,1,2,3,4]});
-    let schema = json!({"type":"object","properties":{
-        "evidence":{"type":"string"},
-        "event":mark,"payoff":mark,"context":mark,"ending":mark,"pace":mark},
-        "required":["evidence","event","payoff","context","ending","pace"],
-        "additionalProperties":false});
     let mut body = json!({
         "model":MODEL, "system":include_str!("speech.txt"),
-        "prompt":format!("Слова из клипа: {}",json!(s.spoken)),"format":schema,
+        "prompt":format!("Слова из клипа: {}",json!(s.spoken)),"format":rating_schema(false),
         "stream":false,"keep_alive":0,
-        "options":{"temperature":0,"seed":42,"repeat_penalty":1.09,"num_ctx":4096,"num_predict":185}
+        "options":{"temperature":0,"seed":42,"repeat_penalty":1.09,"num_ctx":4096,"num_predict":256}
     });
     if !gpu {
         body["options"]["num_gpu"] = 0.into();
@@ -121,19 +127,20 @@ impl Local {
             Err(MISSING.into())
         }
     }
-    pub(super) fn review(
-        self,
-        sample: &Sample,
-        gpu: bool,
-        stop: &AtomicBool,
-    ) -> Result<Review, String> {
+    pub(super) fn review(self, sample: &Sample, gpu: bool, stop: &AtomicBool) -> Result<Review, String> {
         let mut gpu = gpu && crate::store::neural_gpu();
         let mut run = |speech: bool| {
-            let make = |gpu| if speech {speech_request(sample,gpu)} else {request(sample,gpu)};
-            let result = self.infer(make(gpu),sample.count,speech,stop);
+            let make = |gpu| {
+                if speech {
+                    speech_request(sample, gpu)
+                } else {
+                    request(sample, gpu)
+                }
+            };
+            let result = self.infer(make(gpu), sample.count, speech, stop);
             if gpu && result.as_ref().is_err_and(|e| e == START_FAILED) && !stop.load(Ordering::Acquire) {
                 gpu = false;
-                return self.infer(make(false),sample.count,speech,stop);
+                return self.infer(make(false), sample.count, speech, stop);
             }
             result
         };
@@ -141,26 +148,19 @@ impl Local {
         if stop.load(Ordering::Acquire) || sample.spoken.is_empty() {
             return visual;
         }
-        let speech = run(true)
-            .map(|mut r| {
-                super::speech::guard(&sample.spoken, &mut r);
-                r
-            });
+        let speech = run(true).map(|mut r| {
+            super::speech::guard(&sample.spoken, &mut r);
+            r
+        });
         if stop.load(Ordering::Acquire) {
             return Err("Остановлено.".into());
         }
         match (visual, speech) {
             (Err(e), Err(_)) => Err(e),
-            (v, s) => super::better(v.ok(), s.ok()).ok_or_else(|| "Недостаточно данных.".into()),
+            (v, s) => super::combine_reviews(v.ok(), s.ok()).ok_or_else(|| "Недостаточно данных.".into()),
         }
     }
-    fn infer(
-        self,
-        body: Value,
-        frames: u8,
-        speech: bool,
-        stop: &AtomicBool,
-    ) -> Result<Review, String> {
+    fn infer(self, body: Value, frames: u8, speech: bool, stop: &AtomicBool) -> Result<Review, String> {
         let raw = self.generate(body, stop)?;
         Review::parse(&raw, speech, frames)
     }
@@ -218,8 +218,7 @@ impl Local {
             .limit(512 * 1024)
             .read_json()
             .map_err(|_| "Неполный ответ Ollama.")?;
-        if value["done"] != true || value["done_reason"] == "length" || value.get("error").is_some()
-        {
+        if value["done"] != true || value["done_reason"] == "length" || value.get("error").is_some() {
             return Err("Модель не закончила разбор.".into());
         }
         Ok(value["response"].as_str().ok_or("Нет ответа модели.")?.to_owned())
@@ -243,7 +242,9 @@ pub(crate) struct Installer {
     rx: Option<mpsc::Receiver<Availability>>,
 }
 impl Installer {
-    pub(crate) fn running(&self)->bool{ self.rx.is_some() }
+    pub(crate) fn running(&self) -> bool {
+        self.rx.is_some()
+    }
     pub fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.rx {
             match rx.try_recv() {

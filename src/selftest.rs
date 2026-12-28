@@ -66,6 +66,7 @@ enum S {
     Do(fn(&mut App, &egui::Context, &mut Vec<String>)),
     WaitExport,
     WaitBatch,
+    WaitSubmission,
     Pointer(f32,f32,Option<bool>),
     Tracked(&'static str, Option<bool>),
     SnowTap,
@@ -804,7 +805,7 @@ const EXPORT_QUEUE_PLAN:&[S]=&[
     S::Do(|a,_,log|a.editor.test_batch_stage(3,log)),
     S::WaitBatch,S::Wait(0.2),
     S::Do(|a,_,log|{a.editor.test_batch_stage(4,log);a.test_export_panel(true);}),
-    S::Wait(0.7),S::Shot("04-paused"),S::Wait(0.2),
+    S::WaitSubmission,S::Wait(0.15),S::Shot("04-paused"),S::Wait(0.2),
     S::Do(|a,_,log|a.editor.test_batch_stage(5,log)),
     S::Wait(0.8),S::Shot("05-progress"),S::WaitExport,S::Wait(0.7),S::Shot("06-complete"),S::Wait(0.3),
     S::Do(|a,_,log|{a.editor.test_batch_stage(6,log);a.test_export_panel(false);}),
@@ -1220,6 +1221,15 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         }
         S::WaitBatch=>{
             if app.editor.batch_running() {t.wait_until=now+0.15;return false;}
+        }
+        S::WaitSubmission => {
+            if app.editor.submitting_exports() {
+                let started = *t.editor_wait_started.get_or_insert(now);
+                assert!(now - started < 60., "Не получено подтверждение записи очереди");
+                t.wait_until = now + 0.1;
+                return false;
+            }
+            t.editor_wait_started = None;
         }
         S::WaitExport => {
             if app.editor.is_exporting() || app.eng.exports.is_busy() {

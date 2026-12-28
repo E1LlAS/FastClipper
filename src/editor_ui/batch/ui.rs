@@ -38,9 +38,8 @@ fn settings_ui(ui:&mut Ui,p:&Pal,settings:&mut Settings) {
             if let Some(path)=settings.logo.as_deref() {
                 let name=Path::new(path).file_name().unwrap_or_default().to_string_lossy();
                 w::label(ui,p,name.to_string(),w::T_HINT,true);
-            } else if let Some(b)=settings.template.banners.iter().find(|b|!b.video) {
-                if w::button(ui,p,"Из шаблона",Kind::Soft).clicked(){settings.logo=Some(b.path.clone());}
-            }
+            } else if let Some(b)=settings.template.banners.iter().find(|b|!b.video)
+                && w::button(ui,p,"Из шаблона",Kind::Soft).clicked(){settings.logo=Some(b.path.clone());}
         });
         w::seg_fit(ui,p,"batch_logo_corner",&["Слева вверху","Справа вверху","Слева внизу","Справа внизу"],&mut settings.corner);
     }
@@ -111,7 +110,7 @@ impl Batch {
                             let width=(ui.available_width()-if row.output.is_some() {164.} else {8.}).max(60.);
                             if ui.add_sized([width,25.],label).on_hover_text(title).clicked(){
                                 if row.output.is_some() {self.inspected=Some(i);}
-                                else if enabled {row.include=!row.include;}
+                                else if enabled {row.include = !row.include;}
                             }
                             if let Some(result)=row.output.as_ref() {
                                 let label=if result.ticket.is_some() {"Передаю…"} else {match (result.saved,result.sent) {

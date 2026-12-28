@@ -87,11 +87,10 @@ fn gql_limited(query: &str, vars: Value, attempts: u64, seconds: u64) -> R<Value
             Ok(r) if !r.status().is_success() => last = format!("HTTP {}", r.status().as_u16()),
             Ok(mut r) => match r.body_mut().read_json::<Value>() {
                 Ok(mut d) => {
-                    if d.get("data").map_or(true, |x| x.is_null()) {
-                        if let Some(e) = d.get("errors").and_then(|e| e.get(0)) {
-                            return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or("ошибка Twitch").to_string());
+                    if d.get("data").is_none_or(|x| x.is_null())
+                        && let Some(e) = d.get("errors").and_then(|e| e.get(0)) {
+                        return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or("ошибка Twitch").to_string());
                         }
-                    }
                     return Ok(d.get_mut("data").map(Value::take).unwrap_or(Value::Null));
                 }
                 Err(e) => last = e.to_string(),
@@ -291,11 +290,10 @@ fn parse_variants(master: &str, text: &str) -> R<Vec<Variant>> {
             }
         } else if pending && !line.is_empty() && !line.starts_with('#') {
             pending = false;
-            if let Ok(uri) = base.join(line) {
-                if matches!(uri.scheme(), "http" | "https") {
-                    out.push((name.take().unwrap_or_default(), height, uri.into(), bandwidth));
+            if let Ok(uri) = base.join(line)
+                && matches!(uri.scheme(), "http" | "https") {
+                out.push((name.take().unwrap_or_default(), height, uri.into(), bandwidth));
                 }
-            }
             name = None;
             bandwidth = 0;
             height = 0;
@@ -505,11 +503,10 @@ pub fn parse_clip_slug(text: &str) -> Option<String> {
         return Some(m[1].to_string());
     }
     let re = regex::Regex::new(r"(?:clips\.twitch\.tv/|twitch\.tv/(?:[A-Za-z0-9_]+/)?clip/)([A-Za-z0-9_-]{4,})").unwrap();
-    if let Some(m) = re.captures(t) {
-        if &m[1] != "embed" {
-            return Some(m[1].to_string());
+    if let Some(m) = re.captures(t)
+        && &m[1] != "embed" {
+        return Some(m[1].to_string());
         }
-    }
     (!t.contains('/') && !t.contains(' ') && regex::Regex::new(r"^[A-Za-z0-9_-]{8,}$").unwrap().is_match(t)).then(|| t.to_string())
 }
 
@@ -752,7 +749,7 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>,mo
         .arg(budget.to_string()).args(["--speed-limit", "1", "--speed-time", if model {"30"} else {"60"}, "-A", UA, "-o"])
         .arg(pending.path()).arg(url);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    let mut child = crate::ff::hide(&mut cmd).spawn().map_err(|e| format!("curl не запустился ({e})"))?;
+    let mut child = crate::ff::spawn_owned(crate::ff::hide(&mut cmd)).map_err(|e| format!("curl не запустился ({e})"))?;
     let status = loop {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             let _ = child.kill();
@@ -879,12 +876,11 @@ fn read_chat_range(start: u64, end: u64, stop: &AtomicBool,
         if page.done || last >= end { break; }
         // В одной секунде может быть больше одной страницы. Если Twitch
         // повторяет курсор или не даёт его использовать, движемся по времени.
-        if last == off && tried.len() < 128 {
-            if let Some(next) = page.cursor.filter(|c| tried.insert(c.clone())) {
-                cursor = Some(next);
-                continue;
+        if last == off && tried.len() < 128
+            && let Some(next) = page.cursor.filter(|c| tried.insert(c.clone())) {
+            cursor = Some(next);
+            continue;
             }
-        }
         if last <= off { gaps.push((off,off+1)); }
         off = last.max(off + 1);
         cursor = None;

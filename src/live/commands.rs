@@ -28,11 +28,10 @@ fn tokens(words: &[Word]) -> Vec<Token> {
                     stop: false,
                 });
             }
-            if piece.ends_with(['.', '!', '?', '…', ';']) {
-                if let Some(last) = list.last_mut() {
-                    last.stop = true
+            if piece.ends_with(['.', '!', '?', '…', ';'])
+                && let Some(last) = list.last_mut() {
+                last.stop = true
                 }
-            }
         }
     }
     list

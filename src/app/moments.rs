@@ -324,8 +324,8 @@ impl View {
             members.sort_by(|&i, &j| {
                 let a = &clips[i];
                 let b = &clips[j];
-                b.rating()
-                    .cmp(&a.rating())
+                b.displayed_rating()
+                    .cmp(&a.displayed_rating())
                     .then_with(|| views(b).cmp(&views(a)))
                     .then_with(|| a.id.cmp(&b.id))
             });
@@ -427,7 +427,7 @@ impl View {
             if projection.groups>0 {
                 let label=if self.all {"Свернуть дубли"} else {"Все варианты"};
                 if w::button(ui,p,label,Kind::Soft).on_hover_text("Варианты одного момента отсортированы по оценке и просмотрам. Все файлы остаются на диске.").clicked() {
-                    self.all=!self.all;
+                    self.all = !self.all;
                     self.exceptions.clear();
                 }
             }

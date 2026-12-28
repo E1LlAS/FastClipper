@@ -154,6 +154,7 @@ fn apply_at(ctx: &egui::Context, system: &Path, owned: &Path, selection: &str, f
     ctx.request_repaint();
 }
 
+#[cfg(test)]
 pub fn setup(ctx: &egui::Context, selection: &str) {
     apply_at(ctx,&crate::paint::fonts_dir(),&imported::directory(),selection,&[]);
 }

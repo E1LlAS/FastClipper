@@ -8,6 +8,7 @@ pub(crate) fn sample_times(a: f64, b: f64) -> Vec<f64> {
     (0..count).map(|i| a + (b - a) * (i as f64 + 0.4) / count as f64).collect()
 }
 
+#[cfg(test)]
 /// Prominent loudness peaks relative to both the clip and the nearby seconds.
 /// A clap or game sound can also qualify: don't claim to recognize emotion.
 pub(crate) fn accent_times(levels:&[f64]) -> Vec<f64> {

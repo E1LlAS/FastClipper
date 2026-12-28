@@ -63,14 +63,9 @@ fn reaction_audio_fixture() {
         let rank = |with_network: bool| {
             score::rank_recording(
                 60,
-                None,
-                None,
+                score::Chat::Messages { counts: None, reactions: None },
                 Some(&ambient),
-                3,
-                45,
-                10,
-                (10, 10, true),
-                true,
+                score::SelectionPolicy::new(3, 45, 10, (10, 10, true)),
                 with_network.then_some((&track, &w)),
             )
             .into_iter()

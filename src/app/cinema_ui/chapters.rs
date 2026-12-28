@@ -15,9 +15,9 @@ pub(super) fn detect(path: &std::path::Path, stop: &AtomicBool) -> Vec<Cue> {
     let Some(exe)=crate::ff::ffprobe() else { return Vec::new(); };
     let mut cmd=Command::new(exe);
     crate::ff::hide(&mut cmd);
-    let Ok(mut child)=cmd.args(["-v","error","-protocol_whitelist","file",
+    let Ok(mut child)=crate::ff::spawn_owned(cmd.args(["-v","error","-protocol_whitelist","file",
         "-show_entries","format=duration,start_time:chapter=start_time,end_time:chapter_tags=title",
-        "-of","json","-i"]).arg(path).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn()
+        "-of","json","-i"]).arg(path).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()))
         else { return Vec::new(); };
     let Some(stdout)=child.stdout.take() else {
         let _=child.kill();
@@ -187,10 +187,10 @@ const SAMPLE_BYTES: usize = 9 * 8;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Fingerprint(u64, u8);
 
-fn fingerprint(frame: &[u8]) -> Fingerprint {
+fn fingerprint(frame: &[u8; SAMPLE_BYTES]) -> Fingerprint {
     let mut bits = 0u64;
     let mut sum = 0u16;
-    for row in frame.chunks_exact(9) {
+    for row in frame.as_chunks::<9>().0 {
         for p in row.windows(2) {
             bits = bits << 1 | u64::from(p[0] > p[1]);
         }
@@ -231,7 +231,7 @@ fn sample(path: &std::path::Path, tail: bool, out: &std::path::Path, stop: &Atom
     }
     let data = std::fs::read(out).ok()?;
     if data.len() < MIN_MATCH * SAMPLE_BYTES || data.len() % SAMPLE_BYTES != 0 { return None; }
-    Some((start, data.chunks_exact(SAMPLE_BYTES).map(fingerprint).collect()))
+    Some((start, data.as_chunks::<SAMPLE_BYTES>().0.iter().map(fingerprint).collect()))
 }
 
 fn repeated(a: &[Fingerprint], b: &[Fingerprint]) -> Option<(usize, usize)> {

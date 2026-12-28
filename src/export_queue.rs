@@ -4,6 +4,7 @@ mod forecast;
 mod paired;
 pub(crate) mod fragments;
 mod render;
+pub(crate) mod verification;
 pub(crate) mod staging;
 mod runner;
 mod ui;
@@ -170,6 +171,21 @@ struct Record {
 }
 
 impl Record {
+    /// A planned name can be reused after failure, defer or cancellation.
+    /// Keep a crashed worker's receipt for reconciliation, but never claim
+    /// another job's version number from the path alone.
+    fn published_path(&self) -> Option<&Path> {
+        match self.status {
+            Status::Done | Status::FileOnly => self.output.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn release_attempt(&mut self) {
+        self.publication = None;
+        self.output = None;
+    }
+
     fn resumable(&self) -> bool { self.forecast.segmented && !self.single_pass }
     fn folder(&self, root:&Path) -> PathBuf { root.join(format!("{:016x}",self.id)) }
 }
@@ -269,7 +285,7 @@ impl Dashboard {
             else if paused { "Пауза" }
             else if self.limit==0 { "Пауза по настройкам производительности" }
             else { current.as_ref().map(|p|p.stage.title()).unwrap_or("Готовлю запуск") };
-        let preparing = current.as_ref().is_some_and(|s| matches!(s.stage,Stage::Prepare|Stage::Analyze|Stage::Captions|Stage::Extract|Stage::Download|Stage::Unpack|Stage::Enhance));
+        let preparing = current.as_ref().is_some_and(|s| matches!(s.stage,Stage::Prepare|Stage::Analyze|Stage::Captions|Stage::Extract|Stage::Enhance));
         let show_estimate = !preparing && current.as_ref().is_none_or(|s|s.stalled.is_none());
         let eta = if show_estimate && remaining>0. && self.limit>0 && !paused && !self.recovery && self.warning.is_empty() {
             format!(" · ≈ {}", forecast::clock(remaining))

@@ -562,7 +562,7 @@ pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<
         }
         let _ai = crate::performance::acquire_ai_while(&||began.elapsed()<Duration::from_secs(120))?;
         let mut response = http.post("http://127.0.0.1:11434/api/embed")
-            .send_json(&serde_json::json!({"model":"bge-m3:latest", "input":batch, "keep_alive":0, "options":crate::performance::ollama_options()}))
+            .send_json(serde_json::json!({"model":"bge-m3:latest", "input":batch, "keep_alive":0, "options":crate::performance::ollama_options()}))
             .map_err(|_| "Локальный поиск не ответил. Проверь Ollama и bge-m3. Поиск по словам доступен.")?;
         let text = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
             .map_err(|_| "Не удалось прочитать ответ локальной модели.")?;

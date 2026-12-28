@@ -47,8 +47,8 @@ pub(super) fn checked(deadline: Duration) -> super::Availability {
     use std::process::{Command, Stdio};
     use super::Availability;
     let Ok(exe) = std::env::current_exe() else { return Availability::Unknown };
-    let Ok(mut child) = Command::new(exe).arg(ARG).creation_flags(0x0800_0000)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+    let Ok(mut child) = crate::ff::spawn_owned(Command::new(exe).arg(ARG).creation_flags(0x0800_0000)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())) else {
         return Availability::Unknown;
     };
     let until = Instant::now() + deadline;

@@ -82,6 +82,17 @@ impl EditorUi {
                 }
             });
         }
+        if self.e.has_edge_background() {
+            let mut blur = self.e.edges.blurred();
+            if w::check(ui,p,&mut blur,"Размывать края")
+                .on_hover_text("Если выключить, вокруг кадра останутся чёрные поля. Размер и положение видео сохранятся.")
+                .changed() {
+                self.commit_step();
+                self.e.set_blurred_edges(blur);
+                self.make_blur();
+                self.commit_step();
+            }
+        }
         let id = ui.scope_id().with("framing_extras");
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let busy = self.cam_job.is_some() || self.motion_job.is_some();
@@ -181,6 +192,34 @@ mod tests {
     }
 
     #[test]
+    fn border_toggle_is_undoable_and_scrubbing_does_not_change_the_draft() {
+        let mut ed = editor();
+        ed.e.set_framing("fit");
+        assert!(ed.e.split_scene(2.));
+        ed.hist_base = ed.e.clone();
+        ed.hist_stamp = stamp(&ed.e);
+        let before = ed.hist_stamp.clone();
+        let visual = analysis_scope::visual_layout_key(&ed.e);
+        ed.e.set_blurred_edges(false);
+        ed.commit_step();
+        assert!(!ed.need_blur());
+        let next = stamp(&ed.e);
+        let next_visual = analysis_scope::visual_layout_key(&ed.e);
+        assert_ne!(before, next);
+        assert_ne!(visual, next_visual);
+        ed.sync_scene(0.1);
+        assert!(ed.need_blur());
+        assert_eq!(next, stamp(&ed.e));
+        assert_eq!(next_visual, analysis_scope::visual_layout_key(&ed.e));
+        ed.undo_step();
+        ed.sync_scene(3.);
+        assert!(ed.need_blur());
+        ed.redo_step();
+        ed.sync_scene(3.);
+        assert!(!ed.need_blur());
+    }
+
+    #[test]
     fn inspector_exposes_the_camera_group_without_showing_unused_actions() {
         let mut ed=editor();
         let ctx=ed.ctx.clone();
@@ -195,7 +234,7 @@ mod tests {
                 egui::Shape::Text(t)=>Some((t.galley.job.text.as_str(), t.galley.rect.translate(t.pos.to_vec2()))),
                 _=>None,
             }).collect::<Vec<_>>();
-            for name in ["Новая сцена","Камера и эффекты","Форма рамки","Вырезать область"] {
+            for name in ["Новая сцена","Камера и эффекты","Форма рамки","Вырезать область","Размывать края","Вписать целиком"] {
                 assert!(labels.iter().any(|(label,r)|*label==name && screen.expand(1.).contains_rect(*r)),"{theme} {name} {labels:?}");
             }
             assert!(labels.iter().all(|(label,_)| !matches!(*label,"Найти вебку и игру"|"Покадрово"|"Следить за человеком"|"Удалить фон")));

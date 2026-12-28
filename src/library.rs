@@ -278,13 +278,12 @@ impl Library {
                 self.search=None;
                 match answer {
                     Ok(page)=>{
-                        if self.tab==2 {
-                            if let Some(name)=catalog::pack_name(&self.submitted) {
-                                self.recent.retain(|n|!n.eq_ignore_ascii_case(name));
-                                self.recent.insert(0,name.to_owned());
-                                self.recent.truncate(3);
+                        if self.tab==2
+                            && let Some(name)=catalog::pack_name(&self.submitted) {
+                            self.recent.retain(|n|!n.eq_ignore_ascii_case(name));
+                            self.recent.insert(0,name.to_owned());
+                            self.recent.truncate(3);
                             }
-                        }
                         self.results=Some(page);
                     }
                     Err(e)=>self.error=Some(e),
@@ -311,13 +310,12 @@ impl Library {
         // В Openverse встречаются устаревшие ссылки на удалённые GIF.
         // Убираем их только после отпускания мыши, чтобы соседняя карточка
         // не переместилась под курсор в середине щелчка.
-        if self.tab==0 && !ctx.input(|i|i.pointer.any_down() || i.pointer.any_released()) {
-            if let Some(page)=&mut self.results {
-                let gone=|e:&Entry|matches!(self.thumbs.get(&e.id),Some(Thumbnail::Gone));
-                page.entries.retain(|entry|!gone(entry));
-                if self.selected.as_ref().is_some_and(gone) {self.selected=None;}
+        if self.tab==0 && !ctx.input(|i|i.pointer.any_down() || i.pointer.any_released())
+            && let Some(page)=&mut self.results {
+            let gone=|e:&Entry|matches!(self.thumbs.get(&e.id),Some(Thumbnail::Gone));
+            page.entries.retain(|entry|!gone(entry));
+            if self.selected.as_ref().is_some_and(gone) {self.selected=None;}
             }
-        }
         if self.thumbs.len()>128 {
             let results=self.results.as_ref();
             self.thumbs.retain(|key,_|results.is_some_and(|r|r.entries.iter().any(|e|&e.id==key)));

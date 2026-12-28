@@ -28,6 +28,12 @@ pub(super) struct Candidate {
     attempted: bool,
 }
 impl Candidate {
+    // When resuming the analysis stage, an old four-point review still needs
+    // evaluation. The saving stage never reorders an already published group.
+    fn needs_review(&self) -> bool {
+        !self.attempted || self.review.as_ref().is_some_and(Review::legacy)
+    }
+
     fn valid(&self, duration: usize) -> bool {
         self.event < duration
             && self.start <= self.event as u64
@@ -314,7 +320,7 @@ impl Selection<'_> {
         let smart = cfg.smart_selection && cfg.neural_enabled && store::neural();
         let pending = previous
             .as_ref()
-            .is_none_or(|rows| rows.iter().any(|c| !c.attempted));
+            .is_none_or(|rows| rows.iter().any(Candidate::needs_review));
         let mut model = model(e, smart && pending && !cp.saving());
         if e.stopped() {
             return Err("остановлено".into());
@@ -380,7 +386,7 @@ impl Selection<'_> {
                 return Err("остановлено".into());
             }
             let c = &mut rows[i];
-            if c.attempted || model.is_none() {
+            if !c.needs_review() || model.is_none() {
                 continue;
             }
             if !space(work) || !store::neural() {
@@ -405,12 +411,11 @@ impl Selection<'_> {
                 let relative = (c.event as u64).saturating_sub(c.start);
                 if verify_vod_audio(c.check, &path.to_string_lossy(), relative, c.len, &e.stop)
                     .is_ok()
-                {
-                    c.review = model.as_ref().and_then(|m| {
-                        m.evaluate(&path, Some(relative), !cfg.neural_cpu, &e.stop, transcript)
-                            .ok()
-                    });
-                }
+                    && let Some(model) = &model
+                    && let Ok(review) = model.evaluate(&path, Some(relative), !cfg.neural_cpu, &e.stop, transcript)
+                    {
+                    c.review = Some(review);
+                    }
                 probes.retain(c, path, work);
             }
             if e.stopped() {
@@ -544,6 +549,24 @@ mod tests {
         assert_eq!(phrase_bounds(&w, 6, 8, 2, 14), (6, 8));
         assert_eq!(phrase_bounds(&[], 0, 3, 0, 5), (0, 3));
     }
+    #[test]
+    fn unfinished_ranking_revisits_legacy_scores_without_retrying_all_failures() {
+        let mut row: Candidate = serde_json::from_value(serde_json::json!({
+            "event":1, "start":0, "len":2, "why":"", "score":15, "attempted":true,
+            "checked_words":true, "check":null,
+            "review":{"marks":[4,3,4,4,4],"speech":false,"frames":3,"evidence":"Видно, кто победил."}
+        })).unwrap();
+        assert!(row.needs_review());
+        let mut current = serde_json::to_value(&row).unwrap();
+        current["review"]["scale"] = 10.into();
+        let upgraded: Candidate = serde_json::from_value(current).unwrap();
+        assert!(!upgraded.needs_review());
+        row.review = None;
+        assert!(!row.needs_review());
+        row.attempted = false;
+        assert!(row.needs_review());
+    }
+
     #[test]
     fn recording_shortlist_ranks_real_reviews_then_fills_with_plain_candidates() {
         let parse = |marks: [u8; 5]| {

@@ -58,21 +58,16 @@ impl Edit {
     }
 
     pub(super) fn placed_graph(&self,canvas:(u32,u32),crop:Rect4,bounds:[i32;4])->String {
-        let (w,h)=canvas;
         let [x,y,right,bottom]=bounds;
         let (fw,fh)=((right-x) as u32,(bottom-y) as u32);
         let skin=self.look.skin_filter().map(|s|s+",").unwrap_or_default();
         let src=format!("[0:v]{},{skin}",self.px(crop));
-        let blurred=matches!(self.mode.as_str(),"fit"|"wide");
+        let fitted = matches!(self.mode.as_str(),"fit"|"wide");
+        let edges = if fitted || self.shape != FrameShape::Rect { self.edges } else { EdgeFill::Black };
+        let bg = edges.filter(canvas, !fitted, self.shape, 6);
         if self.shape!=FrameShape::Rect {
-            return self.shape.shaped_graph(&src,"m",canvas,None,!blurred,&x.to_string(),&y.to_string(),Some((fw,fh)));
+            return self.shape.shaped_graph(&src,"m",canvas,None,&bg,&x.to_string(),&y.to_string(),Some((fw,fh)));
         }
-        let bg=if blurred {
-            let (bw,bh)=(even(w as f64/4.).max(32),even(h as f64/4.).max(32));
-            format!("scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=6:2,scale={w}:{h}:flags=bilinear,eq=brightness=-0.08")
-        }else{
-            format!("scale={w}:{h}:flags=fast_bilinear,drawbox=color=black:t=fill")
-        };
         format!("{src}split[still][moving];[still]{bg}[bg];[moving]scale={fw}:{fh}:flags=lanczos,setsar=1[fg];[bg][fg]overlay={x}:{y}:shortest=1,setsar=1[m]")
     }
 
@@ -151,6 +146,7 @@ fn overscan_export() {
     check_overscan(true);
 }
 
+#[cfg(test)]
 fn check_overscan(export:bool) {
     let mut e = Edit::default();
     e.mode = "split".into();

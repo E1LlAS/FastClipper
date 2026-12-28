@@ -7,7 +7,7 @@ fn resolution_preserves_portrait_or_landscape_and_uses_even_pixels(){
     assert_eq!(opt.size((1920,1080)),(1280,720));
     assert_eq!(opt.size((901,901)),(720,720));
     let wide=opt.size((7200,10));
-    assert!(wide.0<=7680 && wide.1>=2 && wide.1%2==0);
+    assert!(wide.0<=7680 && wide.1>=2 && wide.1.is_multiple_of(2));
 }
 
 use std::time::{Duration,Instant};
@@ -42,10 +42,10 @@ fn queue_rejects_complete_but_short_video_or_missing_or_short_audio() {
         let result=ff::run(&args);
         assert!(ff::ok(&result),"fixture {name}: {}",String::from_utf8_lossy(&result.stderr));
         let progress=Progress::default();
-        let checked=fragments::verify(&file,planned,false,expected,&progress);
+        let checked=verification::verify(&file,planned,false,expected,&progress);
         assert_eq!(checked.is_ok(),pass,"case {name}: {checked:?}");
         if name=="valid.mp4" {
-            fragments::verify(&file,planned,true,expected,&progress).unwrap();
+            verification::verify(&file,planned,true,expected,&progress).unwrap();
         }
         if name=="short-video.mp4" {
             assert_eq!(progress.snapshot().frame_count,3588);
@@ -182,7 +182,7 @@ fn queue_parallel_containers_unique_names_and_retry() {
         assert!(names.insert(desc.clone()),"Two jobs reused a filename");
         assert_eq!(std::fs::read_to_string(desc).unwrap(),"queue fixture");
         assert!((ff::probe(&c.files[0]).0-4.).abs()<0.1);
-        assert!(ff::decodes_export_edges(&c.files[0],4.,&AtomicBool::new(false)));
+        verification::verify_final(Path::new(&c.files[0]), 4., false, None, &Progress::default()).unwrap();
     }
     assert_eq!(std::fs::read(&req.edit.path).unwrap(),input);
     queue.act(Action::Clear);
@@ -245,7 +245,7 @@ fn queue_pause_resume_crash_repair_and_audio() {
     let crossings=samples.windows(2).filter(|pair|pair[0]<0 && pair[1]>=0).count();
     assert!((845..875).contains(&crossings),"Selected tone not preserved. Crossings {crossings}");
     let progress=Progress::default();
-    fragments::verify(Path::new(file),120.,true,Some(120.),&progress).unwrap();
+    verification::verify(Path::new(file),120.,true,Some(120.),&progress).unwrap();
     assert!(!folder.exists(),"Successful publication left fragments behind");
     drop(queue);handle.join().unwrap();
 }
@@ -330,7 +330,7 @@ fn queue_single_pass_effects_keep_workers_when_positive_limit_changes() {
     }
     let clips=drain(&queue,&events,3,0);
     for clip in clips {
-        assert!(ff::decodes_export_edges(&clip.files[0],32.,&AtomicBool::new(false)));
+        verification::verify_final(Path::new(&clip.files[0]), 32., false, None, &Progress::default()).unwrap();
     }
     drop(queue);
     handle.join().unwrap();
