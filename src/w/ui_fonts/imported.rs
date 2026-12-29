@@ -16,7 +16,7 @@ pub struct ImportedFont {
 impl ImportedFont {
     pub fn key(&self) -> String { format!("{KEY_PREFIX}{}", self.sha256) }
 
-    pub fn display_name(&self) -> String { format!("Файл: {}", clean_label(&self.label)) }
+    pub fn display_name(&self) -> String { crate::tf!("Файл: {}", clean_label(&self.label)) }
 }
 
 pub fn selected<'a>(fonts: &'a [ImportedFont], key: &str) -> Option<&'a ImportedFont> {
@@ -36,7 +36,7 @@ fn clean_label(label: &str) -> String {
     let name: String = label.chars()
         .filter(|&c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
         .take(64).collect();
-    if name.trim().is_empty() { "Мой шрифт".into() } else { name.trim().to_owned() }
+    if name.trim().is_empty() { crate::t("Мой шрифт").into() } else { name.trim().to_owned() }
 }
 
 fn app_copy(dir: &Path, sha256: &str) -> Option<PathBuf> {
@@ -56,25 +56,25 @@ fn is_link(meta: &fs::Metadata) -> bool {
 fn directory_exists(dir: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() && !is_link(&meta) => Ok(()),
-        Ok(_) => Err(std::io::Error::other("не обычная папка")),
+        Ok(_) => Err(std::io::Error::other(crate::t("не обычная папка"))),
         Err(error) => Err(error),
     }
 }
 
 fn read_local(path: &Path, max: u64) -> Result<Vec<u8>, &'static str> {
-    let info = fs::symlink_metadata(path).map_err(|_| "Не удалось открыть файл шрифта.")?;
+    let info = fs::symlink_metadata(path).map_err(|_| crate::t("Не удалось открыть файл шрифта."))?;
     if !info.is_file() || is_link(&info) {
-        return Err("Выбери обычный локальный файл шрифта, не ссылку.");
+        return Err(crate::t("Выбери обычный локальный файл шрифта, не ссылку."));
     }
-    let file = fs::File::open(path).map_err(|_| "Не удалось прочитать файл шрифта.")?;
-    let opened = file.metadata().map_err(|_| "Не удалось прочитать файл шрифта.")?;
+    let file = fs::File::open(path).map_err(|_| crate::t("Не удалось прочитать файл шрифта."))?;
+    let opened = file.metadata().map_err(|_| crate::t("Не удалось прочитать файл шрифта."))?;
     if !opened.is_file() || is_link(&opened) {
-        return Err("Выбери обычный локальный файл шрифта, не ссылку.");
+        return Err(crate::t("Выбери обычный локальный файл шрифта, не ссылку."));
     }
-    if opened.len() > max { return Err("Файл шрифта больше 16 МБ."); }
+    if opened.len() > max { return Err(crate::t("Файл шрифта больше 16 МБ.")); }
     let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes).map_err(|_| "Не удалось прочитать файл шрифта.")?;
-    if bytes.len() as u64 > max { return Err("Файл шрифта больше 16 МБ."); }
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|_| crate::t("Не удалось прочитать файл шрифта."))?;
+    if bytes.len() as u64 > max { return Err(crate::t("Файл шрифта больше 16 МБ.")); }
     Ok(bytes)
 }
 
@@ -148,24 +148,24 @@ pub fn import(dir: &Path, source: &Path, fonts: &[ImportedFont]) -> Result<Impor
     #[cfg(windows)]
     if source.components().next().is_some_and(|c| matches!(c, std::path::Component::Prefix(prefix)
         if matches!(prefix.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) | std::path::Prefix::DeviceNS(..)))) {
-        return Err("Выбери файл с этого компьютера, не с сетевого адреса.");
+        return Err(crate::t("Выбери файл с этого компьютера, не с сетевого адреса."));
     }
     let ext = source.extension().and_then(|s| s.to_str()).unwrap_or_default();
     if !ext.eq_ignore_ascii_case("ttf") && !ext.eq_ignore_ascii_case("otf") {
-        return Err("Выбери шрифт в формате .TTF или .OTF.");
+        return Err(crate::t("Выбери шрифт в формате .TTF или .OTF."));
     }
     let bytes = read_local(source, MAX_BYTES)?;
-    validate(&bytes).ok_or("Не удалось открыть шрифт. Нужен исправный файл .TTF или .OTF.")?;
+    validate(&bytes).ok_or(crate::t("Не удалось открыть шрифт. Нужен исправный файл .TTF или .OTF."))?;
     let sha256 = digest(&bytes);
     let known = fonts.iter().take(MAX_FONTS).find(|font| font.sha256 == sha256);
     if known.is_none() && fonts.len() >= MAX_FONTS {
-        return Err("Можно добавить до 12 шрифтов. Удали ненужный и повтори.");
+        return Err(crate::t("Можно добавить до 12 шрифтов. Удали ненужный и повтори."));
     }
     let font = known.cloned().unwrap_or_else(|| ImportedFont {
         sha256,
         label: clean_label(&source.file_stem().unwrap_or_default().to_string_lossy()),
     });
-    let io_error = "Не удалось сохранить копию шрифта.";
+    let io_error = crate::t("Не удалось сохранить копию шрифта.");
     let owned = app_copy(dir, &font.sha256).ok_or(io_error)?;
     fs::create_dir_all(dir).map_err(|_| io_error)?;
     directory_exists(dir).map_err(|_| io_error)?;
@@ -183,16 +183,16 @@ pub fn import(dir: &Path, source: &Path, fonts: &[ImportedFont]) -> Result<Impor
 }
 
 pub fn remove(dir: &Path, font: &ImportedFont) -> Result<(), &'static str> {
-    const ERROR: &str = "Не удалось удалить копию шрифта.";
+    let error = crate::t("Не удалось удалить копию шрифта.");
     match directory_exists(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(ERROR),
+        Err(_) => return Err(error),
     }
-    let path = app_copy(dir, &font.sha256).ok_or(ERROR)?;
+    let path = app_copy(dir, &font.sha256).ok_or(error)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(ERROR),
+        Err(_) => Err(error),
     }
 }

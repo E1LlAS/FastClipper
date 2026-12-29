@@ -25,7 +25,7 @@ impl Platform {
     // actual video, excluding bars. UI mockups are approximate.
     fn profile(self) -> (&'static str, [f32; 4]) {
         match self {
-            Self::Off => ("Выкл.", [0.; 4]),
+            Self::Off => (crate::t("Выкл."), [0.; 4]),
             Self::TikTok => ("TikTok", [0.06, 0.10, 0.18, 0.25]),
             Self::Shorts => ("Shorts", [0.06, 0.08, 0.16, 0.21]),
             Self::Reels => ("Reels", [0.06, 0.14, 0.15, 0.35]),
@@ -56,7 +56,7 @@ impl Guides {
         let labels = options.map(|choice| choice.profile().0);
         ui.set_min_width(w::seg_width(ui, &labels));
         ui.horizontal(|ui| {
-            w::label(ui, p, "Безопасные зоны", w::T_HINT, true).on_hover_text(HELP);
+            w::label(ui, p, crate::t("Безопасные зоны"), w::T_HINT, true).on_hover_text(HELP);
             w::help(ui, p, HELP);
         });
         let mut selected = self.platform as usize;
@@ -67,7 +67,7 @@ impl Guides {
         if self.platform != Off {
             let mut show = !self.frame_only;
             if w::check(ui, p, &mut show, "Интерфейс площадки")
-                .on_hover_text("Сними галочку, чтобы оставить только рамку. На маленьком превью часть деталей скрыта.")
+                .on_hover_text(crate::t("Сними галочку, чтобы оставить только рамку. На маленьком превью часть деталей скрыта."))
                 .changed()
             {
                 self.frame_only = !show;

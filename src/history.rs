@@ -39,9 +39,9 @@ impl Media {
 }
 
 pub fn bytes(n: u64) -> String {
-    if n >= 1_000_000_000 { format!("{:.2} ГБ", n as f64 / 1e9) }
-    else if n >= 1_000_000 { format!("{:.1} МБ", n as f64 / 1e6) }
-    else { format!("{} КБ", n.div_ceil(1000)) }
+    if n >= 1_000_000_000 { crate::tf!("{:.2} ГБ", n as f64 / 1e9) }
+    else if n >= 1_000_000 { crate::tf!("{:.1} МБ", n as f64 / 1e6) }
+    else { crate::tf!("{} КБ", n.div_ceil(1000)) }
 }
 
 #[derive(Default)]
@@ -136,7 +136,7 @@ impl Missing {
 }
 
 fn legacy_start(title: &str) -> Option<f64> {
-    let time = title.trim_end_matches(" · правка").rsplit_once(" · ")?.1;
+    let time = Clip::original_title(title).rsplit_once(" · ")?.1;
     let (h, mm) = time.split_once('ч')?;
     let (m, ss) = mm.split_once('м')?;
     Some(h.parse::<u32>().ok()? as f64 * 3600.0 + m.parse::<u32>().ok()? as f64 * 60.0 + ss.strip_suffix('с')?.parse::<u32>().ok()? as f64)
@@ -247,7 +247,7 @@ impl Confirm {
         std::thread::spawn(move || {
             let _ = tx.send(probe.estimate(quality, &flag));
         });
-        Self { clip, source, quality, recording, estimate: "Уточняю объём загрузки…".into(), waiting: true,
+        Self { clip, source, quality, recording, estimate: crate::t("Уточняю объём загрузки…").into(), waiting: true,
             draft, previous_bytes, started: Instant::now(), stop, rx }
     }
 
@@ -260,13 +260,13 @@ impl Confirm {
         };
         self.waiting = false;
         self.estimate = match result {
-            Some((0, _)) => "Отрезок будет вырезан из исходной записи на компьютере. Скачивать ничего не нужно.".into(),
-            Some((n, true)) => format!("Будет скачано {}", bytes(n)),
-            Some((n, false)) => format!("Будет скачано ≈ {}. Объём зависит от границ сегментов.", bytes(n)),
+            Some((0, _)) => crate::t("Отрезок будет вырезан из исходной записи на компьютере. Скачивать ничего не нужно.").into(),
+            Some((n, true)) => crate::tf!("Будет скачано {}", bytes(n)),
+            Some((n, false)) => crate::tf!("Будет скачано ≈ {}. Объём зависит от границ сегментов.", bytes(n)),
             None if self.clip.rest.get("download_bytes").and_then(|n| n.as_u64()).is_some_and(|n| n > 0) =>
-                format!("Около {} по прошлой загрузке. Размер зависит от качества.", bytes(self.clip.rest["download_bytes"].as_u64().unwrap_or_default())),
-            None if self.previous_bytes.is_some() => format!("Объём загрузки неизвестен. Прошлый файл занимал {}.", bytes(self.previous_bytes.unwrap())),
-            None => "Сервис не сообщил объём загрузки.".into(),
+                crate::tf!("Около {} по прошлой загрузке. Размер зависит от качества.", bytes(self.clip.rest["download_bytes"].as_u64().unwrap_or_default())),
+            None if self.previous_bytes.is_some() => crate::tf!("Объём загрузки неизвестен. Прошлый файл занимал {}.", bytes(self.previous_bytes.unwrap())),
+            None => crate::t("Сервис не сообщил объём загрузки.").into(),
         };
     }
 
@@ -277,9 +277,9 @@ impl Confirm {
             let r = restore(&e, clip, source, quality, draft).and_then(|c| {
                 if c.is_full_recording() {return Ok(c);}
                 let original=c.src.clone();
-                e.store.lock().map_err(|_|"Список клипов недоступен.".to_owned())?
+                e.store.lock().map_err(|_|crate::t("Список клипов недоступен.").to_owned())?
                     .commit_restoration(c)
-                    .map_err(|err|format!("Файл остался в папке «Восстановленные». Список клипов не обновлён. {} {}",store::disk_hint(&err),original))
+                    .map_err(|err|crate::tf!("Файл остался в папке «Восстановленные». Список клипов не обновлён. {} {}",store::disk_hint(&err),original))
             });
             e.progress("", 0.0);
             e.emit(Event::Restored(r));
@@ -289,14 +289,14 @@ impl Confirm {
 
 fn check_duration(source: &Source, duration: f64) -> Result<(), String> {
     if !duration.is_finite() || duration <= 0. {
-        return Err("В отрезке не оказалось кадров видео.".to_owned());
+        return Err(crate::t("В отрезке не оказалось кадров видео.").to_owned());
     }
     // ffmpeg may report success even if it reached EOF after only a few frames.
     // Allow frame rounding, but never replace a clip with a truncated fragment.
     if let Source::Local(_, _, length) | Source::TwitchVod(_, _, length) | Source::Section(_, _, length) = source
         && duration + 0.1_f64.min(length * 0.05) < *length
     {
-        return Err(format!("Доступно только {duration:.2} с из {length:.2} с. Проверь исходник. Запись в истории не изменена."));
+        return Err(crate::tf!("Доступно только {duration:.2} с из {length:.2} с. Проверь исходник. Запись в истории не изменена."));
     }
     Ok(())
 }
@@ -307,7 +307,7 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
     if c.is_full_recording() {
         let mut cfg=e.cfg();
         cfg.quality=quality;
-        if c.url.is_empty() { return Err("Исходный файл перемещён. Верни его в прежнюю папку.".into()); }
+        if c.url.is_empty() { return Err(crate::t("Исходный файл перемещён. Верни его в прежнюю папку.").into()); }
         let mut restored=crate::full_recording::retrieve(e,crate::engine::RecordingSource::FileOrUrl(c.url.clone()),cfg)?;
         restored.id=c.id;
         return Ok(restored);
@@ -320,19 +320,19 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
     let out = work.join("clip.mp4");
     let dest = dir.join(crate::store::layout::named(&c.login, &format!("clip_{tag}.mp4")));
     let result = (|| {
-        e.progress("Восстанавливаю клип…", 0.02);
+        e.progress(crate::t("Восстанавливаю клип…"), 0.02);
         let cut = |src: &str, start: f64, length: f64, track: Option<usize>| {
             let result = ff::cut_exact_on_track(src, start, length, &out, &e.stop, track);
-            if ff::ok(&result) { Ok(()) } else { Err("Не удалось получить отрезок записи.".to_owned()) }
+            if ff::ok(&result) { Ok(()) } else { Err(crate::t("Не удалось получить отрезок записи.").to_owned()) }
         };
         match &source {
             Source::Direct(slug) => {
                 let link = twitch::clip_download_url_q(slug, quality)?;
-                twitch::download(&link, &out, Some(&e.stop), |p| e.progress("Скачиваю клип…", 0.05 + p * 0.9))?;
+                twitch::download(&link, &out, Some(&e.stop), |p| e.progress(crate::t("Скачиваю клип…"), 0.05 + p * 0.9))?;
             }
             Source::TwitchVod(id, start, length) => {
                 let (url, _) = twitch::vod_urls(id, quality)?;
-                cut(&url.ok_or("Запись недоступна.")?, *start, *length, None)?;
+                cut(&url.ok_or(crate::t("Запись недоступна."))?, *start, *length, None)?;
             }
             Source::Section(url, start, length) => {
                 extra::cut_url(url, *start, *length, &out, quality, &e.stop, true)?;
@@ -344,26 +344,26 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
                 c.remember_recording(&recording);
             }
         }
-        if e.stopped() { return Err("Восстановление остановлено.".to_owned()); }
+        if e.stopped() { return Err(crate::t("Восстановление остановлено.").to_owned()); }
         let duration = ff::video_duration_stoppable(&out.to_string_lossy(), &e.stop);
-        if e.stopped() { return Err("Восстановление остановлено.".to_owned()); }
+        if e.stopped() { return Err(crate::t("Восстановление остановлено.").to_owned()); }
         check_duration(&source, duration)?;
         if let Some(draft) = draft {
             let (len, size, _) = ff::probe(&out.to_string_lossy());
             if !draft.media.compatible(size, len) {
-                return Err("Длина или пропорции видео изменились. Черновик сохранён, для него нужен прежний исходник.".into());
+                return Err(crate::t("Длина или пропорции видео изменились. Черновик сохранён, для него нужен прежний исходник.").into());
             }
             if let Some(expected) = &draft.source {
                 // Check the bytes, not just geometry, while the result is still private.
                 let _guard = crate::editor_ui::lock_source_tracked(&out, Some(expected), &e.stop, &|_| {})
                     .map_err(|_| if e.stopped() {
-                        "Восстановление остановлено."
+                        crate::t("Восстановление остановлено.")
                     } else {
-                        "Полученный файл отличается от исходника черновика. Найди прежнее видео. Клип и черновик не изменены."
+                        crate::t("Полученный файл отличается от исходника черновика. Найди прежнее видео. Клип и черновик не изменены.")
                     })?;
             }
         }
-        if e.stopped() { return Err("Восстановление остановлено.".to_owned()); }
+        if e.stopped() { return Err(crate::t("Восстановление остановлено.").to_owned()); }
         store::publish_created(&out, &dest).map_err(|err| store::disk_hint(&err))?;
         c.src = dest.to_string_lossy().into_owned();
         if matches!(Source::from_clip(&c), Some(Source::Direct(_)))
@@ -371,7 +371,7 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
         // Ссылка опубликованного клипа не может вернуть локальный монтаж.
         if c.edited() {
             c.source = "Исходник".into();
-            c.title = c.title.trim_end_matches(" · правка").to_string();
+            c.title = Clip::original_title(&c.title).to_string();
         }
         c.files.retain(|file| Path::new(file).is_file());
         if c.files.is_empty() { c.files.push(c.src.clone()); }

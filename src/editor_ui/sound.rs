@@ -10,7 +10,7 @@ impl EditorUi {
             let got = match scan.rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("Не удалось завершить сравнение.".into()))
+                    Some(Err(crate::t("Не удалось завершить сравнение.").into()))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             };
@@ -23,11 +23,11 @@ impl EditorUi {
                             let n = result.matches.len();
                             self.duplicate_matches = result.matches;
                             self.say(if result.unreadable > 0 {
-                                format!("Похожих: {n}. Не удалось прочитать: {}.", result.unreadable)
+                                crate::tf!("Похожих: {n}. Не удалось прочитать: {}.", result.unreadable)
                             } else if n > 0 {
-                                format!("Похожих клипов: {n}. Проверь их в «Ещё».")
+                                crate::tf!("Похожих клипов: {n}. Проверь их в «Ещё».")
                             } else {
-                                "Среди проверенных клипов похожих не найдено.".into()
+                                crate::t("Среди проверенных клипов похожих не найдено.").into()
                             });
                         }
                         Err(e) => self.say(e),
@@ -43,9 +43,9 @@ impl EditorUi {
         };
         if self.queue.len() < 2 || !(1.0..=180.).contains(&self.e.dur) {
             let reason = if self.queue.len() < 2 {
-                "Сравнение работает по очереди редактора. Выдели несколько клипов и открой их вместе."
+                crate::t("Сравнение работает по очереди редактора. Выдели несколько клипов и открой их вместе.")
             } else {
-                "Для сравнения нужен клип длиной от 1 секунды до 3 минут."
+                crate::t("Для сравнения нужен клип длиной от 1 секунды до 3 минут.")
             };
             w::feature_button(ui, p, "Найти похожие клипы", Kind::Soft, Some(reason));
             w::wrap(ui, p, reason, w::T_HINT, true);
@@ -57,7 +57,7 @@ impl EditorUi {
                 w::label(
                     ui,
                     p,
-                    format!(
+                    crate::tf!(
                         "Проверено: {} из {}",
                         scan.checked.load(Ordering::Relaxed),
                         scan.total
@@ -69,7 +69,7 @@ impl EditorUi {
             });
             if cancel {
                 self.duplicate_scan = None;
-                self.say("Сравнение остановлено. Клипы не изменились.");
+                self.say(crate::t("Сравнение остановлено. Клипы не изменились."));
             } else {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(150));
@@ -78,11 +78,11 @@ impl EditorUi {
             let (_, help) = w::feature_button_help(
                 ui,
                 p,
-                "Найти похожие клипы",
+                crate::t("Найти похожие клипы"),
                 Kind::Soft,
                 Some((
-                    "Идёт экспорт. Сравнение будет доступно после завершения.",
-                    "К результату",
+                    crate::t("Идёт экспорт. Сравнение будет доступно после завершения."),
+                    crate::t("К результату"),
                 )),
             );
             if help {
@@ -92,7 +92,7 @@ impl EditorUi {
             }
         } else if w::button(ui, p, "Найти похожие клипы", Kind::Soft)
             .on_hover_text(
-                "Сравнивает все локальные клипы близкой длительности в открытой очереди. Ничего не удаляет.",
+                crate::t("Сравнивает все локальные клипы близкой длительности в открытой очереди. Ничего не удаляет."),
             )
             .clicked()
         {
@@ -108,7 +108,7 @@ impl EditorUi {
                 })
                 .collect();
             if candidates.is_empty() {
-                self.say("В очереди нет локальных клипов близкой длительности (от 1 секунды до 3 минут).");
+                self.say(crate::t("В очереди нет локальных клипов близкой длительности (от 1 секунды до 3 минут)."));
             } else {
                 let total = candidates.len();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -133,7 +133,7 @@ impl EditorUi {
         }
         let mut open = None;
         if !self.duplicate_matches.is_empty() {
-            w::label(ui, p, "Возможные дубли по кадрам", w::T_HINT, true);
+            w::label(ui, p, crate::t("Возможные дубли по кадрам"), w::T_HINT, true);
             ui.horizontal_wrapped(|ui| {
                 for (i, c) in self
                     .queue
@@ -141,7 +141,7 @@ impl EditorUi {
                     .enumerate()
                     .filter(|(_, c)| self.duplicate_matches.contains(&c.id))
                 {
-                    if w::button(ui, p, &format!("Клип {}", i + 1), Kind::Soft)
+                    if w::button(ui, p, &crate::tf!("Клип {}", i + 1), Kind::Soft)
                         .on_hover_text(&c.title)
                         .clicked()
                     {
@@ -164,7 +164,7 @@ impl EditorUi {
         let from = self.player.now_pos().clamp(self.e.a, self.e.b);
         let duration = (self.e.b - from).min(5.0);
         if duration < 0.1 {
-            self.say("Передвинь курсор на нужный фрагмент.");
+            self.say(crate::t("Передвинь курсор на нужный фрагмент."));
             return;
         }
         // Both versions use the same source, selected track, position and output gain.
@@ -209,7 +209,7 @@ impl EditorUi {
             let got = match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("Не удалось завершить поиск пауз.".into()))
+                    Some(Err(crate::t("Не удалось завершить поиск пауз.").into()))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             };
@@ -218,10 +218,10 @@ impl EditorUi {
                 self.pause_scan = None;
                 if same {
                     match result {
-                        Ok(r) if r.is_empty() => self.say("Подходящих пауз не найдено."),
+                        Ok(r) if r.is_empty() => self.say(crate::t("Подходящих пауз не найдено.")),
                         Ok(r) => {
                             self.pause_review = Some((key.clone(), r));
-                            self.say("Найдены паузы. Проверь результаты в «Ещё».");
+                            self.say(crate::t("Найдены паузы. Проверь результаты в «Ещё»."));
                         }
                         Err(e) => self.say(e),
                     }
@@ -239,11 +239,11 @@ impl EditorUi {
 
     pub(super) fn audio_unavailable(&self) -> Option<&'static str> {
         if self.is_exporting() {
-            Some("Дождись завершения экспорта.")
+            Some(crate::t("Дождись завершения экспорта."))
         } else if self.e.path.is_empty() {
-            Some("Сначала открой видео.")
+            Some(crate::t("Сначала открой видео."))
         } else if !self.e.has_audio {
-            Some("В исходном файле нет звуковой дорожки.")
+            Some(crate::t("В исходном файле нет звуковой дорожки."))
         } else {
             None
         }
@@ -257,14 +257,14 @@ impl EditorUi {
             if self.pause_scan.is_some() {
                 if w::button(ui, p, "Остановить поиск пауз", Kind::Soft).clicked() {
                     self.cancel_pause_search();
-                    self.say("Поиск пауз остановлен.");
+                    self.say(crate::t("Поиск пауз остановлен."));
                 }
                 return;
             }
-            let label = "Найти паузы";
+            let label = crate::t("Найти паузы");
             let scan_reason = audio_unavailable.or_else(|| {
                 if !(0.8..=3600.).contains(&self.e.span()) {
-                    Some("Выбери отрезок от 0,8 секунды до часа.")
+                    Some(crate::t("Выбери отрезок от 0,8 секунды до часа."))
                 } else {
                     None
                 }
@@ -272,7 +272,7 @@ impl EditorUi {
             if ui
                 .fc_add(scan_reason.is_none(), egui::Button::new(label), false)
                 .on_hover_text(
-                    "Найти тихие участки от 0,8 секунды. Вырезки появятся только после подтверждения.",
+                    crate::t("Найти тихие участки от 0,8 секунды. Вырезки появятся только после подтверждения."),
                 )
                 .on_disabled_hover_text(scan_reason.unwrap_or_default())
                 .clicked()
@@ -293,19 +293,19 @@ impl EditorUi {
             }
         });
         if let Some((_, ranges)) = &self.pause_review {
-            let label = format!("Добавить вырезки: {}", ranges.len());
+            let label = crate::tf!("Добавить вырезки: {}", ranges.len());
             let mut add = false;
             let mut dismiss = false;
             ui.horizontal_wrapped(|ui| {
                 add = ui.fc_add(enabled, egui::Button::new(&label), false).on_disabled_hover_text(audio_unavailable.unwrap_or_default())
-                    .on_hover_text("Добавить на таймлайн. Границы можно изменить, а вырезки удалить или отменить Ctrl+Z.")
+                    .on_hover_text(crate::t("Добавить на таймлайн. Границы можно изменить, а вырезки удалить или отменить Ctrl+Z."))
                     .clicked() && enabled;
                 dismiss = w::button(ui,p,"Не добавлять",Kind::Soft).clicked();
             });
             if add {
                 let count = edit::audio_tools::add_silence_ranges(&mut self.e, ranges);
                 self.pause_review = None;
-                self.say(format!(
+                self.say(crate::tf!(
                     "Добавлено вырезок: {count}. Проверь границы на таймлайне."
                 ));
             } else if dismiss {
@@ -322,18 +322,18 @@ impl EditorUi {
                 w::check(ui, p, &mut self.e.improve_audio, "Улучшить звук при экспорте")
             })
             .inner
-            .on_hover_text("Шумоподавление, выравнивание громкости и ограничение пиков исходной дорожки.")
+            .on_hover_text(crate::t("Шумоподавление, выравнивание громкости и ограничение пиков исходной дорожки."))
             .on_disabled_hover_text(audio_unavailable.unwrap_or_default());
             let preview_reason = audio_unavailable.or_else(|| {
                 (self.e.b - self.player.now_pos().max(self.e.a) < 0.1)
-                    .then_some("Передвинь курсор ближе к началу фрагмента.")
+                    .then_some(crate::t("Передвинь курсор ближе к началу фрагмента."))
             });
             for (label, enhanced, tip) in [
-                ("До", false, "Пять секунд исходного звука от курсора"),
+                (crate::t("До"), false, crate::t("Пять секунд исходного звука от курсора")),
                 (
-                    "После",
+                    crate::t("После"),
                     true,
-                    "Тот же фрагмент с обработкой, без изменения проекта",
+                    crate::t("Тот же фрагмент с обработкой, без изменения проекта"),
                 ),
             ] {
                 if ui

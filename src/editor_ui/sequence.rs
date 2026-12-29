@@ -204,7 +204,7 @@ fn assemble(
     let mut locks = HashMap::new();
     for p in &line.parts {
         if p.len == 0 || p.start.checked_add(p.len).is_none_or(|n| n > p.max) {
-            return Err("Проверь границы фрагмента".into());
+            return Err(crate::t("Проверь границы фрагмента").into());
         }
         if !locks.contains_key(&p.path) {
             locks.insert(
@@ -215,7 +215,7 @@ fn assemble(
                 ),
             );
         } else if locks[&p.path].1 != &p.id {
-            return Err("Исходник изменился.".into());
+            return Err(crate::t("Исходник изменился.").into());
         }
     }
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
@@ -233,7 +233,7 @@ fn assemble(
         }
         _ => {
             let _ = std::fs::remove_file(out);
-            return Err("Сборка остановлена или не все кадры прочитаны. Монтаж сохранён.".into());
+            return Err(crate::t("Сборка остановлена или не все кадры прочитаны. Монтаж сохранён.").into());
         }
     };
     let original = original(&e).to_owned();
@@ -429,7 +429,7 @@ impl Board {
     pub(super) fn request_close(&mut self) -> bool {
         self.pause();
         if self.job.is_some() || self.grab.is_some() {
-            self.note = "Сначала заверши действие на дорожке или останови обработку.".into();
+            self.note = crate::t("Сначала заверши действие на дорожке или останови обработку.").into();
             self.confirm_discard = false;
             return false;
         }
@@ -488,15 +488,15 @@ impl Board {
         });
     }
     pub(super) fn insert_files(&mut self,ctx:egui::Context,files:Vec<PathBuf>)->Result<(),String>{
-        if self.job.is_some(){return Err("Дождись завершения текущей вставки.".into())}
-        if self.grab.is_some(){return Err("Сначала отпусти край фрагмента.".into())}
-        if self.confirm_discard{return Err("Сначала вернись к монтажу дорожки.".into())}
+        if self.job.is_some(){return Err(crate::t("Дождись завершения текущей вставки.").into())}
+        if self.grab.is_some(){return Err(crate::t("Сначала отпусти край фрагмента.").into())}
+        if self.confirm_discard{return Err(crate::t("Сначала вернись к монтажу дорожки.").into())}
         self.files(ctx,files);
         Ok(())
     }
     fn files(&mut self, ctx: egui::Context, files: Vec<PathBuf>) {
         self.pause();
-        self.worker(ctx, "Вставляю", move |stop, pct| {
+        self.worker(ctx, crate::t("Вставляю"), move |stop, pct| {
             let mut result = vec![];
             for (i, file) in files.iter().enumerate() {
                 let m = PreparedMedia::read(&file.to_string_lossy(), true, stop)?;
@@ -568,7 +568,7 @@ impl Board {
                         text.text(
                             b.left_center() + vec2(11., 9.),
                             Align2::LEFT_CENTER,
-                            format!("{:.2} с", sec(part.len)),
+                            crate::tf!("{:.2} с", sec(part.len)),
                             w::f(11.),
                             fg,
                         );
@@ -663,16 +663,16 @@ impl EditorUi {
     fn start_board_at(&mut self,at:f64) {
         if self.board.is_some() {return;}
         if self.exporting.is_some() || self.export_check.is_some() {
-            self.say("Дождись завершения экспорта.");
+            self.say(crate::t("Дождись завершения экспорта."));
             return;
         }
         let Some(id) = self.active_source.clone() else {
-            self.say("Сначала открой видео.");
+            self.say(crate::t("Сначала открой видео."));
             return;
         };
         let line = Line::new(&self.e, id, at);
         if line.parts.is_empty() {
-            self.say("Слишком короткий фрагмент.");
+            self.say(crate::t("Слишком короткий фрагмент."));
             return;
         }
         self.stop_player();
@@ -712,7 +712,7 @@ impl EditorUi {
         if self.line_drag.is_some() || self.track_drag.is_some() {return;}
         if self.watching(){self.toggle_play();}
         // A cancelled file picker must leave the current project and selection intact.
-        if let Some(files)=rfd::FileDialog::new().add_filter("Видео",edit::VID_EXT).pick_files()
+        if let Some(files)=rfd::FileDialog::new().add_filter(crate::t("Видео"),edit::VID_EXT).pick_files()
             && !files.is_empty() {
             self.start_board_at(at);
             if let Some(board)=&mut self.board {board.files(self.ctx.clone(),files);}
@@ -728,10 +728,10 @@ impl EditorUi {
         let Some(at)=ui.data(|d|d.get_temp::<Option<f64>>(key)).flatten() else{return};
         if self.line_drag.is_some() || self.track_drag.is_some() || self.track_selection.suspended {return;}
         egui::Popup::context_menu(resp).id(key.with("menu")).show(|menu|{
-            w::label(menu,p,format!("Основная дорожка · {}",t_fmt(at)),w::T_HINT,true);
+            w::label(menu,p,crate::tf!("Основная дорожка · {}",t_fmt(at)),w::T_HINT,true);
             let split=self.can_split_at(at);
             if w::button_dim(menu,p,"Разделить",Kind::Soft,split,false)
-                .on_disabled_hover_text("Выбери точку внутри фрагмента.").clicked() && split {
+                .on_disabled_hover_text(crate::t("Выбери точку внутри фрагмента.")).clicked() && split {
                 self.split_at(at);menu.close();
             }
             if w::button(menu,p,"Вставить видео",Kind::Soft).clicked() {
@@ -750,7 +750,7 @@ impl EditorUi {
                 let stopped = job.stop.load(Ordering::Acquire);
                 board.job = None;
                 match result {
-                    _ if stopped => board.note = "Остановлено. Изменения можно продолжить.".into(),
+                    _ if stopped => board.note = crate::t("Остановлено. Изменения можно продолжить.").into(),
                     Ok(Ok(Done::Insert(parts))) => board.change(|l| l.insert(parts)),
                     Ok(Ok(Done::Built(e))) => {
                         self.commit_step();
@@ -762,12 +762,12 @@ impl EditorUi {
                         self.seek_preview(sec(board.line.cursor).min((self.e.b - 0.04).max(0.)));
                         self.remember_draft(true);
                         ui.ctx().request_repaint();
-                        self.say(if separated{"Монтаж применён. Для новой дорожки повтори разделение звука. Ctrl+Z вернёт предыдущую."}
-                            else{"Монтаж применён. Ctrl+Z вернёт исходную дорожку."});
+                        self.say(if separated{crate::t("Монтаж применён. Для новой дорожки повтори разделение звука. Ctrl+Z вернёт предыдущую.")}
+                            else{crate::t("Монтаж применён. Ctrl+Z вернёт исходную дорожку.")});
                         return;
                     }
                     Ok(Err(err)) => board.note = err,
-                    _ => board.note = "Не удалось собрать дорожку".into(),
+                    _ => board.note = crate::t("Не удалось собрать дорожку").into(),
                 }
             }
         }

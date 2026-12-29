@@ -349,14 +349,14 @@ pub(crate) fn large_model_progress(dir:&std::path::Path,stop:&AtomicBool,step:&d
     if fs::read(&path).is_ok_and(|v| valid(&v)) {
         return Ok(path);
     }
-    if dir==crate::store::models_dir(){return Err("Проверь NudeNet 640 в настройках программы.".into());}
+    if dir==crate::store::models_dir(){return Err(crate::t("Проверь NudeNet 640 в настройках программы.").into());}
     step("Подключаюсь к GitHub".into());
     let mut response = crate::twitch::model_agent()
         .get("https://api.github.com/repos/notAI-tech/NudeNet/releases/assets/176832019")
         .header("Accept", "application/octet-stream")
         .header("User-Agent", "FastClipper")
         .call()
-        .map_err(|e| format!("Ошибка загрузки NudeNet 640: {e}. Доступен быстрый режим."))?;
+        .map_err(|e| crate::tf!("Ошибка загрузки NudeNet 640: {e}. Доступен быстрый режим."))?;
     if !response.status().is_success() {return Err(format!("GitHub · HTTP {}",response.status().as_u16()))}
     let mut stream = response.body_mut().as_reader().take(103538691);
     let mut bytes = Vec::with_capacity(103538690);
@@ -371,13 +371,13 @@ pub(crate) fn large_model_progress(dir:&std::path::Path,stop:&AtomicBool,step:&d
     }
     step("Проверяю модель".into());
     if stop.load(Relaxed) {
-        return Err("Проверка отменена.".into());
+        return Err(crate::t("Проверка отменена.").into());
     }
     if bytes.starts_with(&[8, 10]) {
         bytes[1] = 9;
     }
     if !valid(&bytes) {
-        return Err("Проверка модели 640 не прошла.".into());
+        return Err(crate::t("Проверка модели 640 не прошла.").into());
     }
     let tmp = dir.join(format!("640-{}.part", rand::random::<u64>()));
     if let Err(e) = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &path)) {
@@ -398,18 +398,18 @@ pub(crate) fn model_progress(dir:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))-
     if fs::read(&file).is_ok_and(|b| checked(&b)) {
         return Ok(file);
     }
-    if dir==crate::store::models_dir(){return Err("Проверь NudeNet 320 в настройках программы.".into());}
+    if dir==crate::store::models_dir(){return Err(crate::t("Проверь NudeNet 320 в настройках программы.").into());}
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("model-{}.part", rand::random::<u64>()));
     let result = (|| -> Result<(), String> {
         crate::twitch::fetch_model(URL, &tmp, stop, step)
-            .map_err(|e| format!("Ошибка загрузки модели: {e}"))?;
+            .map_err(|e| crate::tf!("Ошибка загрузки модели: {e}"))?;
         step("Проверяю и распаковываю модель".into());
         let wheel = fs::read(&tmp).map_err(|e| e.to_string())?;
         if format!("{:x}", Sha256::digest(&wheel))
             != "5937dbd84e5d8e5de038f08ffea5a1bb50a08475776bf2b4795914ce0eaf0331"
         {
-            return Err("Проверка архива модели не прошла.".into());
+            return Err(crate::t("Проверка архива модели не прошла.").into());
         }
         let mut archive =
             zip::ZipArchive::new(std::io::Cursor::new(wheel)).map_err(|e| e.to_string())?;
@@ -425,7 +425,7 @@ pub(crate) fn model_progress(dir:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))-
             bytes[1] = 9;
         }
         if !checked(&bytes) {
-            return Err("Проверка модели не прошла.".into());
+            return Err(crate::t("Проверка модели не прошла.").into());
         }
         fs::write(&tmp, bytes)
             .and_then(|_| fs::rename(&tmp, &file))
@@ -467,7 +467,7 @@ fn overlap(a: Rect4, b: Rect4) -> f64 {
 fn boxes(data: &[f32], size: (u32, u32), threshold: f32) -> Result<Vec<Rect4>, String> {
     let n = if data.len() == 22 * 8400 { 8400 } else { 2100 };
     if data.len() != 22 * n || size.0 == 0 || size.1 == 0 {
-        return Err("Не удалось определить координаты.".into());
+        return Err(crate::t("Не удалось определить координаты.").into());
     }
     let scale = (if n == 8400 { 640. } else { 320. }) / size.0.max(size.1) as f64;
     let (w, h) = (size.0 as f64 * scale, size.1 as f64 * scale);
@@ -581,7 +581,7 @@ fn on_blur_worker<R: Send + 'static>(
         tx
     });
     let (reply, rx) = mpsc::channel();
-    let error = "Проверка прервалась.";
+    let error = crate::t("Проверка прервалась.");
     worker
         .send(Box::new(move || {
             // Drop this task's model sessions before releasing the caller's slot.
@@ -606,10 +606,10 @@ fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
     crate::store::require_neural()?;
     if dir == crate::store::models_dir() && (!dir.join("nudenet-320n-ir9.onnx").is_file()
         || (progress.mode!=Mode::Quick && !dir.join("nudenet-640m-ir9.onnx").is_file())) {
-        return Err("Установи NudeNet 320 в «Настройки → Нейросети». Для точного и строгого режимов нужна также NudeNet 640.".into());
+        return Err(crate::t("Установи NudeNet 320 в «Настройки → Нейросети». Для точного и строгого режимов нужна также NudeNet 640.").into());
     }
     if progress.stop.load(Relaxed) || VisualCoverage::capture(&e,progress.mode).is_none() {
-        return Err("Исходник недоступен или границы отрезка некорректны.".into());
+        return Err(crate::t("Исходник недоступен или границы отрезка некорректны.").into());
     }
     let cache = if dir == crate::store::models_dir() { crate::store::cache_dir() } else { dir.clone() }.join(progress.mode.cache_family());
     let large = if progress.mode != Mode::Quick {
@@ -625,13 +625,13 @@ fn scan(e: Edit, progress: &Arc<Progress>, dir: PathBuf) -> ScanResult {
     let progress = Arc::clone(progress);
     on_blur_worker(move || {
         if progress.stop.load(Relaxed) {
-            return Err("Проверка отменена.".into());
+            return Err(crate::t("Проверка отменена.").into());
         }
         crate::store::require_neural()?;
         let mut detector = Detector::load(&path)
-            .map_err(|err| format!("Windows не смогла открыть модель: {err}"))?;
+            .map_err(|err| crate::tf!("Windows не смогла открыть модель: {err}"))?;
         let mut verifier = large.as_deref().map(Detector::load).transpose()
-            .map_err(|err| format!("Windows не открыла модель 640: {err}"))?;
+            .map_err(|err| crate::tf!("Windows не открыла модель 640: {err}"))?;
         scan_video(e, &progress, &mut detector, verifier.as_mut(), &cache)
     })?
 }
@@ -760,14 +760,14 @@ fn scan_video(
 ) -> ScanResult {
     let span = e.span();
     if !span.is_finite() || span <= 0. {
-        return Err("Проверь границы видео.".into());
+        return Err(crate::t("Проверь границы видео.").into());
     }
     let rate=progress.mode.sample_hz();
     let hz = f64::from(rate);
     let coverage=VisualCoverage::capture(&e,progress.mode)
-        .ok_or("Не удалось подтвердить версию исходного файла.")?;
+        .ok_or(crate::t("Не удалось подтвердить версию исходного файла."))?;
     let root = cache.join(cache_key(&e, progress.mode)?);
-    fs::create_dir_all(&root).map_err(|err| format!("Не удалось сохранить анализ: {err}"))?;
+    fs::create_dir_all(&root).map_err(|err| crate::tf!("Не удалось сохранить анализ: {err}"))?;
     let mut out = vec![];
     let mut offset = 0.;
     let mut checked=0usize;
@@ -779,7 +779,7 @@ fn scan_video(
     let mut history: Vec<(Rect4, f64)> = vec![];
     while offset < span {
         if progress.stop.load(Relaxed) {
-            return Err("Проверка отменена.".into());
+            return Err(crate::t("Проверка отменена.").into());
         }
         let remaining = span - offset;
         let duration = if remaining < CHUNK + 1. / hz {
@@ -807,14 +807,14 @@ fn scan_video(
                 duration,
             )?;
             if !valid_chunk(&v,duration,rate) || !coverage.matches_input(&e,progress.mode) {
-                return Err("Не подтверждено покрытие отрезка или изменился исходник.".into());
+                return Err(crate::t("Не подтверждено покрытие отрезка или изменился исходник.").into());
             }
             // A disk error prevents reuse next time, not applying a finished
             // scan. Nothing trusts the uncommitted or partial entry.
             if crate::store::write_json(&file, &v).is_ok(){crate::storage::remember(&file);}
             v
         };
-        checked=checked.checked_add(samples.len()).ok_or("Слишком длинная проверка.")?;
+        checked=checked.checked_add(samples.len()).ok_or(crate::t("Слишком длинная проверка."))?;
         for (i, sample) in samples.into_iter().enumerate() {
             let t = offset + i as f64 / hz;
             let source_at=e.a+t;
@@ -878,9 +878,9 @@ fn scan_video(
     }
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
     if progress.stop.load(Relaxed) || !coverage.matches_input(&e,progress.mode) {
-        return Err("Проверка отменена или исходник изменился.".into());
+        return Err(crate::t("Проверка отменена или исходник изменился.").into());
     }
-    let coverage=coverage.confirm(checked).ok_or("Отрезок проверен не полностью.")?;
+    let coverage=coverage.confirm(checked).ok_or(crate::t("Отрезок проверен не полностью."))?;
     Ok(ScanOutput {coverage,zones:out})
 }
 
@@ -1129,7 +1129,7 @@ fn scan_chunk(
             .get_or_init(|| choose_decode(e, progress, &normal, offset))
     };
     if progress.stop.load(Relaxed) {
-        return Err("Проверка отменена.".into());
+        return Err(crate::t("Проверка отменена.").into());
     }
     let result = decode_chunk(
         e,
@@ -1246,7 +1246,7 @@ fn decode_chunk(
                 Ok(batch)=>batch,
                 Err(mpsc::RecvTimeoutError::Disconnected)=>break,
                 Err(mpsc::RecvTimeoutError::Timeout) if pipe_activity.elapsed()<std::time::Duration::from_secs(30)=>continue,
-                Err(mpsc::RecvTimeoutError::Timeout)=>return Err("Чтение кадров остановилось. Отрезок не проверен.".into()),
+                Err(mpsc::RecvTimeoutError::Timeout)=>return Err(crate::t("Чтение кадров остановилось. Отрезок не проверен.").into()),
             };
             let Batch { frames, tensor } = batch.map_err(|e| e.to_string())?;
             let repeated = frames.iter().enumerate().all(|(k,f)| f.buf == previous
@@ -1285,7 +1285,7 @@ fn decode_chunk(
                     let candidates = boxes(base, e.size, 0.045)?;
                     let recent = out.last().is_some_and(|s| !s.hits.is_empty());
                     if strict || recent || !candidates.is_empty() || n % 3 == 0 {
-                        let large = verifier.as_deref_mut().ok_or("Модель 640 недоступна")?;
+                        let large = verifier.as_deref_mut().ok_or(crate::t("Модель 640 недоступна"))?;
                         let data = predict(large, &buf)?;
                         let sure = boxes(&data, e.size, 0.5)?;
                         let threshold = if strict { 0.22 } else { 0.40 };
@@ -1357,10 +1357,10 @@ fn decode_chunk(
             pipe_activity=std::time::Instant::now();
         }
         if progress.stop.load(Relaxed) {
-            return Err("Проверка отменена.".into());
+            return Err(crate::t("Проверка отменена.").into());
         }
         if !valid_chunk(&out,span,rate) {
-            return Err("Не удалось проверить последние кадры отрывка. Старые области сохранены.".into());
+            return Err(crate::t("Не удалось проверить последние кадры отрывка. Старые области сохранены.").into());
         }
         Ok(out)
     })();
@@ -1369,7 +1369,7 @@ fn decode_chunk(
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     if result.is_ok() && !status.success() {
-        return Err("Ошибка чтения видео.".into());
+        return Err(crate::t("Ошибка чтения видео.").into());
     }
     result
 }
@@ -1416,13 +1416,13 @@ impl EditorUi {
         let result = match job.rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(_) => Err("Проверка прервалась.".into()),
+            Err(_) => Err(crate::t("Проверка прервалась.").into()),
         };
         let job = self.auto_blur.job.take().unwrap();
         self.auto_blur.message = if job.progress.stop.load(Relaxed) {
-            "Проверка остановлена. Запусти снова, чтобы продолжить.".into()
+            crate::t("Проверка остановлена. Запусти снова, чтобы продолжить.").into()
         } else if self.e.path != job.path || super::stamp(&self.e) != job.stamp || !job.intent.matches_input(&self.e,job.progress.mode) {
-            "Монтаж изменился. Запусти проверку заново.".into()
+            crate::t("Монтаж изменился. Запусти проверку заново.").into()
         } else {
             match result {
                 Err(msg) => msg,
@@ -1468,12 +1468,12 @@ impl EditorUi {
                     }
                     self.commit_step();
                     if count == 0 {
-                        format!("{}: в этом отрезке модель ничего не отметила. Перед экспортом просмотри клип полностью.",job.progress.mode.label())
+                        crate::tf!("{}: в этом отрезке модель ничего не отметила. Перед экспортом просмотри клип полностью.",job.progress.mode.label())
                     } else {
-                        format!("{}: добавлено областей {count}. Проверь границы и просмотри клип целиком.",job.progress.mode.label())
+                        crate::tf!("{}: добавлено областей {count}. Проверь границы и просмотри клип целиком.",job.progress.mode.label())
                     }
                 }
-                Ok(_) => "Исходник или режим изменился. Результат не применён.".into(),
+                Ok(_) => crate::t("Исходник или режим изменился. Результат не применён.").into(),
             }
         };
     }
@@ -1487,7 +1487,7 @@ impl EditorUi {
                     egui::ProgressBar::new(f)
                         .desired_width(150.)
                         .text(if n == 0 {
-                            "Подготовка…".into()
+                            crate::t("Подготовка…").into()
                         } else {
                             format!("{:.0}%", f * 100.)
                         }),
@@ -1498,30 +1498,30 @@ impl EditorUi {
             });
             let reused = job.progress.reused.load(Relaxed);
             let fresh = n.saturating_sub(reused);
-            let mut info = format!("Проверено {} из {}", clock(n as f64 / hz), clock(job.span));
+            let mut info = crate::tf!("Проверено {} из {}", clock(n as f64 / hz), clock(job.span));
             info += match job.progress.device.load(Relaxed) {
-                GPU => " · Видеокарта",
-                CPU => " · Процессор",
-                BENCHMARK => " · Проверяю GPU…",
-                FALLBACK => " · Процессор (видеокарта недоступна)",
+                GPU => crate::t(" · Видеокарта"),
+                CPU => crate::t(" · Процессор"),
+                BENCHMARK => crate::t(" · Проверяю GPU…"),
+                FALLBACK => crate::t(" · Процессор (видеокарта недоступна)"),
                 _ => "",
             };
             if job.progress.decode_failed.load(Relaxed) {
-                info += " · Чтение на процессоре после сбоя GPU";
+                info += crate::t(" · Чтение на процессоре после сбоя GPU");
             } else if let Some(mode) = job.progress.decoder.get() {
                 info += match mode {
-                    Decode::Cpu => " · Чтение на CPU",
-                    Decode::CudaScale | Decode::QsvScale => " · Чтение и масштаб на GPU",
-                    _ => " · Чтение на GPU",
+                    Decode::Cpu => crate::t(" · Чтение на CPU"),
+                    Decode::CudaScale | Decode::QsvScale => crate::t(" · Чтение и масштаб на GPU"),
+                    _ => crate::t(" · Чтение на GPU"),
                 };
             }
             if fresh as f64 >= 2. * hz {
                 let left = (job.span * hz - n as f64).max(0.) * job.started.elapsed().as_secs_f64()
                     / fresh as f64;
-                info += &format!(" · Осталось ≈ {}", clock(left));
+                info += &crate::tf!(" · Осталось ≈ {}", clock(left));
             }
             if reused > 0 {
-                info += &format!(" · Из кэша {}", clock(reused as f64 / hz));
+                info += &crate::tf!(" · Из кэша {}", clock(reused as f64 / hz));
             }
             w::wrap(ui, p, info, w::T_HINT, true);
             ui.ctx()
@@ -1547,10 +1547,10 @@ impl EditorUi {
                 ui,
                 p,
                 match modes[index] {
-                    Mode::Quick => "Предварительная проверка · 12 МБ",
-                    Mode::Accurate => "Для фильмов и сериалов · две модели, 111 МБ",
+                    Mode::Quick => crate::t("Предварительная проверка · 12 МБ"),
+                    Mode::Accurate => crate::t("Для фильмов и сериалов · две модели, 111 МБ"),
                     Mode::Strict => {
-                        "До 15 кадров/с, две модели и дополнительная проверка увеличенной области. Дольше, возможны ложные срабатывания · 111 МБ"
+                        crate::t("До 15 кадров/с, две модели и дополнительная проверка увеличенной области. Дольше, возможны ложные срабатывания · 111 МБ")
                     }
                 },
                 w::T_HINT,
@@ -1560,7 +1560,7 @@ impl EditorUi {
                 w::wrap(
                     ui,
                     p,
-                    "Новый анализ заменит дорожку 18+ вместе с правками. Ручные области останутся.",
+                    crate::t("Новый анализ заменит дорожку 18+ вместе с правками. Ручные области останутся."),
                     w::T_HINT,
                     true,
                 );
@@ -1584,7 +1584,7 @@ impl EditorUi {
                 });
                 let e = self.e.clone();
                 let Some(intent)=VisualCoverage::capture(&e,progress.mode) else {
-                    self.auto_blur.message="Исходник недоступен. Старые области сохранены.".into();
+                    self.auto_blur.message=crate::t("Исходник недоступен. Старые области сохранены.").into();
                     return;
                 };
                 let ctx = ui.ctx().clone();
@@ -1607,7 +1607,7 @@ impl EditorUi {
                 });
             }
             if !valid {
-                w::wrap(ui, p, "Выбери отрывок для проверки.", w::T_HINT, true);
+                w::wrap(ui, p, crate::t("Выбери отрывок для проверки."), w::T_HINT, true);
             }
         }
         let mut ids: Vec<_> = self
@@ -1628,9 +1628,9 @@ impl EditorUi {
                 for (label, forward) in [("←", false), ("→", true)] {
                     if w::button(ui, p, label, Kind::Soft)
                         .on_hover_text(if forward {
-                            "Следующая область"
+                            crate::t("Следующая область")
                         } else {
-                            "Предыдущая область"
+                            crate::t("Предыдущая область")
                         })
                         .clicked()
                     {
@@ -1646,7 +1646,7 @@ impl EditorUi {
                 }
                 let count = ids.iter().filter(|&&i| self.e.blurs[i].review).count();
                 if count > 0
-                    && w::button(ui, p, &format!("Проверить · {count}"), Kind::Soft).clicked()
+                    && w::button(ui, p, &crate::tf!("Проверить · {count}"), Kind::Soft).clicked()
                 {
                     let &i = ids
                         .iter()
@@ -1663,7 +1663,7 @@ impl EditorUi {
                 && self.e.blurs.get(i).is_some_and(|b| b.review)
             {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(220, 146, 40), "Нужна проверка");
+                    ui.colored_label(egui::Color32::from_rgb(220, 146, 40), crate::t("Нужна проверка"));
                     if w::button(ui, p, "Проверено", Kind::Soft).clicked() {
                         self.commit_step();
                         self.e.blurs[i].review = false;
@@ -1682,12 +1682,12 @@ impl EditorUi {
                 [center - egui::vec2(0., 1.), center + egui::vec2(0., 4.)],
                 egui::Stroke::new(2., p.danger),
             );
-            w::wrap(ui, p, "Возможны пропуски и ложные срабатывания. Перед экспортом просмотри всё видео, даже если модель ничего не нашла.", w::T_TEXT, false);
+            w::wrap(ui, p, crate::t("Возможны пропуски и ложные срабатывания. Перед экспортом просмотри всё видео, даже если модель ничего не нашла."), w::T_TEXT, false);
         });
         w::wrap(
             ui,
             p,
-            "Сначала выбери формат кадра. Анализ сохраняется каждые 30 с видео. Модели доступны в «Настройки → Нейросети».",
+            crate::t("Сначала выбери формат кадра. Анализ сохраняется каждые 30 с видео. Модели доступны в «Настройки → Нейросети»."),
             w::T_HINT,
             true,
         );

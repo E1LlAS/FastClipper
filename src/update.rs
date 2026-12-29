@@ -26,7 +26,7 @@ pub struct Release {
 impl Release {
     pub(crate) fn label(&self)->String {
         self.proof.as_ref().map_or_else(||self.version.clone(),
-            |p|format!("{} · сборка {}",self.version,p.release.build))
+            |p|crate::tf!("{} · сборка {}",self.version,p.release.build))
     }
 }
 
@@ -55,7 +55,7 @@ pub fn check() -> R<Option<Release>> {
     // код ответа проверяем сами: при лимите GitHub (403) приходит JSON без версии, и это не «обновлений нет»
     let (code, text) = twitch::get_text(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
     if code != 200 {
-        return Err(format!("GitHub ответил {code}"));
+        return Err(crate::tf!("GitHub ответил {code}"));
     }
     let d: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if let Some(rel)=release_from_metadata(&d,VERSION){return Ok(Some(rel));}
@@ -87,22 +87,22 @@ pub(crate) fn verify_asset(path: &std::path::Path, size: u64, sha: &str, magic: 
     use sha2::Digest;
     use std::io::Read;
     if size == 0 || size > max || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("нет проверяемого размера или SHA-256".into());
+        return Err(crate::t("нет проверяемого размера или SHA-256").into());
     }
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     if file.metadata().map_err(|e| e.to_string())?.len() != size {
-        return Err("размер файла не совпал с опубликованным".into());
+        return Err(crate::t("размер файла не совпал с опубликованным").into());
     }
     let mut input = file.take(size.saturating_add(1));
     let mut header = vec![0; magic.len()];
     input.read_exact(&mut header).map_err(|e| e.to_string())?;
-    if header != magic { return Err("неожиданный формат файла".into()); }
+    if header != magic { return Err(crate::t("неожиданный формат файла").into()); }
     let mut hash = sha2::Sha256::new();
     hash.update(&header);
     let count = std::io::copy(&mut input, &mut hash).map_err(|e| e.to_string())?;
     let actual = format!("{:x}", hash.finalize());
     if count + header.len() as u64 != size || !actual.eq_ignore_ascii_case(sha) {
-        return Err("контрольная сумма файла не совпала".into());
+        return Err(crate::t("контрольная сумма файла не совпала").into());
     }
     Ok(())
 }
@@ -112,7 +112,7 @@ fn fetch_verified_url(
     download: impl FnOnce(&str, &std::path::Path, u64) -> R<()>,
 ) -> R<()> {
     if size == 0 || size > max || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("нет проверяемого размера или SHA-256".into());
+        return Err(crate::t("нет проверяемого размера или SHA-256").into());
     }
     let (pending, handle) = crate::store::PendingFile::create(target, "fc-download").map_err(|e| e.to_string())?;
     drop(handle);
@@ -161,18 +161,18 @@ fn prepare_update(
     download: impl FnOnce(&str, &std::path::Path, u64) -> R<()>,
 ) -> R<()> {
     let mut prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
-    if prepared.is_some() { return Err("обновление уже подготовлено".into()); }
+    if prepared.is_some() { return Err(crate::t("обновление уже подготовлено").into()); }
     if !["v", "V", ""].iter().any(|prefix| rel.url == asset_url(&format!("{prefix}{}", rel.version)))
         || rel.size < manifest::MIN_EXE {
-        return Err("Релиз не поддерживает безопасное обновление. Скачай его вручную с официальной страницы.".into());
+        return Err(crate::t("Релиз не поддерживает безопасное обновление. Скачай его вручную с официальной страницы.").into());
     }
     // One writer to this executable even if the application has different
     // portable profiles. Keep the lock inode stable across processes.
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(target.with_extension("fc-update-lock")).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    lock.try_lock().map_err(|e| crate::tf!("Не удалось заблокировать обновление: {e}"))?;
     signed::allow(rel,None)?;
-    let running=crate::store::OwnedMedia::inspect(&target).map_err(|_|"Не удалось подтвердить текущий файл программы.")?;
+    let running=crate::store::OwnedMedia::inspect(&target).map_err(|_|crate::t("Не удалось подтвердить текущий файл программы."))?;
     if rel.proof.is_some(){signed::confirm_running(&target)?;}
     let nonce = format!("{:016x}", rand::random::<u64>());
     let stage = target.with_file_name(format!("{UPDATE_PREFIX}{nonce}"));
@@ -209,11 +209,11 @@ pub(crate) fn previous_attempt() -> Option<String> {
     let _=std::fs::remove_file(path);
     Some(if let Some(number)=build && v==VERSION {
         if signed::build().is_none_or(|current|current<number) {
-            format!("Сборка {number} не установлена. Повтори обновление в настройках.")
-        }else{format!("Запущена версия {VERSION} · сборка {}.",signed::build()?)}
+            crate::tf!("Сборка {number} не установлена. Повтори обновление в настройках.")
+        }else{crate::tf!("Запущена версия {VERSION} · сборка {}.",signed::build()?)}
     }else if newer(v,VERSION) {
-        format!("Версия {v} не установлена. Запущена {VERSION}. Повтори обновление в настройках.")
-    } else {format!("Запущена версия {VERSION}.")})
+        crate::tf!("Версия {v} не установлена. Запущена {VERSION}. Повтори обновление в настройках.")
+    } else {crate::tf!("Запущена версия {VERSION}.")})
 }
 
 pub(crate) fn ready_marker(args: &[String]) -> Option<std::path::PathBuf> {
@@ -239,18 +239,18 @@ fn replace_and_check(
     let backup = stage.join("FastClipper.previous.exe");
     let next = stage.join("FastClipper.next.exe");
     let rejected = stage.join("FastClipper.failed.exe");
-    if backup.exists() || rejected.exists() { return Err("Папка операции обновления уже использована.".into()); }
-    std::fs::rename(target, &backup).map_err(|e|format!("Не удалось сохранить рабочую версию: {e}"))?;
+    if backup.exists() || rejected.exists() { return Err(crate::t("Папка операции обновления уже использована.").into()); }
+    std::fs::rename(target, &backup).map_err(|e|crate::tf!("Не удалось сохранить рабочую версию: {e}"))?;
     if let Err(e) = std::fs::rename(next, target) {
         return match std::fs::rename(&backup,target) {
-            Ok(()) => Err(format!("Обновление не применено, рабочая версия возвращена: {e}")),
-            Err(rollback) => Err(format!("Сбой обновления: {e}; сбой отката: {rollback}. Резерв: {}", backup.display())),
+            Ok(()) => Err(crate::tf!("Обновление не применено, рабочая версия возвращена: {e}")),
+            Err(rollback) => Err(crate::tf!("Сбой обновления: {e}; сбой отката: {rollback}. Резерв: {}", backup.display())),
         };
     }
     if let Err(e) = start_and_check() {
         return match std::fs::rename(target, rejected).and_then(|()|std::fs::rename(&backup,target)) {
-            Ok(()) => Err(format!("Новая версия не прошла проверку запуска. Рабочая версия возвращена: {e}")),
-            Err(rollback) => Err(format!("Сбой запуска: {e}; сбой отката: {rollback}. Резерв: {}", backup.display())),
+            Ok(()) => Err(crate::tf!("Новая версия не прошла проверку запуска. Рабочая версия возвращена: {e}")),
+            Err(rollback) => Err(crate::tf!("Сбой запуска: {e}; сбой отката: {rollback}. Резерв: {}", backup.display())),
         };
     }
     // Keep an explicit recovery copy even after successful startup. Nothing
@@ -267,9 +267,9 @@ impl LaunchWindow {
     fn check(&mut self, elapsed:std::time::Duration, marker:bool) -> Result<bool, &'static str> {
         use std::time::Duration;
         match self.0 {
-            Some(_) if !marker => Err("подтверждение запуска исчезло"),
+            Some(_) if !marker => Err(crate::t("подтверждение запуска исчезло")),
             Some(at) => Ok(elapsed.saturating_sub(at) >= Duration::from_secs(2)),
-            None if elapsed > Duration::from_secs(60) => Err("не получено подтверждение от окна программы"),
+            None if elapsed > Duration::from_secs(60) => Err(crate::t("не получено подтверждение от окна программы")),
             None => {
                 if marker { self.0 = Some(elapsed); }
                 Ok(false)
@@ -281,17 +281,17 @@ impl LaunchWindow {
 fn health_check(target: &std::path::Path, stage: &std::path::Path, nonce: &str) -> R<std::process::Child> {
     use std::time::{Duration, Instant};
     let mut child = std::process::Command::new(target).arg(READY_ARG).arg(nonce)
-        .spawn().map_err(|e| format!("Новая версия не запустилась: {e}"))?;
+        .spawn().map_err(|e| crate::tf!("Новая версия не запустилась: {e}"))?;
     let started = Instant::now();
     let mut launch = LaunchWindow::default();
     let marker = stage.join("ready");
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Err(format!("процесс завершился ({status})")),
+            Ok(Some(status)) => return Err(crate::tf!("процесс завершился ({status})")),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("не удалось проверить процесс: {e}"));
+                return Err(crate::tf!("не удалось проверить процесс: {e}"));
             }
             Ok(None) => {}
         }
@@ -317,12 +317,12 @@ fn apply_prepared(
     start: impl FnOnce(&std::path::Path, &std::path::Path, &str) -> R<()>,
 ) -> R<()> {
     let prepared = PREPARED.lock().unwrap_or_else(|e| e.into_inner())
-        .take().ok_or("обновление не подготовлено")?;
+        .take().ok_or(crate::t("обновление не подготовлено"))?;
     let Prepared{target,stage,nonce,release,running,..} = &prepared;
     let next=stage.join("FastClipper.next.exe");
     verify_asset(&next, release.size, &release.sha256, b"MZ", UPDATE_LIMIT)?;
     signed::allow(release,Some(&next))?;
-    if !running.still_owned().unwrap_or(false){return Err("Файл программы уже изменён. Проверь обновления заново.".into());}
+    if !running.still_owned().unwrap_or(false){return Err(crate::t("Файл программы уже изменён. Проверь обновления заново.").into());}
     replace_and_check(target,stage,||start(target,stage,nonce))
 }
 

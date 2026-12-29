@@ -38,7 +38,7 @@ pub(crate) fn remove_verified_model(path: &Path, size: u64, digest: &str) -> Res
     use crate::edit::studio::models::{ALL, Model};
     let _guard = roots::MUTATION
         .try_lock()
-        .map_err(|_| "Дождись завершения операции с хранилищем.")?;
+        .map_err(|_| crate::t("Дождись завершения операции с хранилищем."))?;
     let state = roots::current();
     state.ready(true)?;
     let allowed = ALL
@@ -47,7 +47,7 @@ pub(crate) fn remove_verified_model(path: &Path, size: u64, digest: &str) -> Res
         .chain([Model::Yamnet, Model::UltraFace])
         .any(|m| state.root(true).join(m.file()) == path && size == m.size() && digest == m.digest());
     if !allowed {
-        return Err("Путь или версия модели не совпали с поставкой. Файл сохранён.".into());
+        return Err(crate::t("Путь или версия модели не совпали с поставкой. Файл сохранён.").into());
     }
     let stop = AtomicBool::new(false);
     let stamp = panel::verified(path, size, digest, &stop)?;
@@ -63,12 +63,12 @@ pub(crate) struct Limits {
 
 fn human(bytes: u64) -> String {
     if bytes == 0 {
-        "0 Б".into()
+        crate::t("0 Б").into()
     } else if bytes < 1_000_000 {
-        format!("{:.1} КБ", bytes as f64 / 1e3)
+        crate::tf!("{:.1} КБ", bytes as f64 / 1e3)
     } else if bytes < 1_000_000_000 {
-        format!("{:.1} МБ", bytes as f64 / 1e6)
+        crate::tf!("{:.1} МБ", bytes as f64 / 1e6)
     } else {
-        format!("{:.2} ГБ", bytes as f64 / 1e9)
+        crate::tf!("{:.2} ГБ", bytes as f64 / 1e9)
     }
 }

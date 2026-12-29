@@ -138,7 +138,7 @@ impl Batch {
         'folders: while let Some((dir, depth)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 if depth == 0 {
-                    return Err("Не удалось открыть папку. Проверь доступ к ней.".into());
+                    return Err(crate::t("Не удалось открыть папку. Проверь доступ к ней.").into());
                 }
                 errors += 1;
                 continue;

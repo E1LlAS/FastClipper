@@ -19,6 +19,15 @@ impl App {
         self.desk.settings = page;
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_language(&mut self, english: bool, tab: usize) {
+        let language = if english { crate::i18n::Language::En } else { crate::i18n::Language::Ru };
+        self.set_cfg(|cfg| cfg.ui_language = language);
+        crate::i18n::set(language);
+        self.setup_dir = (tab == TABS.len()).then(|| store::home().to_string_lossy().into_owned());
+        self.go_tab(if tab < TABS.len() { tab } else { 0 }, self.now());
+    }
+
     pub fn test_onboarding(&mut self, advanced: bool) {
         self.desk.advanced = advanced;
     }
@@ -320,6 +329,9 @@ impl App {
 
     pub(crate) fn test_export_panel(&mut self, open: bool) {
         self.export_panel.open = open;
+        if open && std::env::var_os("FC_TEST_PUBLISH").is_some(){
+            self.export_panel.open_publications();
+        }
     }
 
     pub fn test_edited_file(&self) -> Option<String> {

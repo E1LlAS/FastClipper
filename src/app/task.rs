@@ -35,7 +35,7 @@ impl<T: Send + 'static> Job<T> {
         let item = match job.as_ref()?.rx.try_recv() {
             Ok(item) => item,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                Err("Загрузка прервалась. Попробуй ещё раз.".into())
+                Err(crate::t("Загрузка прервалась. Попробуй ещё раз.").into())
             }
             _ => return None,
         };

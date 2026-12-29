@@ -96,7 +96,7 @@ pub(crate) fn check_tool(p: &Path) -> R<()> {
     let root = path(SPEECH);
     if p.starts_with(&root) {
         portable::verify(&root, installed_list(&root, SPEECH), &AtomicBool::new(false))
-            .map_err(|_| "Повреждены модули распознавания речи. Переустанови их в «Нейросетях».")?;
+            .map_err(|_| crate::t("Повреждены модули распознавания речи. Переустанови их в «Нейросетях»."))?;
     }
     Ok(())
 }
@@ -123,7 +123,7 @@ fn transfer(
         check(stop)?;
         let n = reader
             .read(&mut buf)
-            .map_err(|_| "Соединение прервано. Повтори загрузку.")?;
+            .map_err(|_| crate::t("Соединение прервано. Повтори загрузку."))?;
         if n == 0 {
             break;
         }
@@ -161,9 +161,9 @@ fn download(
     let r = twitch::model_agent()
         .get(url)
         .call()
-        .map_err(|_| format!("Нет соединения с {source}."))?;
+        .map_err(|_| crate::tf!("Нет соединения с {source}."))?;
     if !r.status().is_success() {
-        return Err(format!("Сервер {source} ответил {}.", r.status().as_u16()));
+        return Err(crate::tf!("Сервер {source} ответил {}.", r.status().as_u16()));
     }
     let file = fs::File::create_new(out).map_err(|_| FILE_ERROR)?;
     transfer(r.into_body().into_reader(), file, size, hash, stop, step)
@@ -181,7 +181,7 @@ fn unpack(
     stop: &AtomicBool,
     step: &dyn Fn(String),
 ) -> R<()> {
-    let bad = "Повреждён архив модулей.";
+    let bad = crate::t("Повреждён архив модулей.");
     let mut zip =
         zip::ZipArchive::new(fs::File::open(archive).map_err(|_| bad)?).map_err(|_| bad)?;
     let mut extracted = 0;
@@ -253,7 +253,7 @@ fn clear_qwen_cache(root: &Path, entries: &[(&str, u64, &str)]) {
 
 pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<()> {
     if !is_pack(name) {
-        return Err("Нет такой модели.".into());
+        return Err(crate::t("Нет такой модели.").into());
     }
     if installed(tools, name).is_some() {
         return Ok(());
@@ -273,14 +273,14 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
         clear_qwen_cache(&dst, QWEN_CACHE);
     }
     if dst.try_exists().unwrap_or(true) {
-        return Err("Папка компонентов уже занята. Проверь файлы.".into());
+        return Err(crate::t("Папка компонентов уже занята. Проверь файлы.").into());
     }
     let need = bytes(name) + 100_000_000;
     if twitch::download_space::available_on(parent)
         .map_err(|_| FILE_ERROR)?
         .is_some_and(|b| b < need)
     {
-        return Err("Недостаточно места в папке моделей.".into());
+        return Err(crate::t("Недостаточно места в папке моделей.").into());
     }
     let stage = parent.join(format!(".fc-model-{:032x}", rand::random::<u128>()));
     fs::create_dir(&stage).map_err(|_| FILE_ERROR)?;
@@ -331,7 +331,7 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     check(stop)?;
     fs::write(stage.join(MARKER), name.as_bytes()).map_err(|_| FILE_ERROR)?;
     if dst.try_exists().unwrap_or(true) {
-        return Err("Папка уже занята.".into());
+        return Err(crate::t("Папка уже занята.").into());
     }
     fs::rename(&stage, &dst).map_err(|_| FILE_ERROR)?;
     Ok(())
@@ -350,7 +350,7 @@ fn verify_at(d: &Path, name: &str, stop: &AtomicBool) -> R<()> {
         || portable::regular(&d.join(MARKER))?.len() != name.len() as u64
         || fs::read(d.join(MARKER)).ok().as_deref() != Some(name.as_bytes())
     {
-        return Err("Не найден установленный FastClipper комплект.".into());
+        return Err(crate::t("Не найден установленный FastClipper комплект.").into());
     }
     portable::verify(d, installed_list(d, name), stop)?;
     check(stop)
@@ -358,7 +358,7 @@ fn verify_at(d: &Path, name: &str, stop: &AtomicBool) -> R<()> {
 pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     let d = dir(tools, name);
     if !is_pack(name) {
-        return Err("Не найден установленный FastClipper комплект.".into());
+        return Err(crate::t("Не найден установленный FastClipper комплект.").into());
     }
     check(stop)?;
     // Hold each model file and its marker before validating the complete set.

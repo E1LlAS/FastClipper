@@ -26,13 +26,13 @@ impl EditorUi {
 
     fn add_phrase_button(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
         let label = if width >= w::button_width(ui, "Добавить фразу") {
-            "Добавить фразу"
+            crate::t("Добавить фразу")
         } else {
-            "Добавить"
+            crate::t("Добавить")
         };
         let compact = width < w::button_width(ui, label);
         let add = w::button_compact(ui, p, label, Kind::Soft, compact)
-            .on_hover_text("Добавить фразу в текущей позиции");
+            .on_hover_text(crate::t("Добавить фразу в текущей позиции"));
         #[cfg(test)]
         record(ui, "add", &add);
         if add.clicked() {
@@ -69,7 +69,7 @@ impl EditorUi {
                             .frame(egui::Frame::NONE)
                             .font(font)
                             .desired_rows(rows)
-                            .hint_text("Текст фразы")
+                            .hint_text(crate::t("Текст фразы"))
                             .desired_width(f32::INFINITY)
                             .min_size(vec2(0., height))
                             .margin(Vec2::ZERO),
@@ -96,7 +96,7 @@ impl EditorUi {
     pub(super) fn phrase_editor(&mut self, ui: &mut Ui, p: &Pal, requested: bool) -> bool {
         let Some(i) = self.visible_phrase() else {
             let header = ui.horizontal(|ui| {
-                w::title(ui, p, "Фразы", w::T_TEXT);
+                w::title(ui, p, crate::t("Фразы"), w::T_TEXT);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let width = ui.available_width();
                     self.add_phrase_button(ui, p, width);
@@ -110,7 +110,7 @@ impl EditorUi {
                 self.phrase_input(ui, p, first, true);
                 return true;
             }
-            w::wrap(ui, p, "Перетащи файл SRT или VTT на шкалу времени.", w::T_HINT, true);
+            w::wrap(ui, p, crate::t("Перетащи файл SRT или VTT на шкалу времени."), w::T_HINT, true);
             return false;
         };
         let count = self.e.subs.len();
@@ -131,19 +131,19 @@ impl EditorUi {
                 record(ui, arrow, &button);
                 button.clicked() && enabled
             };
-            let full = format!("Фраза {count} из {count}");
+            let full = crate::tf!("Фраза {count} из {count}");
             let measured = ui.painter().layout_no_wrap(full, w::fb(w::T_TEXT), p.text).size().x.ceil() + 2.;
             let limit = (width - 2. * w::CTL_H - 3. * 4. - 36.).max(40.);
             let label = if measured <= limit {
-                format!("Фраза {} из {count}", i + 1)
+                crate::tf!("Фраза {} из {count}", i + 1)
             } else {
                 format!("{} / {count}", i + 1)
             };
             let title_width = measured.min(limit);
-            let prev = go(ui, "‹", "Предыдущая фраза", i > 0);
+            let prev = go(ui, "‹", crate::t("Предыдущая фраза"), i > 0);
             let (r, _) = ui.allocate_exact_size(vec2(title_width, w::CTL_H), Sense::hover());
             ui.painter_at(r).text(r.center(), Align2::CENTER_CENTER, label, w::fb(w::T_TEXT), p.text);
-            let next = go(ui, "›", "Следующая фраза", i + 1 < count);
+            let next = go(ui, "›", crate::t("Следующая фраза"), i + 1 < count);
             if prev || next {
                 self.choose_phrase(if prev { i - 1 } else { i + 1 }, true);
             }
@@ -164,12 +164,12 @@ impl EditorUi {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if ui.available_width() >= w::button_width(ui, "К фразе") {
-                    "К фразе"
+                    crate::t("К фразе")
                 } else {
                     "▸"
                 };
                 let cue = w::button_sized(ui, p, label, Kind::Soft, w::CTL_H)
-                    .on_hover_text("Перейти к началу фразы");
+                    .on_hover_text(crate::t("Перейти к началу фразы"));
                 #[cfg(test)]
                 record(ui, "cue", &cue);
                 if cue.clicked() {
@@ -180,14 +180,14 @@ impl EditorUi {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             let merge = if width >= w::button_width(ui, "Склеить со следующей") + 40. {
-                "Склеить со следующей"
+                crate::t("Склеить со следующей")
             } else {
-                "Склеить"
+                crate::t("Склеить")
             };
             let enabled = i + 1 < self.e.subs.len();
             let join = w::button_dim(ui, p, merge, Kind::Soft, enabled, false)
-                .on_hover_text("Объединить эту фразу со следующей на шкале времени")
-                .on_disabled_hover_text("После этой фразы больше нет субтитров");
+                .on_hover_text(crate::t("Объединить эту фразу со следующей на шкале времени"))
+                .on_disabled_hover_text(crate::t("После этой фразы больше нет субтитров"));
             #[cfg(test)]
             record(ui, "join", &join);
             if join.clicked() && enabled {
@@ -200,9 +200,9 @@ impl EditorUi {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let compact = ui.available_width() < w::button_width(ui, "Удалить");
                 let clear = w::button_compact(ui, p, "Удалить", Kind::Ghost, compact)
-                    .on_hover_text("Удалить только эту фразу");
+                    .on_hover_text(crate::t("Удалить только эту фразу"));
                 clear.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, clear.enabled(), "Удалить фразу")
+                    egui::WidgetInfo::labeled(egui::Role::Button, clear.enabled(), crate::t("Удалить фразу"))
                 });
                 #[cfg(test)]
                 record(ui, "remove", &clear);
@@ -300,7 +300,7 @@ impl EditorUi {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             response.enabled(),
-                            format!("Фраза {} · {}", i + 1, visible),
+                            crate::tf!("Фраза {} · {}", i + 1, visible),
                         )
                     });
                     if response
@@ -327,7 +327,7 @@ impl EditorUi {
             if resp.dragged() {
                 self.sub_list_h = (self.sub_list_h.min(limit) + resp.drag_delta().y).clamp(pitch * 2., 1200.);
             }
-            resp.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text("Изменить высоту списка");
+            resp.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text(crate::t("Изменить высоту списка"));
         }
     }
 }

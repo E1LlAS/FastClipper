@@ -10,7 +10,7 @@ fn detached_card(id: &str, edit: &Edit, original: Option<&Clip>) -> Clip {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or("Проект")
+            .unwrap_or(crate::t("Проект"))
             .to_owned()
     };
     let mut card = Clip {
@@ -249,11 +249,11 @@ impl EditorUi {
             self.draft_backoff.insert(id.into(), retry);
             if self.draft_retry.insert(id.to_owned()) {
                 if self.drafts.contains_key(id) {
-                    self.say(format!(
+                    self.say(crate::tf!(
                         "Черновик не записан. При выходе можно сохранить копию. {reason}"
                     ));
                 } else {
-                    self.say(format!("Старый черновик остался на диске. При выходе можно оставить файл без изменений. {reason}"));
+                    self.say(crate::tf!("Старый черновик остался на диске. При выходе можно оставить файл без изменений. {reason}"));
                 }
             }
         } else {
@@ -415,14 +415,14 @@ impl EditorUi {
                 .is_some_and(|c| !c.id.is_empty() && draft_stamp(&self.e, &self.desc) != self.draft_last)
         {
             return Err(std::io::Error::other(
-                "Состояние черновиков изменилось. Нажми «Повторить».",
+                crate::t("Состояние черновиков изменилось. Нажми «Повторить»."),
             ));
         }
         let state = self.draft_exit_state()?;
         match (destination, copies.is_empty() && !shelf) {
             (None, true) => {} // Only failed removals. The user explicitly kept the old files.
-            (None, false) => return Err(std::io::Error::other("Сначала сохрани копии правок.")),
-            (Some(_), true) => return Err(std::io::Error::other("Нет новых черновиков для копирования.")),
+            (None, false) => return Err(std::io::Error::other(crate::t("Сначала сохрани копии правок."))),
+            (Some(_), true) => return Err(std::io::Error::other(crate::t("Нет новых черновиков для копирования."))),
             (Some(dir), false) => {
                 let folder = dir.join(format!("FastClipper-drafts-{:016x}", rand::random::<u64>()));
                 std::fs::create_dir(&folder)?;
@@ -431,7 +431,7 @@ impl EditorUi {
                     .try_for_each(|(id, draft)| {
                         let path = folder.join(format!("{}.json", store::safe_name(id)));
                         if path.try_exists()? {
-                            return Err(std::io::Error::other("Совпали имена файлов черновиков."));
+                            return Err(std::io::Error::other(crate::t("Совпали имена файлов черновиков.")));
                         }
                         store::write_json(&path, draft)
                     })
@@ -487,7 +487,7 @@ impl EditorUi {
             || self.previews.writing()
             || !self.pending_exports.is_empty()
         {
-            self.say("Дождись завершения фоновой задачи редактора или останови её перед выходом.");
+            self.say(crate::t("Дождись завершения фоновой задачи редактора или останови её перед выходом."));
             return false;
         }
         if accepted || (self.draft_retry.is_empty() && !self.shelf.pending_save()) {
@@ -498,9 +498,9 @@ impl EditorUi {
             self.shelf
                 .error
                 .clone()
-                .unwrap_or_else(|| "Не удалось сохранить кинотеку.".into())
+                .unwrap_or_else(|| crate::t("Не удалось сохранить кинотеку.").into())
         } else {
-            "Проверь доступ к папке черновиков, затем нажми «Повторить».".into()
+            crate::t("Проверь доступ к папке черновиков, затем нажми «Повторить».").into()
         });
         false
     }
@@ -527,22 +527,22 @@ impl EditorUi {
         let changes = copies + usize::from(shelf);
         let modal=egui::Modal::new(egui::Id::unique("draft_save_error")).show(ctx,|ui|{
             ui.set_width((ctx.content_rect().width()-60.).clamp(240.,430.));
-            ui.heading(if shelf && copies==0 {"Кинотека не сохранена"} else if copies>0 {"Правки не сохранены"} else if stale==1 {"Старый черновик не удалён"} else if stale>1 {"Старые черновики не удалены"} else {"Черновики обновлены"});
-            if shelf {ui.label("Изменения списка видео, позиции просмотра и выбора озвучки можно сохранить в отдельный файл library/cinema.json.");}
-            if copies==1 {ui.label("Можно сохранить копию черновика в другую папку.");}
-            else if copies>1 {ui.label(format!("Можно сохранить копии черновиков в другую папку. Всего их {copies}."));}
-            if stale==1 {ui.label("На диске остался старый черновик. При следующем запуске прежние правки могут вернуться.");}
-            else if stale>1 {ui.label(format!("На диске остались старые файлы ({stale}). При следующем запуске прежние правки могут вернуться."));}
+            ui.heading(if shelf && copies==0 {crate::t("Кинотека не сохранена")} else if copies>0 {crate::t("Правки не сохранены")} else if stale==1 {crate::t("Старый черновик не удалён")} else if stale>1 {crate::t("Старые черновики не удалены")} else {crate::t("Черновики обновлены")});
+            if shelf {ui.label(crate::t("Изменения списка видео, позиции просмотра и выбора озвучки можно сохранить в отдельный файл library/cinema.json."));}
+            if copies==1 {ui.label(crate::t("Можно сохранить копию черновика в другую папку."));}
+            else if copies>1 {ui.label(crate::tf!("Можно сохранить копии черновиков в другую папку. Всего их {copies}."));}
+            if stale==1 {ui.label(crate::t("На диске остался старый черновик. При следующем запуске прежние правки могут вернуться."));}
+            else if stale>1 {ui.label(crate::tf!("На диске остались старые файлы ({stale}). При следующем запуске прежние правки могут вернуться."));}
             if changes+stale>0 {ui.label(msg);}
-            if ui.fc_button("Повторить").clicked() {
+            if ui.fc_button(crate::t("Повторить")).clicked() {
                 if self.prepare_close(){ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
                 return;
             }
-            let action=if changes>0 && stale>0 {"Сохранить копии, оставить старые файлы и выйти"}
-                else if changes==1 {"Сохранить копию и выйти"}
-                else if changes>1 {"Сохранить копии и выйти"}
-                else if stale==1 {"Оставить старый черновик и выйти"}
-                else {"Оставить старые черновики и выйти"};
+            let action=if changes>0 && stale>0 {crate::t("Сохранить копии, оставить старые файлы и выйти")}
+                else if changes==1 {crate::t("Сохранить копию и выйти")}
+                else if changes>1 {crate::t("Сохранить копии и выйти")}
+                else if stale==1 {crate::t("Оставить старый черновик и выйти")}
+                else {crate::t("Оставить старые черновики и выйти")};
             if changes+stale>0 && ui.fc_button(action).clicked() {
                 let destination=if changes>0 {
                     let Some(dir)=rfd::FileDialog::new().pick_folder() else{return};
@@ -550,11 +550,11 @@ impl EditorUi {
                 } else {None};
                 match self.allow_draft_exit(destination.as_deref()) {
                     Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(e)=>self.exit_problem=Some(format!("Не удалось завершить сохранение. {e}"))
+                    Err(e)=>self.exit_problem=Some(crate::tf!("Не удалось завершить сохранение. {e}"))
                 }
                 return;
             }
-            if ui.fc_button("Остаться").clicked(){ui.close();}
+            if ui.fc_button(crate::t("Остаться")).clicked(){ui.close();}
         });
         if modal.should_close() {
             self.exit_problem = None;

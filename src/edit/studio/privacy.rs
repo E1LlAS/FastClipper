@@ -45,14 +45,14 @@ pub(crate) const CATEGORIES: &[Kind] = &[
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Phone => "Телефон",
-            Self::Email => "Электронная почта",
-            Self::Bank => "Банковские реквизиты",
-            Self::Ip => "IP-адрес",
-            Self::Qr => "QR-код",
-            Self::Notice => "Уведомление",
-            Self::Phrase => "Слова и фразы",
-            Self::Manual => "Своя маска",
+            Self::Phone => crate::t("Телефон"),
+            Self::Email => crate::t("Электронная почта"),
+            Self::Bank => crate::t("Банковские реквизиты"),
+            Self::Ip => crate::t("IP-адрес"),
+            Self::Qr => crate::t("QR-код"),
+            Self::Notice => crate::t("Уведомление"),
+            Self::Phrase => crate::t("Слова и фразы"),
+            Self::Manual => crate::t("Своя маска"),
         }
     }
 }
@@ -424,7 +424,7 @@ impl Ocr {
             engines.push(engine)
         }
         if engines.is_empty() {
-            return Err("Нет языков для Windows OCR. Установи распознавание текста в настройках языка Windows или выбери только QR-коды.".into());
+            return Err(crate::t("Нет языков для Windows OCR. Установи распознавание текста в настройках языка Windows или выбери только QR-коды.").into());
         }
         Ok(Self {
             engines,
@@ -561,10 +561,10 @@ fn push_detection(
 pub(crate) fn scan(e: &Edit, from: f64, to: f64, opts: &Options, work: &Work) -> Result<Vec<Area>> {
     clip_bounds(e, from, to)?;
     if !opts.enabled.iter().any(|b| *b) {
-        return Err("Выбери хотя бы одну категорию.".into());
+        return Err(crate::t("Выбери хотя бы одну категорию.").into());
     }
     if opts.on(Kind::Phrase) && opts.custom.trim().is_empty() {
-        return Err("Введи слова или фразы для поиска.".into());
+        return Err(crate::t("Введи слова или фразы для поиска.").into());
     }
     let _ai = opts
         .has_text()
@@ -609,7 +609,7 @@ pub(crate) fn scan(e: &Edit, from: f64, to: f64, opts: &Options, work: &Work) ->
             hits.clear();
             if let Some(engine) = &engine {
                 hits = engine.read(&gray, w, h, opts).map_err(|e| {
-                    format!(
+                    crate::tf!(
                         "Windows OCR не прочитала кадр ({:?}). Проверь языковые пакеты.",
                         e.code()
                     )
@@ -631,10 +631,10 @@ pub(crate) fn scan(e: &Edit, from: f64, to: f64, opts: &Options, work: &Work) ->
             }
         }
         n += 1;
-        work.progress("Личные данные", n, total)?;
+        work.progress(crate::t("Личные данные"), n, total)?;
     }
     if n == 0 || n + 1 < total {
-        return Err("Видео оборвалось во время обработки. Проверь границы отрезка.".into());
+        return Err(crate::t("Видео оборвалось во время обработки. Проверь границы отрезка.").into());
     }
     if !out.is_empty() {
         let key = e.privacy_layout();

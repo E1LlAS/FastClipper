@@ -36,7 +36,7 @@ struct Completion {
 }
 
 pub(super) fn verified(path: &Path, size: u64, sum: &str, stop: &AtomicBool) -> R<Stamp> {
-    let bad = "Файл не удалось подтвердить, он сохранён. Нажми «Показать файл», перенеси его в другую папку, затем нажми «Обновить список» и «Установить».";
+    let bad = crate::t("Файл не удалось подтвердить, он сохранён. Нажми «Показать файл», перенеси его в другую папку, затем нажми «Обновить список» и «Установить».");
     let (mut file, stamp) = checked::read(path).map_err(|_| bad)?;
     if stamp.size != size
         || checked::digest(&mut file, stop)? != sum
@@ -75,14 +75,14 @@ fn run_job(
             checked::check(stop)?;
             roots::set(refreshed);
             if offline {
-                "Одна из выбранных папок недоступна. Пути сохранены."
+                crate::t("Одна из выбранных папок недоступна. Пути сохранены.")
             } else {
-                "Папки снова доступны."
+                crate::t("Папки снова доступны.")
             }
             .to_owned()
         }
         Job::Move(base, models) => {
-            info("Сверяю папки и свободное место…".into());
+            info(crate::t("Сверяю папки и свободное место…").into());
             let mut last = None;
             let mut phase = String::new();
             transfer::relocate(
@@ -98,7 +98,7 @@ fn run_job(
                     {
                         last = Some(now);
                         phase = stage.into();
-                        info(format!("{stage} · {} из {}", human(done), human(total)));
+                        info(crate::tf!("{stage} · {} из {}", human(done), human(total)));
                     }
                 },
                 |updated| roots::set(updated.clone()),
@@ -108,11 +108,11 @@ fn run_job(
             let plan = inventory::preview(&state, &rows.buckets[i].candidates, &protected, stop)?;
             if plan.is_empty() {
                 return Err(
-                    "Все файлы этой категории используются, изменились или не прошли проверку.".into(),
+                    crate::t("Все файлы этой категории используются, изменились или не прошли проверку.").into(),
                 );
             }
             return Ok((
-                "Проверь список перед очисткой.".into(),
+                crate::t("Проверь список перед очисткой.").into(),
                 Some(Confirmation::Cache(i, plan)),
             ));
         }
@@ -135,10 +135,10 @@ fn run_job(
             state.ready(true)?;
             let path = state.root(true).join(model.file());
             if remove && protected.contains(&path) {
-                return Err("Модель используется проектом. Удаление недоступно.".into());
+                return Err(crate::t("Модель используется проектом. Удаление недоступно.").into());
             }
             let stamp = verified(&path, model.size(), model.digest(), stop)?;
-            let note = format!(
+            let note = crate::tf!(
                 "{} · размер и SHA-256 совпадают с текущей поставкой.",
                 model.label()
             );
@@ -153,17 +153,17 @@ fn run_job(
                 || protected.contains(&path)
                 || stamp.size != model.size()
             {
-                return Err("Модель используется или папка изменилась. Удаление отменено.".into());
+                return Err(crate::t("Модель используется или папка изменилась. Удаление отменено.").into());
             }
             checked::remove(&path, stamp, model.digest(), stop)?;
-            format!("{} удалена. Её можно установить заново.", model.label())
+            crate::tf!("{} удалена. Её можно установить заново.", model.label())
         }
         Job::Install(model) => {
             state.ready(true)?;
             let root = state.root(true);
             let path = root.join(model.file());
             if !checked::absent(&path) || protected.contains(&path) {
-                return Err("Путь занят или используется проектом. Существующий файл сохранён.".into());
+                return Err(crate::t("Путь занят или используется проектом. Существующий файл сохранён.").into());
             }
             if checked::absent(&root) {
                 fs::create_dir(&root).map_err(|e| store::disk_hint(&e))?;
@@ -174,10 +174,10 @@ fn run_job(
             )?;
             let saved = model.download(stop, &info)?;
             if saved != path {
-                return Err("Папка моделей изменилась. Проверь установленный файл.".into());
+                return Err(crate::t("Папка моделей изменилась. Проверь установленный файл.").into());
             }
             verified(&path, model.size(), model.digest(), stop)?;
-            format!("{} установлена и проверена.", model.label())
+            crate::tf!("{} установлена и проверена.", model.label())
         }
     };
     Ok((note, None))
@@ -217,9 +217,9 @@ impl Panel {
     }
     pub(crate) fn status(&self) -> &str {
         if self.pending.is_some() {
-            "Проверяю доступ к хранилищу…"
+            crate::t("Проверяю доступ к хранилищу…")
         } else if self.rx.is_some() && self.stop.load(Relaxed) {
-            "Останавливаю операцию и проверяю файлы…"
+            crate::t("Останавливаю операцию и проверяю файлы…")
         } else {
             &self.status
         }
@@ -244,7 +244,7 @@ impl Panel {
                 if self.pending.take().is_none() {
                     self.retry = Some(Instant::now() + Duration::from_secs(5));
                 }
-                self.status = format!("Хранилище не изменено. {reason}");
+                self.status = crate::tf!("Хранилище не изменено. {reason}");
                 return;
             }
         };
@@ -278,14 +278,14 @@ impl Panel {
         let exclusive = !matches!(&job, Job::Scan);
         let rescan = !matches!(&job, Job::Review(..) | Job::Verify(..) | Job::Automatic(..));
         self.exclusive = exclusive;
-        self.status = "Проверяю файлы…".into();
+        self.status = crate::t("Проверяю файлы…").into();
         std::thread::spawn(move || {
             let result = (|| {
                 let _guard = if exclusive {
                     Some(
                         roots::MUTATION
                             .try_lock()
-                            .map_err(|_| "Хранилище уже используется. Повтори после завершения операции.")?,
+                            .map_err(|_| crate::t("Хранилище уже используется. Повтори после завершения операции."))?,
                     )
                 } else {
                     None
@@ -337,7 +337,7 @@ impl Panel {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.rx = None;
                         self.exclusive = false;
-                        self.status = "Операция прервана. Обнови список файлов.".into();
+                        self.status = crate::t("Операция прервана. Обнови список файлов.").into();
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -365,7 +365,7 @@ impl Panel {
                 w::wrap(
                     ui,
                     p,
-                    format!(
+                    crate::tf!(
                         "Диск недоступен. Сохранён путь {}. Временно используется {}.",
                         path.display(),
                         state.root(model).display()
@@ -379,7 +379,7 @@ impl Panel {
             if self.active() {
                 ui.spinner();
                 if self.stop.load(Relaxed) {
-                    w::label(ui, p, "Останавливаю и проверяю файлы…", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Останавливаю и проверяю файлы…"), w::T_HINT, true);
                 } else if w::button(ui, p, "Остановить", w::Kind::Soft).clicked() {
                     self.stop();
                 }
@@ -401,7 +401,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Недоступных файлов, папок или ссылок: {}. Объём показан частично.",
                     rows.skipped
                 ),
@@ -413,7 +413,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Изменения доступны после завершения обработки.",
+                crate::t("Изменения доступны после завершения обработки."),
                 w::T_HINT,
                 true,
             );
@@ -435,7 +435,7 @@ impl Panel {
                 .buckets
                 .iter()
                 .fold(0u64, |sum, b| sum.saturating_add(b.size));
-            w::title(ui, p, format!("На диске · {}", human(total)), w::T_HEAD);
+            w::title(ui, p, crate::tf!("На диске · {}", human(total)), w::T_HEAD);
             for (i, label) in CATEGORIES.iter().enumerate() {
                 let group = &rows.buckets[i];
                 ui.push_id(i, |ui| {
@@ -457,7 +457,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "{} · {} файлов · освободится до {}",
                     CATEGORIES[*i],
                     files.len(),
@@ -491,20 +491,19 @@ impl Panel {
         w::wrap(
             ui,
             p,
-            "Очистка касается только проверенного кэша. Исходники, проекты, временные видео и неизвестные файлы сохраняются. Модели доступны в разделе «Нейросети».",
+            crate::t("Очистка касается только проверенного кэша. Исходники, проекты, временные видео и неизвестные файлы сохраняются. Модели доступны в разделе «Нейросети»."),
             w::T_HINT,
             true,
         );
         ui.separator();
         let state = roots::current();
-        w::title(ui, p, "Обновления моделей", w::T_TEXT);
+        w::title(ui, p, crate::t("Обновления моделей"), w::T_TEXT);
         w::wrap(
             ui,
             p,
-            concat!(
-                "Сверка по SHA-256 с каталогом FastClipper ",
-                env!("CARGO_PKG_VERSION"),
-                " без интернета. Для прежних наборов Whisper можно установить новую модель рядом."
+            crate::tf!(
+                "Сверка по SHA-256 с каталогом FastClipper {} без интернета. Для прежних наборов Whisper можно установить новую модель рядом.",
+                env!("CARGO_PKG_VERSION")
             ),
             w::T_HINT,
             true,
@@ -514,7 +513,7 @@ impl Panel {
             self.exclusive() || state.offline(true) || state.error.is_some(),
         );
         ui.separator();
-        w::title(ui, p, "Автоочистка при запуске", w::T_TEXT);
+        w::title(ui, p, crate::t("Автоочистка при запуске"), w::T_TEXT);
         limits.age = limits.age.min(3);
         w::seg_fit(
             ui,
@@ -524,14 +523,14 @@ impl Panel {
             &mut limits.age,
         );
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Лимит кэша", w::T_TEXT, false);
-            w::slider_u32(ui, &mut limits.max_gb, 0, 100, " ГБ");
-            w::label(ui, p, "0 — без ограничения", w::T_HINT, true);
+            w::label(ui, p, crate::t("Лимит кэша"), w::T_TEXT, false);
+            w::slider_u32(ui, &mut limits.max_gb, 0, 100, crate::t(" ГБ"));
+            w::label(ui, p, crate::t("0 — без ограничения"), w::T_HINT, true);
         });
         if self.auto.is_some() {
             self.auto = (limits.max_gb > 0 || limits.age > 0).then(|| limits.clone());
         }
-        for (model, title) in [(false, "Перенести кэш"), (true, "Перенести модели")]
+        for (model, title) in [(false, crate::t("Перенести кэш")), (true, crate::t("Перенести модели"))]
         {
             ui.push_id(("storage-root", model), |ui| {
                 ui.separator();
@@ -539,9 +538,9 @@ impl Panel {
                     ui,
                     p,
                     if model {
-                        "Папка моделей"
+                        crate::t("Папка моделей")
                     } else {
-                        "Папка кэша"
+                        crate::t("Папка кэша")
                     },
                     w::T_TEXT,
                 );
@@ -554,7 +553,7 @@ impl Panel {
                         p,
                         editable,
                         egui::TextEdit::singleline(input)
-                            .hint_text("Папка назначения")
+                            .hint_text(crate::t("Папка назначения"))
                             .desired_width(270.),
                     );
                     if editable
@@ -576,7 +575,7 @@ impl Panel {
         w::wrap(
             ui,
             p,
-            "В выбранной папке будет создан новый каталог. После сверки копии исходные модели и файлы проектов останутся на прежнем месте.",
+            crate::t("В выбранной папке будет создан новый каталог. После сверки копии исходные модели и файлы проектов останутся на прежнем месте."),
             w::T_HINT,
             true,
         );
@@ -595,9 +594,9 @@ impl Panel {
                     w::title(ui, p, model.label(), w::T_TEXT);
                     if let Some(file) = installed {
                         let label = if file.size == model.size() {
-                            "На диске"
+                            crate::t("На диске")
                         } else {
-                            "Размер отличается"
+                            crate::t("Размер отличается")
                         };
                         w::label(ui, p, format!("{label} · {}", human(file.size)), w::T_HINT, true);
                         if !busy && w::button(ui, p, "Проверить", w::Kind::Soft).clicked() {
@@ -613,7 +612,7 @@ impl Panel {
                         w::label(
                             ui,
                             p,
-                            format!("Для установки · {}", human(model.size())),
+                            crate::tf!("Для установки · {}", human(model.size())),
                             w::T_HINT,
                             true,
                         );
@@ -624,7 +623,7 @@ impl Panel {
                 });
                 w::wrap(ui, p, model.description(), w::T_HINT, true);
                 if installed.is_some_and(|file| file.size != model.size()) {
-                    w::wrap(ui, p, "Нажми «Показать файл» и перемести его в другую папку. Затем нажми «Обновить список» и «Установить».", w::T_HINT, true);
+                    w::wrap(ui, p, crate::t("Нажми «Показать файл» и перемести его в другую папку. Затем нажми «Обновить список» и «Установить»."), w::T_HINT, true);
                 }
                 if let Some(Confirmation::Model(item)) = &self.confirm
                     && item.model == model
@@ -632,7 +631,7 @@ impl Panel {
                     w::wrap(
                         ui,
                         p,
-                        format!(
+                        crate::tf!(
                             "Удалить {} ({})? Файл проверен по SHA-256.",
                             item.path.display(),
                             human(item.stamp.size)
@@ -657,7 +656,7 @@ impl Panel {
         w::wrap(
             ui,
             p,
-            "Проверка сверяет файл с версией модели из текущей поставки FastClipper. Неизвестный файл можно найти через «Показать файл».",
+            crate::t("Проверка сверяет файл с версией модели из текущей поставки FastClipper. Неизвестный файл можно найти через «Показать файл»."),
             w::T_HINT,
             true,
         );

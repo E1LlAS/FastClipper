@@ -29,7 +29,7 @@ fn verified(file: &Path) -> bool {
         && format!("{:x}", sha.finalize()) == SHA256
 }
 pub(super) fn remove(confirmed:&Path) -> Result<(), String> {
-    if path()!=confirmed {return Err("Папка моделей изменилась. Выбери модель ещё раз.".into());}
+    if path()!=confirmed {return Err(crate::t("Папка моделей изменилась. Выбери модель ещё раз.").into());}
     crate::storage::remove_verified_model(confirmed,SIZE,SHA256)
 }
 pub fn install(eng: &Engine) -> Result<&'static str, String> {
@@ -37,7 +37,7 @@ pub fn install(eng: &Engine) -> Result<&'static str, String> {
     let file = path();
     if !verified(&file) {
         if file.exists() {
-            return Err("Файл с именем модели не прошёл проверку. Перемести его из папки моделей перед установкой.".into());
+            return Err(crate::t("Файл с именем модели не прошёл проверку. Перемести его из папки моделей перед установкой.").into());
         }
         std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
         let temp = file.with_extension(format!("part-{:016x}", rand::random::<u64>()));
@@ -46,10 +46,10 @@ pub fn install(eng: &Engine) -> Result<&'static str, String> {
                 eng.progress(format!("YAMNet · {stage}"), 0.)
             })?;
             if eng.stopped() {
-                return Err("Установка остановлена.".to_owned());
+                return Err(crate::t("Установка остановлена.").to_owned());
             }
             if !verified(&temp) {
-                return Err("Контрольная сумма YAMNet не совпала.".to_owned());
+                return Err(crate::t("Контрольная сумма YAMNet не совпала.").to_owned());
             }
             std::fs::hard_link(&temp, &file)
                 .or_else(|_| {
@@ -67,12 +67,12 @@ pub fn install(eng: &Engine) -> Result<&'static str, String> {
         let _ = std::fs::remove_file(temp);
         install?;
     }
-    eng.progress("Проверяю YAMNet на тишине…", 0.98);
+    eng.progress(crate::t("Проверяю YAMNet на тишине…"), 0.98);
     let mut model = Model::open()?;
     model
         .backend
         .infer(&[(-6.907755_f32); 96 * 64], &eng.stop)?;
-    eng.progress("YAMNet готова", 1.);
+    eng.progress(crate::t("YAMNet готова"), 1.);
     Ok(model.backend.device())
 }
 
@@ -101,7 +101,7 @@ mod backend {
             let scores: &[f32; 521] = result
                 .as_slice()
                 .try_into()
-                .map_err(|_| "Некорректный результат YAMNet.")?;
+                .map_err(|_| crate::t("Некорректный результат YAMNet."))?;
             if self.reported != Some(self.device()) {
                 crate::diagnostics::record(format_args!("YAMNet | {}", self.device()));
                 self.reported = Some(self.device());
@@ -172,7 +172,7 @@ impl Model {
         store::require_neural()?;
         let path = path();
         if !verified(&path) {
-            return Err("Установи или проверь модель YAMNet.".into());
+            return Err(crate::t("Установи или проверь модель YAMNet.").into());
         }
         Ok(Self {
             backend: backend::Classifier::open(&path),
@@ -234,12 +234,12 @@ impl Model {
         }
         let status = child.wait().map_err(|e| e.to_string())?;
         if let Some(report) = report
-            && let Some(reason) = report.join().map_err(|_| "Не удалось проверить аудиопоток.")?
+            && let Some(reason) = report.join().map_err(|_| crate::t("Не удалось проверить аудиопоток."))?
         {
             return Err(reason.into());
         }
         if !status.success() && result.is_ok() {
-            return Err("FFmpeg не смог прочитать звук для YAMNet.".into());
+            return Err(crate::t("FFmpeg не смог прочитать звук для YAMNet.").into());
         }
         result
     }
@@ -259,7 +259,7 @@ impl Model {
         let level = |power: f64, n: usize| 10. * (power / n as f64).max(1e-9).log10();
         loop {
             if stop.load(Ordering::Acquire) || !store::neural() {
-                return Err("Анализ остановлен.".into());
+                return Err(crate::t("Анализ остановлен.").into());
             }
             let needed = if first { PATCH } else { HOP };
             let mut n = 0usize;
@@ -319,7 +319,7 @@ impl Model {
             levels.push(level(square, count));
         }
         if levels.is_empty() {
-            return Err("Звуковая дорожка пуста.".into());
+            return Err(crate::t("Звуковая дорожка пуста.").into());
         }
         events.resize(levels.len(), Events::default());
         Ok((levels, events))

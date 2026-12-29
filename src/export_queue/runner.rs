@@ -35,7 +35,7 @@ impl Record {
 impl Index {
     fn next_ordinal(&self) -> Result<u64,String> {
         self.jobs.iter().map(|r| r.ordinal).max().unwrap_or(0).checked_add(1)
-            .ok_or_else(|| "Не удалось создать номер задания.".into())
+            .ok_or_else(|| crate::t("Не удалось создать номер задания.").into())
     }
 
     /// Keep a durable tombstone on obsolete tasks, even if the user clears
@@ -61,11 +61,11 @@ impl Index {
         // The coordinator owns the unread guard and can safely reload. The
         // generic user data loader permanently prevents writes after an error.
         if !path.symlink_metadata().is_ok_and(|m|m.file_type().is_file()){
-            return Err("Журнал очереди недоступен. Проверь папку профиля и повтори чтение.".into());
+            return Err(crate::t("Журнал очереди недоступен. Проверь папку профиля и повтори чтение.").into());
         }
         let bytes=std::fs::read(path).map_err(|e|store::disk_hint(&e))?;
         let mut data:Self=serde_json::from_slice(&bytes)
-            .map_err(|_|"Не удалось прочитать очередь. Исходный журнал сохранён. Проверь папку профиля и повтори чтение.")?;
+            .map_err(|_|crate::t("Не удалось прочитать очередь. Исходный журнал сохранён. Проверь папку профиля и повтори чтение."))?;
         data.disk_digest=Some(Sha256::digest(&bytes).into());
         let mut ids=HashSet::new();
         // Pre-release indices did not store insertion order. Do not rank
@@ -77,7 +77,7 @@ impl Index {
                 row.ordinal = legacy_order;
             }
             if !ids.insert(row.id) || !row.forecast.valid() {
-                return Err("Повреждён индекс очереди. Исходный файл оставлен без изменений.".into());
+                return Err(crate::t("Повреждён индекс очереди. Исходный файл оставлен без изменений.").into());
             }
             // Older versions kept uncommitted attempt paths in these states.
             if matches!(row.status, Status::Failed | Status::Paused | Status::Waiting) {
@@ -88,7 +88,7 @@ impl Index {
             } else if row.status.running() {
                 row.status=Status::Interrupted;
                 row.error=if row.output.as_ref().is_some_and(|p|p.is_file()) {
-                    "По пути результата уже есть файл. Проверь «Готовые» перед повтором. Существующий файл не будет заменён.".into()
+                    crate::t("По пути результата уже есть файл. Проверь «Готовые» перед повтором. Существующий файл не будет заменён.").into()
                 } else {String::new()};
             }
         }
@@ -104,15 +104,15 @@ impl Index {
                 Some(<[u8;32]>::from(Sha256::digest(bytes)))
             }
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
-            _=>return Err("Проверь доступ к журналу очереди.".into()),
+            _=>return Err(crate::t("Проверь доступ к журналу очереди.").into()),
         };
         if current!=self.disk_digest {
-            return Err("Журнал изменился или диск отключён. Верни исходный журнал и повтори сохранение.".into());
+            return Err(crate::t("Журнал изменился или диск отключён. Верни исходный журнал и повтори сохранение.").into());
         }
         // Same deterministic serialization as store::write_json. Compute the
         // next guard before replacement, so a failed read-back cannot turn a
         // successful commit into a rejected submission.
-        let bytes=serde_json::to_vec_pretty(&self).map_err(|_|"Не удалось сохранить параметры очереди.")?;
+        let bytes=serde_json::to_vec_pretty(&self).map_err(|_|crate::t("Не удалось сохранить параметры очереди."))?;
         let digest=Sha256::digest(bytes);
         store::write_json(path,self).map_err(|e|store::disk_hint(&e))?;
         self.disk_digest=Some(digest.into());
@@ -188,7 +188,7 @@ impl Runner {
     fn persist(&mut self)->bool {
         if self.unread {return false;}
         if let Err(e)=self.index.write(&self.root.join("index.json")) {
-            let error=format!("Не удалось записать очередь. Новые задачи остановлены до сохранения. {e}");
+            let error=crate::tf!("Не удалось записать очередь. Новые задачи остановлены до сохранения. {e}");
             if error!=self.warning { self.notice(error.clone()); }
             self.warning=error;
             self.view.disarm();
@@ -251,7 +251,7 @@ impl Runner {
             row.status=Status::Done;
             if warning {
                 self.view.disarm();
-                row.error="Видео добавлено, но файл TXT не записан. Описание осталось в библиотеке.".into();
+                row.error=crate::t("Видео добавлено, но файл TXT не записан. Описание осталось в библиотеке.").into();
             }else{row.error.clear();}
             row.media.clear();
             self.cleanup.push(row.folder(&self.root));
@@ -282,8 +282,8 @@ impl Runner {
 
     fn add(&mut self,id:u64,req:Request) -> Result<(),String> {
         let forecast=forecast::Spec::from(&req);
-        if !forecast.valid() { return Err("Не удалось определить длительность или размер видео.".into()); }
-        if self.index.jobs.iter().any(|r|r.id==id) {return Err("Такая задача уже есть в очереди.".into());}
+        if !forecast.valid() { return Err(crate::t("Не удалось определить длительность или размер видео.").into()); }
+        if self.index.jobs.iter().any(|r|r.id==id) {return Err(crate::t("Такая задача уже есть в очереди.").into());}
         let mut record=Record {
             id, ordinal:self.index.next_ordinal()?, superseded:false, publication:None,
             batch:self.index.batch, title:req.title(), source_id:req.clip.id.clone(),
@@ -350,7 +350,7 @@ impl Runner {
         if accept {
             let Some(assets)=row.review.take() else {return;};
             if assets.len()!=row.missing.len() || !assets.iter().all(|asset|asset.still_owned().unwrap_or(false)) {
-                row.error="Медиа изменились. Проверь файлы ещё раз.".into();
+                row.error=crate::t("Медиа изменились. Проверь файлы ещё раз.").into();
                 return;
             }
             if row.approved != assets {
@@ -363,8 +363,8 @@ impl Runner {
                 .collect::<Result<Vec<_>,_>>();
             row.review=collected.ok();
             row.error=if row.review.is_some() {
-                "Файлы найдены. Проверь пути и подтверди, что для этого проекта нужны именно эти файлы.".into()
-            } else {"Не все файлы доступны. Подключи диск и проверь пути.".into()};
+                crate::t("Файлы найдены. Проверь пути и подтверди, что для этого проекта нужны именно эти файлы.").into()
+            } else {crate::t("Не все файлы доступны. Подключи диск и проверь пути.").into()};
         }
     }
 
@@ -416,7 +416,7 @@ impl Runner {
                 if let Some(slot)=self.index.jobs.iter().position(|r|r.id==id &&
                         matches!(r.status,Status::Paused|Status::Interrupted|Status::Failed)) {
                     if let Err(e)=staging::recover(&self.root,&self.index.jobs[slot]) {
-                        self.notice(format!("Не удалось освободить временный файл. {} Повтори запуск после закрытия файла.",store::disk_hint(&e)));
+                        self.notice(crate::tf!("Не удалось освободить временный файл. {} Повтори запуск после закрытия файла.",store::disk_hint(&e)));
                         return;
                     }
                     self.index.begin_batch();
@@ -467,7 +467,7 @@ impl Runner {
         let (stored,digest)=render::Stored::load(&folder,row)?;
         if stored.request.clip.id!=row.source_id || stored.request.edit.output.format!=row.forecast.format ||
             (stored.request.edit.out_dur()-row.forecast.duration).abs()>1e-5 {
-            return Err("Проект задачи отличается от записи в очереди. Открой сохранённый черновик.".into());
+            return Err(crate::t("Проект задачи отличается от записи в очереди. Открой сохранённый черновик.").into());
         }
         let out=self.destination(&stored.request)?;
         let estimate=self.index.history.estimate(&row.forecast);
@@ -493,12 +493,12 @@ impl Runner {
             let job=staging::Attempt{folder:&folder,publication:&publication_id};
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                 stored.execute(&out,job,workspace.as_mut(),estimate,&p,&events)))
-                .unwrap_or_else(|_|Err("Сбой при сборке клипа. Проверь последнюю правку и повтори.".into()));
+                .unwrap_or_else(|_|Err(crate::t("Сбой при сборке клипа. Проверь последнюю правку и повтори.").into()));
             let _=job.retire(&out);
             let fresh=workspace.as_ref().is_none_or(|w|w.recovered==0);
             drop(workspace); // Release fragment read guards before the coordinator cleans up.
             let _=tx.send(Finished{id,stamp:stored.request.stamp,result,elapsed:if fresh {start.elapsed().as_secs_f64()} else {0.}});
-        }).map_err(|_|"Не удалось запустить обработку. Освободи ресурсы и повтори.".to_string())?;
+        }).map_err(|_|crate::t("Не удалось запустить обработку. Освободи ресурсы и повтори.").to_string())?;
         self.active.insert(id,Worker{progress,stop:None});
         Ok(())
     }
@@ -522,7 +522,7 @@ impl Runner {
                 row.status=Status::Failed;
                 row.release_attempt();
                 row.error=error.clone();
-                let _=self.events.send(Event::Edited{superseded:row.superseded,source_id:row.source_id.clone(),stamp:String::new(),result:Err(error),catalog_error:None});
+                let _=self.events.send(Event::Edited{job_id:row.id,superseded:row.superseded,source_id:row.source_id.clone(),stamp:String::new(),result:Err(error),catalog_error:None});
                 if !self.persist() {break;}
             }
             if !self.warning.is_empty() {break;}
@@ -537,7 +537,7 @@ impl Runner {
                 #[cfg(test)]
                 return Ok(clip);
                 #[cfg(not(test))]
-                return Err(std::io::Error::other("Библиотека недоступна"));
+                return Err(std::io::Error::other(crate::t("Библиотека недоступна")));
             };
             crate::store::publish_render(store, clip)
         });
@@ -566,15 +566,15 @@ impl Runner {
                     artifact.clip=clip;
                     row.status=Status::Done;
                     row.error=artifact.description_warning.as_ref().map(|message|
-                        format!("Файл TXT не записан. Описание осталось в библиотеке. {message}")).unwrap_or_default();
+                        crate::tf!("Файл TXT не записан. Описание осталось в библиотеке. {message}")).unwrap_or_default();
                 }
                 Err(error) => {
                     self.view.disarm();
                     row.status=Status::FileOnly;
                     let repair=if artifact.has_recovery_record {
-                        "При следующем запуске приложение попробует добавить клип в библиотеку."
+                        crate::t("При следующем запуске приложение попробует добавить клип в библиотеку.")
                     } else {
-                        "Добавь файл из папки с результатом."
+                        crate::t("Добавь файл из папки с результатом.")
                     };
                     row.error=format!("{repair} {}",store::disk_hint(&error));
                     catalog_error=Some(error);
@@ -603,7 +603,7 @@ impl Runner {
             row.error=error.clone();
         }
         crate::diagnostics::record(format_args!("Очередь экспорта | {}",row.status.title()));
-        let _=self.events.send(Event::Edited {superseded:row.superseded,source_id:row.source_id.clone(),stamp:done.stamp,result,catalog_error});
+        let _=self.events.send(Event::Edited {job_id:row.id,superseded:row.superseded,source_id:row.source_id.clone(),stamp:done.stamp,result,catalog_error});
     }
 
     fn completion(&mut self) {

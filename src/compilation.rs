@@ -52,15 +52,15 @@ pub struct Dialog {
 impl Dialog {
     pub fn new(clips: Vec<Clip>, cfg: &Config, has_draft: impl Fn(&str) -> bool) -> Result<Self, String> {
         if clips.len() < 2 {
-            return Err("Для подборки выбери хотя бы два клипа.".into());
+            return Err(crate::t("Для подборки выбери хотя бы два клипа.").into());
         }
         // The compiler only reads rendered files. Draft sources might even
         // contain parts the editor deliberately cut or covered.
         if clips.iter().any(|clip| has_draft(&clip.id)) {
-            return Err("В подборке есть черновики. Сначала экспортируй их и выбери видео во вкладке «Готовые», чтобы сохранить монтаж.".into());
+            return Err(crate::t("В подборке есть черновики. Сначала экспортируй их и выбери видео во вкладке «Готовые», чтобы сохранить монтаж.").into());
         }
         if let Some(clip) = clips.iter().find(|c| c.file().is_none()) {
-            return Err(format!("Нет файла клипа «{}». Сначала восстанови его.", clip.title));
+            return Err(crate::tf!("Нет файла клипа «{}». Сначала восстанови его.", clip.title));
         }
         Ok(Self {
             clips,
@@ -88,7 +88,7 @@ impl Dialog {
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.error = "Сборка подборки прервалась.".into();
+                    self.error = crate::t("Сборка подборки прервалась.").into();
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -103,9 +103,9 @@ impl Dialog {
             .show(ctx, |ui| {
                 let area = ui.ctx().content_rect().size();
                 ui.set_width((area.x - 64.0).clamp(240.0, 520.0));
-                w::title(ui, p, "Собрать подборку", w::T_TITLE);
+                w::title(ui, p, crate::t("Собрать подборку"), w::T_TITLE);
                 if let Some(clip) = &self.result {
-                    w::wrap(ui, p, format!("Готово: {} · {}", clip.title, crate::subs::stamp(clip.duration)), w::T_TEXT, false);
+                    w::wrap(ui, p, crate::tf!("Готово: {} · {}", clip.title, crate::subs::stamp(clip.duration)), w::T_TEXT, false);
                     ui.horizontal_wrapped(|ui| {
                         if w::button(ui, p, "Открыть в редакторе", Kind::Accent).clicked() {
                             eng.emit(Event::OpenEditor(clip.clone()));
@@ -121,13 +121,13 @@ impl Dialog {
                 let mut move_item = None;
                 let mut row_rects = Vec::new();
                 ui.add_enabled_ui(!busy, |ui| {
-                    crate::w::edit_field(ui,p,true,egui::TextEdit::singleline(&mut self.title).hint_text("Название подборки").desired_width(f32::INFINITY));
+                    crate::w::edit_field(ui,p,true,egui::TextEdit::singleline(&mut self.title).hint_text(crate::t("Название подборки")).desired_width(f32::INFINITY));
                     ui.add_space(w::GAP_XS);
                     let total_duration = self.clips.iter().map(|clip| clip.duration.max(0.0)).sum();
                     ui.horizontal_wrapped(|ui| {
-                        w::label(ui, p, "Порядок клипов", w::T_TEXT, false);
+                        w::label(ui, p, crate::t("Порядок клипов"), w::T_TEXT, false);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            w::label(ui, p, format!("Всего {}", crate::app::fmt_offset(total_duration)), w::T_HINT, true);
+                            w::label(ui, p, crate::tf!("Всего {}", crate::app::fmt_offset(total_duration)), w::T_HINT, true);
                         });
                     });
                     w::modal_scroll((area.y - 340.0).clamp(88.0, 280.0)).id_salt("compilation_order").show(ui, |ui| {
@@ -144,7 +144,7 @@ impl Dialog {
                                         label.append("☰", 0., egui::TextFormat { color: egui::Color32::TRANSPARENT, ..format.clone() });
                                         label.append(&format!("  {}", i + 1), 0., format);
                                         let handle = ui.add(egui::Label::new(label).sense(egui::Sense::drag()))
-                                            .on_hover_text("Потяни, чтобы переставить клип");
+                                            .on_hover_text(crate::t("Потяни, чтобы переставить клип"));
                                         w::icon_hover_for(ui, handle.rect.left_center() + egui::vec2(mark * 0.5, 0.), '\u{eae2}',
                                             (mark + 2.).clamp(9., 16.), p.muted, handle.id, handle.enabled() && handle.hovered() && !handle.dragged());
                                         if handle.hovered() {
@@ -155,11 +155,11 @@ impl Dialog {
                                         }
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if w::button_dim(ui, p, "↓", Kind::Soft, i + 1 < self.clips.len(), true)
-                                                .on_hover_text("Ниже").clicked() && i + 1 < self.clips.len() {
+                                                .on_hover_text(crate::t("Ниже")).clicked() && i + 1 < self.clips.len() {
                                                 move_item = Some((i, i + 1));
                                             }
                                             if w::button_dim(ui, p, "↑", Kind::Soft, i > 0, true)
-                                                .on_hover_text("Выше").clicked() && i > 0 {
+                                                .on_hover_text(crate::t("Выше")).clicked() && i > 0 {
                                                 move_item = Some((i, i - 1));
                                             }
                                             ui.label(RichText::new(crate::subs::stamp(clip.duration)).color(p.muted));
@@ -176,7 +176,7 @@ impl Dialog {
                             }
                         });
                     ui.add_space(w::GAP_S);
-                    w::label(ui, p, "Формат", w::T_TEXT, false);
+                    w::label(ui, p, crate::t("Формат"), w::T_TEXT, false);
                     let formats = [Format::Vertical, Format::Horizontal, Format::Both];
                     let mut selected = formats.iter().position(|v| *v == self.format).unwrap_or(0);
                     if w::seg(ui, p, "compilation_format", &["9:16", "16:9", "Оба"], &mut selected) {
@@ -210,7 +210,7 @@ impl Dialog {
                     ui.add(egui::ProgressBar::new(fraction).text(label));
                     ctx.request_repaint_after(Duration::from_millis(120));
                 } else if eng.is_busy() {
-                    w::label(ui, p, "Дождись завершения текущей задачи.", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Дождись завершения текущей задачи."), w::T_HINT, true);
                 }
                 ui.add_space(w::GAP_S);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -232,7 +232,7 @@ impl Dialog {
             let (tx, rx) = mpsc::channel();
             self.job = Some(rx);
             let progress = self.progress.clone();
-            *progress.lock().unwrap() = ("Готовлю подборку…".into(), 0.0);
+            *progress.lock().unwrap() = (crate::t("Готовлю подборку…").into(), 0.0);
             eng.start(move |e| {
                 let report = |label: String, fraction: f64| {
                     *progress.lock().unwrap() = (label.clone(), fraction as f32);
@@ -240,8 +240,8 @@ impl Dialog {
                 };
                 let result = compile(&e, &clips, &title, format, &cfg, &report).and_then(|clip| e.add_clip(clip));
                 match &result {
-                    Ok(_) => report("Подборка готова".into(), 1.0),
-                    Err(err) => e.log(format!("Сборка подборки: {err}")),
+                    Ok(_) => report(crate::t("Подборка готова").into(), 1.0),
+                    Err(err) => e.log(crate::tf!("Сборка подборки: {err}")),
                 }
                 let _ = tx.send(result);
             });
@@ -330,7 +330,7 @@ fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool
     let (width, height) = size;
     let frames = input.frames;
     input.version.verify(&input.path)?;
-    let samples = frames.checked_mul(u64::from(SAMPLE_RATE / FPS)).ok_or("Недопустимая длина фрагмента.")?;
+    let samples = frames.checked_mul(u64::from(SAMPLE_RATE / FPS)).ok_or(crate::t("Недопустимая длина фрагмента."))?;
     let video = format!("fps={FPS}:start_time=0,scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=PTS-STARTPTS");
     let audio = format!("aformat=channel_layouts=stereo,aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB");
 
@@ -360,7 +360,7 @@ fn encode_segment(input: &Input, size: (u32, u32), out: &Path, stop: &AtomicBool
 /// Each part already uses the same dimensions, FPS and PCM format. Encode AAC once for the final file.
 fn frame_count<'a>(inputs: impl Iterator<Item = &'a Input>) -> Result<u64, String> {
     inputs.map(|input| input.frames).try_fold(0u64, u64::checked_add)
-        .filter(|&n| n > 0).ok_or_else(|| "Некорректная длительность подборки.".into())
+        .filter(|&n| n > 0).ok_or_else(|| crate::t("Некорректная длительность подборки.").into())
 }
 
 fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
@@ -383,7 +383,7 @@ fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, 
 }
 
 pub(crate) fn assemble(parts:&[crate::editor_ui::sequence::Part], size:(u32,u32), out:&Path, stop:&AtomicBool, mut progress:impl FnMut(f64)) -> Result<(),String>{
-    let work=Workspace::new(out.parent().ok_or("Недоступен каталог монтажа")?)?;
+    let work=Workspace::new(out.parent().ok_or(crate::t("Недоступен каталог монтажа"))?)?;
     let inputs: Vec<_> = parts.iter().map(|p| Ok::<_, String>(Input {
         version: store::RecordingVersion::capture(&p.path)?,
         path: p.path.clone(),
@@ -395,15 +395,15 @@ pub(crate) fn assemble(parts:&[crate::editor_ui::sequence::Part], size:(u32,u32)
     let total = frame_count(inputs.iter())? as f64;
     let mut done=0.;
     for (i,input) in inputs.iter().enumerate(){
-        if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
+        if stop.load(std::sync::atomic::Ordering::Relaxed){return Err(crate::t("Отменено").into())}
         let part=work.0.join(format!("part_{i:06}.nut"));
         encode_segment(input,size,&part,stop,&mut |t|progress(0.9*(done+t*input.frames as f64)/total))?;
         done+=input.frames as f64;
     }
-    if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
+    if stop.load(std::sync::atomic::Ordering::Relaxed){return Err(crate::t("Отменено").into())}
     let joined=work.0.join("joined.mp4");
     join_segments(&work.0,&inputs.iter().collect::<Vec<_>>(),&joined,stop,&mut |t|progress(0.9+0.1*t))?;
-    if stop.load(std::sync::atomic::Ordering::Relaxed){return Err("Отменено".into())}
+    if stop.load(std::sync::atomic::Ordering::Relaxed){return Err(crate::t("Отменено").into())}
     std::fs::rename(joined,out).map_err(|e|e.to_string())
 }
 
@@ -415,7 +415,7 @@ fn publish_outputs(clip: &mut Clip, complete: &[(PathBuf, PathBuf, f64)]) -> Res
             for owned in clip.owned_media() {
                 let _ = owned.remove_owned();
             }
-            return Err(format!("Не удалось сохранить подборку. {}", store::disk_hint(&err)));
+            return Err(crate::tf!("Не удалось сохранить подборку. {}", store::disk_hint(&err)));
         }
         clip.files.push(target.to_string_lossy().into_owned());
         let _ = clip.claim_created_file(target);
@@ -427,15 +427,15 @@ fn publish_outputs(clip: &mut Clip, complete: &[(PathBuf, PathBuf, f64)]) -> Res
 fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Config, report: &dyn Fn(String, f64)) -> Result<Clip, String> {
     let ff_step = |step: String| report(step, 0.01);
     crate::ff::ensure_ffmpeg(&ff_step)?;
-    report("Подборка: проверяю файлы".into(), 0.02);
+    report(crate::t("Подборка: проверяю файлы").into(), 0.02);
     let mut prepared = Vec::with_capacity(clips.len());
     for clip in clips {
         if eng.stopped() {
-            return Err("Сборка остановлена.".into());
+            return Err(crate::t("Сборка остановлена.").into());
         }
         let inputs = clip_inputs(clip);
         if inputs.is_empty() {
-            return Err(format!("Не удалось открыть «{}».", clip.title));
+            return Err(crate::tf!("Не удалось открыть «{}».", clip.title));
         }
         prepared.push(inputs);
     }
@@ -460,32 +460,32 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
         let overall = |part: f64| 0.02 + 0.96 * (i as f64 + part) / formats.len() as f64;
         for (index, input) in inputs.iter().enumerate() {
             if eng.stopped() {
-                return Err("Сборка остановлена.".into());
+                return Err(crate::t("Сборка остановлена.").into());
             }
             let part = output_folder.join(format!("part_{index:06}.nut"));
             let progress = &mut |value: f64| {
                 let fraction = (processed_frames as f64 + value * input.frames as f64) / total_frames as f64;
-                report(format!("Подборка: клип {} из {}", index + 1, clips.len()), overall(0.85 * fraction));
+                report(crate::tf!("Подборка: клип {} из {}", index + 1, clips.len()), overall(0.85 * fraction));
             };
             progress(0.0);
             encode_segment(input, size, &part, &eng.stop, progress)
-                .map_err(|e| format!("Клип «{}»: {e}", clips[index].title))?;
+                .map_err(|e| crate::tf!("Клип «{}»: {e}", clips[index].title))?;
             processed_frames += input.frames;
         }
         let stage = output_folder.join("output.mp4");
         join_segments(&output_folder, &inputs, &stage, &eng.stop, &mut |value| {
-            report("Подборка: сохраняю видео".into(), overall(0.85 + 0.15 * value));
+            report(crate::t("Подборка: сохраняю видео").into(), overall(0.85 + 0.15 * value));
         })?;
         let duration = crate::ff::video_duration_hint(&stage.to_string_lossy()).unwrap_or_else(|| crate::ff::media_duration(&stage.to_string_lossy()));
         if !crate::export_queue::verification::duration_matches(seconds(total_frames), duration) {
-            return Err("Длительность подборки не совпала с монтажом. Проверь исходные файлы.".into());
+            return Err(crate::t("Длительность подборки не совпала с монтажом. Проверь исходные файлы.").into());
         }
         let suffix = if size.1 > size.0 { "_9x16" } else { "" };
         completed.push((stage, folder.join(format!("{batch}{suffix}.mp4")), duration));
     }
 
     if eng.stopped() {
-        return Err("Сборка остановлена.".into());
+        return Err(crate::t("Сборка остановлена.").into());
     }
     let id = format!("{:016x}", rand::random::<u64>());
     let mut clip = Clip {
@@ -510,7 +510,7 @@ fn compile(eng: &Engine, clips: &[Clip], title: &str, format: Format, cfg: &Conf
         let description = Path::new(&file).with_extension("txt");
         match store::write_description(&description, &clip.desc) {
             Ok(()) => { let _ = clip.claim_created_file(&description); }
-            Err(err) => eng.log(format!("Подборка без файла описания. {}", store::disk_hint(&err))),
+            Err(err) => eng.log(crate::tf!("Подборка без файла описания. {}", store::disk_hint(&err))),
         }
     }
     Ok(clip)

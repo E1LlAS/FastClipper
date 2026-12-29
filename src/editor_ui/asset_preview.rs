@@ -53,7 +53,7 @@ impl Version {
             }
             Ok(Self(state, hash.finalize().into()))
         };
-        run().map_err(|_| "Файл перемещён или недоступен.".to_owned())
+        run().map_err(|_| crate::t("Файл перемещён или недоступен.").to_owned())
     }
 }
 
@@ -70,10 +70,10 @@ fn read(
     before: Version,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
-    let path = file.to_str().ok_or("Не удалось прочитать имя файла.")?;
+    let path = file.to_str().ok_or(crate::t("Не удалось прочитать имя файла."))?;
     let frame = decoder::decode(path, kind, stopped)?;
     if stopped() {
-        return Err("Импорт отменён.".into());
+        return Err(crate::t("Импорт отменён.").into());
     }
     let target = match destination {
         Some(dir) => {
@@ -82,7 +82,7 @@ fn read(
             }
             store::import_asset_stoppable(file, dir, stopped).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::Interrupted {
-                    "Импорт отменён.".to_owned()
+                    crate::t("Импорт отменён.").to_owned()
                 } else {
                     store::disk_hint(&e).to_string()
                 }
@@ -91,7 +91,7 @@ fn read(
         None => file.to_path_buf(),
     };
     if stopped() {
-        return Err("Импорт отменён.".into());
+        return Err(crate::t("Импорт отменён.").into());
     }
     let after = Version::read(file)?;
     if before != after {
@@ -121,7 +121,7 @@ pub(super) fn import(
     stopped: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
     if stopped() {
-        return Err("Импорт отменён.".into());
+        return Err(crate::t("Импорт отменён.").into());
     }
     read(file, kind, Some(dir), Version::read(file)?, stopped)
 }
@@ -195,7 +195,7 @@ impl Workers {
                                 request.ctx.request_repaint();
                             }
                             if stopped() {
-                                return Err("Импорт отменён.".to_owned());
+                                return Err(crate::t("Импорт отменён.").to_owned());
                             }
                             read(
                                 file,
@@ -379,7 +379,7 @@ impl EditorUi {
             .previews
             .start(&self.ctx, key, target, Action::Add(settings))
         {
-            self.say("Не удалось начать загрузку медиа. Повтори попытку.");
+            self.say(crate::t("Не удалось начать загрузку медиа. Повтори попытку."));
         }
     }
 
@@ -396,7 +396,7 @@ impl EditorUi {
             dir,
             Action::SelectStock(self.stock_revision),
         ) {
-            self.say("Не удалось начать загрузку фонового видео. Повтори попытку.");
+            self.say(crate::t("Не удалось начать загрузку фонового видео. Повтори попытку."));
         }
     }
 
@@ -405,11 +405,11 @@ impl EditorUi {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            crate::w::label(ui, p, "Добавляю медиа…", crate::w::T_HINT, true);
+            crate::w::label(ui, p, crate::t("Добавляю медиа…"), crate::w::T_HINT, true);
             if crate::w::button(ui, p, "Отменить добавление", crate::w::Kind::Soft).clicked()
             {
                 self.previews.cancel_additions();
-                self.say("Добавление медиа отменено.");
+                self.say(crate::t("Добавление медиа отменено."));
             }
         });
     }
@@ -511,7 +511,7 @@ impl EditorUi {
                     );
                 } else {
                     self.previews.failed_frame = Some(self.ctx.cumulative_frame_nr());
-                    self.say(format!("Медиа не добавлено. {error}"));
+                    self.say(crate::tf!("Медиа не добавлено. {error}"));
                 }
                 return;
             }
@@ -522,7 +522,7 @@ impl EditorUi {
                 self.e.stock = Some(media.path.clone());
                 self.set_stock_frame(media);
                 self.refresh_assets();
-                self.say("Файл добавлен в фоновые видео.");
+                self.say(crate::t("Файл добавлен в фоновые видео."));
             }
             Action::Add(settings) => {
                 if media.path != key.1 {
@@ -541,7 +541,7 @@ impl EditorUi {
                     settings,
                 );
                 self.previews.insert(Kind::Banner, media);
-                self.say("Медиа добавлено в клип.");
+                self.say(crate::t("Медиа добавлено в клип."));
             }
             Action::Watch if key.0 == Kind::Stock => {
                 if self.e.stock.as_ref() == Some(&key.1) {
@@ -572,12 +572,12 @@ impl EditorUi {
                         false,
                         &settings,
                     );
-                    self.say(format!("«{}» добавлено в клип.", media.name));
+                    self.say(crate::tf!("«{}» добавлено в клип.", media.name));
                 }
                 Err(error) => {
                     self.previews.failed_frame = Some(self.ctx.cumulative_frame_nr());
                     if !self.library.open {
-                        self.say(format!("Не удалось добавить медиа. {error}"));
+                        self.say(crate::tf!("Не удалось добавить медиа. {error}"));
                     }
                 }
             }
@@ -610,15 +610,15 @@ impl EditorUi {
             return false;
         }
         if self.previews.dropping {
-            self.say("Дождись завершения импорта из Проводника.");
+            self.say(crate::t("Дождись завершения импорта из Проводника."));
             return false;
         }
         if self.library.busy() {
-            self.say("Дождись завершения импорта из библиотеки медиа.");
+            self.say(crate::t("Дождись завершения импорта из библиотеки медиа."));
             return false;
         }
         if self.previews.adding() {
-            self.say("Медиа ещё загружается. Дождись завершения или отмени добавление.");
+            self.say(crate::t("Медиа ещё загружается. Дождись завершения или отмени добавление."));
             return false;
         }
         true

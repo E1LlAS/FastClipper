@@ -16,7 +16,7 @@ fn comparison_table(ui: &mut Ui, p: &Pal) {
     ui.set_width(width);
     ui.spacing_mut().item_spacing.y = 5.;
     ui.spacing_mut().interact_size.y = 18.;
-    title(ui, p, "Сравнение моделей", T_HEAD);
+    title(ui, p, crate::t("Сравнение моделей"), T_HEAD);
     ui.add_space(2.);
     let row = |ui: &mut Ui, name: &str, time: &str, errors: &str, header: bool| {
         ui.horizontal(|ui| {
@@ -35,19 +35,19 @@ fn comparison_table(ui: &mut Ui, p: &Pal) {
             field(0.76, errors, false);
         });
     };
-    row(ui, "Модель", "Время", "Ошибки", true);
+    row(ui, crate::t("Модель"), crate::t("Время"), crate::t("Ошибки"), true);
     for (sample, fast, precise) in [
         (
-            "Стримы · 45,8 с · 78 слов",
-            ("1,60 с", "11"),
-            ("1 мин 53 с", "21"),
+            crate::t("Стримы · 45,8 с · 78 слов"),
+            (crate::t("1,60 с"), "11"),
+            (crate::t("1 мин 53 с"), "21"),
         ),
         (
-            "Синтезированная речь · 61,9 с · 107 слов",
-            ("2,15 с", "3"),
-            ("3 мин 25 с", "2"),
+            crate::t("Синтезированная речь · 61,9 с · 107 слов"),
+            (crate::t("2,15 с"), "3"),
+            (crate::t("3 мин 25 с"), "2"),
         ),
-        ("Та же запись с шумом", ("2,85 с", "7"), ("2 мин 48 с", "1")),
+        (crate::t("Та же запись с шумом"), (crate::t("2,85 с"), "7"), (crate::t("2 мин 48 с"), "1")),
     ] {
         ui.separator();
         label(ui, p, sample, T_HINT, true);
@@ -58,7 +58,7 @@ fn comparison_table(ui: &mut Ui, p: &Pal) {
     wrap(
         ui,
         p,
-        "Ошибки — замены, пропуски и лишние слова.\n\nТест на русском языке. Время и число ошибок могут отличаться.",
+        crate::t("Ошибки — замены, пропуски и лишние слова.\n\nТест на русском языке. Время и число ошибок могут отличаться."),
         T_HINT,
         true,
     );
@@ -72,7 +72,7 @@ pub(crate) fn speech_help(ui: &mut Ui, p: &Pal) -> Response {
         egui::WidgetInfo::labeled(
             egui::Role::Button,
             response.enabled(),
-            "Сравнить TinyASR и Whisper",
+            crate::t("Сравнить TinyASR и Whisper"),
         )
     });
     let popup = egui::Popup::menu(&response)
@@ -151,7 +151,7 @@ fn model_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize, r
     };
     let setup = |r: Response, name: &str| {
         r.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{name} не установлен. Нажми, чтобы открыть настройки нейросетей."))
+            .on_hover_text(crate::tf!("{name} не установлен. Нажми, чтобы открыть настройки нейросетей."))
             .clicked()
     };
     let widths = super::segment_widths(ui, &names, 12.);
@@ -162,14 +162,14 @@ fn model_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize, r
                 super::button_exact(ui, p, name, Kind::Accent, widths[i]);
             } else {
                 let (r, resp) = ui.allocate_exact_size(vec2(widths[i], super::CTL_H), Sense::click());
-                let label = format!("Настроить {name}");
+                let label = crate::tf!("Настроить {name}");
                 super::paint_button_glyph(ui, &gray, r, &resp, (name, &label), Kind::Soft, true, None);
                 install |= setup(resp, name);
             }
         }
     } else {
         egui::ComboBox::from_id_salt(id)
-            .selected_text(if ready[*selected] { names[*selected] } else { "Установить" })
+            .selected_text(if ready[*selected] { names[*selected] } else { crate::t("Установить") })
             .width(ui.available_width().clamp(90., 260.))
             .show_combo(ui, |ui| {
                 for (i, &name) in names.iter().enumerate() {

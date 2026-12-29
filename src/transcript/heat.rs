@@ -59,7 +59,7 @@ pub fn media(
         let path = dir.0.join("preview.mp4");
         let duration = (until - from).clamp(0.1, SECTION);
         task.report(
-            format!(
+            crate::tf!(
                 "Загружаю фрагмент для просмотра · {}",
                 w::time_label(duration, 0)
             ),
@@ -69,7 +69,7 @@ pub fn media(
             Source::Twitch(id) => {
                 let url = crate::twitch::vod_urls(id, 480)?
                     .0
-                    .ok_or("Видеопоток недоступен.")?;
+                    .ok_or(crate::t("Видеопоток недоступен."))?;
                 let mut gpu = engine.cfg().gpu_encode;
                 ff::slice_exact(
                     &url,
@@ -78,7 +78,7 @@ pub fn media(
                     None,
                     &mut gpu,
                     &task.stop,
-                    |p| task.report("Готовлю фрагмент для просмотра".into(), p),
+                    |p| task.report(crate::t("Готовлю фрагмент для просмотра").into(), p),
                 )?;
             }
             Source::YouTube(url) | Source::FileOrUrl(url) => {
@@ -92,7 +92,7 @@ pub fn media(
     let (duration, size, _) = ff::probe(&path);
     version.verify(&info.source)?;
     if duration < 0.05 || !duration.is_finite() || size.0 == 0 || size.1 == 0 {
-        return Err("Не удалось открыть кадры записи.".into());
+        return Err(crate::t("Не удалось открыть кадры записи.").into());
     }
     Ok(Media {
         path,
@@ -131,7 +131,7 @@ pub fn analyze(
     }
     let mut duration = map.as_ref().map_or(0., |m| m.points.len() as f64);
     if map.is_none() {
-        task.report("Проверяю запись".into(), 0.);
+        task.report(crate::t("Проверяю запись").into(), 0.);
         info = info.enrich(&task.stop);
     }
     let weights = cfg.live_for(&info.streamer).weights;
@@ -154,7 +154,7 @@ pub fn analyze(
         let audio = if cfg.use_audio || source.local_file().is_some() || expected.is_none() {
             super::audio_source(engine, &source, &tmp.0, &|stage, p| task.report(stage, p))
         } else {
-            Err("Анализ звука выключен.".into())
+            Err(crate::t("Анализ звука выключен.").into())
         };
         match audio {
             Ok(path) => {
@@ -163,29 +163,29 @@ pub fn analyze(
                 duration = seconds;
                 if !seconds.is_finite() || seconds > MAX_SECONDS as f64 {
                     return Err(
-                        "Не удалось прочитать длительность записи в пределах семи суток.".into(),
+                        crate::t("Не удалось прочитать длительность записи в пределах семи суток.").into(),
                     );
                 }
                 no_audio_stream = cfg.use_audio && !has_audio;
                 if has_audio && cfg.use_audio {
                     (levels, events) = track::local_audio(&src, engine, &weights, selected, &|s| {
                         task.report(
-                            format!("Анализ звука · {}", crate::app::fmt_len(s as f64)),
+                            crate::tf!("Анализ звука · {}", crate::app::fmt_len(s as f64)),
                             0.2 + 0.53 * (s as f64 / seconds.max(1.)).min(1.),
                         );
                     });
                     if selected.is_some() && levels.is_empty() {
                         task.wait()?;
-                        return Err("Не удалось прочитать выбранную звуковую дорожку.".into());
+                        return Err(crate::t("Не удалось прочитать выбранную звуковую дорожку.").into());
                     }
                     if weights.neural && events.is_empty() {
-                        warning = "YAMNet недоступна. Показываю только измеренные сигналы.".into();
+                        warning = crate::t("YAMNet недоступна. Показываю только измеренные сигналы.").into();
                     }
                 } else {
                     warning = if !cfg.use_audio {
-                        "Анализ звука выключен.".into()
+                        crate::t("Анализ звука выключен.").into()
                     } else {
-                        "Нет звуковой дорожки.".into()
+                        crate::t("Нет звуковой дорожки.").into()
                     };
                 }
             }
@@ -195,15 +195,15 @@ pub fn analyze(
         task.wait()?;
         duration = expected.filter(|&t| t > 0.).unwrap_or(duration);
         if duration <= 0. || !duration.is_finite() || duration > MAX_SECONDS as f64 {
-            return Err("Не удалось определить длительность записи.".into());
+            return Err(crate::t("Не удалось определить длительность записи.").into());
         }
         let n = duration.ceil() as usize;
         let chat = if let Source::Twitch(id) = &source
             && cfg.use_chat
         {
-            task.report("Читаю доступную историю чата".into(), 0.74);
+            task.report(crate::t("Читаю доступную историю чата").into(), 0.74);
             track::chat(id, &info.streamer, n, &task.stop, |p| {
-                task.report("Читаю историю чата".into(), 0.74 + 0.23 * p)
+                task.report(crate::t("Читаю историю чата").into(), 0.74 + 0.23 * p)
             })
         } else {
             None
@@ -212,7 +212,7 @@ pub fn analyze(
         let mut data = Track::build(n, &levels, &events, chat.as_ref());
         data.no_audio_stream = no_audio_stream;
         data.warning = warning;
-        task.report("Привязываю зрительские метки и клипы".into(), 0.98);
+        task.report(crate::t("Привязываю зрительские метки и клипы").into(), 0.98);
         data.attach(&source, &info.streamer, cfg.use_chat);
         data
     };
@@ -221,7 +221,7 @@ pub fn analyze(
     version.verify(&source)?;
     if !cached
         && let Err(err) = track.save_version(&version.key, selected) {
-        track.warning = format!("Карта не сохранена · {err}");
+        track.warning = crate::tf!("Карта не сохранена · {err}");
         }
     Ok(Analysis {
         info,
@@ -294,9 +294,9 @@ impl Playback {
             );
         } else {
             let label = if self.player.pending_frame() || self.player.playing {
-                "Открываю кадр…"
+                crate::t("Открываю кадр…")
             } else {
-                "Не удалось прочитать кадр"
+                crate::t("Не удалось прочитать кадр")
             };
             ui.painter().text(
                 r.center(),
@@ -403,12 +403,12 @@ impl Map {
         self.has_voice = self.data.has_model || self.data.points.iter().any(|e| e.command);
         let missing = self.data.points.iter().filter(|p| p.chat_missing).count();
         self.gaps_note = if missing > 0 {
-            format!(
+            crate::tf!(
                 "История чата загружена частично. Штриховка показывает пропуски · {}",
                 timestamp(missing as f64)
             )
         } else if self.data.has_chat && !self.data.coverage_known {
-            "Полнота старой истории чата неизвестна. Пересчитай карту для проверки.".into()
+            crate::t("Полнота старой истории чата неизвестна. Пересчитай карту для проверки.").into()
         } else {
             String::new()
         };
@@ -511,18 +511,18 @@ impl Map {
     }
     fn timeline(&mut self, ui: &mut Ui, p: &Pal, pad: (u32, u32), enabled: bool) -> Option<Action> {
         let mut action = None;
-        let mut lanes = vec![("Интерес", crate::w::mark(p), 0)];
+        let mut lanes = vec![(crate::t("Интерес"), crate::w::mark(p), 0)];
         if self.layers.chat && self.data.has_chat {
-            lanes.push(("Чат", p.ok, 1));
+            lanes.push((crate::t("Чат"), p.ok, 1));
         }
         if self.layers.sound && self.data.has_audio {
-            lanes.push(("Звук", p.muted, 2));
+            lanes.push((crate::t("Звук"), p.muted, 2));
         }
         if self.layers.voice && self.has_voice {
-            lanes.push(("Голос", p.live, 3));
+            lanes.push((crate::t("Голос"), p.live, 3));
         }
         if self.layers.audience {
-            lanes.push(("Зрители", if p.glass {p.muted} else {p.accent_hover}, 4));
+            lanes.push((crate::t("Зрители"), if p.glass {p.muted} else {p.accent_hover}, 4));
         }
         let pad_left = if ui.available_width() > 430. { 80. } else { 0. };
         let height = lanes.len() as f32 * 18. + 24.;
@@ -635,9 +635,9 @@ impl Map {
                     signal.reason()
                 );
                 if self.data.has_chat && self.layers.chat && row.chat_missing {
-                    detail.push_str("\nИстория чата для этого участка недоступна.");
+                    detail.push_str(crate::t("\nИстория чата для этого участка недоступна."));
                 } else if self.data.has_chat && self.layers.chat {
-                    detail.push_str(&format!(
+                    detail.push_str(&crate::tf!(
                         "\nСообщений за секунду {} · участников за 7 с {} · реакций {}",
                         row.messages, row.unique, row.responses
                     ));
@@ -698,7 +698,7 @@ impl Map {
                     w::label(
                         ui,
                         p,
-                        format!("Загружено до {}", timestamp(boundary)),
+                        crate::tf!("Загружено до {}", timestamp(boundary)),
                         w::T_HINT,
                         true,
                     );
@@ -745,7 +745,7 @@ impl Map {
                 false,
             );
             if !self.peak.is_empty() {
-                for (next, label) in [(false, "‹ Пик"), (true, "Пик ›")] {
+                for (next, label) in [(false, crate::t("‹ Пик")), (true, crate::t("Пик ›"))] {
                     if w::button_dim(ui, p, label, Kind::Soft, enabled, false).clicked()
                         && enabled
                         && let Some(t) = self.peak_step(next)
@@ -768,7 +768,7 @@ impl Map {
                 enabled,
                 false,
             )
-            .on_hover_text("Для онлайн-записи нужен звук. Анализ использует настройки записей.")
+            .on_hover_text(crate::t("Для онлайн-записи нужен звук. Анализ использует настройки записей."))
             .clicked()
                 && enabled
             {
@@ -812,23 +812,23 @@ impl Map {
             }
             let mut notes = vec![];
             if self.cached {
-                notes.push("Карта из кэша");
+                notes.push(crate::t("Карта из кэша"));
             }
             if !self.data.has_chat {
-                notes.push("История чата недоступна или отключена");
+                notes.push(crate::t("История чата недоступна или отключена"));
             } else if !self.gaps_note.is_empty() {
                 notes.push(&self.gaps_note);
             }
             if !self.data.has_audio {
-                notes.push("Нет данных громкости");
+                notes.push(crate::t("Нет данных громкости"));
             }
             if !self.data.has_model {
-                notes.push("Без YAMNet");
+                notes.push(crate::t("Без YAMNet"));
             }
             if self.data.has_clips {
-                notes.push("Клипы из топ-100 канала за месяц");
+                notes.push(crate::t("Клипы из топ-100 канала за месяц"));
             } else {
-                notes.push("Нет данных о клипах зрителей");
+                notes.push(crate::t("Нет данных о клипах зрителей"));
             }
             if !self.data.warning.is_empty() {
                 notes.push(&self.data.warning);
@@ -837,18 +837,18 @@ impl Map {
             w::wrap(
                 ui,
                 p,
-                "Нажми для перехода или протяни по шкале, чтобы выделить отрезок.",
+                crate::t("Нажми для перехода или протяни по шкале, чтобы выделить отрезок."),
                 w::T_HINT,
                 true,
             );
         }
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "От", w::T_TEXT, false);
+            w::label(ui, p, crate::t("От"), w::T_TEXT, false);
             w::number(
                 ui,
                 w::time_field(&mut self.start, 2).range(0.0..=(self.end - 0.05).max(0.)),
             );
-            w::label(ui, p, "До", w::T_TEXT, false);
+            w::label(ui, p, crate::t("До"), w::T_TEXT, false);
             w::number(
                 ui,
                 w::time_field(&mut self.end, 2)
@@ -857,7 +857,7 @@ impl Map {
             w::label(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Длина {}",
                     w::time_label((self.end - self.start).max(0.), 2)
                 ),
@@ -877,7 +877,7 @@ impl Map {
                 action = Some(Action::Export(false));
             }
             if w::button_dim(ui, p, "В редактор", Kind::Soft, ok, false)
-                .on_hover_text("Сохранить отрезок и открыть его для монтажа")
+                .on_hover_text(crate::t("Сохранить отрезок и открыть его для монтажа"))
                 .clicked()
                 && ok
             {
@@ -885,7 +885,7 @@ impl Map {
             }
             if self.analyzed {
                 let (score, why, _) = self.rating();
-                w::label(ui, p, format!("Пик {score}/100"), w::T_TEXT, false).on_hover_text(why);
+                w::label(ui, p, crate::tf!("Пик {score}/100"), w::T_TEXT, false).on_hover_text(why);
             }
         });
         action

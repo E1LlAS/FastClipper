@@ -66,9 +66,9 @@ impl EditorUi {
                 for (i, fr) in self.e.rects.iter().enumerate() {
                     let tag = format!(
                         "{} · {:.0}%{}",
-                        fr.name,
+                        crate::i18n::region_label(&fr.name),
                         sh[i],
-                        if fr.free { " · свободно" } else { "" }
+                        if fr.free { crate::t(" · свободно") } else { "" }
                     );
                     frames.push((i, to(fr.rect), Some(tag), i == self.e.active, true, fr.free));
                 }

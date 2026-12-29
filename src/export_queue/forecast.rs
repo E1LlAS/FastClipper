@@ -133,13 +133,13 @@ pub(super) struct Space {
 }
 
 fn available(path:&Path)->Result<Option<u64>,String> {
-    let dir=path.ancestors().find(|p|p.is_dir()).ok_or("Недоступен диск. Проверь папку экспорта.")?;
-    download_space::available_on(dir).map_err(|e|format!("Не удалось узнать свободное место. {}",store::disk_hint(&e)))
+    let dir=path.ancestors().find(|p|p.is_dir()).ok_or(crate::t("Недоступен диск. Проверь папку экспорта."))?;
+    download_space::available_on(dir).map_err(|e|crate::tf!("Не удалось узнать свободное место. {}",store::disk_hint(&e)))
 }
 
 pub(super) fn capacity_error(required:u64, free:Option<u64>, label:&str) -> Option<String> {
     let need=required.saturating_add(16*MIB);
-    free.filter(|n|*n<need).map(|free|format!("Недостаточно места {label}. Для запуска нужно примерно {}, свободно {}.",size(need),size(free)))
+    free.filter(|n|*n<need).map(|free|crate::tf!("Недостаточно места {label}. Для запуска нужно примерно {}, свободно {}.",size(need),size(free)))
 }
 
 impl Space {
@@ -171,9 +171,9 @@ pub(super) fn clock(seconds:f64) -> String {
 }
 pub(super) fn size(bytes:u64) -> String {
     let mb=bytes as f64 / MIB as f64;
-    if mb>=1024. {format!("{:.2} ГБ",mb/1024.)}
-    else if mb>=1. {format!("{mb:.1} МБ")}
-    else {format!("{} КБ",bytes.div_ceil(1024))}
+    if mb>=1024. {crate::tf!("{:.2} ГБ",mb/1024.)}
+    else if mb>=1. {crate::tf!("{mb:.1} МБ")}
+    else {crate::tf!("{} КБ",bytes.div_ceil(1024))}
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ impl App {
         let mut c = self.cfg(|c| c.clone());
         c.streamers.retain(|s| !crate::youtube_live::is(&s.login));
         if c.streamers.is_empty() {
-            self.say_hint("Для клипов зрителей добавь стримера с Twitch или Kick.");
+            self.say_hint(crate::t("Для клипов зрителей добавь стримера с Twitch или Kick."));
             return;
         }
         let remembered: Vec<&String> = if c.ready_remember {
@@ -56,12 +56,12 @@ impl App {
                     .is_some());
         if installed {
             w::check(ui,p,on,"Отбирать с Qwen до сохранения")
-                .on_hover_text("Сравнить на этом компьютере до пяти кандидатов на место. В «Клипы» попадут только лучшие. Если оценка недоступна, сработает обычный отбор.");
+                .on_hover_text(crate::t("Сравнить на этом компьютере до пяти кандидатов на место. В «Клипы» попадут только лучшие. Если оценка недоступна, сработает обычный отбор."));
         } else {
             *on = false;
             if ui
-                .link("Настроить отбор с Qwen")
-                .on_hover_text("Настройки → Нейросети → Оценка клипов")
+                .link(crate::t("Настроить отбор с Qwen"))
+                .on_hover_text(crate::t("Настройки → Нейросети → Оценка клипов"))
                 .clicked()
             {
                 request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
@@ -83,7 +83,7 @@ impl App {
                 const W: f32 = 760.0;
                 const LW: f32 = 230.0;
                 ui.set_width(W);
-                w::title(ui, p, "Клипы зрителей", w::T_TITLE);
+                w::title(ui, p, crate::t("Клипы зрителей"), w::T_TITLE);
                 ui.add_space(w::GAP_S);
                 let rw = W - LW - w::GAP_L;
                 ui.horizontal_top(|ui| {
@@ -104,7 +104,7 @@ impl App {
                                     ui.set_width(LW - 24.0);
                                     ui.set_min_height(360.0);
                                     ui.horizontal(|ui| {
-                                        w::title(ui, p, "Каналы", w::T_TEXT);
+                                        w::title(ui, p, crate::t("Каналы"), w::T_TEXT);
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -165,7 +165,7 @@ impl App {
                                 }
                             });
                         };
-                        head(ui, "За какой период", "");
+                        head(ui, crate::t("За какой период"), "");
                         const PERIODS: [&str; 4] = ["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"];
                         let mut i = PERIODS.iter().position(|x| *x == d.period).unwrap_or(0);
                         if w::seg(
@@ -178,30 +178,30 @@ impl App {
                             d.period = PERIODS[i].into();
                         }
                         ui.add_space(w::GAP_S);
-                        head(ui, "Проверить на каждом канале", "по числу просмотров");
+                        head(ui, crate::t("Проверить на каждом канале"), crate::t("по числу просмотров"));
                         w::slider_u32(ui, &mut d.top, 5, 50, "");
                         ui.add_space(w::GAP_S);
-                        head(ui, "Сохранить с каждого канала", "по оценке клипа");
+                        head(ui, crate::t("Сохранить с каждого канала"), crate::t("по оценке клипа"));
                         w::slider_u32(ui, &mut d.keep, 1, 20, "");
                         close |= self.shortlist_option(ui, p, &mut d.smart);
                         if d.keep > d.top {
                             d.top = d.keep;
                         }
                         ui.add_space(w::GAP_S);
-                        head(ui, "Качество видео", "");
+                        head(ui, crate::t("Качество видео"), "");
                         let q = [480, 720, 1080, 1440, 0];
                         let mut i = q.iter().position(|x| *x == d.quality).unwrap_or(4);
                         if w::seg(ui, p, "rd_qual", &["480", "720", "1080", "2K", "Лучшее"], &mut i) {
                             d.quality = q[i];
                         }
                         ui.add_space(w::GAP_S);
-                        head(ui, "Минимальная оценка", "");
+                        head(ui, crate::t("Минимальная оценка"), "");
                         w::slider_u32(ui, &mut d.min, 0, 90, "");
                         let g = crate::score::grade(d.min as i32);
                         let gt = if d.min == 0 {
-                            "Любая оценка".to_string()
+                            crate::t("Любая оценка").to_string()
                         } else {
-                            format!("От {} из 100 · {g} и выше", d.min)
+                            crate::tf!("От {} из 100 · {g} и выше", d.min)
                         };
                         ui.label(
                             egui::RichText::new(gt)
@@ -210,7 +210,7 @@ impl App {
                         );
                         if d.min >= 70 && d.period == "LAST_DAY" {
                             ui.label(
-                                egui::RichText::new("Если клипов мало, увеличь период или снизь оценку.")
+                                egui::RichText::new(crate::t("Если клипов мало, увеличь период или снизь оценку."))
                                     .font(w::f(w::T_HINT))
                                     .color(w::grade_color(p, "Средний")),
                             );
@@ -220,13 +220,13 @@ impl App {
                         let n = d.list.iter().filter(|x| x.2).count() as u32;
                         if n == 0 {
                             ui.label(
-                                egui::RichText::new("Выбери хотя бы один канал")
+                                egui::RichText::new(crate::t("Выбери хотя бы один канал"))
                                     .font(w::fb(w::T_TEXT))
                                     .color(p.muted),
                             );
                         } else {
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::tf!(
                                     "Каналов — {n}  ·  Проверю до {}  ·  Сохраню до {}",
                                     n * d.top,
                                     n * d.keep
@@ -243,7 +243,7 @@ impl App {
                                 * d.top;
                             let min = ((n * d.top * 5) as f32 / 60.0).ceil().max(1.0) as u32;
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::tf!(
                                     "На время проверки понадобится около {mb} МБ · ≈ {min} мин"
                                 ))
                                 .font(w::f(w::T_HINT))
@@ -293,13 +293,13 @@ impl App {
     /// Собрать клипы зрителей у этих стримеров.
     pub(super) fn collect_ready(&mut self, logins: Vec<String>) {
         if logins.is_empty() {
-            self.say_hint("Сначала добавь канал в панели «Стримеры».");
+            self.say_hint(crate::t("Сначала добавь канал в панели «Стримеры»."));
             return;
         }
         self.say(if logins.len() == 1 {
-            format!("Собираю клипы зрителей · {}", crate::kick::show(&logins[0]))
+            crate::tf!("Собираю клипы зрителей · {}", crate::kick::show(&logins[0]))
         } else {
-            "Собираю клипы зрителей на выбранных каналах…".to_string()
+            crate::t("Собираю клипы зрителей на выбранных каналах…").to_string()
         });
         self.eng.fetch_ready(logins);
     }
@@ -361,13 +361,13 @@ impl App {
             .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
             let area = ui.ctx().content_rect().size();
             ui.set_width((area.x - 64.0).clamp(240.0, 520.0));
-            w::title(ui, p, "Разобрать видео", w::T_TITLE);
+            w::title(ui, p, crate::t("Разобрать видео"), w::T_TITLE);
             let source_label = match &d.source {
-                RecordingSource::Twitch(id) if crate::kick::is_vod(id) => "Запись Kick",
-                RecordingSource::Twitch(_) => "Запись Twitch",
+                RecordingSource::Twitch(id) if crate::kick::is_vod(id) => crate::t("Запись Kick"),
+                RecordingSource::Twitch(_) => crate::t("Запись Twitch"),
                 RecordingSource::YouTube(_) => "YouTube",
-                RecordingSource::FileOrUrl(_) if online => "Ролик по ссылке",
-                RecordingSource::FileOrUrl(_) => "Файл",
+                RecordingSource::FileOrUrl(_) if online => crate::t("Ролик по ссылке"),
+                RecordingSource::FileOrUrl(_) => crate::t("Файл"),
             };
             ui.horizontal(|ui| {
                 w::label(ui, p, source_label, w::T_HINT, true);
@@ -408,60 +408,60 @@ impl App {
                             d.voice=i;
                             if d.probe.is_none() && d.analysis_track()!=Some(i) {
                                 ready=false;
-                                w::wrap(ui,p,"Дорожка недоступна. Начни разбор заново.",w::T_HINT,true);
+                                w::wrap(ui,p,crate::t("Дорожка недоступна. Начни разбор заново."),w::T_HINT,true);
                             }
                         }
-                        let mut text=format!("До {} клипов · {} с до и {} с после",d.cfg.vod_top,d.cfg.pre,d.cfg.post);
-                        if let Some(i)=voice {text.push_str(&format!(" · дорожка {}",i+1));}
+                        let mut text=crate::tf!("До {} клипов · {} с до и {} с после",d.cfg.vod_top,d.cfg.pre,d.cfg.post);
+                        if let Some(i)=voice {text.push_str(&crate::tf!(" · дорожка {}",i+1));}
                         if d.cfg.smart_selection {text.push_str(" · Qwen");}
                         w::wrap(ui,p,text,w::T_HINT,true);
                         return;
                     }
-                    w::wrap(ui,p,"Новый разбор заменит сохранённый прогресс. Уже готовые клипы останутся.",w::T_HINT,true);
+                    w::wrap(ui,p,crate::t("Новый разбор заменит сохранённый прогресс. Уже готовые клипы останутся."),w::T_HINT,true);
                 }
                 d.voice_picker(ui, p);
                 ui.horizontal_wrapped(|ui|{
                     let map = w::button_dim(ui, p, "Тепловая карта", Kind::Soft, d.probe.is_none(), false)
-                        .on_disabled_hover_text("Проверяю звуковые дорожки…")
-                        .on_hover_text("Пики, отметки и выделение диапазона. Для онлайн-записи нужен звук.");
+                        .on_disabled_hover_text(crate::t("Проверяю звуковые дорожки…"))
+                        .on_hover_text(crate::t("Пики, отметки и выделение диапазона. Для онлайн-записи нужен звук."));
                     if d.probe.is_none() && map.clicked() { activity=Some(false); }
-                    if w::button(ui,p,"Добавить в индекс",Kind::Soft).on_hover_text("Искать фразы в этой и других записях").clicked(){activity=Some(true);}
+                    if w::button(ui,p,"Добавить в индекс",Kind::Soft).on_hover_text(crate::t("Искать фразы в этой и других записях")).clicked(){activity=Some(true);}
                 });
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(90.0);
                 let cfg = &mut d.cfg;
                 if d.mode == 0 {
-                    w::label(ui, p, "Максимум клипов", w::T_TEXT, false);
+                    w::label(ui, p, crate::t("Максимум клипов"), w::T_TEXT, false);
                     w::slider_u32(ui, &mut cfg.vod_top, 1, 100, "");
                     cancel |= self.shortlist_option(ui,p,&mut cfg.smart_selection);
                     if cfg.smart_selection {
-                        w::wrap(ui,p,format!("До {} временных проб. Их загрузка и оценка займут дополнительное время.",cfg.vod_top.saturating_mul(5)),w::T_HINT,true);
+                        w::wrap(ui,p,crate::tf!("До {} временных проб. Их загрузка и оценка займут дополнительное время.",cfg.vod_top.saturating_mul(5)),w::T_HINT,true);
                     }
                     if w::button(ui, p, if d.advanced { "Скрыть параметры поиска" } else { "Параметры поиска" }, Kind::Soft).clicked() {
                         d.advanced = !d.advanced;
                     }
                     if d.advanced {
-                    let threshold = if cfg.min_score == 0 { "любая оценка" } else { crate::score::grade(cfg.min_score as i32) };
+                    let threshold = if cfg.min_score == 0 { crate::t("любая оценка") } else { crate::score::grade(cfg.min_score as i32) };
                     ui.horizontal_wrapped(|ui| {
-                        w::label(ui, p, "Минимальная оценка", w::T_TEXT, false);
-                        let hint = if cfg.min_score == 0 { threshold.to_string() } else { format!("{threshold} и выше") };
+                        w::label(ui, p, crate::t("Минимальная оценка"), w::T_TEXT, false);
+                        let hint = if cfg.min_score == 0 { threshold.to_string() } else { crate::tf!("{threshold} и выше") };
                         w::label(ui, p, hint, w::T_HINT, true);
                     });
                     ui.horizontal(|ui| { w::slider_u32(ui, &mut cfg.min_score, 0, 90, ""); w::help(ui,p,"С оценкой 45 останутся моменты от 45 баллов из 100. Укажи 0, чтобы снять ограничение."); });
-                        w::label(ui, p, "Чувствительность", w::T_TEXT, false);
+                        w::label(ui, p, crate::t("Чувствительность"), w::T_TEXT, false);
                         w::slider_u32(ui, &mut cfg.sensitivity, 1, 5, "");
                         ui.horizontal_wrapped(|ui| {
-                            w::label(ui, p, "До момента", w::T_TEXT, false);
-                            crate::w::number(ui,egui::DragValue::new(&mut cfg.pre).range(3..=60).suffix(" с"));
-                            w::label(ui, p, "После", w::T_TEXT, false);
-                            crate::w::number(ui,egui::DragValue::new(&mut cfg.post).range(3..=30).suffix(" с"));
+                            w::label(ui, p, crate::t("До момента"), w::T_TEXT, false);
+                            crate::w::number(ui,egui::DragValue::new(&mut cfg.pre).range(3..=60).suffix(crate::t(" с")));
+                            w::label(ui, p, crate::t("После"), w::T_TEXT, false);
+                            crate::w::number(ui,egui::DragValue::new(&mut cfg.post).range(3..=30).suffix(crate::t(" с")));
                         });
                         w::check(ui, p, &mut cfg.context, "Захватить фразу и реакцию целиком")
-                            .on_hover_text("С распознаванием речи проверю, не оборвалась ли фраза. При отборе с Qwen учту и соседнюю реплику, если в ней завязка или развязка шутки. Запас до 8 с с каждой стороны.");
+                            .on_hover_text(crate::t("С распознаванием речи проверю, не оборвалась ли фраза. При отборе с Qwen учту и соседнюю реплику, если в ней завязка или развязка шутки. Запас до 8 с с каждой стороны."));
                     }
                 } else if d.mode == 1 {
-                    w::label(ui, p, "Длительность части", w::T_TEXT, false);
+                    w::label(ui, p, crate::t("Длительность части"), w::T_TEXT, false);
                     ui.horizontal_wrapped(|ui| {
-                        crate::w::number(ui,egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(" с"));
+                        crate::w::number(ui,egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(crate::t(" с")));
                         let presets = [30, 60, 120, 300];
                         let mut preset = presets.iter().position(|&s| s == d.seconds).unwrap_or(presets.len());
                         if w::seg(ui, p, "recording_seconds", &["30 с", "1 мин", "2 мин", "5 мин"], &mut preset) {
@@ -472,9 +472,9 @@ impl App {
                     w::wrap(ui, p, details, w::T_HINT, true);
                 } else {
                     w::wrap(ui,p,if online {
-                        "Видео скачается в папку «Записи» и откроется в редакторе."
+                        crate::t("Видео скачается в папку «Записи» и откроется в редакторе.")
                     } else {
-                        "Оригинал останется на месте. Монтаж сохранится отдельным файлом."
+                        crate::t("Оригинал останется на месте. Монтаж сохранится отдельным файлом.")
                     },w::T_TEXT,false);
                     if !online { return; }
                 }
@@ -483,7 +483,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = w::GAP_L;
                     if d.mode!=3 { ui.vertical(|ui| {
-                        w::label(ui, p, "Формат", w::T_TEXT, false);
+                        w::label(ui, p, crate::t("Формат"), w::T_TEXT, false);
                         let formats = ["vertical", "horizontal", "both"];
                         let mut format = formats.iter().position(|f| *f == cfg.format).unwrap_or(1);
                         if w::seg(ui, p, "recording_format", &["9:16", "16:9", "Оба"], &mut format) {
@@ -492,7 +492,7 @@ impl App {
                     }); }
                     if online {
                         ui.vertical(|ui| {
-                            w::label(ui, p, "Качество загрузки", w::T_TEXT, false);
+                            w::label(ui, p, crate::t("Качество загрузки"), w::T_TEXT, false);
                             let qualities = [480, 720, 1080, 1440];
                             let mut quality = qualities.iter().position(|q| *q == cfg.quality).unwrap_or(2);
                             if w::seg(ui, p, "recording_quality", &["480p", "720p", "1080p", "2K"], &mut quality) {
@@ -506,15 +506,15 @@ impl App {
             if online { ready &= d.transfer_hint(ui,p); }
             if d.mode == 0 && d.probe.is_some() { ready = false; }
             if busy {
-                w::wrap(ui, p, "Дождись завершения текущей задачи.", w::T_HINT, true);
+                w::wrap(ui, p, crate::t("Дождись завершения текущей задачи."), w::T_HINT, true);
             }
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let action = match d.mode {
-                    0 if d.continuing=>"Продолжить разбор",
-                    0 if d.pending.is_some()=>"Начать заново",
-                    0=>"Найти моменты", 1=>"Нарезать",
-                    _ if online && !d.transfer.as_ref().is_some_and(|t|t.result==Some(Transfer::Cached))=>"Скачать и открыть",
-                    _=>"Открыть в редакторе",
+                    0 if d.continuing=>crate::t("Продолжить разбор"),
+                    0 if d.pending.is_some()=>crate::t("Начать заново"),
+                    0=>crate::t("Найти моменты"), 1=>crate::t("Нарезать"),
+                    _ if online && !d.transfer.as_ref().is_some_and(|t|t.result==Some(Transfer::Cached))=>crate::t("Скачать и открыть"),
+                    _=>crate::t("Открыть в редакторе"),
                 };
                 go = w::button_dim(ui, p, action, Kind::Accent, ready, false).clicked() && ready;
                 cancel |= w::button(ui, p, "Отмена", Kind::Soft).clicked();
@@ -543,16 +543,16 @@ impl App {
                 self.open_local_video(file);
             }
         } else if go && d.mode == 3 {
-            self.say("Открываю полную запись…");
+            self.say(crate::t("Открываю полную запись…"));
             crate::full_recording::open(&self.eng, d.source, d.cfg);
         } else if go {
             if !matches!(d.source, RecordingSource::Twitch(_)) {
                 self.show_video_clips(ORIGINAL);
             }
             self.say(if d.mode == 0 {
-                "Ищу лучшие моменты…"
+                crate::t("Ищу лучшие моменты…")
             } else {
-                "Готовлю видео к нарезке…"
+                crate::t("Готовлю видео к нарезке…")
             });
             let resume = if d.mode == 0 && d.continuing {
                 d.pending

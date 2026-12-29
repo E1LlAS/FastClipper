@@ -1,6 +1,6 @@
 [package]
 name = "fastclipper"
-version = "1.1.1+1"
+version = "1.1.1+2"
 description = "FastClipper: клипы со стримов, роликов и фильмов в пару кликов"
 authors = ["Elias (E1LlAS)", "modafinil7"]
 license-file = "LICENSE"
@@ -32,6 +32,7 @@ crossbeam-channel = "0.5.17"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 egui = "0.37.0"
 epaint = { version = "0.37.0", features = ["color_fonts"] }
+fc-locale = { path = "tools/fc-locale" }
 flate2 = "1.1"
 image = "0.25.10"
 native-tls = "0.2.18"

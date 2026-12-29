@@ -117,7 +117,7 @@ impl Preview {
             if worker.send.try_send(req).is_ok() {
                 self.requested = Some(key)
             } else {
-                self.error = Some("Не удалось подготовить предпросмотр.".into());
+                self.error = Some(crate::t("Не удалось подготовить предпросмотр.").into());
             }
         }
         if self.displayed != Some(key) && self.error.is_none() {
@@ -167,7 +167,7 @@ impl EditorUi {
             );
             Some(preview.at)
         } else {
-            let label = preview.error.as_deref().unwrap_or("Готовлю предпросмотр…");
+            let label = preview.error.as_deref().unwrap_or(crate::t("Готовлю предпросмотр…"));
             let galley = painter.layout(
                 label.to_owned(),
                 w::fb(12.),

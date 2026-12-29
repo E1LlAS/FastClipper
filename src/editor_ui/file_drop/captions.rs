@@ -26,7 +26,7 @@ fn timestamp(text: &str) -> Option<f64> {
 fn decode(bytes: &[u8]) -> Result<String, String> {
     if bytes.starts_with(&[255, 254]) || bytes.starts_with(&[254, 255]) {
         if bytes.len() % 2 == 1 {
-            return Err("Файл субтитров повреждён.".into());
+            return Err(crate::t("Файл субтитров повреждён.").into());
         }
         let little = bytes[0] == 255;
         let words = bytes[2..].chunks_exact(2).map(|p| {
@@ -38,17 +38,17 @@ fn decode(bytes: &[u8]) -> Result<String, String> {
         });
         return std::char::decode_utf16(words)
             .collect::<Result<_, _>>()
-            .map_err(|_| "Не удалось прочитать субтитры в UTF-16.".into());
+            .map_err(|_| crate::t("Не удалось прочитать субтитры в UTF-16.").into());
     }
     std::str::from_utf8(bytes)
         .map(|s| s.trim_start_matches('\u{feff}').to_owned())
-        .map_err(|_| "Сохрани субтитры в кодировке UTF-8 или UTF-16.".to_string())
+        .map_err(|_| crate::t("Сохрани субтитры в кодировке UTF-8 или UTF-16.").to_string())
 }
 
 fn parse(data: &[u8], duration: f64) -> Result<Vec<Phrase>, String> {
     let s = decode(data)?.replace("\r\n", "\n").replace('\r', "\n");
     if s.contains('\0') || !duration.is_finite() || duration <= 0. {
-        return Err("Проверь файл субтитров и длительность видео.".into());
+        return Err(crate::t("Проверь файл субтитров и длительность видео.").into());
     }
     let markup =
         regex::Regex::new(r"(?i)</?(?:b|u|i|v|c|lang|ruby|rt|font)(?:[. \t][^<>]*)?>|<[\d:.]+>").unwrap();
@@ -83,7 +83,7 @@ fn parse(data: &[u8], duration: f64) -> Result<Vec<Phrase>, String> {
         };
         // Count input intervals, including empty and out-of-range captions.
         block += 1;
-        let malformed = || format!("Некорректное время в блоке субтитров №{block}.");
+        let malformed = || crate::tf!("Некорректное время в блоке субтитров №{block}.");
         let t0 = timestamp(a.trim()).ok_or_else(malformed)?;
         let t1 = b
             .split_whitespace()
@@ -139,7 +139,7 @@ fn parse(data: &[u8], duration: f64) -> Result<Vec<Phrase>, String> {
             continue;
         }
         if text.len() > 32_768 || cues.len() >= MAX_CUES {
-            return Err("Слишком большой файл субтитров. Раздели его на части.".into());
+            return Err(crate::t("Слишком большой файл субтитров. Раздели его на части.").into());
         }
         cues.push(Phrase {
             t0,
@@ -148,7 +148,7 @@ fn parse(data: &[u8], duration: f64) -> Result<Vec<Phrase>, String> {
         });
     }
     if cues.is_empty() {
-        return Err("В пределах ролика нет фраз. Проверь время и формат SRT или WebVTT.".into());
+        return Err(crate::t("В пределах ролика нет фраз. Проверь время и формат SRT или WebVTT.").into());
     }
     cues.sort_by(|a, b| a.t0.total_cmp(&b.t0));
     // Keep distinct captions in display order even when their times coincide.
@@ -161,9 +161,9 @@ pub(super) fn read(file: &Path, duration: f64) -> Result<Vec<Phrase>, String> {
     let mut data = Vec::new();
     std::fs::File::open(file)
         .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut data))
-        .map_err(|_| "Нет доступа к файлу субтитров.".to_owned())?;
+        .map_err(|_| crate::t("Нет доступа к файлу субтитров.").to_owned())?;
     if data.len() as u64 > LIMIT {
-        return Err("Выбери файл субтитров до 8 МБ.".into());
+        return Err(crate::t("Выбери файл субтитров до 8 МБ.").into());
     }
     parse(&data, duration)
 }

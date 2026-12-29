@@ -4,13 +4,13 @@ use super::*;
 
 impl EditorUi {
     pub(super) fn framing_controls(&mut self, ui: &mut Ui, p: &Pal) {
-        let formats = ["9:16", "16:9", "По рамке"];
+        let formats = ["9:16", "16:9", crate::t("По рамке")];
         let mut format = match self.e.mode.as_str() { "wide" => 1, "frame" => 2, _ => 0 };
         ui.horizontal_wrapped(|ui| {
-            let title = ui.painter().layout_no_wrap("Вид клипа".into(), w::fb(w::T_TEXT), p.muted);
+            let title = ui.painter().layout_no_wrap(crate::t("Вид клипа").into(), w::fb(w::T_TEXT), p.muted);
             if title.size().x + w::seg_width(ui,&formats) - 18. + w::CTL_H + 4. + 2. * ui.spacing().item_spacing.x <= ui.available_width() {
-                ui.label(egui::RichText::new("Вид клипа").font(w::fb(w::T_TEXT)).color(p.muted))
-                    .on_hover_text("Формат всего клипа. В 9:16 вид и положение кадра можно менять по сценам.");
+                ui.label(egui::RichText::new(crate::t("Вид клипа")).font(w::fb(w::T_TEXT)).color(p.muted))
+                    .on_hover_text(crate::t("Формат всего клипа. В 9:16 вид и положение кадра можно менять по сценам."));
             }
             if w::seg_stationary(ui, p, "canvas_aspect", &formats, &mut format, 9.) {
                 self.commit_step();
@@ -22,10 +22,10 @@ impl EditorUi {
                 self.sync_scene(self.player.now_pos());
                 self.clear_frame_drag();
                 self.commit_step();
-                if !self.e.blurs.is_empty() { self.say("Проверь положение размытия после смены формата."); }
+                if !self.e.blurs.is_empty() { self.say(crate::t("Проверь положение размытия после смены формата.")); }
             }
             if w::button_dim(ui,p,"Сбросить",Kind::Soft,true,true)
-                .on_hover_text("Вернуть начальную геометрию текущего вида. Остальные сцены сохранят свои рамки.").clicked() {
+                .on_hover_text(crate::t("Вернуть начальную геометрию текущего вида. Остальные сцены сохранят свои рамки.")).clicked() {
                 self.commit_step();
                 self.e.reset_framing();
                 self.clear_frame_drag();
@@ -60,7 +60,7 @@ impl EditorUi {
                 let active = self.e.rects.get(self.e.active).filter(|r| r.name.starts_with("Камера"))
                     .or_else(|| self.e.rects.iter().find(|r| r.name.starts_with("Камера"))).map(|r| r.rect);
                 if let Some(camera) = active && w::button(ui,p,"Лицо крупно",Kind::Soft)
-                    .on_hover_text("Заполнить кадр выбранной камерой. Рамку можно уточнить на исходнике.").clicked() {
+                    .on_hover_text(crate::t("Заполнить кадр выбранной камерой. Рамку можно уточнить на исходнике.")).clicked() {
                     self.commit_step();
                     self.e.set_framing("crop");
                     self.e.crop = Some(self.e.portrait_crop(camera));
@@ -72,7 +72,7 @@ impl EditorUi {
                 if self.e.mode=="split" && self.e.rects.len()>1 {
                     let centered = self.e.center_stack && !self.e.manual_layout();
                     if w::button(ui,p,"По центру",if centered { Kind::Accent } else { Kind::Soft })
-                        .on_hover_text("Центрировать рамки только в этой сцене и сбросить их масштаб. Повторное нажатие отключает выравнивание.").clicked() {
+                        .on_hover_text(crate::t("Центрировать рамки только в этой сцене и сбросить их масштаб. Повторное нажатие отключает выравнивание.")).clicked() {
                         self.commit_step();
                         self.e.localize_framing();
                         self.e.center_stack = !centered;
@@ -85,7 +85,7 @@ impl EditorUi {
         if self.e.has_edge_background() {
             let mut blur = self.e.edges.blurred();
             if w::check(ui,p,&mut blur,"Размывать края")
-                .on_hover_text("Если выключить, вокруг кадра останутся чёрные поля. Размер и положение видео сохранятся.")
+                .on_hover_text(crate::t("Если выключить, вокруг кадра останутся чёрные поля. Размер и положение видео сохранятся."))
                 .changed() {
                 self.commit_step();
                 self.e.set_blurred_edges(blur);
@@ -96,9 +96,9 @@ impl EditorUi {
         let id = ui.scope_id().with("framing_extras");
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let busy = self.cam_job.is_some() || self.motion_job.is_some();
-        let state = if busy {"Идёт анализ"} else if !self.e.studio.follows.is_empty() || !self.e.studio.cutouts.is_empty() {"В клипе"} else {""};
-        if frame_ui::section(ui,p,"Камера и эффекты",state,open || busy)
-            .on_hover_text("Поиск вебки, ключевые кадры, слежение и удаление фона").clicked() {
+        let state = if busy {crate::t("Идёт анализ")} else if !self.e.studio.follows.is_empty() || !self.e.studio.cutouts.is_empty() {crate::t("В клипе")} else {""};
+        if frame_ui::section(ui,p,crate::t("Камера и эффекты"),state,open || busy)
+            .on_hover_text(crate::t("Поиск вебки, ключевые кадры, слежение и удаление фона")).clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_temp(id,open));
         }
@@ -108,20 +108,19 @@ impl EditorUi {
     fn camera_tools(&mut self, ui: &mut Ui, p: &Pal) {
         ui.horizontal_wrapped(|ui| {
             let eligible = self.e.size.0 > self.e.size.1 && self.cam_job.is_none();
-            if btn_if(ui, p, "Найти вебку и игру", Kind::Soft, eligible)
-                .on_hover_text("Заново определить рамки в горизонтальном исходнике").clicked() && eligible
+            if btn_if(ui, p, crate::t("Найти вебку и игру"), Kind::Soft, eligible)
+                .on_hover_text(crate::t("Заново определить рамки в горизонтальном исходнике")).clicked() && eligible
             {
                 self.start_cam(&self.e.path.clone(), true);
             }
-            ui.add_enabled_ui(self.cam_job.is_none(), |ui| {
+            ui.add_enabled(self.cam_job.is_none(), |ui: &mut Ui| {
                 w::check(ui,p,&mut self.cam_each_frame,"Покадрово")
-                    .on_hover_text("По кнопке проверит каждый кадр от начала до конца выделенного отрезка и заменит сцены рамок. Можно отменить через Ctrl+Z.");
-            });
+            }).on_hover_text(crate::t("По кнопке проверит каждый кадр от начала до конца выделенного отрезка и заменит сцены рамок. Можно отменить через Ctrl+Z."));
             if let Some(percent)=self.cam_job.as_ref().and_then(|j|j.progress.as_ref()).map(|m|m.load(Ordering::Relaxed)) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-                if w::button(ui,p,&format!("Остановить · {percent}%"),Kind::Soft).clicked(){
+                if w::button(ui,p,&crate::tf!("Остановить · {percent}%"),Kind::Soft).clicked(){
                     self.cam_job=None;
-                    self.say("Поиск остановлен. Рамки не изменились.");
+                    self.say(crate::t("Поиск остановлен. Рамки не изменились."));
                 }
             }
         });

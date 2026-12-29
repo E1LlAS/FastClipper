@@ -56,21 +56,21 @@ fn quantize(row: &Value) -> Result<Vec<i8>, String> {
     let x = row
         .as_array()
         .filter(|x| (32..=16384).contains(&x.len()))
-        .ok_or("Недопустимый размер вектора Ollama.")?;
+        .ok_or(crate::t("Недопустимый размер вектора Ollama."))?;
     let scale = x
         .iter()
         .filter_map(Value::as_f64)
         .map(f64::abs)
         .fold(0., f64::max);
     if scale < 1e-12 || !scale.is_finite() {
-        return Err("Пустой вектор Ollama.".into());
+        return Err(crate::t("Пустой вектор Ollama.").into());
     }
     x.iter()
         .map(|n| {
             n.as_f64()
                 .filter(|x| x.is_finite())
                 .map(|x| (127. * x / scale).round() as i8)
-                .ok_or("Некорректный ответ Ollama.".into())
+                .ok_or(crate::t("Некорректный ответ Ollama.").into())
         })
         .collect()
 }
@@ -118,7 +118,7 @@ impl Query {
         query.vector = query
             .embed(&[phrase.to_owned()], true, task)?
             .pop()
-            .ok_or("Пустой ответ Ollama.")?;
+            .ok_or(crate::t("Пустой ответ Ollama."))?;
         Ok(query)
     }
     fn embed(&self, texts: &[String], query: bool, task: &Control) -> Result<Vec<Vec<i8>>, String> {
@@ -140,16 +140,16 @@ impl Query {
             .client
             .post("http://127.0.0.1:11434/api/embed")
             .send_json(json!({"model":self.name,"input":inputs,"truncate":true,"keep_alive":0,"options":crate::performance::ollama_options()}))
-            .map_err(|_| "Локальная Ollama не смогла вычислить эмбеддинги.")?
+            .map_err(|_| crate::t("Локальная Ollama не смогла вычислить эмбеддинги."))?
             .body_mut()
             .with_config()
             .limit(16 * 1024 * 1024)
             .read_json::<Value>()
-            .map_err(|_| "Ошибка чтения ответа Ollama.")?;
+            .map_err(|_| crate::t("Ошибка чтения ответа Ollama."))?;
         output["embeddings"]
             .as_array()
             .filter(|a| a.len() == texts.len())
-            .ok_or("Не все фразы проиндексированы.")?
+            .ok_or(crate::t("Не все фразы проиндексированы."))?
             .iter()
             .map(quantize)
             .collect()
@@ -177,7 +177,7 @@ impl Query {
             for group in spans.chunks(16) {
                 task.wait()?;
                 task.report(
-                    format!(
+                    crate::tf!(
                         "Смысловой индекс · {} · {} / {}",
                         self.name,
                         rows.len(),

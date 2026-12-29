@@ -67,15 +67,15 @@ impl Wall {
     fn name(self) -> &'static str {
         match self {
             Self::DefaultWall => "",
-            Self::Silk => "Шёлк",
-            Self::Onyx => "Оникс",
-            Self::Tide => "Прилив",
-            Self::Platinum => "Платина",
-            Self::Graphite => "Графит",
-            Self::Wave => "Волна",
-            Self::Sunset => "Закат",
-            Self::White => "Белый",
-            Self::Black => "Чёрный",
+            Self::Silk => crate::t("Шёлк"),
+            Self::Onyx => crate::t("Оникс"),
+            Self::Tide => crate::t("Прилив"),
+            Self::Platinum => crate::t("Платина"),
+            Self::Graphite => crate::t("Графит"),
+            Self::Wave => crate::t("Волна"),
+            Self::Sunset => crate::t("Закат"),
+            Self::White => crate::t("Белый"),
+            Self::Black => crate::t("Чёрный"),
         }
     }
 

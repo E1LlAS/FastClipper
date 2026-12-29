@@ -118,12 +118,12 @@ impl App {
                 self.desk.show(Dialog::Trash);
             }
             if self.desk.imports.is_some() {
-                ui.label("Импортирую видео…");
+                ui.label(crate::t("Импортирую видео…"));
             } else if self.desk.smart == Smart::Normal {
-                ui.label("Перетащи видео из проводника");
+                ui.label(crate::t("Перетащи видео из проводника"));
             }
             if self.desk.dialog.is_none() {
-                ui.label(egui::RichText::new("F6: к карточкам").color(p.muted));
+                ui.label(egui::RichText::new(crate::t("F6: к карточкам")).color(p.muted));
             }
         });
     }
@@ -169,10 +169,10 @@ impl App {
                     self.desk.smart_group = None;
                 }
                 egui::ComboBox::from_id_salt(("smart_desktop_group", smart.label()))
-                    .selected_text(self.desk.smart_group.as_deref().unwrap_or("Все группы"))
+                    .selected_text(self.desk.smart_group.as_deref().unwrap_or(crate::t("Все группы")))
                     .show_combo(ui, |ui| {
                         if ui
-                            .fc_value(&mut self.desk.smart_group, None, "Все группы")
+                            .fc_value(&mut self.desk.smart_group, None, crate::t("Все группы"))
                             .changed()
                         {
                             self.desk.selection.clear();
@@ -191,7 +191,7 @@ impl App {
                         }
                     })
                     .response
-                    .on_hover_text("Открыть умную папку. Состав меняется вместе с библиотекой.");
+                    .on_hover_text(crate::t("Открыть умную папку. Состав меняется вместе с библиотекой."));
             }
             items = groups
                 .into_iter()
@@ -216,7 +216,7 @@ impl App {
                 "Действия",
                 if this.desk.tidy { Kind::Accent } else { Kind::Soft },
             )
-            .on_hover_text("Действия с текущей папкой")
+            .on_hover_text(crate::t("Действия с текущей папкой"))
             .clicked()
                 && show_actions
             {
@@ -366,7 +366,7 @@ impl App {
                 w::label(
                     ui,
                     p,
-                    format!("Выбрано · {}", self.desk.selection.len()),
+                    crate::tf!("Выбрано · {}", self.desk.selection.len()),
                     w::T_TEXT,
                     true,
                 );
@@ -522,9 +522,9 @@ impl App {
             ui.set_min_width(182.);
             if smart == Smart::Normal {
                 for (label, dialog) in [
-                    ("Создать папку", Dialog::Name(None, String::new(), true)),
-                    ("Добавить стримера", Dialog::Add(0, String::new(), vec![])),
-                    ("Добавить клипы", Dialog::Add(1, String::new(), vec![])),
+                    (crate::t("Создать папку"), Dialog::Name(None, String::new(), true)),
+                    (crate::t("Добавить стримера"), Dialog::Add(0, String::new(), vec![])),
+                    (crate::t("Добавить клипы"), Dialog::Add(1, String::new(), vec![])),
                 ] {
                     if ui.fc_button(label).clicked() {
                         self.desk.show(dialog);
@@ -532,21 +532,21 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.fc_button("Выровнять по сетке").clicked() {
+                if ui.fc_button(crate::t("Выровнять по сетке")).clicked() {
                     d.slots.retain(|(f, _, _)| *f != at);
                     pending.metadata_changed = true;
                     ui.close();
                 }
             }
-            if !items.is_empty() && ui.fc_button("Выделить всё").clicked() {
+            if !items.is_empty() && ui.fc_button(crate::t("Выделить всё")).clicked() {
                 self.desk.selection = items.to_vec();
                 ui.close();
             }
-            if !self.desk.selection.is_empty() && ui.fc_button("Снять выделение").clicked() {
+            if !self.desk.selection.is_empty() && ui.fc_button(crate::t("Снять выделение")).clicked() {
                 self.desk.selection.clear();
                 ui.close();
             }
-            if ui.fc_button("Корзина").clicked() {
+            if ui.fc_button(crate::t("Корзина")).clicked() {
                 self.desk.show(Dialog::Trash);
                 ui.close();
             }
@@ -563,11 +563,11 @@ impl App {
                 center,
                 Align2::CENTER_CENTER,
                 if smart == Smart::Favorite {
-                    "Нет избранных клипов"
+                    crate::t("Нет избранных клипов")
                 } else if at == 0 {
-                    "Рабочий стол пуст"
+                    crate::t("Рабочий стол пуст")
                 } else {
-                    "Папка пуста"
+                    crate::t("Папка пуста")
                 },
                 w::fb(w::T_TITLE),
                 p.text,
@@ -576,11 +576,11 @@ impl App {
                 center + vec2(0., 28.),
                 Align2::CENTER_CENTER,
                 if smart == Smart::Favorite {
-                    "Добавь клип в избранное через меню ⋯"
+                    crate::t("Добавь клип в избранное через меню ⋯")
                 } else if smart == Smart::Normal {
-                    "Перетащи видео сюда или нажми «Добавить»"
+                    crate::t("Перетащи видео сюда или нажми «Добавить»")
                 } else {
-                    "В библиотеке пока нет клипов"
+                    crate::t("В библиотеке пока нет клипов")
                 },
                 w::f(w::T_TEXT),
                 p.muted,
@@ -722,7 +722,7 @@ impl App {
         let more = ui
             .interact(rect, id.with("more"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, more.enabled(), "Ещё действия"));
+        more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, more.enabled(), crate::t("Ещё действия")));
         if r.hovered() || more.hovered() || more.has_focus() {
             let tint = if p.glass {
                 p.text
@@ -792,11 +792,11 @@ impl App {
                 }),
         );
         let sub = if count == 0 {
-            "Пусто".into()
+            crate::t("Пусто").into()
         } else {
             format!(
                 "{count} {}",
-                crate::app::count_noun(count, ["объект", "объекта", "объектов"])
+                crate::app::count_noun(count, [crate::t("объект"), crate::t("объекта"), crate::t("объектов")])
             )
         };
         r.clone().on_hover_ui(|ui| {
@@ -804,7 +804,7 @@ impl App {
             let store = self.store.lock().unwrap();
             let mut shown = 0;
             for child in d.folders.iter().filter(|f| f.parent == *k).take(6) {
-                ui.label(format!("Папка: {}", child.name));
+                ui.label(crate::tf!("Папка: {}", child.name));
                 shown += 1;
             }
             for entry in d.pins(*k).iter().take(6usize.saturating_sub(shown)) {
@@ -815,19 +815,19 @@ impl App {
                         .chain(self.editor.recording_drafts())
                         .find(|c| &c.id == key)
                         .map(clip_name)
-                        .unwrap_or_else(|| "Клип недоступен".into()),
+                        .unwrap_or_else(|| crate::t("Клип недоступен").into()),
                     Item::Channel(key) => crate::kick::slug(key).into(),
                     Item::Folder(key) => d.title(*key).into(),
                 });
                 shown += 1;
             }
             if count > shown {
-                ui.label(format!("И ещё {}", count - shown));
+                ui.label(crate::tf!("И ещё {}", count - shown));
             }
             if count == 0 {
-                ui.label("Пусто");
+                ui.label(crate::t("Пусто"));
             }
-            ui.small("Открыть: двойной щелчок или Enter");
+            ui.small(crate::t("Открыть: двойной щелчок или Enter"));
         });
         if desktop_folder_activate(ui, p, r, &title) && !toggle {
             pending.keyboard_enter = !r.clicked_by(egui::PointerButton::Primary);
@@ -946,8 +946,8 @@ impl App {
                 self.desk.selection = vec![item.clone()];
             }
         } else {
-            title = "Клип недоступен".into();
-            sub = "Ярлык в корзину".into();
+            title = crate::t("Клип недоступен").into();
+            sub = crate::t("Ярлык в корзину").into();
         }
         (title, sub)
     }
@@ -971,7 +971,7 @@ impl App {
         let sub;
         if let Some(s) = people.iter().find(|s| &s.login == key) {
             title = nick(s).to_owned();
-            desktop_tile_access(ui, p, r, &format!("Настройки стримера: {title}"));
+            desktop_tile_access(ui, p, r, &crate::tf!("Настройки стримера: {title}"));
             let rows: Vec<_> = std::iter::once(s)
                 .chain(people.iter().filter(|v| v.linked_to.as_ref() == Some(key)))
                 .collect();
@@ -1011,20 +1011,20 @@ impl App {
             }
             sub = if active {
                 if n == 0 {
-                    "В эфире · не слежу".into()
+                    crate::t("В эфире · не слежу").into()
                 } else {
-                    format!("В эфире · слежу {n}/{}", rows.len())
+                    crate::tf!("В эфире · слежу {n}/{}", rows.len())
                 }
             } else if n == 0 {
-                "Не слежу".into()
+                crate::t("Не слежу").into()
             } else {
-                format!("Слежу · {n}/{}", rows.len())
+                crate::tf!("Слежу · {n}/{}", rows.len())
             };
             if r.clicked() && !toggle {
                 self.edit_live(s.clone());
             }
         } else {
-            title = "Канал недоступен".into();
+            title = crate::t("Канал недоступен").into();
             sub = String::new();
         }
         (title, sub)
@@ -1045,7 +1045,7 @@ impl App {
         let people = &frame.people;
         let pending = &mut frame.pending;
         if let Item::Folder(k) = item
-            && ui.fc_button("Переименовать").clicked()
+            && ui.fc_button(crate::t("Переименовать")).clicked()
         {
             self.desk.show(Dialog::Name(Some(*k), title.to_owned(), true));
             ui.close();
@@ -1067,9 +1067,9 @@ impl App {
             let is_favorite = d.favorite.contains(k);
             if ui
                 .fc_button(if is_favorite {
-                    "Убрать из избранного"
+                    crate::t("Убрать из избранного")
                 } else {
-                    "В избранное"
+                    crate::t("В избранное")
                 })
                 .clicked()
             {
@@ -1081,43 +1081,43 @@ impl App {
                 pending.metadata_changed = true;
                 ui.close();
             }
-            ui.fc_menu("Цветная метка", |ui| {
+            ui.fc_menu(crate::t("Цветная метка"), |ui| {
                 for (index, (name, color)) in DESKTOP_COLORS.iter().enumerate() {
-                    if ui.fc_button(egui::RichText::new(*name).color(*color)).clicked() {
+                    if ui.fc_button(egui::RichText::new(crate::t(name)).color(*color)).clicked() {
                         d.colors.insert(k.clone(), index as u8);
                         pending.metadata_changed = true;
                         ui.close();
                     }
                 }
-                if ui.fc_button("Без метки").clicked() {
+                if ui.fc_button(crate::t("Без метки")).clicked() {
                     d.colors.remove(k);
                     pending.metadata_changed = true;
                     ui.close();
                 }
             });
-            if ui.fc_button("Выделить").clicked() {
+            if ui.fc_button(crate::t("Выделить")).clicked() {
                 if !self.desk.selection.contains(item) {
                     self.desk.selection.push(item.clone());
                 }
                 ui.close();
             }
-            if ui.fc_button("Смотреть").clicked() {
+            if ui.fc_button(crate::t("Смотреть")).clicked() {
                 if let Some(path) = c.file() {
                     open_path(path)
                 } else {
-                    self.say_err("Файл не найден")
+                    self.say_err(crate::t("Файл не найден"))
                 }
                 ui.close();
             }
-            if ui.fc_button("В проводнике").clicked() {
+            if ui.fc_button(crate::t("В проводнике")).clicked() {
                 if let Some(path) = c.file() {
                     reveal(path)
                 } else {
-                    self.say_err("Файл не найден")
+                    self.say_err(crate::t("Файл не найден"))
                 }
                 ui.close();
             }
-            if ui.fc_button("Добавить ещё в папку…").clicked() {
+            if ui.fc_button(crate::t("Добавить ещё в папку…")).clicked() {
                 self.desk.send(vec![item.clone()]);
                 ui.close();
             }
@@ -1128,7 +1128,7 @@ impl App {
                 .iter()
                 .any(|f| f.id != at && item != &Item::Folder(f.id))
                 || at != 0)
-            && ui.fc_button("Переместить…").clicked()
+            && ui.fc_button(crate::t("Переместить…")).clicked()
         {
             self.desk.show(Dialog::To(self.desk.moving(item), true));
             ui.close();
@@ -1136,11 +1136,11 @@ impl App {
         if smart == Smart::Normal
             && ui
                 .fc_button(if matches!(item, Item::Folder(_)) {
-                    "Удалить папку…"
+                    crate::t("Удалить папку…")
                 } else if at == 0 {
-                    "Убрать со стола"
+                    crate::t("Убрать со стола")
                 } else {
-                    "Ярлык в корзину"
+                    crate::t("Ярлык в корзину")
                 })
                 .clicked()
         {

@@ -61,8 +61,8 @@ impl App {
                 let source = c.src.clone();
                 self.open_editor_at(c, source, false, now);
             }
-            Err(_) if self.eng.stopped() => self.say_hint("Восстановление остановлено."),
-            Err(e) => self.say_err(friendly(format!("Клип не удалось восстановить. {e}"))),
+            Err(_) if self.eng.stopped() => self.say_hint(crate::t("Восстановление остановлено.")),
+            Err(e) => self.say_err(friendly(crate::tf!("Клип не удалось восстановить. {e}"))),
         }
     }
 
@@ -93,17 +93,17 @@ impl App {
         self.update_state = UpdateState::Idle;
         match r {
             Ok(Some(rel)) => {
-                self.say_ok(format!(
+                self.say_ok(crate::tf!(
                     "Доступна версия {}. Обновить можно в настройках на вкладке «Программа».",
                     rel.label()
                 ));
                 self.update = Some(rel);
             }
-            Ok(None) if asked => self.say_ok(format!(
+            Ok(None) if asked => self.say_ok(crate::tf!(
                 "Обновлений нет: стоит последняя версия {}.",
                 crate::update::VERSION
             )),
-            Err(e) if asked => self.say_err(format!("Не получилось проверить обновления: {e}")),
+            Err(e) if asked => self.say_err(crate::tf!("Не получилось проверить обновления: {e}")),
             _ => {}
         }
     }
@@ -112,11 +112,11 @@ impl App {
         match r {
             Ok(()) => {
                 self.update_state = UpdateState::Prepared;
-                self.say_ok("Обновление готово. Нажми «Перезапустить» для установки. Закрытие окна отменит обновление.");
+                self.say_ok(crate::t("Обновление готово. Нажми «Перезапустить» для установки. Закрытие окна отменит обновление."));
             }
             Err(e) => {
                 self.update_state = UpdateState::Failed;
-                self.say_err(format!(
+                self.say_err(crate::tf!(
                     "Обновление не поставилось: {e}. Скачай новую версию с GitHub."
                 ));
             }
@@ -128,11 +128,11 @@ impl App {
         self.token_state = match r {
             Err(e) => (e, false),
             Ok(None) => (
-                "Twitch не принял этот токен. Проверь, что он скопирован целиком и не истёк.".into(),
+                crate::t("Twitch не принял этот токен. Проверь, что он скопирован целиком и не истёк.").into(),
                 false,
             ),
             Ok(Some(i)) if !i.scopes.iter().any(|s| s == "clips:edit") => (
-                "У токена нет права clips:edit. Создай токен с этим правом и вставь его снова.".into(),
+                crate::t("У токена нет права clips:edit. Создай токен с этим правом и вставь его снова.").into(),
                 false,
             ),
             Ok(Some(i)) => {
@@ -141,8 +141,8 @@ impl App {
                 match saved {
                     Ok(()) => (self.token_text(), true),
                     Err(err) if err.kind() == std::io::ErrorKind::Unsupported =>
-                        ("Windows не смогла защитить токен. Аккаунт не подключён. Проверь доступ к профилю Windows и попробуй снова.".into(), false),
-                    Err(err) => (format!("Подключение не сохранено. {}", store::disk_hint(&err)), false),
+                        (crate::t("Windows не смогла защитить токен. Аккаунт не подключён. Проверь доступ к профилю Windows и попробуй снова.").into(), false),
+                    Err(err) => (crate::tf!("Подключение не сохранено. {}", store::disk_hint(&err)), false),
                 }
             }
         }
@@ -166,24 +166,24 @@ impl App {
 
         let notice = if superseded {
             match (result, catalog_error) {
-                (Ok(_), Some(e)) => Notice::Warning(format!(
+                (Ok(_), Some(e)) => Notice::Warning(crate::tf!(
                     "Предыдущая версия сохранена в файле. Не удалось добавить её в библиотеку. {}",
                     store::disk_hint(&e)
                 )),
                 (Ok(done), None) => {
                     self.eng.review_new(&done.clip);
                     if let Some(reason) = done.description_warning {
-                        Notice::Warning(format!(
+                        Notice::Warning(crate::tf!(
                             "Предыдущая версия сохранена без файла описания. {reason}"
                         ))
                     } else {
-                        Notice::Success("Предыдущая версия клипа добавлена в «Готовые».".into())
+                        Notice::Success(crate::t("Предыдущая версия клипа добавлена в «Готовые».").into())
                     }
                 }
                 (Err(e), _) if e == "остановлено" => {
-                    Notice::Warning("Экспорт предыдущей версии остановлен.".into())
+                    Notice::Warning(crate::t("Экспорт предыдущей версии остановлен.").into())
                 }
-                (Err(e), _) => Notice::Error(format!("Предыдущая версия не сохранилась. {e}")),
+                (Err(e), _) => Notice::Error(crate::tf!("Предыдущая версия не сохранилась. {e}")),
             }
         } else {
             self.editor.export_origin(source_id, stamp);
@@ -234,7 +234,7 @@ impl App {
             Event::EditorOpened(c) => {
                 self.want_thumb(&c);
                 if let Err(e) = self.history.opened(c) {
-                    self.say_err(format!("История не сохранилась на диске. {e}"));
+                    self.say_err(crate::tf!("История не сохранилась на диске. {e}"));
                 }
             }
             Event::NeedRestore(c) => self.open_editor(Some(c), now),
@@ -272,12 +272,20 @@ impl App {
             }
 
             Event::Edited {
+                job_id,
                 superseded,
                 source_id,
                 stamp,
                 result,
                 catalog_error,
-            } => self.finish_export(superseded, source_id, stamp, result, catalog_error),
+            } => {
+                match &result {
+                    Err(message) => self.editor.share_failed(job_id, message.clone()),
+                    Ok(done) => self.editor.share_completion(job_id,
+                        (!superseded && catalog_error.is_none()).then_some(&done.clip)),
+                }
+                self.finish_export(superseded, source_id, stamp, result, catalog_error);
+            }
         }
     }
 
@@ -293,5 +301,6 @@ impl App {
             || self.eng.reviews.snapshot().running
             || self.editor.studio_running()
             || self.editor.batch_running()
+            || self.editor.share_busy()
     }
 }

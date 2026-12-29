@@ -251,48 +251,48 @@ impl Runtime {
     }
     fn enqueue(&self, mut request: Replay) -> Result<(), &'static str> {
         if !self.running() {
-            return Err("Подключение OBS выключено.");
+            return Err(crate::t("Подключение OBS выключено."));
         }
         // Keep this guard until try_send returns. Once a disconnect marks
         // the session offline and drains the queue no old request may slip in.
         let state = self.lock();
         if !self.running() {
-            return Err("Подключение OBS выключено.");
+            return Err(crate::t("Подключение OBS выключено."));
         }
         if !state.obs.connected {
-            return Err("Нет связи с OBS. Проверь подключение.");
+            return Err(crate::t("Нет связи с OBS. Проверь подключение."));
         }
         if state.obs.changing {
-            return Err("Дождись завершения смены профиля или коллекции OBS.");
+            return Err(crate::t("Дождись завершения смены профиля или коллекции OBS."));
         }
         if state.obs.buffer_changing {
-            return Err("Дождись завершения запуска или остановки буфера OBS.");
+            return Err(crate::t("Дождись завершения запуска или остановки буфера OBS."));
         }
         match request.command {
-            Command::StartBuffer if state.obs.replay => return Err("Буфер повтора уже работает."),
+            Command::StartBuffer if state.obs.replay => return Err(crate::t("Буфер повтора уже работает.")),
             Command::StartBuffer if !state.obs.buffer_available => {
-                return Err("Включи буфер повтора в настройках вывода OBS.");
+                return Err(crate::t("Включи буфер повтора в настройках вывода OBS."));
             }
             Command::StopBuffer if !state.obs.replay || !state.obs.buffer_available => {
-                return Err("Буфер повтора уже выключен.");
+                return Err(crate::t("Буфер повтора уже выключен."));
             }
             Command::Save if !state.obs.replay => {
-                return Err("Буфер повтора выключен. Запусти его в OBS.");
+                return Err(crate::t("Буфер повтора выключен. Запусти его в OBS."));
             }
             Command::Save if state.obs.paused => {
-                return Err("Возобнови запись в OBS перед сохранением повтора.");
+                return Err(crate::t("Возобнови запись в OBS перед сохранением повтора."));
             }
             _ => {}
         }
         if self.saving.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return Err("Дождись завершения предыдущей операции с повтором.");
+            return Err(crate::t("Дождись завершения предыдущей операции с повтором."));
         }
         request.profile_generation = state.obs.profile_generation;
         request.buffer_generation = state.obs.buffer_generation;
         request.permit = Some(SavePermit(self.saving.clone()));
         self.replay
             .try_send(request)
-            .map_err(|_| "Не удалось отправить запрос повтора.")
+            .map_err(|_| crate::t("Не удалось отправить запрос повтора."))
     }
 }
 // Fail closed during startup, after vault errors and throughout a reconnect.
@@ -465,7 +465,7 @@ impl Panel {
             return;
         }
         if !self.suspend() {
-            self.error = "Дождись сохранения повтора. Подключение OBS останется активным.".into();
+            self.error = crate::t("Дождись сохранения повтора. Подключение OBS останется активным.").into();
             return;
         }
         self.error.clear();
@@ -484,7 +484,7 @@ impl Panel {
             Ok(task) => self.vault_job = Some(VaultJob { write, task }),
             Err(_) => {
                 self.locked = true;
-                self.error = "Не удалось открыть настройки OBS. Повтори попытку.".into();
+                self.error = crate::t("Не удалось открыть настройки OBS. Повтори попытку.").into();
             }
         }
     }
@@ -509,7 +509,7 @@ impl Panel {
                 self.start(eng);
             }
             Err(()) if job.write => {
-                self.error="Не удалось сохранить подключение OBS. Клипы сохраняются только на компьютере. Проверь доступ к папке профиля и повтори попытку.".into();
+                self.error=crate::t("Не удалось сохранить подключение OBS. Клипы сохраняются только на компьютере. Проверь доступ к папке профиля и повтори попытку.").into();
                 eng.emit(Event::Notice(crate::engine::Notice::Warning(
                     self.error.clone(),
                 )));
@@ -517,7 +517,7 @@ impl Panel {
             Err(()) => {
                 self.locked = true;
                 eng.emit(Event::Notice(crate::engine::Notice::Warning(
-                    "Не удалось прочитать настройки OBS. Клипы сохраняются только на компьютере. Открой «Настройки → OBS Studio» и повтори подключение.".into(),
+                    crate::t("Не удалось прочитать настройки OBS. Клипы сохраняются только на компьютере. Открой «Настройки → OBS Studio» и повтори подключение.").into(),
                 )));
             }
         }
@@ -618,16 +618,16 @@ impl Panel {
         if cfg.enabled && cfg.global {
             if crate::bindings::system_shortcut(cfg.key, cfg.modifiers) {
                 self.error =
-                    "Это сочетание мешает работе Windows или вводу текста. Выбери другое.".into();
+                    crate::t("Это сочетание мешает работе Windows или вводу текста. Выбери другое.").into();
                 return;
             }
             let Ok(store) = eng.store.try_lock() else {
                 self.error =
-                    "Настройки пока заняты. Повтори сохранение через несколько секунд.".into();
+                    crate::t("Настройки пока заняты. Повтори сохранение через несколько секунд.").into();
                 return;
             };
             if let Some(action) = store.cfg.shortcuts.global_conflict(cfg.key, cfg.modifiers) {
-                self.error = format!("Это сочетание занято действием «{action}». Выбери другое.");
+                self.error = crate::tf!("Это сочетание занято действием «{action}». Выбери другое.");
                 return;
             }
         }

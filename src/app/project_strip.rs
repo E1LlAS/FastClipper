@@ -15,7 +15,7 @@ pub(super) fn show(
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     let mut nav = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)));
     nav.spacing_mut().item_spacing.x = 4.;
-    let next = w::button(&mut nav, p, "›", Kind::Soft).on_hover_text("Следующий клип · Alt+→");
+    let next = w::button(&mut nav, p, "›", Kind::Soft).on_hover_text(crate::t("Следующий клип · Alt+→"));
     let count_text = format!("{} / {count}", active + 1);
     let font = w::fb(w::T_HINT);
     // Reserve all digits so the back button stays still across 9 → 10.
@@ -24,8 +24,8 @@ pub(super) fn show(
     let label = nav.painter().layout_no_wrap(count_text, font, p.text);
     let (r, resp) = nav.allocate_exact_size(vec2(width.max(label.size().x) + 6., w::CTL_H), Sense::hover());
     nav.painter().galley(r.center() - label.size() * 0.5, label, p.text);
-    resp.on_hover_text(format!("Клип {} из {count} · Alt+← и Alt+→", active + 1));
-    let prev = w::button(&mut nav, p, "‹", Kind::Soft).on_hover_text("Предыдущий клип · Alt+←");
+    resp.on_hover_text(crate::tf!("Клип {} из {count} · Alt+← и Alt+→", active + 1));
+    let prev = w::button(&mut nav, p, "‹", Kind::Soft).on_hover_text(crate::t("Предыдущий клип · Alt+←"));
     let mut go = if prev.clicked() { Some((active + count - 1) % count) }
         else if next.clicked() { Some((active + 1) % count) } else { None };
 

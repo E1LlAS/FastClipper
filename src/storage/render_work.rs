@@ -17,7 +17,7 @@ fn root() -> PathBuf {
 impl RenderWork {
     pub(crate) fn new() -> Result<Self, String> {
         Self::create(&root()).map_err(|e| {
-            format!(
+            crate::tf!(
                 "Не удалось создать временную папку экспорта. {}",
                 store::disk_hint(&e)
             )

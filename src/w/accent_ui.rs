@@ -133,18 +133,18 @@ fn custom_modal(ui: &mut Ui, p: &Pal, theme: &str, draft: &mut Draft) -> (bool, 
         .backdrop_color(backdrop(p)).frame(card(p).inner_margin(18)).show(ui.ctx(), |ui| {
         let width=(ui.ctx().content_rect().width()-72.).clamp(210.,354.);
         ui.set_width(width);
-        title(ui,p,"Свой цвет акцента",T_TITLE);
-        wrap(ui,p,"Выбери оттенок в палитре или введи шестизначный HEX.",T_HINT,true);
+        title(ui,p,crate::t("Свой цвет акцента"),T_TITLE);
+        wrap(ui,p,crate::t("Выбери оттенок в палитре или введи шестизначный HEX."),T_HINT,true);
         ui.horizontal_wrapped(|ui|{
             let picker=egui::color_picker::color_edit_button_srgba(ui,&mut draft.color,egui::color_picker::Alpha::Opaque);
-            picker.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,picker.enabled(),"Открыть палитру акцента"));
+            picker.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,picker.enabled(),crate::t("Открыть палитру акцента")));
             if picker.changed() {
                 draft.hex=format!("#{}",to_hex(draft.color).to_ascii_uppercase());
             }
             let hex=super::edit_field(ui,p,true,egui::TextEdit::singleline(&mut draft.hex)
                 .id_salt("accent_custom_hex").desired_width(112.)
                 .hint_text("#9146FF").font(FontId::monospace(14.)));
-            hex.widget_info(||egui::WidgetInfo::labeled(egui::Role::TextInput,hex.enabled(),"HEX цвета акцента"));
+            hex.widget_info(||egui::WidgetInfo::labeled(egui::Role::TextInput,hex.enabled(),crate::t("HEX цвета акцента")));
             if std::mem::take(&mut draft.focus_hex) { hex.request_focus(); }
             if hex.changed() && let Some(color)=parse_hex(&draft.hex) { draft.color = color; }
         });
@@ -152,11 +152,11 @@ fn custom_modal(ui: &mut Ui, p: &Pal, theme: &str, draft: &mut Draft) -> (bool, 
         let preview=palette_with(theme,&to_hex(draft.color),"");
         let (r,_)=ui.allocate_exact_size(vec2(width,CTL_H),Sense::hover());
         ui.painter().rect_filled(r,8,preview.accent);
-        ui.painter().text(r.center(),Align2::CENTER_CENTER,"Aa · Образец",fb(T_TEXT),preview.on_accent);
-        if invalid { wrap(ui,p,"Нужен код из шести букв A–F и цифр, например #9146FF.",T_HINT,false); }
+        ui.painter().text(r.center(),Align2::CENTER_CENTER,crate::t("Aa · Образец"),fb(T_TEXT),preview.on_accent);
+        if invalid { wrap(ui,p,crate::t("Нужен код из шести букв A–F и цифр, например #9146FF."),T_HINT,false); }
         ui.horizontal_wrapped(|ui| {
             cancel = button(ui,p,"Отмена",Kind::Soft).clicked();
-            apply = feature_button(ui,p,"Применить",Kind::Accent,invalid.then_some("Введи действительный HEX.")).clicked();
+            apply = feature_button(ui,p,"Применить",Kind::Accent,invalid.then_some(crate::t("Введи действительный HEX."))).clicked();
         });
     });
     (apply,cancel || result.should_close())
@@ -171,11 +171,11 @@ pub(crate) fn fixed_controls(ui: &mut Ui, p: &Pal) -> (Response, Response) {
         form_label(ui, p, "Цвет акцента", 140., false);
         ui.add_enabled_ui(false, |ui| {
             let picker = egui::ComboBox::from_id_salt("glass_fixed_tint")
-                .selected_text((chip(Chip::native(p,p.accent)), "Цвет темы"))
+                .selected_text((chip(Chip::native(p,p.accent)), crate::t("Цвет темы")))
                 .width(225.).wrap_mode(egui::TextWrapMode::Truncate)
                 .show_combo(ui, |_| ()).response.on_disabled_hover_text(FIXED_HINT);
             picker.widget_info(|| egui::WidgetInfo::labeled(
-                egui::Role::ComboBox, false, "Цвет акцента: цвет темы"));
+                egui::Role::ComboBox, false, crate::t("Цвет акцента: цвет темы")));
             let custom = button(ui, p, "Свой цвет…", Kind::Soft).on_disabled_hover_text(FIXED_HINT);
             (picker, custom)
         }).inner
@@ -196,7 +196,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
     let native=cfg.accent.is_empty();
     let effective=configured(theme,cfg);
     let shown_chip=current.map_or_else(|| Chip::native(p,effective.accent), |v| preset_chip(p,v));
-    let name=current.map_or_else(|| if native {"Цвет темы".into()} else {format!("Свой цвет #{}",cfg.accent.to_ascii_uppercase())}, |v| v.name.to_owned());
+    let name=current.map_or_else(|| if native {crate::t("Цвет темы").into()} else {crate::tf!("Свой цвет #{}",cfg.accent.to_ascii_uppercase())}, |v| crate::t(v.name).to_owned());
     let mut pick=None;
     let mut custom_trigger=None;
     ui.horizontal_wrapped(|ui| {
@@ -225,9 +225,9 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
                 // The closed trigger is the current swatch. Unselected
                 // options in the popup still get their ordinary response.
                 ui.visuals_mut().widgets.hovered=option_hover;
-                if choice(ui,p,"Цвет темы", Chip::native(p,palette(theme).accent),native) { pick=Some(None); }
+                if choice(ui,p,crate::t("Цвет темы"), Chip::native(p,palette(theme).accent),native) { pick=Some(None); }
                 for v in &PRESETS {
-                    if choice(ui,p,v.name,preset_chip(p,v),current.is_some_and(|x|x.id==v.id)){
+                    if choice(ui,p,crate::t(v.name),preset_chip(p,v),current.is_some_and(|x|x.id==v.id)){
                         pick=Some(Some(v));
                     }
                 }
@@ -236,7 +236,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
         let open=shown.inner.is_some();
         let combo=shown.response;
         ui.ctx().data_mut(|d| d.insert_temp(was_open_id,open));
-        combo.widget_info(||egui::WidgetInfo::labeled(egui::Role::ComboBox,combo.enabled(),format!("Цвет акцента: {name}")));
+        combo.widget_info(||egui::WidgetInfo::labeled(egui::Role::ComboBox,combo.enabled(),crate::tf!("Цвет акцента: {name}")));
         if combo.has_focus(){
             ui.painter().rect_stroke(combo.rect.shrink(1.),6,Stroke::new(1.5,p.text),StrokeKind::Inside);
         }
@@ -244,11 +244,11 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
             combo.request_focus();
         }
         let custom=button(ui,p,"Свой цвет…",Kind::Soft)
-            .on_hover_text("Открыть палитру и поле HEX.");
+            .on_hover_text(crate::t("Открыть палитру и поле HEX."));
         if custom.clicked() { draft=Some(Draft::new(parse_hex(&effective_hex(theme,cfg)).unwrap_or(effective.accent))); }
         custom_trigger=Some(custom);
     });
-    wrap(ui,p,"Задаёт цвет кнопок, значков, ссылок и выделения. Тема и компоновка не меняются.",T_HINT,true);
+    wrap(ui,p,crate::t("Задаёт цвет кнопок, значков, ссылок и выделения. Тема и компоновка не меняются."),T_HINT,true);
     let mut changed=false;
     if let Some(preset)=pick {
         save_preset(cfg,preset);

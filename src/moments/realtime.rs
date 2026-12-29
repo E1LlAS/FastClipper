@@ -51,7 +51,7 @@ impl Worker {
                     match outcome {
                         Ok((_, events)) => {
                             if !ready {
-                                engine.log(format!(
+                                engine.log(crate::tf!(
                                     "{login} · YAMNet · анализ работает · {}",
                                     model.device()
                                 ));
@@ -113,7 +113,7 @@ impl Watcher {
         self.worker = None;
         self.recent.clear();
         let delay = self.retry.failed(Instant::now());
-        self.fault = Some(format!(
+        self.fault = Some(crate::tf!(
             "анализ прерван · {}. Повтор через {} с.",
             crate::diagnostics::redact(&error),
             delay.as_secs()
@@ -129,7 +129,7 @@ impl Watcher {
         if !installed && self.retry.installed != Some(false) {
             self.worker = None;
             self.recent.clear();
-            engine.log(format!("{login} · YAMNet не установлена. Слежу за громкостью, анализ реакций начнётся после установки."));
+            engine.log(crate::tf!("{login} · YAMNet не установлена. Слежу за громкостью, анализ реакций начнётся после установки."));
         }
         let ready = self.retry.available(installed, now);
         if let Some(msg) = self.fault.take()
@@ -142,7 +142,7 @@ impl Watcher {
                 .last_warning
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
         {
-            engine.log(format!("{login} · YAMNet не успевает обработать звук. Пропущено фрагментов {}. Запись продолжается.",self.dropped));
+            engine.log(crate::tf!("{login} · YAMNet не успевает обработать звук. Пропущено фрагментов {}. Запись продолжается.",self.dropped));
             self.dropped = 0;
             self.last_warning = Some(now);
         }
@@ -173,7 +173,7 @@ impl Watcher {
                     return None;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.fail("Поток анализа остановился".into());
+                    self.fail(crate::t("Поток анализа остановился").into());
                     return None;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -264,7 +264,7 @@ pub fn evaluate(
     let rating = signal.rate(&opts.weights);
     let mut why = signal.reason();
     if !opts.use_chat || !chat.iter().any(|(t, _)| (t - m.event).abs() <= 180.) {
-        why.push_str(" · нет данных чата");
+        why.push_str(crate::t(" · нет данных чата"));
     }
     if m.by == "звук" && users == 0 && signal.events.labels().is_empty() {
         why = crate::score::sound_only_reason(why);

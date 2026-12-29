@@ -9,14 +9,14 @@ fn status(s: &Snapshot) -> String {
         if s.message.starts_with("Останавливаю") {
             return s.message.clone();
         }
-        format!("{} · обработано {processed} из {}", s.phase, s.total)
+        crate::tf!("{} · обработано {processed} из {}", s.phase, s.total)
     } else if s.skipped > 0 {
-        format!(
+        crate::tf!(
             "Оценено {} из {} · без изменений {}. {}",
             s.done, s.total, s.skipped, s.message
         )
     } else {
-        format!("Оценено клипов — {}", s.done)
+        crate::tf!("Оценено клипов — {}", s.done)
     }
 }
 impl App {
@@ -69,14 +69,14 @@ impl App {
             {
                 self.eng.reviews.cancel();
             }
-            w::title(ui, p, "Оценивать новые клипы", w::T_TEXT);
+            w::title(ui, p, crate::t("Оценивать новые клипы"), w::T_TEXT);
             w::help(ui, p, review::REVIEW_HELP);
             if active
                 && rating_on
                 && cfg.rate_clips
                 && !current.running
                 && w::button(ui, p, "Оценить сохранённые", Kind::Soft)
-                    .on_hover_text("Оценит новые клипы и обновит прежние оценки. Полные записи и актуальные оценки пропустит.")
+                    .on_hover_text(crate::t("Оценит новые клипы и обновит прежние оценки. Полные записи и актуальные оценки пропустит."))
                     .clicked()
             {
                 let ids = self
@@ -92,22 +92,22 @@ impl App {
             }
         });
         let state = if !cfg.neural_enabled {
-            "Включи нейросети выше"
+            crate::t("Включи нейросети выше")
         } else if bundled {
-            "На диске"
+            crate::t("На диске")
         } else if external {
-            "Через Ollama"
+            crate::t("Через Ollama")
         } else if busy {
-            "Идёт установка моделей"
+            crate::t("Идёт установка моделей")
         } else if self.model_check.state == Availability::Checking {
-            "Проверяю Ollama…"
+            crate::t("Проверяю Ollama…")
         } else {
-            "Не установлена"
+            crate::t("Не установлена")
         };
         w::wrap(
             ui,
             p,
-            format!("{} · 1,93 ГБ · {state}", review::NAME),
+            crate::tf!("{} · 1,93 ГБ · {state}", review::NAME),
             w::T_HINT,
             true,
         );
@@ -115,7 +115,7 @@ impl App {
         {
             ui.horizontal_wrapped(|ui| {
                 if w::button(ui, p, "Установить для оценки", Kind::Accent)
-                    .on_hover_text("1,93 ГБ модель и 1,43 ГБ локальная Ollama.")
+                    .on_hover_text(crate::t("1,93 ГБ модель и 1,43 ГБ локальная Ollama."))
                     .clicked()
                 {
                     self.components.model_install(ui, Some(QWEN));
@@ -127,11 +127,11 @@ impl App {
         }
         if cfg.neural_enabled {
             let info = if !active {
-                "После сохранения клипа до 3 минут. Видео остаётся на компьютере."
+                crate::t("После сохранения клипа до 3 минут. Видео остаётся на компьютере.")
             } else if crate::subs::available_model().is_some() {
-                "Кадры и речь · после сохранения клипа до 3 минут · на этом ПК"
+                crate::t("Кадры и речь · после сохранения клипа до 3 минут · на этом ПК")
             } else {
-                "Пока только кадры. Для анализа речи установи TinyASR или Whisper с модулем распознавания."
+                crate::t("Пока только кадры. Для анализа речи установи TinyASR или Whisper с модулем распознавания.")
             };
             w::wrap(ui, p, info, w::T_HINT, true);
         }
@@ -148,14 +148,14 @@ impl App {
 
     fn start_rating(&mut self, ids: Vec<String>) {
         if ids.is_empty() {
-            self.say("Нет доступных клипов для оценки.");
+            self.say(crate::t("Нет доступных клипов для оценки."));
             return;
         }
         let n = self.eng.reviews.submit(&self.store, ids);
         if n > 0 {
-            self.say(format!("Клипов в очереди на оценку — {n}."));
+            self.say(crate::tf!("Клипов в очереди на оценку — {n}."));
         } else {
-            self.say("Оценка этих клипов уже запущена.");
+            self.say(crate::t("Оценка этих клипов уже запущена."));
         }
     }
 
@@ -170,14 +170,14 @@ impl App {
         let s = self.eng.reviews.snapshot();
         let active = self.rating_ready();
         let text = if s.running {
-            format!("ИИ · {}/{}", s.done + s.skipped, s.total)
+            crate::tf!("ИИ · {}/{}", s.done + s.skipped, s.total)
         } else {
-            "Оценка ИИ".into()
+            crate::t("Оценка ИИ").into()
         };
         let resp = w::button(ui, p, &text, Kind::Soft);
         if !active {
             if resp
-                .on_hover_text("Настроить оценку клипов по кадрам и речи")
+                .on_hover_text(crate::t("Настроить оценку клипов по кадрам и речи"))
                 .clicked()
             {
                 request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
@@ -210,7 +210,7 @@ impl App {
                     .collect::<Vec<_>>();
                 if !sel.is_empty()
                     && ui
-                        .fc_button(format!("Оценить выбранные ({})", sel.len()))
+                        .fc_button(crate::tf!("Оценить выбранные ({})", sel.len()))
                         .clicked()
                 {
                     self.start_rating(sel);
@@ -218,8 +218,8 @@ impl App {
                 }
                 if !old.is_empty()
                     && ui
-                        .fc_button(format!("Обновить старые оценки ({})", old.len()))
-                        .on_hover_text("Повторно разберёт клипы из этого списка по новой шкале. Если файл недоступен, прежняя оценка сохранится.")
+                        .fc_button(crate::tf!("Обновить старые оценки ({})", old.len()))
+                        .on_hover_text(crate::t("Повторно разберёт клипы из этого списка по новой шкале. Если файл недоступен, прежняя оценка сохранится."))
                         .clicked()
                 {
                     self.start_rating(old);
@@ -227,18 +227,18 @@ impl App {
                 }
                 if !fresh.is_empty()
                     && ui
-                        .fc_button(format!("Оценить в этом списке ({})", fresh.len()))
-                        .on_hover_text("Только клипы без оценки ИИ")
+                        .fc_button(crate::tf!("Оценить в этом списке ({})", fresh.len()))
+                        .on_hover_text(crate::t("Только клипы без оценки ИИ"))
                         .clicked()
                 {
                     self.start_rating(fresh);
                     ui.close();
                 }
-                if s.running && ui.fc_button("Остановить оценку").clicked() {
+                if s.running && ui.fc_button(crate::t("Остановить оценку")).clicked() {
                     self.eng.reviews.cancel();
                     ui.close();
                 }
-                if ui.fc_button("Настройки оценки").clicked() {
+                if ui.fc_button(crate::t("Настройки оценки")).clicked() {
                     self.model_check.start();
                     request_dependency_settings(ui.ctx(), SettingsAnchor::Review);
                     ui.close();
@@ -251,9 +251,9 @@ impl App {
         let resp = w::button(ui, p, "Лучшие", if top { Kind::Accent } else { Kind::Soft });
         if resp
             .on_hover_text(if top {
-                "Вернуть порядок добавления"
+                crate::t("Вернуть порядок добавления")
             } else {
-                "Показать лучшие оценки первыми"
+                crate::t("Показать лучшие оценки первыми")
             })
             .clicked()
         {

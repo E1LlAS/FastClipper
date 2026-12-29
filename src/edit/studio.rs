@@ -162,11 +162,11 @@ impl Work<'_> {
         let eta = self.start.elapsed().as_secs_f64() * (1. - fraction) / fraction.max(1e-8);
         let suffix = if done > 0 && eta.is_finite() && done < total {
             let eta = eta.round() as usize;
-            format!(" · осталось ≈ {}:{:02}", eta / 60, eta % 60)
+            crate::tf!(" · осталось ≈ {}:{:02}", eta / 60, eta % 60)
         } else {
             String::new()
         };
-        (self.step)(format!(
+        (self.step)(crate::tf!(
             "{label} · {} из {total} · {:.0}%{suffix}",
             done,
             fraction * 100.
@@ -200,7 +200,7 @@ impl Drop for TempFile {
 /// by arbitrary paths from a project. Purging cache doesn't modify media.
 fn cache_path(key: &str, ext: &str) -> Result<PathBuf> {
     if key.len() != 64 || !key.bytes().all(|v| v.is_ascii_hexdigit()) {
-        return Err("Проверь данные обработки в проекте.".into());
+        return Err(crate::t("Проверь данные обработки в проекте.").into());
     }
     Ok(crate::storage::cache()
         .join("editor")
@@ -208,10 +208,10 @@ fn cache_path(key: &str, ext: &str) -> Result<PathBuf> {
 }
 pub(crate) fn source_key(e: &Edit, spec: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
-    let metadata = fs::metadata(&e.path).map_err(|_| "Исходное видео недоступно.")?;
+    let metadata = fs::metadata(&e.path).map_err(|_| crate::t("Исходное видео недоступно."))?;
     let time = metadata
         .modified()
-        .map_err(|_| "Не удалось проверить исходное видео.")?;
+        .map_err(|_| crate::t("Не удалось проверить исходное видео."))?;
     Ok(format!(
         "{:x}",
         Sha256::digest(format!("{}:{}:{time:?}:{spec}", e.path, metadata.len()))
@@ -221,7 +221,7 @@ pub(crate) fn source_key(e: &Edit, spec: &str) -> Result<String> {
 pub(crate) fn clip_bounds(e: &Edit, start: f64, end: f64) -> Result<(f64, f64)> {
     if !(start.is_finite() && end.is_finite() && start >= 0. && start < end && end <= e.dur + 1e-5)
     {
-        return Err("Проверь границы отрезка.".into());
+        return Err(crate::t("Проверь границы отрезка.").into());
     }
     Ok((start, end))
 }

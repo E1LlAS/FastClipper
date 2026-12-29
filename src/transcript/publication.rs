@@ -26,7 +26,7 @@ impl Retry {
 
     pub fn register(mut self, engine: &Engine) -> Outcome {
         if !self.clip.intact_outputs() {
-            self.reason="Файл клипа заменён или недоступен. Верни исходное видео для повторной регистрации.".into();
+            self.reason=crate::t("Файл клипа заменён или недоступен. Верни исходное видео для повторной регистрации.").into();
             return Outcome::Pending(self);
         }
         if !self.receipt {
@@ -60,7 +60,7 @@ impl Retry {
         w::wrap(
             ui,
             p,
-            format!("Видео готово. Библиотека не обновлена. {}", self.reason),
+            crate::tf!("Видео готово. Библиотека не обновлена. {}", self.reason),
             w::T_TEXT,
             false,
         );
@@ -75,7 +75,7 @@ impl Retry {
             w::wrap(
                 ui,
                 p,
-                "Запись для восстановления тоже недоступна. Скопируй путь перед закрытием.",
+                crate::t("Запись для восстановления тоже недоступна. Скопируй путь перед закрытием."),
                 w::T_HINT,
                 true,
             );
@@ -88,7 +88,7 @@ impl Retry {
             enabled,
             false,
         )
-        .on_hover_text("Добавить готовое видео без повторной нарезки")
+        .on_hover_text(crate::t("Добавить готовое видео без повторной нарезки"))
         .clicked()
             && enabled
     }

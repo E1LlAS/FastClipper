@@ -3,26 +3,26 @@ use super::*;
 
 impl App {
     pub(super) fn settings_models(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
-        section(ui, p, "Нейросети", |ui| {
+        section(ui, p, crate::t("Нейросети"), |ui| {
             if !cfg.neural_enabled && self.settings_anchor == Some(SettingsAnchor::Speech) {
                 self.settings_anchor = None;
                 ui.scroll_to_cursor(Some(egui::Align::Min));
             }
             ui.horizontal_wrapped(|ui| {
                 w::toggle(ui, p, &mut cfg.neural_enabled);
-                w::title(ui, p, "Использовать нейросети", w::T_TEXT);
+                w::title(ui, p, crate::t("Использовать нейросети"), w::T_TEXT);
             });
             if cfg.neural_enabled {
                 ui.horizontal_wrapped(|ui|{
-                        w::label(ui,p,"Вебка, размытие и оценка",w::T_TEXT,false);
+                        w::label(ui,p,crate::t("Вебка, размытие и оценка"),w::T_TEXT,false);
                         let mut device=usize::from(cfg.neural_cpu);
                         let selector=ui.scope(|ui|w::seg_fit(ui,p,"neural_device",&["GPU","CPU"],&mut device));
                         if selector.inner {cfg.neural_cpu=device==1;}
-                        selector.response.on_hover_text("GPU — видеокарта. CPU — центральный процессор. Если видеокарта недоступна, анализ продолжится на CPU.");
+                        selector.response.on_hover_text(crate::t("GPU — видеокарта. CPU — центральный процессор. Если видеокарта недоступна, анализ продолжится на CPU."));
                         if !cfg.neural_cpu {
-                            let note=if !store::models_dir().join("ultraface-rfb640-8f4c6592.onnx").is_file() {"Вебка на CPU · для GPU установи UltraFace"}
-                            else if crate::camfind::gpu_fallback() {"Последний поиск вебки перешёл на CPU"}
-                            else {"При сбое GPU анализ продолжится на CPU"};
+                            let note=if !store::models_dir().join("ultraface-rfb640-8f4c6592.onnx").is_file() {crate::t("Вебка на CPU · для GPU установи UltraFace")}
+                            else if crate::camfind::gpu_fallback() {crate::t("Последний поиск вебки перешёл на CPU")}
+                            else {crate::t("При сбое GPU анализ продолжится на CPU")};
                             w::label(ui,p,note,w::T_HINT,true);
                         }
                     });
@@ -31,7 +31,7 @@ impl App {
             w::wrap(
                 ui,
                 p,
-                "Выбери нужные модели ниже. Для обычного монтажа скачивать их не нужно.",
+                crate::t("Выбери нужные модели ниже. Для обычного монтажа скачивать их не нужно."),
                 w::T_HINT,
                 true,
             );
@@ -40,17 +40,17 @@ impl App {
 
     pub(super) fn settings_model_sizes(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config, active: bool) {
         {
-            section(ui, p, "Место на диске", |ui| {
+            section(ui, p, crate::t("Место на диске"), |ui| {
                 self.components.model_summary(ui, p, cfg.neural_enabled)
             });
-            section(ui, p, "Модели FastClipper", |ui| {
+            section(ui, p, crate::t("Модели FastClipper"), |ui| {
                 if self.settings_anchor == Some(SettingsAnchor::Speech) {
                     self.settings_anchor = None;
                     ui.scroll_to_cursor(Some(egui::Align::Center));
                 }
                 self.components.models_ui(ui, p, cfg.neural_enabled)
             });
-            section(ui, p, "Анализ звука и монтаж", |ui| {
+            section(ui, p, crate::t("Анализ звука и монтаж"), |ui| {
                 crate::moments::model_controls(ui, p, &self.eng, active);
                 self.storage_panel
                     .model_controls(ui, p, active, cfg.neural_enabled);
@@ -59,11 +59,11 @@ impl App {
     }
 
     pub(super) fn settings_extra_models(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
-        section(ui, p, "Отдельные компоненты", |ui| {
+        section(ui, p, crate::t("Отдельные компоненты"), |ui| {
             w::wrap(
                 ui,
                 p,
-                "SeetaFace v1.0 · 1,2 МБ · поиск вебки на CPU. Встроена в программу. Общие модели Ollama и сторонние инструменты не входят в расчёт и удаление.",
+                crate::t("SeetaFace v1.0 · 1,2 МБ · поиск вебки на CPU. Встроена в программу. Общие модели Ollama и сторонние инструменты не входят в расчёт и удаление."),
                 w::T_HINT,
                 true,
             );
@@ -71,7 +71,7 @@ impl App {
                 w::wrap(
                     ui,
                     p,
-                    "BGE-M3 · ≈ 1,2 ГБ · поиск по смыслу через Ollama. Real-ESRGAN AnimeVideo v3 ×2 · улучшение видео через Vulkan. Проверка отключена.",
+                    crate::t("BGE-M3 · ≈ 1,2 ГБ · поиск по смыслу через Ollama. Real-ESRGAN AnimeVideo v3 ×2 · улучшение видео через Vulkan. Проверка отключена."),
                     w::T_HINT,
                     true,
                 );
@@ -81,7 +81,7 @@ impl App {
                 self.settings_anchor = None;
                 ui.scroll_to_cursor(Some(egui::Align::Center));
             }
-            w::title(ui, p, "Поиск по смыслу · BGE-M3 · ≈ 1,2 ГБ · Ollama", w::T_TEXT);
+            w::title(ui, p, crate::t("Поиск по смыслу · BGE-M3 · ≈ 1,2 ГБ · Ollama"), w::T_TEXT);
             let semantic = self.editor.semantic_probe.poll(ui.ctx(), true);
             if matches!(
                 semantic,
@@ -91,13 +91,13 @@ impl App {
             }
             let message = match semantic {
                 Some(crate::edit::clip_review::SemanticAvailability::Ready) => {
-                    "Ollama и модель bge-m3 готовы. Поиск работает на этом компьютере."
+                    crate::t("Ollama и модель bge-m3 готовы. Поиск работает на этом компьютере.")
                 }
-                Some(status) => status.reason().unwrap_or("Проверяю Ollama и модель bge-m3."),
-                None => "Проверяю Ollama и модель bge-m3.",
+                Some(status) => status.reason().unwrap_or(crate::t("Проверяю Ollama и модель bge-m3.")),
+                None => crate::t("Проверяю Ollama и модель bge-m3."),
             };
             w::wrap(ui, p, message, w::T_HINT, true);
-            w::label(ui, p, "Поиск по словам доступен без модели.", w::T_HINT, true);
+            w::label(ui, p, crate::t("Поиск по словам доступен без модели."), w::T_HINT, true);
             ui.horizontal_wrapped(|ui| {
                 if semantic.is_some_and(|s| s.offers_install()) {
                     w::setup_hyperlink(ui, p, "Страница bge-m3", crate::edit::clip_review::BGE_SETUP);
@@ -121,7 +121,7 @@ impl App {
             w::title(
                 ui,
                 p,
-                "Чётче нейросетью · Real-ESRGAN AnimeVideo v3 ×2 · Vulkan",
+                crate::t("Чётче нейросетью · Real-ESRGAN AnimeVideo v3 ×2 · Vulkan"),
                 w::T_TEXT,
             );
             let upscale = crate::upscale::capability_status(ui.ctx());
@@ -137,21 +137,21 @@ impl App {
                     w::label(
                         ui,
                         p,
-                        format!("Веса модели · {:.2} МБ", size as f64 / 1e6),
+                        crate::tf!("Веса модели · {:.2} МБ", size as f64 / 1e6),
                         w::T_HINT,
                         true,
                     );
                 }
             }
             let message = if upscale.offers_install() {
-                "Скачай архив для Windows и распакуй его по пути установки. Файл .exe и папка models должны лежать рядом. Затем нажми «Проверить снова»."
+                crate::t("Скачай архив для Windows и распакуй его по пути установки. Файл .exe и папка models должны лежать рядом. Затем нажми «Проверить снова».")
             } else if let Some(reason) = upscale.state.reason() {
                 reason
             } else {
-                "Real-ESRGAN и Vulkan готовы."
+                crate::t("Real-ESRGAN и Vulkan готовы.")
             };
             w::wrap(ui, p, message, w::T_HINT, true);
-            w::label(ui, p, "Обычный экспорт работает без модели.", w::T_HINT, true);
+            w::label(ui, p, crate::t("Обычный экспорт работает без модели."), w::T_HINT, true);
             ui.horizontal_wrapped(|ui| {
                 use crate::upscale::Availability;
                 if upscale.offers_install() {

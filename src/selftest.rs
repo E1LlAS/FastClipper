@@ -39,6 +39,10 @@ impl Test {
 }
 
 fn shot(ctx: &egui::Context, dir: &std::path::Path, name: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FC_TEST_LOCALE").is_some() {
+        designer::record_ui_text(ctx, dir, name);
+    }
     let p = dir.join(format!("{name}.png"));
     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
         let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
@@ -1129,7 +1133,19 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     let plan = if std::env::var_os("FC_TEST_OBS_FIRST").is_some() { designer::OBS_FIRST } else { plan };
     #[cfg(debug_assertions)]
     let plan = if std::env::var_os("FC_TEST_OBS_DOCK").is_some() { designer::OBS_DOCK } else { plan };
-    let Some(s) = plan.get(t.step) else {
+    #[cfg(debug_assertions)]
+    let plan = if std::env::var_os("FC_TEST_PUBLISH").is_some() { designer::PUBLISH } else { plan };
+    let action = plan.get(t.step);
+    #[cfg(debug_assertions)]
+    let action = if std::env::var_os("FC_TEST_LOCALE").is_some() {
+        let publishing = std::env::var_os("FC_TEST_PUBLISH").is_some();
+        let video = std::env::var_os("FC_TEST_LOCALE_VIDEO").is_some();
+        designer::LANGUAGE.iter()
+            .chain(designer::PUBLISH.iter().filter(|_| publishing))
+            .chain(designer::EDITOR_LANGUAGE.iter().filter(|_| video))
+            .nth(t.step)
+    } else { action };
+    let Some(s) = action else {
         let _ = std::fs::write(t.dir.join("log.txt"), t.log.join("\n"));
         return true;
     };

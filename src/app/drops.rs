@@ -29,13 +29,13 @@ impl Drops{
 }
 
 fn routes(base:Target,files:&[PathBuf],loaded:bool,board:bool)->Result<Target,String>{
-    let Some(first)=files.first() else{return Err("Перетащи файл из Проводника.".into())};
+    let Some(first)=files.first() else{return Err(crate::t("Перетащи файл из Проводника.").into())};
     let route=|p:&Path| if (base==Target::Editor && !loaded)||board{base}else{base.resolve(p)};
     let target=route(first);
     for f in files{
-        if route(f)!=target{return Err("Добавляй разные типы дорожек по очереди.".into())}
+        if route(f)!=target{return Err(crate::t("Добавляй разные типы дорожек по очереди.").into())}
         if !target.accepts(f) || (board&&!crate::cinema::import::supported(f)){
-            return Err(if board{"Для вставки на дорожку выбери видео.".into()}else{format!("Поддерживаемые форматы — {}.",target.formats())})
+            return Err(if board{crate::t("Для вставки на дорожку выбери видео.").into()}else{crate::tf!("Поддерживаемые форматы — {}.",target.formats())})
         }
     }
     Ok(target)
@@ -87,7 +87,7 @@ impl App {
     pub(super) fn import_clip_files(&mut self,ui:&Ui,paths:Vec<PathBuf>){
         if paths.is_empty(){return}
         if self.drops.prompting(){self.say_hint(DROP_CHOICE);return}
-        if self.drops.preparing(){self.say_hint("Дождись завершения импорта.");return}
+        if self.drops.preparing(){self.say_hint(crate::t("Дождись завершения импорта."));return}
         self.run_files(ui,Request{target:Target::Clips,files:unique(paths),stamp:None,confirm:None,selected:0});
     }
     pub(super) fn file_drops(&mut self,ui:&mut Ui,p:&Pal,rect:Rect,now:f64){
@@ -100,8 +100,8 @@ impl App {
             1=>self.editor.file_target(position(ui),rect),
             DESKTOP_TAB=>(Target::Desktop,rect),
             _=>{
-                if dropped {self.say_hint("Перетащи видео в «Клипы», на рабочий стол или в редактор.")}
-                else{paint(ui,p,rect,"Выбери «Клипы», «Рабочий стол» или «Редактор»",false)}
+                if dropped {self.say_hint(crate::t("Перетащи видео в «Клипы», на рабочий стол или в редактор."))}
+                else{paint(ui,p,rect,crate::t("Выбери «Клипы», «Рабочий стол» или «Редактор»"),false)}
                 return
             }
         };
@@ -116,9 +116,9 @@ impl App {
         let result=if self.drops.prompting(){
             Err(DROP_CHOICE.into())
         }else if self.drops.preparing() || self.opening_editor.is_some() || self.video_tools.prompting(){
-            Err("Дождись завершения импорта.".into())
+            Err(crate::t("Дождись завершения импорта.").into())
         }else if ui.ctx().memory(|m|m.top_modal_layer()).is_some_and(|layer|self.tab!=1 || !self.editor.drop_modal_allowed(layer,base)){
-            Err("Закрой открытое окно перед импортом.".into())
+            Err(crate::t("Закрой открытое окно перед импортом.").into())
         }else if base == Target::Desktop {
             self.desk.plan_drop(&mut paths).map(|count| {
                 skipped = count;
@@ -131,7 +131,7 @@ impl App {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
             match result {
                 Ok(Target::Desktop) if skipped != 0 => {
-                    let hint = format!("Добавить видео · {}   Пропустить · {skipped}", paths.len());
+                    let hint = crate::tf!("Добавить видео · {}   Пропустить · {skipped}", paths.len());
                     paint(ui, p, zone, &hint, true);
                 }
                 Ok(target)=>paint(ui,p,zone,target.action(),true),
@@ -159,7 +159,7 @@ impl App {
     fn prompt_files(&mut self,ui:&mut Ui,p:&Pal){
         let Some(mut req)=self.drops.prompt.take() else{return};
         if self.tab!=1 || req.stamp.as_ref()!=Some(&self.editor.drop_stamp()){
-            self.say_hint("Проект изменился. Перетащи файлы ещё раз.");return
+            self.say_hint(crate::t("Проект изменился. Перетащи файлы ещё раз."));return
         }
         let select=req.target.single() && req.files.len()>1;
         let mut accept=false;
@@ -170,7 +170,7 @@ impl App {
                 w::title(ui,p,req.target.action(),w::T_TITLE);
                 if let Some(text)=req.confirm{w::wrap(ui,p,text,w::T_TEXT,false);}
                 if select{
-                    w::wrap(ui,p,"Для этой дорожки выбери один файл.",w::T_TEXT,true);
+                    w::wrap(ui,p,crate::t("Для этой дорожки выбери один файл."),w::T_TEXT,true);
                     w::modal_scroll((ui.ctx().content_rect().height()-215.).clamp(64.,190.)).show(ui,|ui|{
                         for (i,path) in req.files.iter().enumerate(){
                             let name=path.file_name().unwrap_or_default().to_string_lossy();
@@ -211,7 +211,7 @@ impl App {
             return;
         }
         if target==Target::Editor && !self.editor.prepare_close(){
-            self.say_err("Текущий проект пока нельзя закрыть. Проверь черновик и фоновые задачи.");return
+            self.say_err(crate::t("Текущий проект пока нельзя закрыть. Проверь черновик и фоновые задачи."));return
         }
         if target==Target::Clips{
             self.lists[0].search.clear();self.lists[0].kind=ORIGINAL;
@@ -220,7 +220,7 @@ impl App {
         let (tx,rx)=mpsc::channel();
         self.editor.set_drop_pending(matches!(target,Target::Media|Target::Stock|Target::Music|Target::Subtitles));
         self.drops.job=Some(Job{stamp,rx});
-        self.say(format!("Проверяю файлы · {}",files.len()));
+        self.say(crate::tf!("Проверяю файлы · {}",files.len()));
         let ctx=ui.ctx().clone();
         self.eng.start(move|e|{
             let result=if matches!(target,Target::Editor|Target::Clips){
@@ -236,7 +236,7 @@ impl App {
     fn apply_files(&mut self,ui:&Ui,now:f64){
         let Some(job)=self.drops.job.as_ref() else{return};
         let result=match job.rx.try_recv(){
-            Ok(x)=>x,Err(TryRecvError::Disconnected)=>Err("Импорт прервался. Попробуй ещё раз.".into()),
+            Ok(x)=>x,Err(TryRecvError::Disconnected)=>Err(crate::t("Импорт прервался. Попробуй ещё раз.").into()),
             Err(TryRecvError::Empty)=>{ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));return}
         };
         let job=self.drops.job.take().unwrap();
@@ -245,13 +245,13 @@ impl App {
         let changed=job.stamp.as_ref().is_some_and(|s|self.tab!=1 || self.editor.on_board() || self.opening_editor.is_some() || self.video_tools.waiting() || self.draft_open_choice.is_some() || &self.editor.drop_stamp()!=s);
         match result {
             Err(message)=>self.say_err(message),
-            Ok(Ready::Assets(_)) if changed=>self.say_hint("Проект изменился. Чтобы добавить файл, перетащи его ещё раз."),
+            Ok(Ready::Assets(_)) if changed=>self.say_hint(crate::t("Проект изменился. Чтобы добавить файл, перетащи его ещё раз.")),
             Ok(Ready::Assets(data))=>{let result=self.editor.apply_drop(data,job.stamp);self.say_ok(result);}
             Ok(Ready::Clips{files,added,invalid})=>{
-                let mut msg=format!("Добавлено в «Клипы» · {added}");
-                if files.len()>added{msg+=&format!("   Уже в библиотеке · {}",files.len()-added)}
-                if invalid>0{msg+=&format!("   Недоступно · {invalid}")}
-                if changed{self.say_hint(format!("{msg}. Текущий проект остался открыт."));return}
+                let mut msg=crate::tf!("Добавлено в «Клипы» · {added}");
+                if files.len()>added{msg+=&crate::tf!("   Уже в библиотеке · {}",files.len()-added)}
+                if invalid>0{msg+=&crate::tf!("   Недоступно · {invalid}")}
+                if changed{self.say_hint(crate::tf!("{msg}. Текущий проект остался открыт."));return}
                 if self.tab==1 && open{
                     if files.len()==1{self.open_editor(files.first().cloned(),now)}
                     else { self.open_editor_group(files, now); return; }
@@ -264,19 +264,19 @@ impl App {
 
 fn video_error(single: Option<&std::path::Path>, available:bool)->String {
     if !available {
-        return "Не найден FFmpeg. Положи проверенный ffmpeg.exe рядом с FastClipper и повтори импорт.".into();
+        return crate::t("Не найден FFmpeg. Положи проверенный ffmpeg.exe рядом с FastClipper и повтори импорт.").into();
     }
     let Some(path)=single else {
-        return "Не удалось открыть выбранные видео. Проверь доступ к файлам и формат.".into();
+        return crate::t("Не удалось открыть выбранные видео. Проверь доступ к файлам и формат.").into();
     };
     let name=path.file_name().unwrap_or_default().to_string_lossy();
     let mut label:String=name.chars().filter(|c|!c.is_control()).take(52).collect();
     if name.chars().count()>52 { label.push('…'); }
     let reason=match std::fs::File::open(path) {
-        Err(err) if err.kind()==std::io::ErrorKind::NotFound=>"Файл перемещён или удалён. Выбери его заново.",
-        Err(_)=>"Нет доступа к файлу. Проверь права и закрой приложения, которые его блокируют.",
-        Ok(file) if file.metadata().is_ok_and(|m|m.len()==0)=>"Файл пуст. Дождись окончания записи или скачай видео заново.",
-        Ok(_)=>"Не читается видеодорожка. Проверь, что файл скачан целиком и воспроизводится.",
+        Err(err) if err.kind()==std::io::ErrorKind::NotFound=>crate::t("Файл перемещён или удалён. Выбери его заново."),
+        Err(_)=>crate::t("Нет доступа к файлу. Проверь права и закрой приложения, которые его блокируют."),
+        Ok(file) if file.metadata().is_ok_and(|m|m.len()==0)=>crate::t("Файл пуст. Дождись окончания записи или скачай видео заново."),
+        Ok(_)=>crate::t("Не читается видеодорожка. Проверь, что файл скачан целиком и воспроизводится."),
     };
     format!("«{label}». {reason}")
 }
@@ -286,19 +286,19 @@ fn catalog(engine:&Engine,files:Vec<PathBuf>)->Result<Ready,String>{
     let files=files.into_iter().take_while(|_| !engine.stopped())
         .filter(|p|seen.insert(crate::store::path_key(p))).collect::<Vec<_>>();
     let count=files.len();
-    if engine.stopped(){return Err("Импорт отменён.".into())}
+    if engine.stopped(){return Err(crate::t("Импорт отменён.").into())}
     if crate::ff::ffmpeg().is_none(){return Err(video_error(None,false));}
     let single=if count==1{files.first().cloned()}else{None};
     let rows=desktop::desktop_imports(files.into_iter().take_while(|_|!engine.stopped()));
-    if engine.stopped(){return Err("Импорт отменён.".into())}
+    if engine.stopped(){return Err(crate::t("Импорт отменён.").into())}
     let invalid=count-rows.len();
     if rows.is_empty(){return Err(video_error(single.as_deref(),true))}
     let keys=crate::store::ImportKeys::for_batch(&engine.store,&rows);
-    if engine.stopped(){return Err("Импорт отменён.".into())}
+    if engine.stopped(){return Err(crate::t("Импорт отменён.").into())}
     let (clips, batch) = {
         let mut s = engine.store.lock().unwrap();
         let batch = s.import_batch(rows, &keys)
-            .map_err(|e|format!("Не удалось сохранить импорт. {}",store::disk_hint(&e)))?;
+            .map_err(|e|crate::tf!("Не удалось сохранить импорт. {}",store::disk_hint(&e)))?;
         let by_id: std::collections::HashMap<_,_> = s.clips.iter().map(|c| (&c.id, c)).collect();
         let clips = batch.ids.iter().filter_map(|id| by_id.get(id).copied().cloned()).collect();
         (clips, batch)

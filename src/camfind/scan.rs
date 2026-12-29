@@ -192,7 +192,7 @@ pub(crate) fn scan_frames(
     progress: &AtomicUsize,
 ) -> Result<Vec<(f64, Layout)>, String> {
     if !a.is_finite() || !b.is_finite() || b <= a {
-        return Err("Проверь границы отрезка.".into());
+        return Err(crate::t("Проверь границы отрезка.").into());
     }
     let _ai = crate::performance::acquire_ai_while(&||active.load(Ordering::Relaxed))?;
     let mut det = Finder::new();
@@ -217,7 +217,7 @@ pub(crate) fn scan_frames(
             result => return result,
         }
     }
-    Err("Поиск остановлен.".into())
+    Err(crate::t("Поиск остановлен.").into())
 }
 
 const DECODE_ERROR: &str = "Не удалось прочитать все кадры. Рамки сохранены.";
@@ -280,7 +280,7 @@ fn decode(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped()))
-        .map_err(|_| "Не удалось запустить FFmpeg.")?;
+        .map_err(|_| crate::t("Не удалось запустить FFmpeg."))?;
     let mut out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -369,13 +369,13 @@ fn decode(
     let _ = log.join();
     scan.flush();
     if scan.scenes.len() > 96 {
-        return Err("Слишком много смен кадра. Выбери отрезок короче.".into());
+        return Err(crate::t("Слишком много смен кадра. Выбери отрезок короче.").into());
     }
     if !complete || !ok || last.is_none() {
         return Err(DECODE_ERROR.into());
     }
     if scan.scenes.is_empty() {
-        return Err("Вебка не распознана. Оставил текущие рамки.".into());
+        return Err(crate::t("Вебка не распознана. Оставил текущие рамки.").into());
     }
     Ok(scan.scenes)
 }

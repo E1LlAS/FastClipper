@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "fastclipper"
-version = "1.1.1+1"
+version = "1.1.1+2"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -1169,6 +1169,7 @@ dependencies = [
  "eframe",
  "egui",
  "epaint",
+ "fc-locale",
  "flate2",
  "image",
  "native-tls",
@@ -1207,6 +1208,13 @@ name = "fax"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
+
+[[package]]
+name = "fc-locale"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "fdeflate"

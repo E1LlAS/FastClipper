@@ -37,7 +37,7 @@ impl EditorUi {
                 let open = disclosure(
                     ui,
                     p,
-                    "Личные данные",
+                    crate::t("Личные данные"),
                     &mut self.studio.open_privacy,
                     count > 0,
                 );
@@ -74,7 +74,7 @@ impl EditorUi {
         if number(
             ui,
             p,
-            "Чувствительность",
+            crate::t("Чувствительность"),
             &mut sensitivity,
             0.,
             100.,
@@ -87,7 +87,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Windows OCR работает локально. В проекте сохраняются маски без распознанного текста.",
+                crate::t("Windows OCR работает локально. В проекте сохраняются маски без распознанного текста."),
                 w::T_HINT,
                 true,
             );
@@ -96,43 +96,43 @@ impl EditorUi {
         combo(
             ui,
             p,
-            "Скрыть",
+            crate::t("Скрыть"),
             &mut shield.style,
             &[
-                (privacy::Style::Blur, "Размытием"),
-                (privacy::Style::Mosaic, "Мозаикой"),
-                (privacy::Style::Fill, "Чёрной заливкой"),
+                (privacy::Style::Blur, crate::t("Размытием")),
+                (privacy::Style::Mosaic, crate::t("Мозаикой")),
+                (privacy::Style::Fill, crate::t("Чёрной заливкой")),
             ],
         );
         if shield.style != privacy::Style::Fill {
-            number(ui, p, "Сила", &mut shield.strength, 1., 100., 1., " %");
+            number(ui, p, crate::t("Сила"), &mut shield.strength, 1., 100., 1., " %");
         }
-        number(ui, p, "Отступ", &mut options.pad, 0., 80., 1., " пкс");
+        number(ui, p, crate::t("Отступ"), &mut options.pad, 0., 80., 1., crate::t(" пкс"));
         number(
             ui,
             p,
-            "До появления",
+            crate::t("До появления"),
             &mut options.before,
             0.,
             5.,
             0.05,
-            " с",
+            crate::t(" с"),
         );
         number(
             ui,
             p,
-            "После исчезновения",
+            crate::t("После исчезновения"),
             &mut options.after,
             0.,
             5.,
             0.05,
-            " с",
+            crate::t(" с"),
         );
         let ocr = options.has_text();
         let (from, to) = self.scope(ui, p, Task::Privacy);
         let ready = self.studio_progress(ui, p, Task::Privacy, ocr);
         ui.horizontal_wrapped(|ui| {
-            if btn_if(ui, p, "Найти данные", Kind::Accent, ready && from < to).clicked()
+            if btn_if(ui, p, crate::t("Найти данные"), Kind::Accent, ready && from < to).clicked()
             {
                 let options = self.studio.privacy.clone();
                 self.studio_start(Task::Privacy, ocr, move |e, work| {
@@ -140,7 +140,7 @@ impl EditorUi {
                         .map(|found| Outcome::Privacy(from, to, found))
                 });
             }
-            if btn_if(ui, p, "Своя маска", Kind::Soft, self.e.dur > 0.).clicked() {
+            if btn_if(ui, p, crate::t("Своя маска"), Kind::Soft, self.e.dur > 0.).clicked() {
                 self.add_private([0.24, 0.43, 0.76, 0.57], self.player.now_pos());
             }
         });
@@ -165,7 +165,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Обведи участок на результате или потяни за край маски. Поправка действует на всей её траектории.",
+                crate::t("Обведи участок на результате или потяни за край маски. Поправка действует на всей её траектории."),
                 w::T_HINT,
                 true,
             );
@@ -198,7 +198,7 @@ impl EditorUi {
         w::label(
             ui,
             p,
-            format!("{} из {} · {}", idx + 1, count, area.kind.label()),
+            crate::tf!("{} из {} · {}", idx + 1, count, area.kind.label()),
             w::T_HINT,
             false,
         );
@@ -206,7 +206,7 @@ impl EditorUi {
         let layout = self.e.privacy_layout();
         if area.layout.as_ref() != Some(&layout) {
             ui.add(egui::Label::new(egui::RichText::new(
-                "Проверь положение маски на всём отрезке. После изменения кадра она может не закрывать данные."
+                crate::t("Проверь положение маски на всём отрезке. После изменения кадра она может не закрывать данные.")
             ).font(w::f(w::T_HINT)).color(p.danger)).wrap());
             ui.horizontal_wrapped(|ui| {
                 if w::button(ui, p, "К маске", Kind::Soft).clicked() {
@@ -225,13 +225,13 @@ impl EditorUi {
         let mut remove = false;
         let mut merge = false;
         ui.horizontal_wrapped(|ui| {
-            if btn_if(ui, p, "Назад", Kind::Soft, idx > 0).clicked() {
+            if btn_if(ui, p, crate::t("Назад"), Kind::Soft, idx > 0).clicked() {
                 self.select_private(idx.saturating_sub(1));
             }
             if w::button(ui, p, "Показать", Kind::Soft).clicked() {
                 self.select_private(idx);
             }
-            if btn_if(ui, p, "Вперёд", Kind::Soft, idx + 1 < count).clicked() {
+            if btn_if(ui, p, crate::t("Вперёд"), Kind::Soft, idx + 1 < count).clicked() {
                 self.select_private(idx + 1);
             }
         });
@@ -239,12 +239,12 @@ impl EditorUi {
         let hi = (range.1 - min).max(0.);
         let lo = (range.0 + min).min(self.e.dur);
         for (title, v, start, end) in [
-            ("С", &mut range.0, 0., hi),
-            ("До", &mut range.1, lo, self.e.dur),
+            (crate::t("С"), &mut range.0, 0., hi),
+            (crate::t("До"), &mut range.1, lo, self.e.dur),
         ] {
             ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, title, 28., true);
-                w::stepper(ui, p, v, 0.1, start, end, 2, " с");
+                w::stepper(ui, p, v, 0.1, start, end, 2, crate::t(" с"));
                 if w::button(ui, p, "Здесь", Kind::Soft).clicked() {
                     *v = self.player.now_pos().clamp(start, end);
                 }
@@ -254,7 +254,7 @@ impl EditorUi {
             merge = btn_if(
                 ui,
                 p,
-                "Объединить со следующей",
+                crate::t("Объединить со следующей"),
                 Kind::Soft,
                 idx + 1 < count,
             )

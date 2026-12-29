@@ -170,7 +170,7 @@ impl Studio {
         };
         let result = match work.receiver.try_recv() {
             Ok(answer) => answer,
-            Err(crossbeam_channel::TryRecvError::Disconnected) => Err("Обработка прервана.".into()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err(crate::t("Обработка прервана.").into()),
             Err(crossbeam_channel::TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(150));
                 return;
@@ -213,10 +213,10 @@ impl Studio {
             }
             Ok(Done::Clip(Outcome::Pending(item), edit)) => {
                 self.retry.push((item, edit));
-                self.error="Видео готово, но запись в библиотеку не удалась. Повтори запись в окне поиска или карты.".into();
+                self.error=crate::t("Видео готово, но запись в библиотеку не удалась. Повтори запись в окне поиска или карты.").into();
             }
             Ok(Done::Clip(Outcome::Added(clip), edit)) => {
-                self.status = "Клип сохранён в библиотеке.".into();
+                self.status = crate::t("Клип сохранён в библиотеке.").into();
                 if edit && !closing {
                     self.close();
                     eng.emit(Event::OpenEditor(clip));
@@ -243,7 +243,7 @@ impl Studio {
         let known = self.known.clone();
         self.start(
             engine,
-            "Проверяю сохранённые расшифровки",
+            crate::t("Проверяю сохранённые расшифровки"),
             true,
             move |e, task| {
                 catalog::recover(known_sources(e, known), task);
@@ -263,7 +263,7 @@ impl Studio {
         self.results = Default::default();
         self.start(
             eng,
-            "Ищу по расшифровкам",
+            crate::t("Ищу по расшифровкам"),
             true,
             move |e, task| {
                 catalog::recover(known_sources(e, known), task);
@@ -275,7 +275,7 @@ impl Studio {
         let (model, lang) = (self.model, self.language);
         self.start(
             eng,
-            "Подготавливаю расшифровки",
+            crate::t("Подготавливаю расшифровки"),
             true,
             move |engine, task| {
                 let label = catalog::index(engine, sources, model, lang, task)?;
@@ -294,14 +294,14 @@ impl Studio {
     fn change(&mut self, eng: &Engine, entry: Entry) {
         self.start(
             eng,
-            "Обновляю расшифровки",
+            crate::t("Обновляю расшифровки"),
             true,
             move |_, task| {
-                catalog::check_date(&entry.info.date,"Дата записи")?;
+                catalog::check_date(&entry.info.date,crate::t("Дата записи"))?;
                 entry.save()?;
                 Ok(Done::Catalog(
                     catalog::inspect(task)?.0,
-                    "Настройки записи сохранены.".into(),
+                    crate::t("Настройки записи сохранены.").into(),
                 ))
             },
         );
@@ -327,7 +327,7 @@ impl Studio {
         let cfg = eng.cfg();
         self.start(
             eng,
-            "Открываю карту активности",
+            crate::t("Открываю карту активности"),
             false,
             move |engine, task| {
                 let data = heat::analyze(engine, info, force, task)?;
@@ -362,7 +362,7 @@ impl Studio {
         let until = view.play_until(at).min(at + 45.);
         self.start(
             eng,
-            "Подготавливаю видео",
+            crate::t("Подготавливаю видео"),
             false,
             move |engine, task| {
                 let media = heat::media(engine, &info, &version, at, until, task)?;
@@ -388,7 +388,7 @@ impl Studio {
         }
         self.start(
             eng,
-            "Сохраняю выбранный отрезок",
+            crate::t("Сохраняю выбранный отрезок"),
             false,
             move |engine, task| {
                 task.wait()?;
@@ -422,7 +422,7 @@ impl Studio {
     fn load_marks(&mut self, engine: &Engine) {
         self.start(
             engine,
-            "Проверяю отметки зрителей",
+            crate::t("Проверяю отметки зрителей"),
             false,
             |_, _| Ok(Done::Marks(marks::all())),
         );
@@ -435,13 +435,13 @@ impl Studio {
         self.map = None;
         self.start(
             eng,
-            "Сопоставляю метку с записью",
+            crate::t("Сопоставляю метку с записью"),
             false,
             move |engine, task| {
                 let (info, at) = resolve_mark(&mark, task)?;
                 let data = heat::analyze(engine, info, false, task)?;
                 if at >= data.duration {
-                    return Err("Метка за пределами доступной записи.".into());
+                    return Err(crate::t("Метка за пределами доступной записи.").into());
                 }
                 Ok(Done::Map(data, None, at, mark.before, mark.after))
             },
@@ -467,7 +467,7 @@ impl Studio {
     }
     pub fn marks_button(&mut self, ui: &mut Ui, p: &Pal, eng: &Engine) {
         if w::button(ui, p, "Метки чата", Kind::Soft)
-            .on_hover_text("Команды зрителей, сохранившие отметку или клип")
+            .on_hover_text(crate::t("Команды зрителей, сохранившие отметку или клип"))
             .clicked()
         {
             self.switch(eng, MARKS);
@@ -486,14 +486,14 @@ impl Studio {
                 submit = w::button(ui, p, "Поиск", Kind::Soft).clicked();
                 if wide {
                     index = w::button(ui, p, "Расшифровки", Kind::Soft)
-                        .on_hover_text("Добавить файлы и подготовить речь для поиска по всем записям")
+                        .on_hover_text(crate::t("Добавить файлы и подготовить речь для поиска по всем записям"))
                         .clicked();
                 }
             },
         );
         if !wide {
             index = w::button(ui, p, "Расшифровки", Kind::Soft)
-                        .on_hover_text("Добавить файлы и подготовить речь для поиска по всем записям")
+                        .on_hover_text(crate::t("Добавить файлы и подготовить речь для поиска по всем записям"))
                         .clicked();
         }
         if submit || index || r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -511,7 +511,7 @@ impl Studio {
         if !self.open
             && !self.retry.is_empty()
             && ui
-                .link(format!("Ждут записи в библиотеку · {}", self.retry.len()))
+                .link(crate::tf!("Ждут записи в библиотеку · {}", self.retry.len()))
                 .clicked()
         {
             self.open = true;
@@ -567,9 +567,9 @@ impl Studio {
                         self.switch(eng, tab);
                     }
                     let label = if self.work.is_some() {
-                        "Свернуть"
+                        crate::t("Свернуть")
                     } else {
-                        "Закрыть"
+                        crate::t("Закрыть")
                     };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if w::button(ui, p, label, Kind::Ghost).clicked() {
@@ -608,7 +608,7 @@ impl Studio {
                                         w::label(
                                             ui,
                                             p,
-                                            "Пауза после текущего шага",
+                                            crate::t("Пауза после текущего шага"),
                                             w::T_HINT,
                                             true,
                                         );
@@ -632,7 +632,7 @@ impl Studio {
                             let (item, edit) = self.retry.remove(i);
                             self.start(
                                 eng,
-                                "Обновляю библиотеку",
+                                crate::t("Обновляю библиотеку"),
                                 false,
                                 move |engine, _| Ok(Done::Clip(item.register(engine), edit)),
                             );
@@ -662,11 +662,11 @@ impl Studio {
 
 fn choice(ui: &mut Ui, id: &str, items: &[&str], index: &mut usize, width: f32) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(items[*index])
+        .selected_text(crate::t(items[*index]))
         .width(width)
         .show_combo(ui, |ui| {
             for (i, &item) in items.iter().enumerate() {
-                ui.fc_value(index, i, item);
+                ui.fc_value(index, i, crate::t(item));
             }
         });
 }
@@ -699,7 +699,7 @@ fn known_sources(eng: &Engine, mut known: Vec<Info>) -> Vec<Info> {
                 .to_string_lossy()
                 .into_owned()
         } else {
-            format!("Запись · {}", c.login)
+            crate::tf!("Запись · {}", c.login)
         };
         known.push(Info {
             source,
@@ -714,11 +714,11 @@ fn known_sources(eng: &Engine, mut known: Vec<Info>) -> Vec<Info> {
 fn resolve_mark(m: &Mark, task: &Control) -> Result<(Info, f64), String> {
     let offset = m
         .offset()
-        .ok_or("Время начала эфира неизвестно. Для этой метки доступно только время по часам.")?;
+        .ok_or(crate::t("Время начала эфира неизвестно. Для этой метки доступно только время по часам."))?;
     if let Some(id) = &m.youtube_id {
         let url = format!("https://www.youtube.com/watch?v={id}");
         if crate::yt_preview::video_id(&url) != Some(id.as_str()) {
-            return Err("Адрес записи неизвестен.".into());
+            return Err(crate::t("Адрес записи неизвестен.").into());
         }
         return Ok((
             Info::new(Source::YouTube(url), m.title.clone()),
@@ -736,7 +736,7 @@ fn resolve_mark(m: &Mark, task: &Control) -> Result<(Info, f64), String> {
             return Ok((Info::from_vod(&v), (m.at - start) as f64));
         }
     }
-    Err("Среди последних 30 записей нет подходящего эфира. Возможно, трансляция ещё идёт или запись недоступна.".into())
+    Err(crate::t("Среди последних 30 записей нет подходящего эфира. Возможно, трансляция ещё идёт или запись недоступна.").into())
 }
 
 #[cfg(test)]

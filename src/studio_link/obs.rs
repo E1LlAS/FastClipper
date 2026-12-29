@@ -71,13 +71,13 @@ impl State {
     }
     fn record(&mut self, on: bool, paused: bool, announce: bool) {
         if announce && self.recording != on {
-            self.message = format!(
+            self.message = crate::tf!(
                 "{} · Запись {}",
                 chrono::Local::now().format("%H:%M:%S"),
                 if on {
-                    "началась"
+                    crate::t("началась")
                 } else {
-                    "завершена"
+                    crate::t("завершена")
                 }
             );
         }
@@ -224,12 +224,12 @@ impl Session {
         let mut data = json!({"rpcVersion":1,"eventSubscriptions":EVENTS});
         let hello = s.read(Instant::now() + TIME)?;
         if hello["op"] != 0 {
-            return Err("Сервер не поддерживает OBS WebSocket 5");
+            return Err(crate::t("Сервер не поддерживает OBS WebSocket 5"));
         }
         let auth = &hello["d"]["authentication"];
         if !auth.is_null() {
             if config.password.is_empty() {
-                return Err("Укажи пароль сервера OBS WebSocket");
+                return Err(crate::t("Укажи пароль сервера OBS WebSocket"));
             }
             data["authentication"] = authentication(
                 &config.password,
@@ -241,9 +241,9 @@ impl Session {
         s.send(json!({"op":1,"d":data}))?;
         let answer = s
             .read(Instant::now() + TIME)
-            .map_err(|_| "OBS отклонила подключение. Проверь пароль.")?;
+            .map_err(|_| crate::t("OBS отклонила подключение. Проверь пароль."))?;
         if answer["op"] != 2 || answer["d"]["negotiatedRpcVersion"] != 1 {
-            return Err("OBS не подтвердила подключение");
+            return Err(crate::t("OBS не подтвердила подключение"));
         }
         // A minimized UI can miss every disconnected frame. On reconnect
         // invalidate held actions even when the new buffer looks identical.
@@ -570,7 +570,7 @@ impl Session {
         self.dirty |= self.updated;
         self.updated = false;
         self.track(Instant::now());
-        self.state.status = "Подключено".into();
+        self.state.status = crate::t("Подключено").into();
         Ok(())
     }
     fn buffer_status(&mut self) -> R<()> {
@@ -737,7 +737,7 @@ impl Session {
                     request.answer(Reply::Uncertain);
                     if r.running() {
                         eng.emit(Event::Notice(Notice::Warning(
-                            "Состояние OBS изменилось. Запрос отменён.".into(),
+                            crate::t("Состояние OBS изменилось. Запрос отменён.").into(),
                         )));
                     }
                     continue;
@@ -747,7 +747,7 @@ impl Session {
                     let Some(permit) = eng.files.processing() else {
                         request.answer(Reply::Refused);
                         eng.emit(Event::Notice(Notice::Warning(
-                            "Хранилище занято. Повтори сохранение после окончания операции.".into(),
+                            crate::t("Хранилище занято. Повтори сохранение после окончания операции.").into(),
                         )));
                         continue;
                     };
@@ -778,7 +778,7 @@ impl Session {
                     request.answer(Reply::Uncertain);
                     if r.running() {
                         eng.emit(Event::Notice(Notice::Warning(
-                            "OBS ответила поздно или буфер изменился. Запрос отменён.".into(),
+                            crate::t("OBS ответила поздно или буфер изменился. Запрос отменён.").into(),
                         )));
                     }
                     continue;
@@ -793,18 +793,18 @@ impl Session {
                     self.publish();
                     let notice = match result {
                         Ok(()) if start => Notice::Success(
-                            "Буфер работает. Через несколько секунд можно сохранить первый повтор.".into(),
+                            crate::t("Буфер работает. Через несколько секунд можно сохранить первый повтор.").into(),
                         ),
-                        Ok(()) => Notice::Success("Буфер повтора остановлен.".into()),
+                        Ok(()) => Notice::Success(crate::t("Буфер повтора остановлен.").into()),
                         Err(OFF | DECLINED) if start => Notice::Warning(
-                            "OBS не запустила буфер. Проверь «Настройки → Вывод → Включить буфер повтора» в OBS и попробуй снова.".into(),
+                            crate::t("OBS не запустила буфер. Проверь «Настройки → Вывод → Включить буфер повтора» в OBS и попробуй снова.").into(),
                         ),
-                        Err(OFF) => Notice::Warning("Буфер повтора уже выключен или недоступен.".into()),
-                        Err(DECLINED) => Notice::Warning("OBS не подтвердила остановку буфера.".into()),
-                        Err(PAUSE) => Notice::Warning("Состояние OBS изменилось. Проверь буфер.".into()),
+                        Err(OFF) => Notice::Warning(crate::t("Буфер повтора уже выключен или недоступен.").into()),
+                        Err(DECLINED) => Notice::Warning(crate::t("OBS не подтвердила остановку буфера.").into()),
+                        Err(PAUSE) => Notice::Warning(crate::t("Состояние OBS изменилось. Проверь буфер.").into()),
                         Err(reason) => {
                             eng.emit(Event::Notice(Notice::Warning(
-                                "OBS не подтвердила команду. Проверь состояние буфера.".into(),
+                                crate::t("OBS не подтвердила команду. Проверь состояние буфера.").into(),
                             )));
                             return Err(reason);
                         }
@@ -815,7 +815,7 @@ impl Session {
                 if self.state.paused {
                     request.answer(Reply::Refused);
                     eng.emit(Event::Notice(Notice::Warning(
-                        "Возобнови запись в OBS перед сохранением повтора.".into(),
+                        crate::t("Возобнови запись в OBS перед сохранением повтора.").into(),
                     )));
                     continue;
                 }
@@ -893,11 +893,11 @@ pub(super) fn run(r: &Arc<Runtime>, eng: &Engine, rx: mpsc::Receiver<Replay>) {
                 };
                 process::status(found)
             } else {
-                e
+                crate::t(e)
             };
             r.lock()
                 .obs
-                .lost(format!("{reason} Повтор через {delay} с."));
+                .lost(crate::tf!("{reason} Повтор через {delay} с."));
             // A pending action is tied to this session and must never be
             // replayed after another OBS instance starts on the same port.
             while let Ok(request) = rx.try_recv() {

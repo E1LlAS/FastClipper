@@ -291,11 +291,11 @@ impl External {
         let video = c.options.bg == Background::Video;
         if self.path != path {
             if !Path::new(path).is_file() {
-                return Err("Проверь путь к фону вебки.".into());
+                return Err(crate::t("Проверь путь к фону вебки.").into());
             }
             let (duration, (w, h), _) = crate::ff::probe(path);
             if w == 0 || h == 0 || (video && duration <= 0.) {
-                return Err("Не удалось открыть собственный фон камеры.".into());
+                return Err(crate::t("Не удалось открыть собственный фон камеры.").into());
             }
             let k = (1080. / w.max(h) as f64).min(1.);
             *self = Self {
@@ -338,7 +338,7 @@ impl External {
                 false,
             )?
             .next(stop)?
-            .ok_or("Не удалось прочитать изображение фона.")?;
+            .ok_or(crate::t("Не удалось прочитать изображение фона."))?;
             self.frame = Some((w, h, rgb));
             self.shown = Some(0);
         } else {
@@ -363,7 +363,7 @@ impl External {
                     if self.frame.is_some() {
                         break;
                     }
-                    return Err("Не удалось прочитать кадр видеофона.".into());
+                    return Err(crate::t("Не удалось прочитать кадр видеофона.").into());
                 };
                 self.frame = Some((w, h, rgb));
                 self.shown = Some(self.shown.map_or(0, |v| v + 1));
@@ -386,7 +386,7 @@ impl Renderer {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers as usize)
             .build()
-            .map_err(|_| "Не удалось выделить потоки для рамок.")?;
+            .map_err(|_| crate::t("Не удалось выделить потоки для рамок."))?;
         Ok(Self {
             mattes: HashMap::new(),
             pool,
@@ -401,13 +401,13 @@ impl Renderer {
     ) -> Result<Frame> {
         let (w, h) = scene.size;
         if w == 0 || h == 0 || w.saturating_mul(h) > 40_000_000 {
-            return Err("Неподдерживаемый размер кадра.".into());
+            return Err(crate::t("Неподдерживаемый размер кадра.").into());
         }
         if frame.0 == 0
             || frame.1 == 0
             || frame.0.saturating_mul(frame.1).saturating_mul(3) != frame.2.len()
         {
-            return Err("Не удалось прочитать кадр.".into());
+            return Err(crate::t("Не удалось прочитать кадр.").into());
         }
         let mut out = vec![0; w * h * 3];
         let mut active = Vec::new();
@@ -668,7 +668,7 @@ impl Export<'_> {
         check(self.stop)?;
         (self.frames)(offset.saturating_add(i), all);
         if i == 1 || i.is_multiple_of(15) || i == total {
-            (self.step)(format!("{label} · {i} из {total} кадров"));
+            (self.step)(crate::tf!("{label} · {i} из {total} кадров"));
         }
         Ok(())
     }
@@ -725,10 +725,10 @@ impl Export<'_> {
             let (_, _, out) = render.frame(&scene, &(w, h, rgb), None, self.stop)?;
             encoder.write(out, self.stop)?;
             n += 1;
-            self.report("Композиция камеры", n, total, 0, all)?;
+            self.report(crate::t("Композиция камеры"), n, total, 0, all)?;
         }
         if n == 0 || n + 1 < total {
-            return Err("Не удалось собрать все кадры камеры.".into());
+            return Err(crate::t("Не удалось собрать все кадры камеры.").into());
         }
         encoder.finish(self.stop)?;
         Ok(path)
@@ -800,7 +800,7 @@ impl Export<'_> {
                 || a.points.is_empty()
                 || a.points.iter().any(|p| !super::rect_valid(p.1))
         }) {
-            return Err("Проверь области личных данных перед экспортом.".into());
+            return Err(crate::t("Проверь области личных данных перед экспортом.").into());
         }
         order.sort_by(|&i, &j| shield.areas[i].from.total_cmp(&shield.areas[j].from));
         let path = self.work.join("privacy.mkv");
@@ -827,7 +827,7 @@ impl Export<'_> {
             active.retain(|&j| shield.areas[j].to > at);
             encoder.write(mask_pixels(shield, &active, at, w, h), self.stop)?;
             self.report(
-                "Личные данные",
+                crate::t("Личные данные"),
                 i + 1,
                 count,
                 offset,

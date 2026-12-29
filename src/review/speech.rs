@@ -65,11 +65,11 @@ pub(super) fn guard(text: &str, r: &mut Review) {
         r.marks[0] = 0;
         r.marks[1] = 0;
         r.evidence = if promo {
-            "Рекламный призыв без отдельного события."
+            crate::t("Рекламный призыв без отдельного события.")
         } else if setup {
-            "Проверка звука."
+            crate::t("Проверка звука.")
         } else {
-            "В речи не хватило слов, чтобы понять событие."
+            crate::t("В речи не хватило слов, чтобы понять событие.")
         }
         .into();
     } else if raw.ends_with('…') || raw.ends_with("...") {

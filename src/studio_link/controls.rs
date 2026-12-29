@@ -34,18 +34,18 @@ impl Panel {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         if self.vault_job.as_ref().is_some_and(|job| !job.write) {
-            w::wrap(ui, p, "Проверяю подключение OBS…", w::T_HINT, true);
+            w::wrap(ui, p, crate::t("Проверяю подключение OBS…"), w::T_HINT, true);
             return;
         }
         if self.locked && (self.saving_replay() || self.vault_job.is_some()) {
-            w::wrap(ui, p, "Завершаю сохранение…", w::T_HINT, true);
+            w::wrap(ui, p, crate::t("Завершаю сохранение…"), w::T_HINT, true);
             return;
         }
         if self.locked {
             w::wrap(
                 ui,
                 p,
-                "Не удалось прочитать подключение OBS. Автоматические моменты пока сохраняются только на компьютере.",
+                crate::t("Не удалось прочитать подключение OBS. Автоматические моменты пока сохраняются только на компьютере."),
                 w::T_TEXT,
                 false,
             );
@@ -62,7 +62,7 @@ impl Panel {
                 w::wrap(
                     ui,
                     p,
-                    "Будут удалены только настройки OBS.",
+                    crate::t("Будут удалены только настройки OBS."),
                     w::T_HINT,
                     true,
                 );
@@ -124,7 +124,7 @@ impl Panel {
         match action {
             Action::Replay | Action::Start => {
                 self.error = if self.form.obs != self.saved.obs {
-                    "Сначала сохрани настройки OBS.".into()
+                    crate::t("Сначала сохрани настройки OBS.").into()
                 } else if let Some(r) = self.runtime.as_ref().filter(|_| self.saved.obs.enabled) {
                     r.enqueue(if matches!(action, Action::Start) {
                         Replay::start_buffer()
@@ -135,7 +135,7 @@ impl Panel {
                     .unwrap_or_default()
                     .into()
                 } else {
-                    "Нет связи с OBS.".into()
+                    crate::t("Нет связи с OBS.").into()
                 };
                 return;
             }
@@ -154,14 +154,14 @@ impl Panel {
         // Keep the text edit independent of changing status messages and button widths.
         ui.push_id("obs_credentials", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                w::title(ui, p, "WebSocket на этом компьютере", w::T_TEXT);
+                w::title(ui, p, crate::t("WebSocket на этом компьютере"), w::T_TEXT);
                 ui.horizontal(|ui| {
-                    w::label(ui, p, "Порт", w::T_TEXT, false);
+                    w::label(ui, p, crate::t("Порт"), w::T_TEXT, false);
                     w::number(
                         ui,
                         egui::DragValue::new(&mut self.form.obs.port).range(1..=65535),
                     );
-                    w::label(ui, p, "Пароль", w::T_TEXT, false);
+                    w::label(ui, p, crate::t("Пароль"), w::T_TEXT, false);
                     let width = (ui.available_width() - 24.).clamp(50., 250.);
                     w::input_ex(
                         ui,
@@ -183,51 +183,51 @@ impl Panel {
         let busy = matches!(step, Step::Saving | Step::Writing);
         let (heading, hint) = match step {
             Step::Connect => (
-                "Шаг 1 из 3 · Подключи OBS",
-                "Запусти OBS на этом ПК. В меню «Сервис → Настройки сервера WebSocket» включи сервер и перенеси сюда его порт и пароль. Для проверки эфир не нужен.",
+                crate::t("Шаг 1 из 3 · Подключи OBS"),
+                crate::t("Запусти OBS на этом ПК. В меню «Сервис → Настройки сервера WebSocket» включи сервер и перенеси сюда его порт и пароль. Для проверки эфир не нужен."),
             ),
             Step::Retry => (
-                "Шаг 1 из 3 · Нет связи с OBS",
-                "Открой OBS и сверь порт и пароль в меню «Сервис → Настройки сервера WebSocket».",
+                crate::t("Шаг 1 из 3 · Нет связи с OBS"),
+                crate::t("Открой OBS и сверь порт и пароль в меню «Сервис → Настройки сервера WebSocket»."),
             ),
             Step::SaveSettings => (
-                "Настройки OBS изменены",
-                "Чтобы сохранить повтор с новыми настройками, сначала примени изменения.",
+                crate::t("Настройки OBS изменены"),
+                crate::t("Чтобы сохранить повтор с новыми настройками, сначала примени изменения."),
             ),
             Step::Switching if s.buffer_changing => {
-                ("Буфер переключается…", "Жду подтверждения от OBS.")
+                (crate::t("Буфер переключается…"), crate::t("Жду подтверждения от OBS."))
             }
             Step::Switching => (
-                "OBS меняет коллекцию или профиль",
-                "Дождись завершения смены коллекции сцен или профиля.",
+                crate::t("OBS меняет коллекцию или профиль"),
+                crate::t("Дождись завершения смены коллекции сцен или профиля."),
             ),
             Step::Buffer => (
-                "Шаг 2 из 3 · OBS подключена",
-                "В OBS открой «Настройки → Вывод», включи буфер повтора и нажми «Применить». Для минутных клипов задай длительность от 60 секунд.",
+                crate::t("Шаг 2 из 3 · OBS подключена"),
+                crate::t("В OBS открой «Настройки → Вывод», включи буфер повтора и нажми «Применить». Для минутных клипов задай длительность от 60 секунд."),
             ),
             Step::Start => (
-                "Шаг 2 из 3 · Запусти буфер",
-                "OBS будет запоминать последние секунды игры. Запусти буфер, затем нажми «Сохранить повтор».",
+                crate::t("Шаг 2 из 3 · Запусти буфер"),
+                crate::t("OBS будет запоминать последние секунды игры. Запусти буфер, затем нажми «Сохранить повтор»."),
             ),
             Step::Paused => (
-                "Запись на паузе",
-                "Возобнови запись в OBS, чтобы сохранить повтор.",
+                crate::t("Запись на паузе"),
+                crate::t("Возобнови запись в OBS, чтобы сохранить повтор."),
             ),
             Step::Ready => (
-                "Шаг 3 из 3 · Буфер работает",
-                "Для проверки подожди несколько секунд и сохрани повтор. Найдёшь его в разделе «Клипы» по названию «Повтор OBS».",
+                crate::t("Шаг 3 из 3 · Буфер работает"),
+                crate::t("Для проверки подожди несколько секунд и сохрани повтор. Найдёшь его в разделе «Клипы» по названию «Повтор OBS»."),
             ),
             Step::Saving if !self.imports.busy() => (
-                "Жду ответа OBS…",
-                "Состояние буфера обновится автоматически.",
+                crate::t("Жду ответа OBS…"),
+                crate::t("Состояние буфера обновится автоматически."),
             ),
             Step::Saving => (
-                "Сохраняю повтор…",
-                "Дождись добавления видео в «Клипы». Настройки снова станут доступны после сохранения.",
+                crate::t("Сохраняю повтор…"),
+                crate::t("Дождись добавления видео в «Клипы». Настройки снова станут доступны после сохранения."),
             ),
             Step::Writing => (
-                "Сохраняю настройки OBS…",
-                "Подожди, пока FastClipper обновит подключение.",
+                crate::t("Сохраняю настройки OBS…"),
+                crate::t("Подожди, пока FastClipper обновит подключение."),
             ),
         };
         w::title(ui, p, heading, w::T_HEAD);
@@ -237,11 +237,11 @@ impl Panel {
         }
         let mut action = None;
         let primary = match step {
-            Step::Connect => Some(("Сохранить и подключить OBS", Action::Connect)),
-            Step::Retry => Some(("Переподключить OBS", Action::Connect)),
-            Step::SaveSettings => Some(("Сохранить настройки OBS", Action::Apply)),
-            Step::Start => Some(("Запустить буфер повтора", Action::Start)),
-            Step::Ready => Some(("Сохранить повтор", Action::Replay)),
+            Step::Connect => Some((crate::t("Сохранить и подключить OBS"), Action::Connect)),
+            Step::Retry => Some((crate::t("Переподключить OBS"), Action::Connect)),
+            Step::SaveSettings => Some((crate::t("Сохранить настройки OBS"), Action::Apply)),
+            Step::Start => Some((crate::t("Запустить буфер повтора"), Action::Start)),
+            Step::Ready => Some((crate::t("Сохранить повтор"), Action::Replay)),
             _ => None,
         };
         if let Some((label, command)) = primary {
@@ -253,7 +253,7 @@ impl Panel {
                     w::label(
                         ui,
                         p,
-                        format!("Последние {} с", self.saved.obs.seconds),
+                        crate::tf!("Последние {} с", self.saved.obs.seconds),
                         w::T_HINT,
                         true,
                     );
@@ -263,7 +263,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Вернись сюда, чтобы запустить буфер. Если кнопка не появилась, запусти его в главном окне OBS.",
+                crate::t("Вернись сюда, чтобы запустить буфер. Если кнопка не появилась, запусти его в главном окне OBS."),
                 w::T_HINT,
                 true,
             );
@@ -278,24 +278,24 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Эфир {} · Запись {} · Буфер {}",
                     if s.streaming {
-                        "идёт"
+                        crate::t("идёт")
                     } else {
-                        "выключен"
+                        crate::t("выключен")
                     },
                     if s.paused {
-                        "на паузе"
+                        crate::t("на паузе")
                     } else if s.recording {
-                        "идёт"
+                        crate::t("идёт")
                     } else {
-                        "остановлена"
+                        crate::t("остановлена")
                     },
                     if s.replay {
-                        "включён"
+                        crate::t("включён")
                     } else {
-                        "выключен"
+                        crate::t("выключен")
                     }
                 ),
                 w::T_HINT,
@@ -304,7 +304,7 @@ impl Panel {
             if !s.scene.is_empty() {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("Сцена · {}", s.scene))
+                        egui::RichText::new(crate::tf!("Сцена · {}", s.scene))
                             .font(w::f(w::T_HINT))
                             .color(p.muted),
                     )
@@ -338,7 +338,7 @@ impl Panel {
                 });
             }
             if self.allow_reset {
-                w::wrap(ui, p, "Удалить пароль, выбор вебки и настройки повторов? События снова будут обрабатываться по обычным настройкам канала.", w::T_HINT, true);
+                w::wrap(ui, p, crate::t("Удалить пароль, выбор вебки и настройки повторов? События снова будут обрабатываться по обычным настройкам канала."), w::T_HINT, true);
                 ui.horizontal_wrapped(|ui| {
                     if w::button(ui, p, "Удалить настройки OBS", Kind::Soft).clicked() {
                         action = Some(Action::Forget);
@@ -351,7 +351,7 @@ impl Panel {
             self.replay_options(ui, p, eng, state);
             self.webcam(ui, p, s);
             if self.form.obs != self.saved.obs {
-                let label = if self.form.obs.enabled {"Сохранить изменения"} else {"Сохранить без подключения"};
+                let label = if self.form.obs.enabled {crate::t("Сохранить изменения")} else {crate::t("Сохранить без подключения")};
                 if w::button(ui, p, label, Kind::Soft).clicked() {
                     action = Some(Action::Apply);
                 }
@@ -366,7 +366,7 @@ impl Panel {
     fn webcam(&mut self, ui: &mut Ui, p: &Pal, s: &obs::State) {
         if s.connected && !s.changing {
             ui.separator();
-            w::title(ui, p, "Вебка для монтажа", w::T_TEXT);
+            w::title(ui, p, crate::t("Вебка для монтажа"), w::T_TEXT);
             ui.horizontal_wrapped(|ui| {
                 if ui.is_enabled()
                     && !self.selected_scene.is_empty()
@@ -381,13 +381,13 @@ impl Panel {
                 egui::ComboBox::from_id_salt("inspect_scene")
                     .truncate()
                     .selected_text(if picked.is_empty() {
-                        format!("Сейчас · {}", s.scene)
+                        crate::tf!("Сейчас · {}", s.scene)
                     } else {
                         picked.clone()
                     })
                     .show_combo(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        ui.fc_value(&mut picked, String::new(), "Текущая сцена");
+                        ui.fc_value(&mut picked, String::new(), crate::t("Текущая сцена"));
                         for (n, _) in s.scenes.iter() {
                             ui.fc_value(&mut picked, n.to_owned(), n);
                         }
@@ -408,20 +408,20 @@ impl Panel {
                 egui::ComboBox::from_id_salt("webcam_in_scene")
                     .truncate()
                     .selected_text(if selected.is_empty() {
-                        "Выбери источник вебки"
+                        crate::t("Выбери источник вебки")
                     } else {
                         selected.as_str()
                     })
                     .show_combo(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        ui.fc_value(selected, String::new(), "Автопоиск вебки");
+                        ui.fc_value(selected, String::new(), crate::t("Автопоиск вебки"));
                         if let Some((_, sources)) = s.scenes.iter().find(|(n, _)| n == scene) {
                             for source in sources {
                                 let info = if !source.enabled {
-                                    "скрыт".into()
+                                    crate::t("скрыт").into()
                                 } else if let Some([l, t, r, b]) = source.rect {
                                     let [width, height] = s.canvas;
-                                    format!(
+                                    crate::tf!(
                                         "{:.0} × {:.0} пикс. · X {:.0}, Y {:.0}",
                                         width * (r - l),
                                         height * (b - t),
@@ -429,7 +429,7 @@ impl Panel {
                                         t * height
                                     )
                                 } else {
-                                    "вне кадра".into()
+                                    crate::t("вне кадра").into()
                                 };
                                 ui.fc_value(
                                     selected,
@@ -441,7 +441,7 @@ impl Panel {
                     })
                     .response
                     .on_hover_text(if selected.is_empty() {
-                        "Выбери источник вебки"
+                        crate::t("Выбери источник вебки")
                     } else {
                         selected.as_str()
                     });
@@ -449,7 +449,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Выбор сохраняет расположение камеры в повторах. Сцена и источники в OBS остаются без изменений.",
+                crate::t("Выбор сохраняет расположение камеры в повторах. Сцена и источники в OBS остаются без изменений."),
                 w::T_HINT,
                 true,
             );
@@ -458,7 +458,7 @@ impl Panel {
 
     fn replay_options(&mut self, ui: &mut Ui, p: &Pal, eng: &Engine, state: &State) {
         ui.separator();
-        w::title(ui, p, "Длина клипа из повтора", w::T_TEXT);
+        w::title(ui, p, crate::t("Длина клипа из повтора"), w::T_TEXT);
         let mut i = if self.custom_length {
             4
         } else {
@@ -480,12 +480,12 @@ impl Panel {
             }
         }
         if i == 4 {
-            w::slider_u32(ui, &mut self.form.obs.seconds, 1, 120, " с");
+            w::slider_u32(ui, &mut self.form.obs.seconds, 1, 120, crate::t(" с"));
         }
         w::wrap(
             ui,
             p,
-            "Длину буфера задай в OBS. Если в нём меньше видео, FastClipper сохранит доступную часть. Оригинал останется в папке записей OBS.",
+            crate::t("Длину буфера задай в OBS. Если в нём меньше видео, FastClipper сохранит доступную часть. Оригинал останется в папке записей OBS."),
             w::T_HINT,
             true,
         );
@@ -494,11 +494,11 @@ impl Panel {
     }
     fn automatic_events(&mut self, ui: &mut Ui, p: &Pal, eng: &Engine) {
         ui.separator();
-        w::title(ui, p, "Автоматические повторы по событиям", w::T_TEXT);
+        w::title(ui, p, crate::t("Автоматические повторы по событиям"), w::T_TEXT);
         w::wrap(
             ui,
             p,
-            "Кнопка и горячая клавиша сохраняют повтор вручную. Здесь выбирается, что делать при событиях на твоём канале. По умолчанию действует режим Twitch.",
+            crate::t("Кнопка и горячая клавиша сохраняют повтор вручную. Здесь выбирается, что делать при событиях на твоём канале. По умолчанию действует режим Twitch."),
             w::T_HINT,
             true,
         );
@@ -512,38 +512,38 @@ impl Panel {
         if self.form.obs.mode != 0 {
             let login = &mut self.form.obs.login;
             ui.horizontal_wrapped(|ui| {
-                w::label(ui, p, "Мой канал", w::T_TEXT, false);
+                w::label(ui, p, crate::t("Мой канал"), w::T_TEXT, false);
                 egui::ComboBox::from_id_salt("my-channel")
                     .truncate()
                     .selected_text(if login.is_empty() {
-                        "Выбери из отслеживаемых"
+                        crate::t("Выбери из отслеживаемых")
                     } else {
                         login.as_str()
                     })
                     .show_combo(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        ui.fc_value(login, String::new(), "Без привязки");
+                        ui.fc_value(login, String::new(), crate::t("Без привязки"));
                         if let Ok(store) = eng.store.try_lock() {
                             for s in store.cfg.streamers.iter().filter(|s| s.watch) {
                                 ui.fc_value(login, s.login.clone(), &s.login);
                             }
                         } else {
-                            ui.label("Обновляю список каналов…");
+                            ui.label(crate::t("Обновляю список каналов…"));
                             ui.ctx().request_repaint_after(Duration::from_millis(150));
                         }
                     })
                     .response
                     .on_hover_text(if login.is_empty() {
-                        "Выбери из отслеживаемых"
+                        crate::t("Выбери из отслеживаемых")
                     } else {
                         login.as_str()
                     });
             });
             for (i, key) in [
-                "Голосовая команда",
-                "Всплеск в чате",
-                "Эмоциональная реакция",
-                "Команда зрителей",
+                crate::t("Голосовая команда"),
+                crate::t("Всплеск в чате"),
+                crate::t("Эмоциональная реакция"),
+                crate::t("Команда зрителей"),
             ]
             .iter()
             .enumerate()
@@ -551,11 +551,11 @@ impl Panel {
                 w::check(ui, p, &mut self.form.obs.signals[i], key);
             }
             let hint = if self.form.obs.login.is_empty() || !self.form.obs.signals.contains(&true) {
-                "Выбери свой канал и события. Остальные события обрабатываются по обычным настройкам эфира."
+                crate::t("Выбери свой канал и события. Остальные события обрабатываются по обычным настройкам эфира.")
             } else if self.form.obs.mode == 1 {
-                "Для выбранных событий клипы Twitch не создаются даже после отключения OBS. Чтобы вернуть обычный режим, выбери «Twitch» и сохрани настройки."
+                crate::t("Для выбранных событий клипы Twitch не создаются даже после отключения OBS. Чтобы вернуть обычный режим, выбери «Twitch» и сохрани настройки.")
             } else {
-                "Если буфер недоступен, клип Twitch создаётся только при подключённом аккаунте и разрешении на создание клипов. При потере подтверждения повторно ничего не отправляем."
+                crate::t("Если буфер недоступен, клип Twitch создаётся только при подключённом аккаунте и разрешении на создание клипов. При потере подтверждения повторно ничего не отправляем.")
             };
             w::wrap(ui, p, hint, w::T_HINT, true);
         }
@@ -567,11 +567,11 @@ impl Panel {
                 ui,
                 p,
                 &mut cfg.global,
-                &format!("Сохранить {} с по горячей клавише", cfg.seconds),
+                &crate::tf!("Сохранить {} с по горячей клавише", cfg.seconds),
             );
             if cfg.global {
                 let key = if self.key_listening {
-                    "Нажми сочетание…".into()
+                    crate::t("Нажми сочетание…").into()
                 } else {
                     shortcuts::label(cfg.key, cfg.modifiers)
                 };
@@ -619,7 +619,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Ctrl, Alt или Shift вместе с буквой, цифрой или F-клавишей. Esc отменяет выбор.",
+                crate::t("Ctrl, Alt или Shift вместе с буквой, цифрой или F-клавишей. Esc отменяет выбор."),
                 w::T_HINT,
                 true,
             );

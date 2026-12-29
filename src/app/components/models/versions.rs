@@ -44,7 +44,7 @@ impl Offer {
             || !matches(&self.source, old.hash, Some(old.bytes), stop)
         {
             check(stop)?;
-            return Err("Состав моделей изменился. Проверь версии ещё раз.".into());
+            return Err(crate::t("Состав моделей изменился. Проверь версии ещё раз.").into());
         }
         if crate::twitch::download_space::available_on(&root)
             .ok()
@@ -52,7 +52,7 @@ impl Offer {
             .is_some_and(|bytes| bytes < self.next.bytes)
         {
             return Err(
-                "Недостаточно места для установки новой модели. Прежняя модель сохранена.".into(),
+                crate::t("Недостаточно места для установки новой модели. Прежняя модель сохранена.").into(),
             );
         }
         check(stop)
@@ -118,15 +118,15 @@ impl Report {
 
     fn headline(&self) -> &'static str {
         if self.offer.is_some() {
-            "Доступно обновление набора Whisper"
+            crate::t("Доступно обновление набора Whisper")
         } else if self.deferred {
-            "Установка обновления отложена"
+            crate::t("Установка обновления отложена")
         } else if !self.unknown.is_empty() {
-            "Есть неподтверждённые файлы"
+            crate::t("Есть неподтверждённые файлы")
         } else if self.verified.is_empty() && self.prior.is_empty() {
-            "Модели FastClipper не установлены"
+            crate::t("Модели FastClipper не установлены")
         } else {
-            "Обновлений в этом каталоге нет"
+            crate::t("Обновлений в этом каталоге нет")
         }
     }
 
@@ -135,7 +135,7 @@ impl Report {
             w::wrap(
                 ui,
                 p,
-                "Изменилась папка моделей. Проверь версии ещё раз.",
+                crate::t("Изменилась папка моделей. Проверь версии ещё раз."),
                 w::T_HINT,
                 true,
             );
@@ -145,7 +145,7 @@ impl Report {
         w::wrap(
             ui,
             p,
-            format!(
+            crate::tf!(
                 "Проверка {} · Совпадают с каталогом — {} · Прежних наборов — {} · Не подтверждены — {}",
                 self.checked_at,
                 self.verified.len(),
@@ -160,7 +160,7 @@ impl Report {
             w::wrap(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Прежний набор — {}. Для Whisper доступна {} ({}). Прежний файл останется на месте. Для распознавания нужен Whisper CLI.",
                     update.previous.version,
                     next.spec.label,
@@ -172,9 +172,9 @@ impl Report {
             let mut take = false;
             ui.horizontal_wrapped(|ui| {
                 if !store::neural() {
-                    w::label(ui, p, "Для установки включи нейросети", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Для установки включи нейросети"), w::T_HINT, true);
                 } else if free.or(self.free).is_some_and(|f| f < next.bytes) {
-                    w::label(ui, p, "Недостаточно места для установки", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Недостаточно места для установки"), w::T_HINT, true);
                 } else if w::button(ui, p, "Установить рядом", Kind::Accent).clicked()
                 {
                     take = true;
@@ -192,7 +192,7 @@ impl Report {
             w::wrap(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Не удалось подтвердить по SHA-256 · {}. Файлы сохранены.",
                     self.unknown.join(", ")
                 ),
@@ -202,17 +202,17 @@ impl Report {
         }
         if !self.verified.is_empty() || !self.prior.is_empty() || !self.missing.is_empty() {
             let label = if self.expanded {
-                "Скрыть версии"
+                crate::t("Скрыть версии")
             } else {
-                "Показать версии"
+                crate::t("Показать версии")
             };
             if w::button(ui, p, label, Kind::Ghost).clicked() {
                 self.expanded = !self.expanded;
             }
             if self.expanded {
-                Revision::group(ui, p, "Совпадают с каталогом", &self.verified);
-                Revision::group(ui, p, "В прежних выпусках FastClipper", &self.prior);
-                Revision::group(ui, p, "Нет в папке FastClipper", &self.missing);
+                Revision::group(ui, p, crate::t("Совпадают с каталогом"), &self.verified);
+                Revision::group(ui, p, crate::t("В прежних выпусках FastClipper"), &self.prior);
+                Revision::group(ui, p, crate::t("Нет в папке FastClipper"), &self.missing);
             }
         }
         None
@@ -229,7 +229,7 @@ pub(super) fn scan(tools: &Path, progress: &Progress) -> R<Report> {
     let step = |label: &str| -> R<()> {
         check(stop)?;
         if let Ok(mut text) = progress.current.lock() {
-            *text = format!("Сверяю с каталогом · {label}");
+            *text = crate::tf!("Сверяю с каталогом · {label}");
         }
         Ok(())
     };
@@ -238,7 +238,7 @@ pub(super) fn scan(tools: &Path, progress: &Progress) -> R<Report> {
         step(s.label)?;
         let revision = Revision {
             label: if s.name == SPEECH {
-                "Модуль Whisper b5907"
+                crate::t("Модуль Whisper b5907")
             } else {
                 s.label
             },
@@ -284,7 +284,7 @@ pub(super) fn scan(tools: &Path, progress: &Progress) -> R<Report> {
     }
     check(stop)?;
     if model_versions::checked_root(tools)? != report.root {
-        return Err("Папка моделей изменилась во время проверки. Проверь версии ещё раз.".into());
+        return Err(crate::t("Папка моделей изменилась во время проверки. Проверь версии ещё раз.").into());
     }
     if report.offer.is_some() {
         report.free = crate::twitch::download_space::available_on(&report.root)

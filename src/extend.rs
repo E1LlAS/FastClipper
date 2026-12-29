@@ -99,14 +99,14 @@ fn recut(
     range: Range,
     total: Option<f64>,
 ) -> Result<Clip, String> {
-    let (source, initial) = original(old).ok_or("Для этого клипа нет исходной записи.")?;
+    let (source, initial) = original(old).ok_or(crate::t("Для этого клипа нет исходной записи."))?;
     if range.start < 0.0
         || range.start > initial.start
         || range.end < initial.end
         || range.length() <= initial.length() + 0.001
         || !range.length().is_finite()
     {
-        return Err("Добавь время в начало или конец клипа.".into());
+        return Err(crate::t("Добавь время в начало или конец клипа.").into());
     }
     let origin = if let Source::Local(path, ..) = &source {
         Some((old.check_recording(path)?, path.clone()))
@@ -117,16 +117,16 @@ fn recut(
         Source::Local(path, ..) => {
             if !Path::new(&path).is_file() {
                 return Err(
-                    "Исходная запись перемещена или удалена. Верни файл на прежнее место.".into(),
+                    crate::t("Исходная запись перемещена или удалена. Верни файл на прежнее место.").into(),
                 );
             }
             Recording::FileOrUrl(path)
         }
         Source::TwitchVod(id, ..) => Recording::Twitch(id),
         Source::Section(url, ..) => Recording::FileOrUrl(url),
-        Source::Direct(_) => return Err("Нужна запись, из которой вырезан клип.".into()),
+        Source::Direct(_) => return Err(crate::t("Нужна запись, из которой вырезан клип.").into()),
     };
-    e.progress("Открываю исходную запись…", 0.01);
+    e.progress(crate::t("Открываю исходную запись…"), 0.01);
     let (files, src, duration) = transcript::render_section(
         e,
         &recording,
@@ -262,7 +262,7 @@ impl Dialog {
             e.progress("", 0.0);
             match result {
                 Ok(c) => {
-                    let message = format!("Копия сохранена · {}", fmt_offset(c.duration));
+                    let message = crate::tf!("Копия сохранена · {}", fmt_offset(c.duration));
                     match e.add_clip(c) {
                         Ok(_) => e.emit(Event::Say(message)),
                         Err(error)=> {e.log(&error);e.emit(Event::Say(error));}
@@ -302,7 +302,7 @@ impl Dialog {
             .frame(w::card(p).inner_margin(22))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 438.0));
-                w::title(ui, p, "Изменить границы", w::T_TITLE);
+                w::title(ui, p, crate::t("Изменить границы"), w::T_TITLE);
                 ui.add(
                     egui::Label::new(egui::RichText::new(&self.clip.title).color(p.muted))
                         .truncate(),
@@ -315,15 +315,15 @@ impl Dialog {
                     .unwrap_or(86400.0);
                 self.after = self.after.min(tail);
                 for (label, v, limit) in [
-                    ("Добавить в начало", &mut self.before, self.initial.start),
-                    ("Добавить в конец", &mut self.after, tail),
+                    (crate::t("Добавить в начало"), &mut self.before, self.initial.start),
+                    (crate::t("Добавить в конец"), &mut self.after, tail),
                 ] {
                     ui.horizontal(|ui| {
                         w::form_label(ui, p, label, 148.0, false);
                         if limit < 0.001 {
-                            ui.colored_label(p.muted, "Край записи");
+                            ui.colored_label(p.muted, crate::t("Край записи"));
                         } else {
-                            w::stepper(ui, p, v, 1.0, 0.0, limit, 2, " с");
+                            w::stepper(ui, p, v, 1.0, 0.0, limit, 2, crate::t(" с"));
                         }
                     });
                 }
@@ -331,7 +331,7 @@ impl Dialog {
                 w::line(ui, p);
                 ui.add_space(w::GAP_S);
                 let range = self.initial.extend(self.before, self.after, self.total);
-                for (label, span, muted) in [("Было", self.initial, true), ("Станет", range, false)]
+                for (label, span, muted) in [(crate::t("Было"), self.initial, true), (crate::t("Станет"), range, false)]
                 {
                     ui.horizontal(|ui| {
                         w::form_label(ui, p, label, 78.0, muted);
@@ -340,18 +340,18 @@ impl Dialog {
                 }
                 ui.add_space(w::GAP_S);
                 let info = if self.local {
-                    "Исходная запись на компьютере. Скачивать ничего не нужно.".into()
+                    crate::t("Исходная запись на компьютере. Скачивать ничего не нужно.").into()
                 } else if let Some(size) = self.bytes {
                     let bytes =
                         (size as f64 * range.length() / self.initial.length()).ceil() as u64;
-                    format!(
+                    crate::tf!(
                         "Для нового отрезка скачается примерно {}.",
                         history::bytes(bytes)
                     )
                 } else if self.waiting {
-                    "Уточняю объём загрузки…".into()
+                    crate::t("Уточняю объём загрузки…").into()
                 } else {
-                    "Потребуется загрузка отрезка. Сервис не сообщил размер.".into()
+                    crate::t("Потребуется загрузка отрезка. Сервис не сообщил размер.").into()
                 };
                 if let Some(warning) = self.recording.notice() {
                     w::wrap(ui, p, warning, w::T_TEXT, false);
@@ -361,7 +361,7 @@ impl Dialog {
                 w::wrap(
                     ui,
                     p,
-                    "Копия будет без монтажа. Текущий клип и его правки сохранятся.",
+                    crate::t("Копия будет без монтажа. Текущий клип и его правки сохранятся."),
                     w::T_HINT,
                     true,
                 );

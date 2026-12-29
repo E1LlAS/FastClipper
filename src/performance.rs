@@ -278,7 +278,7 @@ fn ai_limit(s:&Settings,m:&Machine,game:bool)->usize {
 }
 fn admit(current:&dyn Fn()->bool, wait:bool)->Result<Guard,String> {
     let check = || {
-        if !current() {return Err("Обработка отменена".to_owned());}
+        if !current() {return Err(crate::t("Обработка отменена").to_owned());}
         store::require_neural()
     };
     check()?;
@@ -294,7 +294,7 @@ fn admit(current:&dyn Fn()->bool, wait:bool)->Result<Guard,String> {
             CURRENT.with(|slot|*slot.borrow_mut() = std::rc::Rc::downgrade(&guard));
             return Ok(guard);
         }
-        if !wait {return Err("Распознавание занято.".into());}
+        if !wait {return Err(crate::t("Распознавание занято.").into());}
         // Stop flags and resource pressure can change without a notification.
         drop(WAKE.wait_timeout(slots,Duration::from_millis(80)).unwrap_or_else(|e|e.into_inner()));
     }
@@ -319,26 +319,26 @@ pub(crate) fn ollama_options()->serde_json::Value {
 }
 pub(crate) fn ai_background()->bool {gaming() || background()}
 pub(crate) fn ai_contended()->bool {!AI.lock().unwrap_or_else(|e|e.into_inner()).queue.is_empty()}
-fn gb(n:u64)->String{format!("{:.1} ГБ",n as f64/1073741824.)}
+fn gb(n:u64)->String{crate::tf!("{:.1} ГБ",n as f64/1073741824.)}
 pub(crate) fn panel(ui:&mut egui::Ui,p:&w::Pal,cfg:&mut store::Config) {
     let s=&mut cfg.performance;
     let m=machine().clone();
     w::seg_fit(ui,p,"perf_mode",&["Авто","Экономия","Баланс","Максимум","Вручную"],&mut s.mode);
     ui.add_space(6.);
-    w::wrap(ui,p,format!("{}  ·  {} потоков  ·  {} свободно из {}",m.cpu,m.cpus,gb(m.free),gb(m.total)),w::T_TEXT,false);
+    w::wrap(ui,p,crate::tf!("{}  ·  {} потоков  ·  {} свободно из {}",m.cpu,m.cpus,gb(m.free),gb(m.total)),w::T_TEXT,false);
     for gpu in &m.gpus{
-        let video=if gpu.dedicated>0 {format!("  ·  {} видеопамяти",gb(gpu.dedicated))}else{String::new()};
-        w::wrap(ui,p,format!("{}{video}  ·  занято приложением {} из {} доступных",gpu.name,gb(gpu.usage),gb(gpu.budget)),w::T_HINT,true);
+        let video=if gpu.dedicated>0 {crate::tf!("  ·  {} видеопамяти",gb(gpu.dedicated))}else{String::new()};
+        w::wrap(ui,p,crate::tf!("{}{video}  ·  занято приложением {} из {} доступных",gpu.name,gb(gpu.usage),gb(gpu.budget)),w::T_HINT,true);
     }
     if m.gpus.len()>1{
-        let mut names=vec!["Автовыбор"];
+        let mut names=vec![crate::t("Автовыбор")];
         names.extend(m.gpus.iter().map(|g|g.name.as_str()));
         let mut idx=m.gpus.iter().position(|g|Some(g.index)==s.device).map_or(0,|i|i+1);
         if w::seg_fit(ui,p,"fc_gpu",&names,&mut idx){s.device=idx.checked_sub(1).map(|i|m.gpus[i].index);}
-        w::wrap(ui,p,"Windows ML использует выбранную карту. Для NVENC передаём номер карты NVIDIA, для AMD и Intel выбираем тип кодировщика. Драйверы и сторонние программы могут выбрать другую карту.",w::T_HINT,true);
+        w::wrap(ui,p,crate::t("Windows ML использует выбранную карту. Для NVENC передаём номер карты NVIDIA, для AMD и Intel выбираем тип кодировщика. Драйверы и сторонние программы могут выбрать другую карту."),w::T_HINT,true);
     }
-    let encoder=match ff::gpu_known() {Some(Some(enc)) if cfg.gpu_encode=>enc, None if cfg.gpu_encode=>"идёт проверка",_=>"CPU · libx264"};
-    w::label(ui,p,format!("Кодировщик: {encoder}   ·   Потоков на задачу: {}   ·   Задач одновременно: {}",threads(),export_limit()),w::T_TEXT,false);
+    let encoder=match ff::gpu_known() {Some(Some(enc)) if cfg.gpu_encode=>enc, None if cfg.gpu_encode=>crate::t("идёт проверка"),_=>"CPU · libx264"};
+    w::label(ui,p,crate::tf!("Кодировщик: {encoder}   ·   Потоков на задачу: {}   ·   Задач одновременно: {}",threads(),export_limit()),w::T_TEXT,false);
     ui.add_space(6.);
     ui.horizontal_wrapped(|ui|{
         w::check(ui,p,&mut cfg.gpu_encode,"Кодирование на GPU");
@@ -346,39 +346,39 @@ pub(crate) fn panel(ui:&mut egui::Ui,p:&w::Pal,cfg:&mut store::Config) {
         if cfg.gpu_encode {w::check(ui,p,&mut s.filters,"Размытие фона OpenCL при экспорте");}
     });
     ui.horizontal(|ui|{
-        w::label(ui,p,"Нейросети",w::T_TEXT,false);
+        w::label(ui,p,crate::t("Нейросети"),w::T_TEXT,false);
         let mut idx=usize::from(cfg.neural_cpu);
         if w::seg(ui,p,"perf-neural",&["GPU","CPU"],&mut idx){cfg.neural_cpu=idx==1;}
-        if !cfg.neural_enabled {w::label(ui,p,"Нейросети выключены",w::T_HINT,true);}
+        if !cfg.neural_enabled {w::label(ui,p,crate::t("Нейросети выключены"),w::T_HINT,true);}
     });
-    w::wrap(ui,p,"Декодирование ускоряет анализ видео. Выбор устройства нейросетей действует отдельно для Windows ML, Ollama и совместимых программ распознавания речи. Real-ESRGAN требует Vulkan.",w::T_HINT,true);
+    w::wrap(ui,p,crate::t("Декодирование ускоряет анализ видео. Выбор устройства нейросетей действует отдельно для Windows ML, Ollama и совместимых программ распознавания речи. Real-ESRGAN требует Vulkan."),w::T_HINT,true);
     if s.mode==4 {
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,"Потоки кодировщика CPU",w::T_TEXT,false);w::slider_u32(ui,&mut s.threads,1,m.cpus.max(2),"");});
+        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Потоки кодировщика CPU"),w::T_TEXT,false);w::slider_u32(ui,&mut s.threads,1,m.cpus.max(2),"");});
     }
-    ui.horizontal_wrapped(|ui|{w::label(ui,p,"Параллельные экспорты",w::T_TEXT,false);w::slider_u32(ui,&mut s.jobs,1,4,"");});
+    ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Параллельные экспорты"),w::T_TEXT,false);w::slider_u32(ui,&mut s.jobs,1,4,"");});
     w::check(ui,p,&mut s.low,"Низкий приоритет фоновой обработки");
-    ui.collapsing("Память и нейросети",|ui|{
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,"Резерв ОЗУ",w::T_TEXT,false);w::slider_u32(ui,&mut s.ram_reserve,1,16," ГБ");});
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,"Задачи нейросетей",w::T_TEXT,false);w::slider_u32(ui,&mut s.ai_jobs,1,3,"");});
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,"Кадров за раз при авторазмытии",w::T_TEXT,false);w::slider_u32(ui,&mut s.batch,1,2,"");});
+    ui.collapsing(crate::t("Память и нейросети"),|ui|{
+        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Резерв ОЗУ"),w::T_TEXT,false);w::slider_u32(ui,&mut s.ram_reserve,1,16,crate::t(" ГБ"));});
+        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Задачи нейросетей"),w::T_TEXT,false);w::slider_u32(ui,&mut s.ai_jobs,1,3,"");});
+        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Кадров за раз при авторазмытии"),w::T_TEXT,false);w::slider_u32(ui,&mut s.batch,1,2,"");});
         let (active,waiting) = {
             let slots = AI.lock().unwrap_or_else(|e|e.into_inner());
             (slots.active,slots.queue.len())
         };
-        w::wrap(ui,p,format!("Задач в работе {} · в ожидании {} · текущий предел {}",active,waiting,ai_limit(s,&m,gaming())),w::T_HINT,true);
-        w::wrap(ui,p,"Лимит общий для эфиров, распознавания речи, оценки, поиска и видеоанализа. В игре, при экономии или нехватке памяти новые задачи идут по одной. Размер пакета зависит от скорости модели.",w::T_HINT,true);
+        w::wrap(ui,p,crate::tf!("Задач в работе {} · в ожидании {} · текущий предел {}",active,waiting,ai_limit(s,&m,gaming())),w::T_HINT,true);
+        w::wrap(ui,p,crate::t("Лимит общий для эфиров, распознавания речи, оценки, поиска и видеоанализа. В игре, при экономии или нехватке памяти новые задачи идут по одной. Размер пакета зависит от скорости модели."),w::T_HINT,true);
     });
 }
 pub(crate) fn game_panel(ui:&mut egui::Ui,p:&w::Pal,s:&mut Settings){
     w::seg_fit(ui,p,"game_mode",&["Выключен","Автоматически","Включён"],&mut s.game);
     if s.game==0{return}
-    w::wrap(ui,p,if gaming(){"Игровой режим активен. Слежение за эфирами работает."}else{"Ожидание полноэкранной Direct3D-игры. Для оконных игр включи режим вручную."},w::T_HINT,true);
+    w::wrap(ui,p,if gaming(){crate::t("Игровой режим активен. Слежение за эфирами работает.")}else{crate::t("Ожидание полноэкранной Direct3D-игры. Для оконных игр включи режим вручную.")},w::T_HINT,true);
     w::seg_fit(ui,p,"game_export",&["Снизить нагрузку","Приостановить очередь","Оставить экспорт"],&mut s.game_export);
     if s.game==1{
-        w::label(ui,p,"Исключения",w::T_TEXT,false);
+        w::label(ui,p,crate::t("Исключения"),w::T_TEXT,false);
         w::input(ui,p,&mut s.exceptions,"Имена .exe через запятую",ui.available_width().min(500.));
     }
-    w::wrap(ui,p,"Во время игры нейросети обрабатывают одну задачу и один кадр за раз. Ограничения потоков и приоритета применяются при запуске новых процессов. Выбор выше относится к экспорту.",w::T_HINT,true);
+    w::wrap(ui,p,crate::t("Во время игры нейросети обрабатывают одну задачу и один кадр за раз. Ограничения потоков и приоритета применяются при запуске новых процессов. Выбор выше относится к экспорту."),w::T_HINT,true);
 }
 #[cfg(test)]
 mod game_qa;

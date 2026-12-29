@@ -264,7 +264,7 @@ fn repeated(a: &[Fingerprint], b: &[Fingerprint]) -> Option<(usize, usize)> {
 pub(super) fn find_repeats(
     path: &std::path::Path, references: &[std::path::PathBuf], stop: &AtomicBool,
 ) -> Result<Vec<Cue>, String> {
-    let current = path.canonicalize().map_err(|_| "Локальный файл недоступен.")?;
+    let current = path.canonicalize().map_err(|_| crate::t("Локальный файл недоступен."))?;
     let mut peers = Vec::new();
     for reference in references {
         if let Ok(p) = reference.canonicalize()
@@ -274,9 +274,9 @@ pub(super) fn find_repeats(
             if peers.len() == 2 { break; }
         }
     }
-    if peers.len() < 2 { return Err("Нужны ещё две разные локальные серии этого сезона.".into()); }
+    if peers.len() < 2 { return Err(crate::t("Нужны ещё две разные локальные серии этого сезона.").into()); }
     let dir = std::env::temp_dir().join(format!("fc_cinema_{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).map_err(|_| "Не удалось создать временную папку.")?;
+    std::fs::create_dir(&dir).map_err(|_| crate::t("Не удалось создать временную папку."))?;
     let raw = dir.join("frames.gray");
     let mut found = Vec::new();
     for tail in [false, true] {
@@ -296,7 +296,7 @@ pub(super) fn find_repeats(
     }
     let _ = std::fs::remove_file(raw);
     let _ = std::fs::remove_dir(dir);
-    if found.is_empty() { Err("Уверенных повторов не найдено. Просмотр не изменён.".into()) } else { Ok(found) }
+    if found.is_empty() { Err(crate::t("Уверенных повторов не найдено. Просмотр не изменён.").into()) } else { Ok(found) }
 }
 
 #[test]

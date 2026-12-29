@@ -546,7 +546,7 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
             helper_preview(ui, p, 26.);
             ui.add_space(6.);
         }
-        ui.add(egui::Label::new(egui::RichText::new("Нажми на Фастика, чтобы посмотреть следующую сценку.")
+        ui.add(egui::Label::new(egui::RichText::new(crate::t("Нажми на Фастика, чтобы посмотреть следующую сценку."))
             .font(crate::w::f(crate::w::T_TEXT)).color(p.text)).selectable(false).wrap());
         r
     });
@@ -565,7 +565,7 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
         a.preview(now, clicked);
         *a
     });
-    response.on_hover_text("Нажми, чтобы посмотреть следующую сценку");
+    response.on_hover_text(crate::t("Нажми, чтобы посмотреть следующую сценку"));
     if st.activity.sleeping() {
         st.pose.shut = 1.;
         if st.activity.playing() || !CALM.load(Ordering::Relaxed) { sleep_repaint(ui); }

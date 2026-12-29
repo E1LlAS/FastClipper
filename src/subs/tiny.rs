@@ -51,11 +51,11 @@ struct TimedToken {
 
 fn parse(json: &str, start: f64, end: f64) -> R<Vec<Word>> {
     let report: Transcript = serde_json::from_str(json)
-        .map_err(|_| "TinyASR вернул неполную расшифровку. Повтори распознавание.".to_owned())?;
+        .map_err(|_| crate::t("TinyASR вернул неполную расшифровку. Повтори распознавание.").to_owned())?;
     let mut words: Vec<Word> = Vec::with_capacity(report.words.len());
     for w in report.words {
         if w.end < w.start || w.start < 0. {
-            return Err("TinyASR вернул неверное время слова.".into());
+            return Err(crate::t("TinyASR вернул неверное время слова.").into());
         }
         let text = w.text.trim();
         let t0 = start + w.start;
@@ -107,7 +107,7 @@ pub(super) fn transcribe(cli: &Path, threads: usize, window: super::SpeechWindow
         return Err("остановлено".into());
     }
     if !looks_complete(cli) {
-        return Err("Установи TinyASR в «Настройки → Нейросети».".into());
+        return Err(crate::t("Установи TinyASR в «Настройки → Нейросети».").into());
     }
     // Keep Windows from replacing the executable between verification and
     // process creation. The file is never accepted from an arbitrary path.
@@ -120,7 +120,7 @@ pub(super) fn transcribe(cli: &Path, threads: usize, window: super::SpeechWindow
     let _guard = opts
         .read(true)
         .open(cli)
-        .map_err(|e| format!("Не удалось открыть TinyASR ({e})"))?;
+        .map_err(|e| crate::tf!("Не удалось открыть TinyASR ({e})"))?;
     super::checked_model(cli)?;
     // The live scanner supplies complete overlapping WAV windows. Finalize
     // each window once, without appending provisional tokens to later windows.

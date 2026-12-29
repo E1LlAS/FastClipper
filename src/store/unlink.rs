@@ -155,28 +155,28 @@ pub(crate) fn remove_verified_group(
     paths: &[std::path::PathBuf],
     verify: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    const BUSY: &str = "Файл занят или защищён от записи. Останови обработку и повтори удаление.";
-    const CHANGED: &str = "Состав модели изменился. Проверь файлы комплекта.";
+    let busy = crate::t("Файл занят или защищён от записи. Останови обработку и повтори удаление.");
+    let changed = crate::t("Состав модели изменился. Проверь файлы комплекта.");
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
-        let file = open_locked(path).map_err(|_| BUSY)?;
-        let meta = file.metadata().map_err(|_| BUSY)?;
+        let file = open_locked(path).map_err(|_| busy)?;
+        let meta = file.metadata().map_err(|_| busy)?;
         if meta.permissions().readonly() {
-            return Err(BUSY.into());
+            return Err(busy.into());
         }
         #[cfg(windows)]
-        if !plain(&file, 1).map_err(|_| BUSY)? {
-            return Err(CHANGED.into());
+        if !plain(&file, 1).map_err(|_| busy)? {
+            return Err(changed.into());
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.nlink() != 1 {
-                return Err(CHANGED.into());
+                return Err(changed.into());
             }
         }
-        let stamp = super::OwnedMedia::from_handle(&file, path.to_str().ok_or(CHANGED)?.into())
-            .map_err(|_| CHANGED)?;
+        let stamp = super::OwnedMedia::from_handle(&file, path.to_str().ok_or(changed)?.into())
+            .map_err(|_| changed)?;
         files.push((file, stamp));
     }
     verify()?;
@@ -185,7 +185,7 @@ pub(crate) fn remove_verified_group(
         .iter()
         .any(|(_, stamp)| !stamp.still_owned().unwrap_or(false))
     {
-        return Err(CHANGED.into());
+        return Err(changed.into());
     }
     #[cfg(windows)]
     for (i, (file, _)) in files.iter().enumerate() {
@@ -195,13 +195,13 @@ pub(crate) fn remove_verified_group(
             for (prev, _) in files[..i].iter().rev() {
                 let _ = mark(prev, false);
             }
-            return Err("Не удалось удалить комплект полностью. Проверь файлы модели.".into());
+            return Err(crate::t("Не удалось удалить комплект полностью. Проверь файлы модели.").into());
         }
     }
     #[cfg(not(windows))]
     for (_, stamp) in files {
-        if !stamp.remove_owned().map_err(|_| BUSY)? {
-            return Err(CHANGED.into());
+        if !stamp.remove_owned().map_err(|_| busy)? {
+            return Err(changed.into());
         }
     }
     Ok(())

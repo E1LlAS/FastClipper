@@ -46,13 +46,17 @@ impl UpdateState {
 impl App {
     pub(crate) fn update_blocks_shutdown(&mut self) -> bool {
         if self.update_state != UpdateState::Installing { return false; }
-        self.say("Дождись завершения подготовки обновления.");
+        self.say(crate::t("Дождись завершения подготовки обновления."));
         true
     }
 
     pub(crate) fn notice_export_before_exit(&mut self) {
         self.export_panel.open=true;
-        self.say("Перед выходом поставь очередь на паузу или дождись завершения экспорта.");
+        self.say(crate::t("Перед выходом поставь очередь на паузу или дождись завершения экспорта."));
+    }
+    pub(crate) fn notice_post_before_exit(&mut self) {
+        self.export_panel.open_publications();
+        self.say(crate::t("Клип отправляется. Перед выходом дождись завершения или останови отправку в очереди."));
     }
 
     pub(super) fn check_for_update(&mut self, manual: bool) {
@@ -79,22 +83,22 @@ impl App {
                 }
             }
             Action::Checking => {
-                w::label(ui, p, "Проверяю обновления…", w::T_HINT, true);
+                w::label(ui, p, crate::t("Проверяю обновления…"), w::T_HINT, true);
             }
             Action::Install => {
                 if w::button_sized(
                     ui,
                     p,
-                    &format!("Обновить до {version}"),
+                    &crate::tf!("Обновить до {version}"),
                     Kind::Accent,
                     width,
                 )
-                .on_hover_text("Проверить и подготовить обновление. Для установки потребуется нажать «Перезапустить».")
+                .on_hover_text(crate::t("Проверить и подготовить обновление. Для установки потребуется нажать «Перезапустить»."))
                 .clicked()
                 {
                     let Some(rel) = release.cloned() else { return };
                     self.update_state = UpdateState::Installing;
-                    self.say(format!("Скачиваю версию {}…", rel.label()));
+                    self.say(crate::tf!("Скачиваю версию {}…", rel.label()));
                     let tx = self.eng.tx.clone();
                     std::thread::spawn(move || {
                         let _ = tx.send(Event::Updated(update::install(&rel, |_| {})));
@@ -105,17 +109,17 @@ impl App {
                 w::label(
                     ui,
                     p,
-                    format!("Скачиваю и проверяю версию {version}…"),
+                    crate::tf!("Скачиваю и проверяю версию {version}…"),
                     w::T_HINT,
                     true,
                 );
             }
             Action::Restart => {
                 if w::button_sized(ui, p, "Перезапустить", Kind::Accent, width)
-                    .on_hover_text("Установить обновление и перезапустить программу. Закрытие окна отменит установку.")
+                    .on_hover_text(crate::t("Установить обновление и перезапустить программу. Закрытие окна отменит установку."))
                     .clicked()
                 {
-                    if self.editor.is_exporting() || self.eng.exports.is_busy() {
+                    if self.editor.is_exporting() || self.eng.exports.is_busy() || self.editor.share_busy() {
                         self.notice_export_before_exit();
                     } else {
                         update::RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
@@ -127,11 +131,11 @@ impl App {
                 if w::button_sized(
                     ui,
                     p,
-                    &format!("Скачать {version} с GitHub"),
+                    &crate::tf!("Скачать {version} с GitHub"),
                     Kind::Accent,
                     width,
                 )
-                .on_hover_text("Открыть страницу релиза и папку с программой")
+                .on_hover_text(crate::t("Открыть страницу релиза и папку с программой"))
                 .clicked()
                 {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
@@ -141,7 +145,7 @@ impl App {
                     if let Ok(me) = std::env::current_exe() {
                         reveal(&me.to_string_lossy());
                     }
-                    self.say_hint(format!("Скачай версию {version}, закрой программу и замени старый файл. Настройки и клипы останутся."));
+                    self.say_hint(crate::tf!("Скачай версию {version}, закрой программу и замени старый файл. Настройки и клипы останутся."));
                 }
             }
         }

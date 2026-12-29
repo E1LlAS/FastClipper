@@ -450,15 +450,15 @@ impl Track {
         }
         self.overlay_source_commands(source, track);
         if self.has_chat && self.points.iter().any(|p| p.chat_missing) {
-            engine.log("История чата загружена частично. Пропуски отмечены на карте.");
+            engine.log(crate::t("История чата загружена частично. Пропуски отмечены на карте."));
         }
         if self.has_audio && !self.has_model && engine.cfg().live_for(&self.login).weights.neural {
-            self.warning = "Анализ YAMNet не выполнен. Доступны измерения громкости.".into();
+            self.warning = crate::t("Анализ YAMNet не выполнен. Доступны измерения громкости.").into();
         }
         if !engine.stopped()
             && let Err(err) = self.save_version(key, track)
         {
-            engine.log(format!("Карта активности не сохранена · {err}"));
+            engine.log(crate::tf!("Карта активности не сохранена · {err}"));
         }
     }
     pub fn recorded(&self, t: usize) -> Signals {
@@ -541,7 +541,7 @@ pub fn neural_scan(
         Ok(data) => Some(data),
         Err(e) => {
             if !engine.stopped() {
-                engine.log(format!(
+                engine.log(crate::tf!(
                     "YAMNet · {e} Анализирую громкость без классификации."
                 ));
             }

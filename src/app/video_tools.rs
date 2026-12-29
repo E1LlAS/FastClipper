@@ -29,15 +29,15 @@ impl Action {
             label.push('…');
         }
         if count > 1 {
-            label.push_str(&format!(" и ещё {}", count - 1));
+            label.push_str(&crate::tf!(" и ещё {}", count - 1));
         }
         label
     }
 
     fn button(&self) -> &'static str {
         match self {
-            Self::Import(Target::Clips, _) | Self::Desktop(..) => "Повторить импорт",
-            _ => "Открыть в редакторе",
+            Self::Import(Target::Clips, _) | Self::Desktop(..) => crate::t("Повторить импорт"),
+            _ => crate::t("Открыть в редакторе"),
         }
     }
 }
@@ -171,7 +171,7 @@ impl App {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Проверка FFmpeg прервалась. Попробуй ещё раз.".into())
+                    Err(crate::t("Проверка FFmpeg прервалась. Попробуй ещё раз.").into())
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -202,16 +202,16 @@ impl App {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Открытие видео прервалось. Попробуй ещё раз.".into())
+                    Err(crate::t("Открытие видео прервалось. Попробуй ещё раз.").into())
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
             };
             let changed = stamp.as_ref().is_some_and(|s| &self.editor.drop_stamp() != s);
             self.video_tools.local = None;
             if self.eng.stopped() {
-                self.say_hint("Открытие видео отменено.");
+                self.say_hint(crate::t("Открытие видео отменено."));
             } else if changed {
-                self.say_hint("Проект изменился. Выбери видео ещё раз.");
+                self.say_hint(crate::t("Проект изменился. Выбери видео ещё раз."));
             } else {
                 match result {
                     Ok(clip) => self.open_editor(Some(clip), now),
@@ -227,14 +227,14 @@ impl App {
             || self.draft_open_choice.is_some()
             || item.stamp.as_ref().is_some_and(|s| &self.editor.drop_stamp() != s)
         {
-            self.say_hint("Проект изменился. Выбери видео ещё раз.");
+            self.say_hint(crate::t("Проект изменился. Выбери видео ещё раз."));
             return;
         }
         let cue=if let Action::Original(_,at)=&item.action {Some(*at)}else{None};
         match item.action {
             Action::Import(target, files) => {
                 if self.drops.active() || (target == Target::Editor && self.editor.on_board()) {
-                    self.say_hint("Заверши текущий импорт или монтаж и выбери видео ещё раз.");
+                    self.say_hint(crate::t("Заверши текущий импорт или монтаж и выбери видео ещё раз."));
                     return;
                 }
                 self.run_checked_files(ui, target, files, item.stamp);
@@ -246,7 +246,7 @@ impl App {
                 // or navigation discards the result instead of opening it.
                 let (tx, rx) = mpsc::channel();
                 self.video_tools.local = Some((rx, item.stamp));
-                self.say("Открываю видео в редакторе…");
+                self.say(crate::t("Открываю видео в редакторе…"));
                 let ctx = ui.ctx().clone();
                 self.eng.start(move |engine| {
                     let result = crate::full_recording::retrieve(
@@ -271,11 +271,11 @@ impl App {
             return false;
         }
         let text = if width < 340. {
-            "Настроить FFmpeg"
+            crate::t("Настроить FFmpeg")
         } else {
-            "Не найден FFmpeg · Настроить"
+            crate::t("Не найден FFmpeg · Настроить")
         };
-        if w::setup_link(ui, p, text).on_hover_text("Открыть «Инструменты и модели»").clicked()
+        if w::setup_link(ui, p, text).on_hover_text(crate::t("Открыть «Инструменты и модели»")).clicked()
         {
             request_dependency_settings(ui.ctx(), SettingsAnchor::VideoTools);
         }
@@ -302,11 +302,11 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let checking = self.video_tools.probe.is_some();
             let message = if checking {
-                "Проверяю FFmpeg…"
+                crate::t("Проверяю FFmpeg…")
             } else if self.video_tools.available() {
-                "Основной FFmpeg найден"
+                crate::t("Основной FFmpeg найден")
             } else {
-                "Для открытия видео нужен ffmpeg.exe"
+                crate::t("Для открытия видео нужен ffmpeg.exe")
             };
             w::label(ui, p, message, w::T_TEXT, false);
             if !checking && w::setup_link(ui, p, "Проверить снова").clicked() {
@@ -352,7 +352,7 @@ impl VideoTools {
                 ui.set_width((size.x - 64.).clamp(200., if self.expanded { 680. } else { 490. }));
                 let found = self.available();
                 let checking = self.probe.is_some();
-                w::title(ui, p, if found { "FFmpeg найден" } else { "Не найден FFmpeg" }, w::T_TITLE);
+                w::title(ui, p, if found { crate::t("FFmpeg найден") } else { crate::t("Не найден FFmpeg") }, w::T_TITLE);
                 w::wrap(ui, p, format!("«{file}»"), w::T_TEXT, false);
                 if !found {
                     w::wrap(ui, p, HELP, w::T_HINT, true);
@@ -361,7 +361,7 @@ impl VideoTools {
                     w::wrap(
                         ui,
                         p,
-                        "Файл ffmpeg.exe пока не найден. Проверь папку установки.",
+                        crate::t("Файл ffmpeg.exe пока не найден. Проверь папку установки."),
                         w::T_HINT,
                         true,
                     );
@@ -370,7 +370,7 @@ impl VideoTools {
                 ui.horizontal_wrapped(|ui| {
                     if checking {
                         ui.spinner();
-                        w::label(ui, p, "Проверяю FFmpeg…", w::T_TEXT, false);
+                        w::label(ui, p, crate::t("Проверяю FFmpeg…"), w::T_TEXT, false);
                     } else if found {
                         retry = w::button(ui, p, button, Kind::Accent).clicked();
                     } else {

@@ -73,8 +73,8 @@ impl Status {
 
     pub(crate) fn account_notice(&self) -> Option<&'static str> {
         match self {
-            Self::Locked(_) => Some("Сохранённое подключение недоступно в этом профиле Windows. Можно подключить аккаунт заново или вернуть профиль на прежнее место."),
-            Self::Blocked => Some("Защита токена недоступна или файл настроек повреждён. Исходный файл не изменён. Локальные клипы работают без Twitch."),
+            Self::Locked(_) => Some(crate::t("Сохранённое подключение недоступно в этом профиле Windows. Можно подключить аккаунт заново или вернуть профиль на прежнее место.")),
+            Self::Blocked => Some(crate::t("Защита токена недоступна или файл настроек повреждён. Исходный файл не изменён. Локальные клипы работают без Twitch.")),
             _ => None,
         }
     }
@@ -84,12 +84,12 @@ impl Status {
 
 pub(super) fn unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported,
-        "Защита токена Twitch недоступна. Исходный файл не изменён. Для переноса используй тот же аккаунт Windows или открой отдельный профиль без Twitch.")
+        crate::t("Защита токена Twitch недоступна. Исходный файл не изменён. Для переноса используй тот же аккаунт Windows или открой отдельный профиль без Twitch."))
 }
 
 fn invalid() -> io::Error {
     // No errors in this module can include JSON, a token, an Authorization header or a path.
-    io::Error::new(io::ErrorKind::InvalidData, "Формат защищённого подключения Twitch не распознан. Исходный файл не изменён.")
+    io::Error::new(io::ErrorKind::InvalidData, crate::t("Формат защищённого подключения Twitch не распознан. Исходный файл не изменён."))
 }
 
 pub(super) trait Protector {
@@ -150,7 +150,8 @@ mod dpapi {
         Ok(CRYPT_INTEGER_BLOB { cbData: cb_data, pbData: bytes.as_ptr().cast_mut() })
     }
 
-    fn call(profile: &Path, data: &[u8], protect: bool) -> io::Result<Vec<u8>> {
+    pub(super) fn call(profile: &Path, data: &[u8], protect: bool, max:usize) -> io::Result<Vec<u8>> {
+        if data.is_empty() || data.len()>max {return Err(invalid());}
         let entropy = binding(profile).map_err(|_| unavailable())?;
         let entropy = blob(&entropy)?;
         let input = blob(data)?;
@@ -165,15 +166,24 @@ mod dpapi {
             }
         }.map_err(|_| unavailable())?;
         let count = result.0.cbData as usize;
-        if result.0.pbData.is_null() || count == 0 || count > MAX_BLOB { return Err(invalid()); }
+        if result.0.pbData.is_null() || count == 0 || count > max { return Err(invalid()); }
         // The successful call returned count initialized bytes, released by Allocation.
         Ok(unsafe { std::slice::from_raw_parts(result.0.pbData, count) }.to_vec())
     }
 
     impl Protector for System {
-        fn protect(&self, profile: &Path, clear: &[u8]) -> io::Result<Vec<u8>> { call(profile, clear, true) }
-        fn unprotect(&self, profile: &Path, sealed: &[u8]) -> io::Result<Vec<u8>> { call(profile, sealed, false) }
+        fn protect(&self, profile: &Path, clear: &[u8]) -> io::Result<Vec<u8>> { call(profile, clear, true, MAX_BLOB) }
+        fn unprotect(&self, profile: &Path, sealed: &[u8]) -> io::Result<Vec<u8>> { call(profile, sealed, false, MAX_BLOB) }
     }
+}
+
+// A publication contains JPEG covers, not just small login tokens. Its
+// on-disk base64 JSON is bounded separately to 48 MiB by the queue.
+pub(crate) fn publication_vault(data:&[u8],seal:bool)->io::Result<Vec<u8>>{
+    #[cfg(windows)]
+    { dpapi::call(&super::app_dir(),data,seal,36*1024*1024) }
+    #[cfg(not(windows))]
+    { let _=(data,seal); Err(unavailable()) }
 }
 
 pub(super) fn seal(protection: &impl Protector, profile: &Path, login: &Login) -> io::Result<Envelope> {

@@ -43,16 +43,16 @@ pub(super) fn start(r: Arc<Runtime>, eng: Engine) {
         let (key, mask) = (r.config.obs.key, r.config.obs.modifiers);
         // Validate legacy settings too, after asynchronously loading the vault.
         if crate::bindings::system_shortcut(key,mask) {
-            r.lock().hotkey="Выбери другое сочетание. Это используется для ввода текста или управления Windows.".into();
+            r.lock().hotkey=crate::t("Выбери другое сочетание. Это используется для ввода текста или управления Windows.").into();
             return;
         }
         let conflict=eng.store.lock().map(|s|s.cfg.shortcuts.global_conflict(key,mask));
         if !matches!(conflict,Ok(None)){
-            r.lock().hotkey="Конфликт с сочетанием редактора. Выбери другое сочетание для OBS.".into();
+            r.lock().hotkey=crate::t("Конфликт с сочетанием редактора. Выбери другое сочетание для OBS.").into();
             return;
         }
         if mask == 0 || !matches!(key,48..=57|65..=90|112..=135) {
-            r.lock().hotkey = "Выбери клавишу вместе с Ctrl, Shift или Alt".into();
+            r.lock().hotkey = crate::t("Выбери клавишу вместе с Ctrl, Shift или Alt").into();
             return;
         }
         let win = HWND::default();
@@ -66,12 +66,12 @@ pub(super) fn start(r: Arc<Runtime>, eng: Engine) {
                 break;
             }
             if n == 5 {
-                r.lock().hotkey = "Сочетание занято другой программой".into();
+                r.lock().hotkey = crate::t("Сочетание занято другой программой").into();
                 return;
             }
             std::thread::sleep(Duration::from_millis(75));
         }
-        r.lock().hotkey = format!("{} · действует во всех окнах", label(key, mask));
+        r.lock().hotkey = crate::tf!("{} · действует во всех окнах", label(key, mask));
         let mut msg = MSG::default();
         while r.running() {
             while unsafe { PeekMessageW(&mut msg, win, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool()
@@ -88,7 +88,7 @@ pub(super) fn start(r: Arc<Runtime>, eng: Engine) {
 }
 #[cfg(not(windows))]
 pub(super) fn start(r: Arc<Runtime>, _eng: Engine) {
-    r.lock().hotkey = "Глобальное сочетание доступно в Windows".into();
+    r.lock().hotkey = crate::t("Глобальное сочетание доступно в Windows").into();
 }
 
 #[cfg(all(test, windows))]

@@ -14,7 +14,7 @@ impl Chord {
     fn new(k:Key,mask:u8)->Self { Self{key:k.name().into(),mask} }
     fn text(&self)->String {
         let k=match self.key.as_str(){
-            "Space"=>"Пробел", "ArrowLeft"|"Left"=>"←", "ArrowRight"|"Right"=>"→",
+            "Space"=>crate::t("Пробел"), "ArrowLeft"|"Left"=>"←", "ArrowRight"|"Right"=>"→",
             "ArrowUp"|"Up"=>"↑", "ArrowDown"|"Down"=>"↓", k=>k
         };
         format!("{}{}{}{}", if self.mask&2!=0{"Ctrl+"}else{""},if self.mask&1!=0{"Alt+"}else{""},if self.mask&4!=0{"Shift+"}else{""},k)
@@ -36,7 +36,7 @@ macro_rules! commands {
         impl Action {
             pub const ALL:&'static[Self]=&[$(Action::$a,)*];
             fn id(self)->&'static str{match self{$(Self::$a=>stringify!($a),)*}}
-            fn title(self)->&'static str{match self{$(Self::$a=>$name,)*}}
+            fn title(self)->&'static str{match self{$(Self::$a=>crate::t($name),)*}}
             fn initial(self)->(Key,u8){match self{$(Self::$a=>(Key::$k,$mask),)*}}
         }
     }
@@ -120,11 +120,11 @@ impl Bindings{
     }
     fn assign(&mut self,a:Action,k:Key,m:u8,global:Option<(u32,u32)>)->Result<(),String>{
         if reserved(k,m){
-            return Err("Это сочетание занято навигацией, вводом текста или Windows.".into())
+            return Err(crate::t("Это сочетание занято навигацией, вводом текста или Windows.").into())
         }
         let chord=Chord::new(k,m);
-        if chord.is_global(global){return Err("Сочетание уже сохраняет повтор OBS. Выбери другое.".into())}
-        if let Some(old)=self.matching(k,m).filter(|&b|b!=a){return Err(format!("Уже назначено для «{}». Сначала отключи эту команду.",old.title()))}
+        if chord.is_global(global){return Err(crate::t("Сочетание уже сохраняет повтор OBS. Выбери другое.").into())}
+        if let Some(old)=self.matching(k,m).filter(|&b|b!=a){return Err(crate::tf!("Уже назначено для «{}». Сначала отключи эту команду.",old.title()))}
         // Never allow a secondary shortcut to eclipse a user's reassignment.
         if (k,m)==a.initial(){self.0.remove(a.id());}else{self.0.insert(a.id().into(),Some(chord));}
         Ok(())
@@ -157,20 +157,20 @@ impl Picker{
             }
         }
         ui.horizontal_wrapped(|ui|{
-            if w::button(ui,p,"По умолчанию",Kind::Soft).on_hover_text("Сбросить все сочетания редактора").clicked(){
+            if w::button(ui,p,"По умолчанию",Kind::Soft).on_hover_text(crate::t("Сбросить все сочетания редактора")).clicked(){
                 self.listen=None;
                 if let Some(c)=global.and_then(|(k,m)|Bindings::default().global_conflict(k,m)){
-                    self.warning=format!("Глобальная клавиша OBS занята командой «{c}». Измени её в настройках OBS.");
+                    self.warning=crate::tf!("Глобальная клавиша OBS занята командой «{c}». Измени её в настройках OBS.");
                 }else{*b=Bindings::default();self.warning.clear();}
             }
             if w::button(ui,p,"Глобальная клавиша OBS",Kind::Soft).clicked(){obs=true;}
-            w::label(ui,p,obs_tip.as_deref().unwrap_or("Отключена"),w::T_HINT,true);
+            w::label(ui,p,obs_tip.as_deref().unwrap_or(crate::t("Отключена")),w::T_HINT,true);
         });
-        w::wrap(ui,p,"Остальные сочетания работают только в редакторе. Нажми на клавишу и введи новое сочетание. Esc отменяет ввод.",w::T_HINT,true);
+        w::wrap(ui,p,crate::t("Остальные сочетания работают только в редакторе. Нажми на клавишу и введи новое сочетание. Esc отменяет ввод."),w::T_HINT,true);
         for &act in Action::ALL {
             if act==Action::Play || act==Action::In || act==Action::Save {
                 ui.add_space(7.);
-                w::title(ui,p,match act{Action::Play=>"Просмотр",Action::In=>"Монтаж",_=>"Сохранение и вид"},w::T_HEAD);
+                w::title(ui,p,match act{Action::Play=>crate::t("Просмотр"),Action::In=>crate::t("Монтаж"),_=>crate::t("Сохранение и вид")},w::T_HEAD);
                 ui.separator();
             }
             let listening=self.listen==Some(act);
@@ -178,11 +178,11 @@ impl Picker{
             ui.horizontal_wrapped(|ui|{
                 let width=(ui.available_width()-222.).clamp(150.,348.);
                 ui.allocate_ui(egui::vec2(width,w::CTL_H),|ui|{ui.horizontal_centered(|ui|{w::label(ui,p,act.title(),w::T_TEXT,false);});});
-                let title=if listening{"Нажми клавиши…".to_string()}else{current.as_ref().map_or_else(||"Не назначено".into(),Chord::text)};
+                let title=if listening{crate::t("Нажми клавиши…").to_string()}else{current.as_ref().map_or_else(||crate::t("Не назначено").into(),Chord::text)};
                 if w::button_exact(ui,p,&title,if listening{Kind::Accent}else{Kind::Soft},147.).clicked(){
                     self.listen=if listening{None}else{Some(act)};self.warning.clear();
                 }
-                if current.is_some() && w::button(ui,p,"Снять",Kind::Ghost).on_hover_text("Отключить сочетание").clicked(){
+                if current.is_some() && w::button(ui,p,"Снять",Kind::Ghost).on_hover_text(crate::t("Отключить сочетание")).clicked(){
                     b.0.insert(act.id().into(),None);self.listen=None;self.warning.clear();
                 }
             });

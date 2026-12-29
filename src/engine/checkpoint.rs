@@ -90,19 +90,19 @@ pub(crate) struct Resume {
 impl Resume {
     pub(crate) fn label(&self) -> String {
         let phase = match self.phase {
-            Phase::Open => "открытие записи",
-            Phase::Audio => "звук",
-            Phase::Chat => "чат",
-            Phase::Cuts => "монтаж",
-            Phase::Review => "оценка",
-            Phase::Saving => "сохранение",
+            Phase::Open => crate::t("открытие записи"),
+            Phase::Audio => crate::t("звук"),
+            Phase::Chat => crate::t("чат"),
+            Phase::Cuts => crate::t("монтаж"),
+            Phase::Review => crate::t("оценка"),
+            Phase::Saving => crate::t("сохранение"),
         };
         let progress = if self.total == 0 {
             String::new()
         } else {
-            format!(" · {} из {}", self.done, self.total)
+            crate::tf!(" · {} из {}", self.done, self.total)
         };
-        format!(
+        crate::tf!(
             "Остался незавершённый разбор. Этап «{phase}»{progress}. Сохранено клипов: {}.",
             self.published.len()
         )
@@ -222,17 +222,17 @@ impl Checkpoint {
     ) -> Result<Self, String> {
         if store::NO_SAVE.load(Ordering::Acquire) || !options.valid() {
             return Err(
-                "Не удалось сохранить параметры анализа. Проверь профиль и настройки записи."
+                crate::t("Не удалось сохранить параметры анализа. Проверь профиль и настройки записи.")
                     .into(),
             );
         }
         std::fs::create_dir_all(&dir).map_err(|e| store::disk_hint(&e))?;
         if !safe_dir(&dir) {
-            return Err("Папка хода анализа недоступна.".into());
+            return Err(crate::t("Папка хода анализа недоступна.").into());
         }
         let mut active = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if active.contains(&key) {
-            return Err("Эта запись уже разбирается.".into());
+            return Err(crate::t("Эта запись уже разбирается.").into());
         }
         let path = header(&dir, &key);
         let previous = Resume::read(&path, &key);
@@ -244,7 +244,7 @@ impl Checkpoint {
                     s.source == expected.source && s.run == expected.run && s.options == options
                 })
                 .cloned()
-                .ok_or("Источник или сохранённый разбор изменился. Открой запись заново.")?
+                .ok_or(crate::t("Источник или сохранённый разбор изменился. Открой запись заново."))?
         } else {
             Resume {
                 revision: REVISION,
@@ -279,7 +279,7 @@ impl Checkpoint {
         if self.state.source == source_key(source)? {
             Ok(())
         } else {
-            Err("Исходник изменился. Открой запись заново.".into())
+            Err(crate::t("Исходник изменился. Открой запись заново.").into())
         }
     }
     pub(super) fn clip_id(&self, event: usize) -> String {
@@ -314,7 +314,7 @@ impl Checkpoint {
                 .join(format!("{id}.json"))
                 .exists()
         {
-            return Err("Сохранённый файл ожидает восстановления в библиотеке. Перезапусти приложение перед продолжением.".into());
+            return Err(crate::t("Сохранённый файл ожидает восстановления в библиотеке. Перезапусти приложение перед продолжением.").into());
         }
         Ok(existing)
     }
@@ -332,11 +332,11 @@ impl Checkpoint {
     }
     fn flush(&self) -> Result<(), String> {
         if !self.writable || store::NO_SAVE.load(Ordering::Acquire) || !safe_dir(&self.dir) {
-            return Err("Папка хода анализа недоступна.".into());
+            return Err(crate::t("Папка хода анализа недоступна.").into());
         }
         let path = header(&self.dir, &self.state.source);
         if path.exists() && !regular_file(&path) {
-            return Err("Неверный файл хода анализа.".into());
+            return Err(crate::t("Неверный файл хода анализа.").into());
         }
         store::write_packed(&path, &self.state).map_err(|e| store::disk_hint(&e).to_string())
     }
@@ -361,11 +361,11 @@ impl Checkpoint {
         chunk: &T,
     ) -> Result<(), String> {
         if store::NO_SAVE.load(Ordering::Acquire) || !safe_dir(&self.dir) {
-            return Err("Папка хода анализа недоступна.".into());
+            return Err(crate::t("Папка хода анализа недоступна.").into());
         }
         let path = self.chunk(kind, index);
         if path.exists() && !regular_file(&path) {
-            return Err("Неверный файл этапа анализа.".into());
+            return Err(crate::t("Неверный файл этапа анализа.").into());
         }
         store::write_packed(&path, chunk).map_err(|e| store::disk_hint(&e).to_string())
     }
@@ -413,7 +413,7 @@ impl Checkpoint {
         if !safe_dir(&self.dir)
             || Resume::read(&path, &self.state.source).is_none_or(|p| p.run != self.state.run)
         {
-            return Err("Сохранённый разбор изменился. Новые данные не удалены.".into());
+            return Err(crate::t("Сохранённый разбор изменился. Новые данные не удалены.").into());
         }
         // Remove the header first. Interruption cannot leave a resumable entry
         // referring to deliberately discarded chunks.

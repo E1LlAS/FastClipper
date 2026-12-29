@@ -72,7 +72,7 @@ impl App {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             nav.add_space(6.);
-            w::title(&mut nav, p, "Настройки", w::T_TITLE);
+            w::title(&mut nav, p, crate::t("Настройки"), w::T_TITLE);
             nav.add_space(12.);
             let row = ((rail.bottom() - nav.cursor().min.y) / PAGES.len() as f32
                 - nav.spacing().item_spacing.y)
@@ -99,7 +99,7 @@ impl App {
                         paint,
                         baseline + vec2(19. + at.x - r.center().x, 0.),
                         Align2::LEFT_CENTER,
-                        label,
+                        crate::t(label),
                         w::fb(w::T_TEXT),
                         ink,
                     );
@@ -139,7 +139,7 @@ impl App {
                         paint,
                         r.left_center() + vec2(42., 0.),
                         Align2::LEFT_CENTER,
-                        label,
+                        crate::t(label),
                         w::fb(w::T_TEXT),
                         ink,
                     );
@@ -163,13 +163,13 @@ impl App {
             }
         } else {
             ui.horizontal(|ui| {
-                w::title(ui, p, "Настройки", w::T_HEAD);
+                w::title(ui, p, crate::t("Настройки"), w::T_HEAD);
                 egui::ComboBox::from_id_salt("pages")
                     .width(208.)
-                    .selected_text(PAGES.get(pg).copied().unwrap_or("Журнал работы"))
+                    .selected_text(crate::t(PAGES.get(pg).copied().unwrap_or("Журнал работы")))
                     .show_combo(ui, |ui| {
                         for (i, &label) in PAGES.iter().enumerate() {
-                            if ui.fc_value(&mut pg, i, label).changed() {
+                            if ui.fc_value(&mut pg, i, crate::t(label)).changed() {
                                 changed = true;
                             }
                         }
@@ -196,14 +196,14 @@ impl App {
             // У журнала отдельная строка действий. В минимальном окне вместе
             // с навигацией эти кнопки занимали больше ширины всей карточки.
             ui.horizontal(|ui| {
-                w::title(ui, p, "Журнал работы", w::T_HEAD);
+                w::title(ui, p, crate::t("Журнал работы"), w::T_HEAD);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if w::button(ui, p, "Скопировать журнал", Kind::Soft).on_hover_text("В журнале могут быть названия клипов и каналов. Для техподдержки используй «Скопировать диагностику».").clicked() {
+                    if w::button(ui, p, "Скопировать журнал", Kind::Soft).on_hover_text(crate::t("В журнале могут быть названия клипов и каналов. Для техподдержки используй «Скопировать диагностику».")).clicked() {
                         ui.ctx().copy_text(self.logs.join("\n"));
-                        self.say_ok("Журнал скопирован. Перед отправкой проверь названия клипов и каналов.".to_string());
+                        self.say_ok(crate::t("Журнал скопирован. Перед отправкой проверь названия клипов и каналов.").to_string());
                     }
-                    if w::button(ui, p, "Проверить сеть", Kind::Soft).on_hover_text("Проверяет связь с серверами, с которых программа качает клипы, эфир, модель речи и фоновые видео. Результат появится в журнале примерно через полминуты").clicked() {
-                        self.eng.log("Проверяю сеть, это займёт до минуты…");
+                    if w::button(ui, p, "Проверить сеть", Kind::Soft).on_hover_text(crate::t("Проверяет связь с серверами, с которых программа качает клипы, эфир, модель речи и фоновые видео. Результат появится в журнале примерно через полминуты")).clicked() {
+                        self.eng.log(crate::t("Проверяю сеть, это займёт до минуты…"));
                         self.eng.start(|e| {
                             for line in crate::diagnostics::network_report().lines() {
                                 e.emit(Event::Log(line.to_string()));
@@ -274,17 +274,17 @@ impl App {
                 }
                 Page::Models => {
                     self.settings_models(ui, p, &mut cfg);
-                    section(ui, p, "Оценка клипов", |ui| {
+                    section(ui, p, crate::t("Оценка клипов"), |ui| {
                         self.review_settings(ui, p, &mut cfg)
                     });
                     self.settings_model_sizes(ui, p, &mut cfg, active);
                     self.settings_extra_models(ui, p, &mut cfg);
                 }
                 Page::Performance => {
-                    section(ui, p, "Производительность", |ui| {
+                    section(ui, p, crate::t("Производительность"), |ui| {
                         crate::performance::panel(ui, p, &mut cfg)
                     });
-                    section(ui, p, "Игровой режим", |ui| {
+                    section(ui, p, crate::t("Игровой режим"), |ui| {
                         crate::performance::game_panel(ui, p, &mut cfg.performance)
                     });
                 }
@@ -317,6 +317,7 @@ impl App {
             self.model_check.cancel();
         }
         crate::performance::apply(&cfg.performance);
+        crate::i18n::set(cfg.ui_language);
         store::set_neural(cfg.neural_enabled, cfg.neural_cpu);
         crate::ff::GPU_ON.store(cfg.gpu_encode, std::sync::atomic::Ordering::Relaxed);
         merge_settings(&mut s.cfg, cfg);
@@ -328,9 +329,9 @@ impl App {
         self.token_state = match saved {
             Ok(()) => {
                 self.token_input.clear();
-                ("Аккаунт отключён.".into(), false)
+                (crate::t("Аккаунт отключён.").into(), false)
             }
-            Err(err) => (format!("Аккаунт не отключён. {}", store::disk_hint(&err)), false),
+            Err(err) => (crate::tf!("Аккаунт не отключён. {}", store::disk_hint(&err)), false),
         };
     }
 
@@ -338,22 +339,22 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Скопировать диагностику", Kind::Soft)
                 .on_hover_text(
-                    "Последние 180 записей, включая прошлые запуски. Без названий клипов, путей и ссылок.",
+                    crate::t("Последние 180 записей, включая прошлые запуски. Без названий клипов, путей и ссылок."),
                 )
                 .clicked()
             {
                 match crate::diagnostics::recent() {
                     Ok(text) if !text.is_empty() => {
                         ui.ctx().copy_text(text);
-                        self.say_ok("Диагностика скопирована".to_string());
+                        self.say_ok(crate::t("Диагностика скопирована").to_string());
                     }
-                    _ => self.say_err("Не удалось прочитать файл диагностики"),
+                    _ => self.say_err(crate::t("Не удалось прочитать файл диагностики")),
                 }
             }
             let hint = if crate::diagnostics::failed() {
-                "Часть диагностики не записалась. Проверь свободное место и доступ к папке."
+                crate::t("Часть диагностики не записалась. Проверь свободное место и доступ к папке.")
             } else {
-                "Этапы сохранения клипа остаются в журнале после перезапуска."
+                crate::t("Этапы сохранения клипа остаются в журнале после перезапуска.")
             };
             w::label(ui, p, hint, w::T_TEXT, true);
         });
@@ -368,7 +369,7 @@ impl App {
                 ui.set_min_size(ui.available_size());
                 egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                 if self.logs.is_empty() {
-                    w::label(ui, p, "Здесь появятся сообщения о работе: что найдено, что сохранено, что не получилось.", w::T_TEXT, true);
+                    w::label(ui, p, crate::t("Здесь появятся сообщения о работе: что найдено, что сохранено, что не получилось."), w::T_TEXT, true);
                 }
                 for l in &self.logs {
                     ui.add(egui::Label::new(egui::RichText::new(l).monospace().color(p.text)).wrap());
@@ -382,7 +383,7 @@ impl App {
         ui.add_space(w::GAP_S);
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Журнал работы", Kind::Soft)
-                .on_hover_text("События, сохранённые файлы и сообщения об ошибках.")
+                .on_hover_text(crate::t("События, сохранённые файлы и сообщения об ошибках."))
                 .clicked()
             {
                 self.page = PAGE_LOG;
@@ -392,42 +393,42 @@ impl App {
         });
         ui.add_space(w::GAP_S);
         // удаление программы: в самом низу, чтобы не нажать случайно
-        section(ui, p, "Удаление программы", |ui| {
+        section(ui, p, crate::t("Удаление программы"), |ui| {
             ui.horizontal(|ui| {
                     if w::button(ui, p, "Удалить FastClipper", Kind::Danger).clicked() {
                         self.confirm_uninstall = Some([true, true, false]);
                     }
-                    w::wrap(ui, p, "Можно удалить настройки, проверенные модели и записи клипов по отдельности. Личные и общие файлы сохранятся.", w::T_HINT, true);
+                    w::wrap(ui, p, crate::t("Можно удалить настройки, проверенные модели и записи клипов по отдельности. Личные и общие файлы сохранятся."), w::T_HINT, true);
                 });
         });
         ui.add_space(w::GAP_S);
     }
 
     fn settings_dependencies(&mut self, ui: &mut Ui, p: &Pal) {
-        section(ui, p, "Инструменты и модели", |ui| {
+        section(ui, p, crate::t("Инструменты и модели"), |ui| {
             self.video_tools_settings(ui, p);
             self.show_component_tools(ui, p);
         })
     }
 
     fn settings_updates(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
-        section(ui, p, "Обновления", |ui| {
+        section(ui, p, crate::t("Обновления"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                w::form_label(ui, p, &format!("Версия {}", crate::update::VERSION), 140.0, false);
+                w::form_label(ui, p, &crate::tf!("Версия {}", crate::update::VERSION), 140.0, false);
                 if self.update.is_none() && ui.available_width() >= 540.0 {
-                    w::label(ui, p, "Проверяем обновления при запуске.", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Проверяем обновления при запуске."), w::T_HINT, true);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.update_action(ui, p, 0.0);
                 });
             });
             ui.add_space(w::GAP_S);
-            w::check(ui, p, &mut cfg.direct_update, "Обновляться прямо из программы, без браузера").on_hover_text("Программа сама скачает новую версию с GitHub, сверит контрольную сумму и поставит на место старой. Антивирус может принять такую замену за подозрительную и удалить программу, поэтому по умолчанию выключено");
+            w::check(ui, p, &mut cfg.direct_update, "Обновляться прямо из программы, без браузера").on_hover_text(crate::t("Программа сама скачает новую версию с GitHub, сверит контрольную сумму и поставит на место старой. Антивирус может принять такую замену за подозрительную и удалить программу, поэтому по умолчанию выключено"));
         })
     }
 
     fn settings_storage(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config, active: bool) {
-        section(ui, p, "Хранилище", |ui| {
+        section(ui, p, crate::t("Хранилище"), |ui| {
             self.storage_panel
                 .show(ui, p, &mut cfg.storage_limits, active, |ui, locked| {
                     self.components.model_updates(ui, p, locked);
@@ -436,7 +437,7 @@ impl App {
     }
 
     fn settings_hotkeys(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
-        section(ui, p, "Горячие клавиши", |ui| {
+        section(ui, p, crate::t("Горячие клавиши"), |ui| {
             if self.key_picker.render(
                 ui,
                 p,

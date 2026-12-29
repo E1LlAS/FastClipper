@@ -8,9 +8,9 @@ fn layout_toggle(ui: &mut Ui, p: &Pal, id: usize, rows: &mut bool, compact: bool
         let name = DISPLAY[usize::from(!*rows)];
         if w::button_compact(ui, p, name, Kind::Soft, true)
             .on_hover_text(if *rows {
-                "Показать карточки"
+                crate::t("Показать карточки")
             } else {
-                "Показать список"
+                crate::t("Показать список")
             })
             .clicked()
         {
@@ -126,11 +126,11 @@ fn search(ui: &mut Ui, p: &Pal, mode: usize, text: &mut String) {
     };
     let width = (ui.available_width() - reserve).min(305.);
     let hint = if width < 196. {
-        "  Поиск"
+        crate::t("  Поиск")
     } else if mode == VIDEO_LIST {
-        "  Название клипа"
+        crate::t("  Название клипа")
     } else {
-        "  Стример или название"
+        crate::t("  Стример или название")
     };
     let response = search_field(ui, p, text, hint, width, Some(Id::unique(("library_search", mode))));
     winter_field_edge(ui, p, &response);
@@ -141,7 +141,7 @@ fn search(ui: &mut Ui, p: &Pal, mode: usize, text: &mut String) {
 }
 
 fn category_tabs(ui: &mut Ui, p: &Pal, mode: usize, counts: &[usize; 4], current: &mut usize, room: f32) {
-    let labels: [String; 4] = std::array::from_fn(|i| format!("{}  {}", KINDS[i], counts[i]));
+    let labels: [String; 4] = std::array::from_fn(|i| format!("{}  {}", crate::t(KINDS[i]), counts[i]));
     let id = ui.make_persistent_id(("library_category", mode));
     if p.glass {
         let names = labels.each_ref().map(String::as_str);
@@ -254,9 +254,9 @@ impl App {
                     ui,
                     p,
                     if library {
-                        "Мои клипы"
+                        crate::t("Мои клипы")
                     } else {
-                        "Видеотека"
+                        crate::t("Видеотека")
                     },
                     22.,
                 );
@@ -265,10 +265,10 @@ impl App {
                         let narrow = ui.available_width() < 504.;
                         let import = if show_link { Kind::Soft } else { Kind::Accent };
                         if w::button_compact(ui, p, "Добавить клип", import, narrow)
-                            .on_hover_text("Импортировать одно или несколько видео с компьютера")
+                            .on_hover_text(crate::t("Импортировать одно или несколько видео с компьютера"))
                             .clicked()
                             && let Some(paths) = rfd::FileDialog::new()
-                                .add_filter("Видео", crate::cinema::import::EXTENSIONS)
+                                .add_filter(crate::t("Видео"), crate::cinema::import::EXTENSIONS)
                                 .pick_files()
                         {
                             self.import_clip_files(ui,paths);
@@ -284,9 +284,9 @@ impl App {
                             Kind::Soft,
                         )
                         .on_hover_text(if show_link {
-                            "Скрыть поле ссылки на клип"
+                            crate::t("Скрыть поле ссылки на клип")
                         } else {
-                            "Вставить ссылку на клип Twitch или Kick  ·  Ctrl+V"
+                            crate::t("Вставить ссылку на клип Twitch или Kick  ·  Ctrl+V")
                         })
                         .clicked()
                         {
@@ -307,7 +307,7 @@ impl App {
                                     + w::button_width(ui, "Метки чата")
                                     + 12.;
                             if w::button_compact(ui, p, "Клипы зрителей", Kind::Soft, small)
-                                .on_hover_text("Выбрать каналы и период, за который скачать клипы зрителей")
+                                .on_hover_text(crate::t("Выбрать каналы и период, за который скачать клипы зрителей"))
                                 .clicked()
                             {
                                 self.ask_ready(None);
@@ -557,14 +557,14 @@ impl App {
     pub(super) fn empty_library(&mut self, ui: &mut Ui, p: &Pal, mode: usize) {
         let kind = self.lists[mode].kind;
         if mode == 1 {
-            blank(ui, p, Empty::Clips, "Клипов из эфира пока нет", "", |_| {});
+            blank(ui, p, Empty::Clips, crate::t("Клипов из эфира пока нет"), "", |_| {});
         } else if !self.lists[mode].search.trim().is_empty() {
             blank(
                 ui,
                 p,
                 Empty::Search,
-                "Нет совпадений",
-                "Попробуй другое название или ник.",
+                crate::t("Нет совпадений"),
+                crate::t("Попробуй другое название или ник."),
                 |ui| {
                     if w::button(ui, p, "Очистить поиск", Kind::Soft).clicked() {
                         self.lists[mode].search.clear();
@@ -573,9 +573,9 @@ impl App {
             );
         } else if kind != ALL && self.library_counts(mode)[ALL] > 0 {
             let (symbol, title, description) = match kind {
-                DRAFT => (Empty::Draft, "Черновиков пока нет", "Когда начнёшь монтаж, черновик сохранится здесь."),
-                EDITED => (Empty::Ready, "Готовых клипов пока нет", "Нажми «Экспорт» в редакторе, чтобы сохранить результат."),
-                _ => (Empty::Clips, "Исходных клипов пока нет", "Открой «Все», чтобы увидеть черновики и готовые клипы."),
+                DRAFT => (Empty::Draft, crate::t("Черновиков пока нет"), crate::t("Когда начнёшь монтаж, черновик сохранится здесь.")),
+                EDITED => (Empty::Ready, crate::t("Готовых клипов пока нет"), crate::t("Нажми «Экспорт» в редакторе, чтобы сохранить результат.")),
+                _ => (Empty::Clips, crate::t("Исходных клипов пока нет"), crate::t("Открой «Все», чтобы увидеть черновики и готовые клипы.")),
             };
             blank(ui, p, symbol, title, description, |ui| {
                 if w::button(ui, p, "Показать все", Kind::Soft).clicked() {
@@ -586,19 +586,19 @@ impl App {
             let (symbol, title, description) = if kind == DRAFT {
                 (
                     Empty::Draft,
-                    "Черновиков пока нет",
-                    "Когда начнёшь монтаж, черновик сохранится здесь.",
+                    crate::t("Черновиков пока нет"),
+                    crate::t("Когда начнёшь монтаж, черновик сохранится здесь."),
                 )
             } else {
                 (
                     Empty::Ready,
-                    "Готовых клипов пока нет",
-                    "Нажми «Экспорт» в редакторе, чтобы добавить результат.",
+                    crate::t("Готовых клипов пока нет"),
+                    crate::t("Нажми «Экспорт» в редакторе, чтобы добавить результат."),
                 )
             };
             blank(ui, p, symbol, title, description, |ui| {
                 if w::button(ui, p, "Исходные", Kind::Soft)
-                    .on_hover_text("Перейти к исходным клипам")
+                    .on_hover_text(crate::t("Перейти к исходным клипам"))
                     .clicked()
                 {
                     self.lists[mode].kind = ORIGINAL;
@@ -609,25 +609,25 @@ impl App {
                 ui,
                 p,
                 Empty::Clips,
-                "Клипов пока нет",
-                "Выбери другой источник или открой новое видео.",
+                crate::t("Клипов пока нет"),
+                crate::t("Выбери другой источник или открой новое видео."),
                 |_| {},
             );
         } else {
             let title = if kind == ALL {
-                "Клипов пока нет"
+                crate::t("Клипов пока нет")
             } else {
-                "Исходных клипов пока нет"
+                crate::t("Исходных клипов пока нет")
             };
             blank(
                 ui,
                 p,
                 Empty::Clips,
                 title,
-                "Перетащи видео сюда или вставь ссылку на клип через Ctrl+V.",
+                crate::t("Перетащи видео сюда или вставь ссылку на клип через Ctrl+V."),
                 |ui| {
                     if w::button(ui, p, "Разобрать запись стрима", Kind::Soft)
-                        .on_hover_text("Найти моменты в прошедшем эфире Twitch или Kick")
+                        .on_hover_text(crate::t("Найти моменты в прошедшем эфире Twitch или Kick"))
                         .clicked()
                     {
                         self.go_tab(2, self.now());
@@ -653,9 +653,9 @@ impl App {
                 }
             })
             .response
-            .on_hover_text(format!("Записи канала {name}"));
+            .on_hover_text(crate::tf!("Записи канала {name}"));
         let refresh = w::button_dim(ui, p, "Обновить", Kind::Soft, self.vod_job.is_none(), true)
-            .on_hover_text("Обновить список записей выбранного стримера");
+            .on_hover_text(crate::t("Обновить список записей выбранного стримера"));
         if refresh.clicked() {
             self.load_vods();
         }
@@ -674,7 +674,7 @@ impl App {
         let tools = w::button_width(ui, "Метки чата") + w::button_width(ui, "По ссылке");
         let title = ui
             .painter()
-            .layout_no_wrap("Записи эфиров".into(), w::fb(22.), p.text)
+            .layout_no_wrap(crate::t("Записи эфиров").into(), w::fb(22.), p.text)
             .size()
             .x;
         // At the minimum Windows size a shorter name field leaves space for
@@ -684,7 +684,7 @@ impl App {
         let room = width - title - tools - if inline { picker_width + 134. } else { 40. };
         let compact = room < w::seg_width(ui, &DISPLAY);
         ui.horizontal(|ui| {
-            w::title(ui, p, "Записи эфиров", 22.);
+            w::title(ui, p, crate::t("Записи эфиров"), 22.);
             if inline {
                 ui.add_space(6.);
                 self.channel_picker(ui, p, logins, picker_width);
@@ -704,9 +704,9 @@ impl App {
                     Kind::Soft,
                 )
                 .on_hover_text(if show {
-                    "Скрыть поле ссылки на запись"
+                    crate::t("Скрыть поле ссылки на запись")
                 } else {
-                    "Разобрать запись Twitch или Kick  ·  Ctrl+V"
+                    crate::t("Разобрать запись Twitch или Kick  ·  Ctrl+V")
                 })
                 .clicked()
                 {
@@ -730,7 +730,7 @@ impl App {
                         "Ссылка на запись Twitch или Kick",
                         |ui| {
                             go = w::button(ui, p, "Открыть", Kind::Accent)
-                                .on_hover_text("Открыть запись по ссылке для разбора")
+                                .on_hover_text(crate::t("Открыть запись по ссылке для разбора"))
                                 .clicked();
                         },
                     )
@@ -747,7 +747,7 @@ impl App {
                     }
                     None => {
                         self.say_err(
-                            "Нужна ссылка на запись с twitch.tv/videos/… или kick.com/канал/videos/…",
+                            crate::t("Нужна ссылка на запись с twitch.tv/videos/… или kick.com/канал/videos/…"),
                         );
                         response.request_focus();
                     }
@@ -766,22 +766,22 @@ impl App {
         let (kind, title, description) = if self.vod_login.is_empty() {
             (
                 Empty::Recording,
-                "Выбери запись эфира",
-                "Добавь стримера или вставь ссылку на запись Twitch или Kick через Ctrl+V.",
+                crate::t("Выбери запись эфира"),
+                crate::t("Добавь стримера или вставь ссылку на запись Twitch или Kick через Ctrl+V."),
             )
         } else if self.vod_job.is_some() {
-            (Empty::Loading, "Загружаю записи…", "")
+            (Empty::Loading, crate::t("Загружаю записи…"), "")
         } else if self.vods_failed {
             (
                 Empty::Unavailable,
-                "Не удалось загрузить записи",
-                "Проверь подключение или выбери другой канал.",
+                crate::t("Не удалось загрузить записи"),
+                crate::t("Проверь подключение или выбери другой канал."),
             )
         } else {
             (
                 Empty::Recording,
-                "У канала нет доступных записей",
-                "Выбери другого стримера или вставь ссылку на запись через Ctrl+V.",
+                crate::t("У канала нет доступных записей"),
+                crate::t("Выбери другого стримера или вставь ссылку на запись через Ctrl+V."),
             )
         };
         blank(ui, p, kind, title, description, |ui| {
@@ -790,7 +790,7 @@ impl App {
             }
             if self.vod_login.is_empty() {
                 if w::button(ui, p, "Добавить стримера", Kind::Soft)
-                    .on_hover_text("Ввести ник или ссылку на канал")
+                    .on_hover_text(crate::t("Ввести ник или ссылку на канал"))
                     .clicked()
                 {
                     self.desk.focus = true;
@@ -804,8 +804,8 @@ impl App {
             }
             if !self.busy
                 && ui
-                    .link("Найти запись на YouTube")
-                    .on_hover_text("Открыть поиск по названию во вкладке «Видео»")
+                    .link(crate::t("Найти запись на YouTube"))
+                    .on_hover_text(crate::t("Открыть поиск по названию во вкладке «Видео»"))
                     .clicked()
             {
                 self.go_tab(VIDEO_TAB, self.now());
@@ -862,7 +862,7 @@ impl App {
                 })
                 .collect::<Vec<_>>();
             let ids = self.vods.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
-            let cols = [("Дата", 100.), ("Название", 0.), ("Игра", 170.), ("Длина", 80.)];
+            let cols = [(crate::t("Дата"), 100.), (crate::t("Название"), 0.), (crate::t("Игра"), 170.), (crate::t("Длина"), 80.)];
             simple_table(ui, p, "vods", &cols, &rows, &ids, &mut self.vod_sel, height, "")
         };
         if let Some(id) = self
@@ -881,14 +881,14 @@ impl App {
             ui.horizontal(|ui| {
                 let analyze = if entering_link { Kind::Soft } else { Kind::Accent };
                 if w::button(ui, p, "Разобрать запись…", analyze)
-                    .on_hover_text("Разобрать выделенную запись стримера")
+                    .on_hover_text(crate::t("Разобрать выделенную запись стримера"))
                     .clicked()
                 {
                     self.start_vod(id.clone());
                 }
                 if let Some(v) = self.vods.iter().find(|v| v.id == id) {
                     if w::button(ui, p, "Тепловая карта", Kind::Soft)
-                        .on_hover_text("Посмотреть активность чата и громкость звука. Для первого анализа нужна звуковая дорожка.").clicked()
+                        .on_hover_text(crate::t("Посмотреть активность чата и громкость звука. Для первого анализа нужна звуковая дорожка.")).clicked()
                     {
                         self.activity.open_vod(&self.eng, v);
                     }

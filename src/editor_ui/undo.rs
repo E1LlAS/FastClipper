@@ -53,12 +53,12 @@ impl EditorUi {
         }
         self.commit_step();
         let Some(prev) = self.undo.pop() else {
-            self.say("Отменять пока нечего.");
+            self.say(crate::t("Отменять пока нечего."));
             return;
         };
         self.redo.push(self.e.clone());
         self.restore(prev);
-        self.say("Действие отменено. Для повтора нажми «Вернуть».");
+        self.say(crate::t("Действие отменено. Для повтора нажми «Вернуть»."));
     }
 
     pub(super) fn redo_step(&mut self) {
@@ -67,12 +67,12 @@ impl EditorUi {
         }
         self.commit_step();
         let Some(next) = self.redo.pop() else {
-            self.say("Возвращать нечего.");
+            self.say(crate::t("Возвращать нечего."));
             return;
         };
         self.undo.push(self.e.clone());
         self.restore(next);
-        self.say("Вернул отменённое действие.");
+        self.say(crate::t("Вернул отменённое действие."));
     }
 
     /// Ставит клип из истории и обновляет всё, что от него зависит: размытие, фоновое видео, громкость.

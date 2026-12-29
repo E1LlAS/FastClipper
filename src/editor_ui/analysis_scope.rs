@@ -82,7 +82,7 @@ pub(super) enum VisualMode {
 }
 impl VisualMode {
     pub(super) fn label(self)->&'static str {
-        match self { Self::Quick=>"Быстрый", Self::Accurate=>"Точный", Self::Strict=>"Строгий" }
+        match self { Self::Quick=>crate::t("Быстрый"), Self::Accurate=>crate::t("Точный"), Self::Strict=>crate::t("Строгий") }
     }
     pub(super) fn sample_hz(self)->u32 { if self==Self::Strict {15} else {6} }
 }

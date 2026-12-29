@@ -37,11 +37,11 @@ impl Model {
     }
     pub(crate) fn description(self) -> &'static str {
         match self {
-            Self::Person => "Поиск человека и слежение за движением · DirectX или CPU",
-            Self::Portrait => "Удаление фона вебки без хромакея · DirectX или CPU",
-            Self::Voice => "Разделение голоса и фонового звука · DirectX или CPU",
-            Self::Yamnet => "Распознавание аудиособытий · DirectX или CPU",
-            Self::UltraFace => "Поиск лиц для вебки · DirectX или CPU",
+            Self::Person => crate::t("Поиск человека и слежение за движением · DirectX или CPU"),
+            Self::Portrait => crate::t("Удаление фона вебки без хромакея · DirectX или CPU"),
+            Self::Voice => crate::t("Разделение голоса и фонового звука · DirectX или CPU"),
+            Self::Yamnet => crate::t("Распознавание аудиособытий · DirectX или CPU"),
+            Self::UltraFace => crate::t("Поиск лиц для вебки · DirectX или CPU"),
         }
     }
     pub(crate) fn file(self) -> &'static str {
@@ -64,7 +64,7 @@ impl Model {
     }
     fn url(self) -> Result<&'static str> {
         Ok(match self {
-            Self::UltraFace => return Err("Установи UltraFace в настройках нейросетей.".into()),
+            Self::UltraFace => return Err(crate::t("Установи UltraFace в настройках нейросетей.").into()),
             Self::Person => {
                 "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx"
             }
@@ -114,12 +114,12 @@ impl Model {
         }
         let url = self.url()?;
         if path.exists() {
-            return Err(format!(
+            return Err(crate::tf!(
                 "{} не прошла проверку. В «Настройки → Нейросети» нажми «Показать файл». Перемести файл в другую папку, нажми «Обновить список» и «Установить».",
                 self.label()
             ));
         }
-        let dir = path.parent().ok_or("Недоступна папка моделей.")?;
+        let dir = path.parent().ok_or(crate::t("Недоступна папка моделей."))?;
         fs::create_dir_all(dir).map_err(|e| crate::store::disk_hint(&e))?;
         let temp = super::TempFile::new(dir);
         let mut file = temp.create()?;
@@ -129,7 +129,7 @@ impl Model {
             .header("User-Agent", "FastClipper")
             .call()
             .map_err(|_| {
-                format!(
+                crate::tf!(
                     "Не удалось скачать {}. Проверь подключение и повтори.",
                     self.label()
                 )
@@ -149,7 +149,7 @@ impl Model {
             check(stop)?;
             let n = stream
                 .read(&mut buf)
-                .map_err(|_| "Загрузка модели прервана. Повтори попытку.")?;
+                .map_err(|_| crate::t("Загрузка модели прервана. Повтори попытку."))?;
             if n == 0 {
                 break;
             }
@@ -167,7 +167,7 @@ impl Model {
         }
         check(stop)?;
         if bytes != self.size() || format!("{:x}", sha.finalize()) != self.digest() {
-            return Err(format!(
+            return Err(crate::tf!(
                 "{} не прошла проверку SHA-256. Повтори загрузку.",
                 self.label()
             ));
@@ -185,7 +185,7 @@ impl Apartment {
     pub(super) fn open() -> Result<Self> {
         use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
-            .map_err(|_| "Не удалось запустить Windows Runtime.")?;
+            .map_err(|_| crate::t("Не удалось запустить Windows Runtime."))?;
         Ok(Self)
     }
 }
@@ -214,7 +214,7 @@ impl Native {
         let apartment = Apartment::open()?;
         let model =
             LearningModel::LoadFromFilePath(&HSTRING::from(path.as_os_str())).map_err(|e| {
-                format!(
+                crate::tf!(
                     "Windows ML не открыла {} ({:?}). Проверь обновления Windows.",
                     kind.label(),
                     e.code()
@@ -227,10 +227,10 @@ impl Native {
             }
             index => device::selected(index),
         }
-        .map_err(|_| "Не удалось инициализировать устройство Windows ML.")?;
+        .map_err(|_| crate::t("Не удалось инициализировать устройство Windows ML."))?;
         let session =
             LearningModelSession::CreateFromModelOnDevice(&model, &device).map_err(|e| {
-                format!(
+                crate::tf!(
                     "Не удалось запустить {} ({:?}). Проверь запас памяти.",
                     kind.label(),
                     e.code()
@@ -274,7 +274,7 @@ impl Native {
             Ok(out)
         };
         let result = eval().map_err(|e| {
-            format!(
+            crate::tf!(
                 "{} · Windows ML не обработала данные ({:?}).",
                 self.kind.label(),
                 e.code()
@@ -285,7 +285,7 @@ impl Native {
                 .iter()
                 .all(|v| v.is_finite() && (self.kind != Model::Yamnet || (0.0..=1.0).contains(v)))
         {
-            return Err(format!(
+            return Err(crate::tf!(
                 "Некорректный результат модели {}.",
                 self.kind.label()
             ));

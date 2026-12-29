@@ -28,6 +28,7 @@ pub(super) fn palette(dark: bool) -> Pal {
         dark,
         glass: true,
         glass_wall: Wall::DefaultWall,
+        glass_tint: None,
         glass_motion: GlassMotion::default(),
         bg: neutral(18, 236),
         side: neutral(24, 240),
@@ -137,7 +138,7 @@ impl GlassMotion {
 
 pub(crate) fn glass_motion_picker(ui: &mut Ui, p: &Pal, key: &mut String) -> bool {
     let mut index = GlassMotion::from_key(key) as usize;
-    let labels = ["Сдвиг", "Линза + инерция", "Инерция"];
+    let labels = [crate::t("Сдвиг"), crate::t("Линза + инерция"), crate::t("Инерция")];
     ui.horizontal_wrapped(|ui| {
         form_label(ui, p, "Движение стекла", 140., false);
         if seg_fit(ui, p, "glass-motion", &labels, &mut index) {
@@ -252,6 +253,7 @@ impl Face {
             optics,
             kind,
             grade,
+            tint: p.glass_tint.map_or([0.; 4], |t| t.to_array().map(|v| v as f32 / 255.)),
             selected: contrast,
             shadow,
         }
@@ -376,6 +378,24 @@ pub(crate) fn glass_group<R>(
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
     framed(ui, p, frame, Face::Surface(0.28), contents)
+}
+
+/// Tint only this group, including native popups created by its controls.
+/// The regular window palette must be restored before the next sibling.
+pub(crate) fn tinted_group<R>(
+    ui: &mut Ui,
+    parent: &Pal,
+    local: &Pal,
+    frame: egui::Frame,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    if !active(local) {
+        return frame.show(ui, contents);
+    }
+    native::configure(ui.ctx(), local);
+    let response = framed(ui, local, frame, Face::Surface(0.6), contents);
+    native::configure(ui.ctx(), parent);
+    response
 }
 
 pub(super) fn notification<R>(

@@ -49,7 +49,7 @@ fn capture(
         .stdin(Stdio::null())
         .stderr(if probe { Stdio::piped() } else { Stdio::null() })
         .stdout(if probe { Stdio::null() } else { Stdio::piped() });
-    let mut child = crate::ff::spawn_owned(&mut cmd).map_err(|_| "Не удалось запустить FFmpeg.")?;
+    let mut child = crate::ff::spawn_owned(&mut cmd).map_err(|_| crate::t("Не удалось запустить FFmpeg."))?;
     let pipe: Option<Box<dyn Read + Send>> = if probe {
         child.stderr.take().map(|p| Box::new(p) as _)
     } else {
@@ -120,7 +120,7 @@ fn decode_video(
     let log = String::from_utf8_lossy(&log);
     let (duration, _, sound) = ff::probe_info(&log, (0, 0));
     if !duration.is_finite() || duration <= 0. {
-        return Err("Не удалось определить длительность видео.".into());
+        return Err(crate::t("Не удалось определить длительность видео.").into());
     }
     let decoder = path
         .to_ascii_lowercase()
@@ -191,7 +191,7 @@ pub(in crate::editor_ui) fn decode(
     check(stopped, deadline)?;
     let file = Path::new(path);
     if !file.is_file() {
-        return Err("Файл перемещён или недоступен.".into());
+        return Err(crate::t("Файл перемещён или недоступен.").into());
     }
     if kind == Kind::Stock
         || file

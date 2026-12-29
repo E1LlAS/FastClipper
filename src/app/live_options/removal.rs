@@ -34,7 +34,7 @@ impl App {
         if self.collect_after.as_ref().is_some_and(|id| selected.contains(id)) {
             self.collect_after = None;
         }
-        self.say_ok(format!("Убрано каналов: {}. Клипы сохранены.", selected.len()));
+        self.say_ok(crate::tf!("Убрано каналов: {}. Клипы сохранены.", selected.len()));
     }
 
     pub(in crate::app) fn remove_dialog(&mut self, ui: &mut Ui, p: &Pal) {
@@ -49,8 +49,8 @@ impl App {
             .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22))
             .show(ui.ctx(), |ui| {
                 ui.set_width(390.);
-                w::title(ui, p, "Какие каналы убрать из списка?", w::T_TITLE);
-                w::wrap(ui, p, "Фастик перестанет следить за выбранными каналами. Остальные останутся вместе. Клипы сохранятся.", w::T_HINT, true);
+                w::title(ui, p, crate::t("Какие каналы убрать из списка?"), w::T_TITLE);
+                w::wrap(ui, p, crate::t("Фастик перестанет следить за выбранными каналами. Остальные останутся вместе. Клипы сохранятся."), w::T_HINT, true);
                 ui.add_space(6.);
                 let mut all = selected.len() == rows.len();
                 ui.horizontal(|ui| {
@@ -80,8 +80,8 @@ impl App {
                 }
                 ui.add_space(10.);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if selected.is_empty() { "Убрать".to_owned() }
-                        else { format!("Убрать ({})", selected.len()) };
+                    let label = if selected.is_empty() { crate::t("Убрать").to_owned() }
+                        else { crate::tf!("Убрать ({})", selected.len()) };
                     apply = w::button_dim(ui, p, &label, Kind::Danger, !selected.is_empty(), false).clicked();
                     cancel = w::button(ui, p, "Отмена", Kind::Soft).clicked();
                 });

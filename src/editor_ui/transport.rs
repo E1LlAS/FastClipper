@@ -120,9 +120,9 @@ impl EditorUi {
                     egui::CursorIcon::Grab
                 };
                 let hint = if zoomed {
-                    "Тяни, чтобы прокрутить шкалу. Ctrl+колесо меняет масштаб."
+                    crate::t("Тяни, чтобы прокрутить шкалу. Ctrl+колесо меняет масштаб.")
                 } else {
-                    "Вся запись. Кликни, чтобы перейти к этому месту."
+                    crate::t("Вся запись. Кликни, чтобы перейти к этому месту.")
                 };
                 pan.on_hover_cursor(cursor).on_hover_text(hint);
                 if w::button_dim(ui, p, "Вся шкала", Kind::Soft, zoomed, false).clicked() && zoomed {
@@ -151,9 +151,9 @@ impl EditorUi {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
             let play = if self.watching() {
-                "Пауза"
+                crate::t("Пауза")
             } else {
-                "Смотреть"
+                crate::t("Смотреть")
             };
             let button = if width < 430. {
                 w::button_compact(ui, p, play, Kind::Accent, true)
@@ -161,13 +161,13 @@ impl EditorUi {
                 w::button_sized(ui, p, play, Kind::Accent, 110.)
             };
             if button
-                .on_hover_text(self.keys.hint(KeyAction::Play, "Смотреть или приостановить"))
+                .on_hover_text(self.keys.hint(KeyAction::Play, crate::t("Смотреть или приостановить")))
                 .clicked()
             {
                 self.toggle_play();
             }
             Self::transport_clock(ui, p, self.timeline_position(), self.timeline_length()).on_hover_text(
-                format!(
+                crate::tf!(
                     "Текущее положение и вся шкала\nОтрезок {} – {} · На выходе {}",
                     clock_time(self.e.a, self.e.b),
                     clock_time(self.e.b, self.e.b),
@@ -176,13 +176,13 @@ impl EditorUi {
             );
             let icon_trim = ui.available_width() < if combined_actions { 875. } else { 418. };
             if w::button_compact(ui, p, "Начало здесь", Kind::Soft, icon_trim)
-                .on_hover_text("Клип начнётся здесь. Со шкалы: F6 → Shift + Home")
+                .on_hover_text(crate::t("Клип начнётся здесь. Со шкалы: F6 → Shift + Home"))
                 .clicked()
             {
                 self.mark_trim_here(true);
             }
             if w::button_compact(ui, p, "Конец здесь", Kind::Soft, icon_trim)
-                .on_hover_text("Клип закончится здесь. Со шкалы: F6 → Shift + End")
+                .on_hover_text(crate::t("Клип закончится здесь. Со шкалы: F6 → Shift + End"))
                 .clicked()
             {
                 self.mark_trim_here(false);
@@ -195,14 +195,14 @@ impl EditorUi {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if w::button(ui, p, "+", Kind::Soft)
-                        .on_hover_text("Приблизить шкалу у красной линии · Ctrl +")
+                        .on_hover_text(crate::t("Приблизить шкалу у красной линии · Ctrl +"))
                         .clicked()
                     {
                         self.zoom_timeline(1.5, self.timeline_position(), None);
                     }
                     let can_zoom_out = self.timeline_zoom > 1.001;
                     if w::button_dim(ui, p, "−", Kind::Soft, can_zoom_out, false)
-                        .on_hover_text("Отдалить шкалу · Ctrl −")
+                        .on_hover_text(crate::t("Отдалить шкалу · Ctrl −"))
                         .clicked()
                         && can_zoom_out
                     {
@@ -215,9 +215,9 @@ impl EditorUi {
                             && (time < self.timeline_start || time > self.timeline_start + room)
                             && w::button(ui, p, "К курсору", Kind::Soft)
                                 .on_hover_text(if time < self.timeline_start {
-                                    "Курсор левее видимой шкалы"
+                                    crate::t("Курсор левее видимой шкалы")
                                 } else {
-                                    "Курсор правее видимой шкалы"
+                                    crate::t("Курсор правее видимой шкалы")
                                 })
                                 .clicked()
                         {
@@ -312,14 +312,14 @@ impl EditorUi {
         let at = self.player.now_pos();
         let enabled = self.can_split_at(at);
         let split = w::button_dim(ui, p, "Разделить", Kind::Soft, enabled, budget < 330.)
-            .on_hover_text(self.keys.hint(KeyAction::Split, "Разделить в точке курсора"))
-            .on_disabled_hover_text("Поставь курсор внутри фрагмента.");
+            .on_hover_text(self.keys.hint(KeyAction::Split, crate::t("Разделить в точке курсора")))
+            .on_disabled_hover_text(crate::t("Поставь курсор внутри фрагмента."));
         self.timeline_tools.keys[4] = Some(split.id);
         if split.clicked() && enabled {
             self.split_at(at);
         }
         let add = w::button_compact(ui, p, "Вставить видео", Kind::Soft, budget < 600.)
-            .on_hover_text("Вставить одно или несколько видео в точке курсора");
+            .on_hover_text(crate::t("Вставить одно или несколько видео в точке курсора"));
         self.timeline_tools.keys[5] = Some(add.id);
         if add.clicked() {
             self.insert_at(at);
@@ -328,9 +328,9 @@ impl EditorUi {
         let compact_cut = budget < 485.;
         let cut = self.range_here(true);
         let cut_label = if cut.is_some() {
-            "Вернуть кусок"
+            crate::t("Вернуть кусок")
         } else {
-            "Вырезать кусок"
+            crate::t("Вырезать кусок")
         };
         let cut_button = if compact_cut {
             w::button_compact(ui, p, cut_label, Kind::Soft, true)
@@ -344,10 +344,10 @@ impl EditorUi {
             )
         }
         .on_hover_text(if cut.is_some() {
-            "Вернуть вырезанный кусок в клип"
+            crate::t("Вернуть вырезанный кусок в клип")
         } else {
-            "Убрать картинку и звук на две секунды от курсора. Границы можно изменить на шкале.
-Фокус на панели действий: Shift+F6"
+            crate::t("Убрать картинку и звук на две секунды от курсора. Границы можно изменить на шкале.
+Фокус на панели действий: Shift+F6")
         });
         if focus_actions {
             cut_button.request_focus();
@@ -368,19 +368,19 @@ impl EditorUi {
             (
                 1,
                 Audio,
-                "Звук",
-                "Громкость клипа, музыка, заглушение, сигналы и улучшение звука",
+                crate::t("Звук"),
+                crate::t("Громкость клипа, музыка, заглушение, сигналы и улучшение звука"),
             ),
             (
                 2,
                 More,
-                "Ещё",
+                crate::t("Ещё"),
                 if result {
-                    "Есть результаты поиска. Открой, чтобы проверить."
+                    crate::t("Есть результаты поиска. Открой, чтобы проверить.")
                 } else if running {
-                    "Идёт анализ. Открой, чтобы посмотреть или остановить."
+                    crate::t("Идёт анализ. Открой, чтобы посмотреть или остановить.")
                 } else {
-                    "Скорость, целые фразы, поиск пауз, источники и похожие клипы"
+                    crate::t("Скорость, целые фразы, поиск пауз, источники и похожие клипы")
                 },
             ),
         ] {
@@ -404,9 +404,9 @@ impl EditorUi {
                         .circle_filled(at, 2.5, if result { p.ok } else { p.accent });
                 }
                 let status = if result {
-                    "Ещё: есть результаты поиска"
+                    crate::t("Ещё: есть результаты поиска")
                 } else {
-                    "Ещё: идёт анализ"
+                    crate::t("Ещё: идёт анализ")
                 };
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), status)
@@ -424,7 +424,7 @@ impl EditorUi {
                     w::button_dim(ui, p, "Стоп звука", Kind::Soft, can_stop, false)
                 })
                 .inner;
-            let stop = stop.on_hover_text("Стоп звука · остановить сравнение исходного и улучшенного звука");
+            let stop = stop.on_hover_text(crate::t("Стоп звука · остановить сравнение исходного и улучшенного звука"));
             self.timeline_tools.keys[3] = can_stop.then_some(stop.id);
             if can_stop && stop.clicked() {
                 self.audio_ab = None;
@@ -445,8 +445,8 @@ impl EditorUi {
             let bounds = ui.ctx().content_rect();
             let panel_width = (bounds.width() - 42.0).clamp(160.0, 440.0);
             let title = match group {
-                Audio => "Звук",
-                More => "Ещё: монтаж и поиск",
+                Audio => crate::t("Звук"),
+                More => crate::t("Ещё: монтаж и поиск"),
             };
             let response = egui::Modal::new(egui::Id::unique(("timeline_tools", group as u8)))
                 .frame(w::card(p).inner_margin(10))
@@ -456,7 +456,7 @@ impl EditorUi {
                         w::title(ui, p, title, w::T_HEAD);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let close =
-                                w::button(ui, p, "Закрыть", Kind::Soft).on_hover_text("Закрыть · Esc");
+                                w::button(ui, p, "Закрыть", Kind::Soft).on_hover_text(crate::t("Закрыть · Esc"));
                             if first {
                                 close.request_focus();
                             }
@@ -489,20 +489,20 @@ impl EditorUi {
         ui.horizontal_wrapped(|ui| {
             let cur_mute = self.range_here(false);
             if let Some(i) = cur_mute {
-                if w::button_compact(ui, p, "Вернуть звук", Kind::Soft, tight).on_hover_text("Вернуть звук клипа на этом куске").clicked() {
+                if w::button_compact(ui, p, "Вернуть звук", Kind::Soft, tight).on_hover_text(crate::t("Вернуть звук клипа на этом куске")).clicked() {
                     self.e.ranges.remove(i);
                     self.time_sel = None;
                 }
             } else {
-                if w::button_compact(ui, p, "Убрать звук", Kind::Soft, tight).on_hover_text("Оставить картинку и заглушить звук на выбранном участке").clicked() {
+                if w::button_compact(ui, p, "Убрать звук", Kind::Soft, tight).on_hover_text(crate::t("Оставить картинку и заглушить звук на выбранном участке")).clicked() {
                     self.add_range(false);
                 }
                 if self.e.has_audio {
                     let add = w::button_compact(ui, p, "Запикать", Kind::Soft, tight)
-                        .on_hover_text(format!("Заменить слово сигналом «{}». Правой кнопкой можно выбрать другой звук. Для поиска по всему клипу открой «Субтитры».", self.beep_sound.label()));
+                        .on_hover_text(crate::tf!("Заменить слово сигналом «{}». Правой кнопкой можно выбрать другой звук. Для поиска по всему клипу открой «Субтитры».", self.beep_sound.label()));
                     if add.clicked() { self.add_beep(); }
                     add.context_menu(|ui| {
-                        w::label(ui, p, "Запикать слово", w::T_HINT, true);
+                        w::label(ui, p, crate::t("Запикать слово"), w::T_HINT, true);
                         for &sound in censor::SOUNDS {
                             if ui.fc_choice(sound == self.beep_sound, sound.label()).clicked() {
                                 self.beep_sound = sound;
@@ -517,10 +517,10 @@ impl EditorUi {
                 let resp = if tight {
                     w::button_exact(ui,p,"Аудио",Kind::Soft,58.)
                 } else { w::button(ui,p,"Добавить аудио",Kind::Soft) };
-                if resp.on_hover_text("Добавить аудио с компьютера").clicked() {
+                if resp.on_hover_text(crate::t("Добавить аудио с компьютера")).clicked() {
                     self.pick_music();
                 }
-            } else if w::button(ui, p, if width < 400.0 { "Аудио" } else { "Настроить аудио" }, Kind::Soft).on_hover_text("Настройки аудио под клипом").clicked() {
+            } else if w::button(ui, p, if width < 400.0 { "Аудио" } else { "Настроить аудио" }, Kind::Soft).on_hover_text(crate::t("Настройки аудио под клипом")).clicked() {
                 self.time_sel=Some(TimeSel::Music);
                 self.narrow_page=1;
                 self.tracks_sidebar_tab=0;
@@ -528,7 +528,7 @@ impl EditorUi {
                 ui.close();
             }
         });
-        w::label(ui, p, "Громкость клипа", w::T_TEXT, true);
+        w::label(ui, p, crate::t("Громкость клипа"), w::T_TEXT, true);
         ui.horizontal(|ui| {
             let reset = (self.e.volume - 1.0).abs() > 0.01;
             let reset_w = if !reset {
@@ -558,7 +558,7 @@ impl EditorUi {
             }
             if reset
                 && w::button_compact(ui, p, "Сбросить", Kind::Soft, false)
-                    .on_hover_text("Вернуть громкость 100%")
+                    .on_hover_text(crate::t("Вернуть громкость 100%"))
                     .clicked()
             {
                 self.e.volume = 1.0;
@@ -571,7 +571,7 @@ impl EditorUi {
 
     fn timeline_more_controls(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
         if w::button(ui, p, "Монтаж", Kind::Soft)
-            .on_hover_text("Вставка видео, обрезка и порядок фрагментов")
+            .on_hover_text(crate::t("Вставка видео, обрезка и порядок фрагментов"))
             .clicked()
         {
             self.start_board();

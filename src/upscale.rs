@@ -53,11 +53,11 @@ impl Availability {
     pub fn reason(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
-            Self::Checking => Some("Проверяю установку Real-ESRGAN и Vulkan."),
-            Self::Unsupported => Some("В этой сборке чёткость доступна только в Windows."),
-            Self::Missing => Some("Установи модель Real-ESRGAN в настройках нейросетей."),
-            Self::NoDevice => Some("Vulkan не обнаружил совместимого устройства. Проверь драйвер видеокарты."),
-            Self::Unknown => Some("Не удалось проверить доступность. Попробуй ещё раз."),
+            Self::Checking => Some(crate::t("Проверяю установку Real-ESRGAN и Vulkan.")),
+            Self::Unsupported => Some(crate::t("В этой сборке чёткость доступна только в Windows.")),
+            Self::Missing => Some(crate::t("Установи модель Real-ESRGAN в настройках нейросетей.")),
+            Self::NoDevice => Some(crate::t("Vulkan не обнаружил совместимого устройства. Проверь драйвер видеокарты.")),
+            Self::Unknown => Some(crate::t("Не удалось проверить доступность. Попробуй ещё раз.")),
         }
     }
 }
@@ -219,17 +219,17 @@ fn error_tail(mut pipe:impl Read) -> String {
 /// Делает отрезок `[ss, ss+t]` исходника вдвое чётче. Возвращает файл со звуком, его ширину и высоту.
 pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), progress:&Progress) -> Result<(PathBuf, u32, u32), String> {
     crate::store::require_neural()?;
-    if !cfg!(windows) { return Err("Для чёткости нейросетью нужна сборка Windows.".into()); }
+    if !cfg!(windows) { return Err(crate::t("Для чёткости нейросетью нужна сборка Windows.").into()); }
     let probe_generation = {
         let capability = CAPABILITY.lock().unwrap();
         if capability.state == Availability::NoDevice {
-            return Err("Не найдено устройство Vulkan. Проверь драйвер или отключи чёткость.".into());
+            return Err(crate::t("Не найдено устройство Vulkan. Проверь драйвер или отключи чёткость.").into());
         }
         capability.generation
     };
     let Some(exe)=exe() else {
             refresh_capability();
-            return Err("Установи Real-ESRGAN и модели вручную или отключи чёткость перед экспортом.".into());
+            return Err(crate::t("Установи Real-ESRGAN и модели вручную или отключи чёткость перед экспортом.").into());
         };
     progress.check()?;
     let (fin, fout) = (work.join("up_in"), work.join("up_out"));
@@ -242,7 +242,7 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
     progress.check()?;
     let n = count(&fin);
     if !crate::ff::ok(&r) || n == 0 {
-        return Err(format!("кадры не достались: {}", crate::ff::err_text(&r)));
+        return Err(crate::tf!("кадры не достались: {}", crate::ff::err_text(&r)));
     }
     progress.begin(Stage::Enhance);
     progress.frames(0,n);
@@ -257,7 +257,7 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     crate::ff::ai_priority(&mut cmd);
-    let mut child = crate::ff::spawn_owned(&mut cmd).map_err(|e| format!("нейросеть не запустилась: {e}"))?;
+    let mut child = crate::ff::spawn_owned(&mut cmd).map_err(|e| crate::tf!("нейросеть не запустилась: {e}"))?;
     let errors=child.stderr.take().map(|pipe|std::thread::spawn(move ||error_tail(pipe)));
     let status = loop {
         if progress.cancelled() || !crate::store::neural() {
@@ -291,11 +291,11 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
                 capability.state = Availability::NoDevice;
                 capability.at = Some(Instant::now());
             }
-            "Real-ESRGAN не нашёл устройство Vulkan. Проверь драйвер видеокарты.".into()
+            crate::t("Real-ESRGAN не нашёл устройство Vulkan. Проверь драйвер видеокарты.").into()
         } else if low.contains("vulkan") || low.contains("gpu") {
-            "Real-ESRGAN не смог обработать кадры через Vulkan.".into()
+            crate::t("Real-ESRGAN не смог обработать кадры через Vulkan.").into()
         } else {
-            format!("нейросеть не справилась ({} из {n} кадров)", done.min(n))
+            crate::tf!("нейросеть не справилась ({} из {n} кадров)", done.min(n))
         });
     }
     progress.frames(n,n);
@@ -316,12 +316,12 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         }
     progress.check()?;
     if !crate::ff::ok(&r) || !up.is_file() {
-        return Err(format!("клип не собрался обратно: {}", crate::ff::err_text(&r)));
+        return Err(crate::tf!("клип не собрался обратно: {}", crate::ff::err_text(&r)));
     }
     let (w, h) = crate::ff::export_probe(&up.to_string_lossy(),&progress.stop).1;
     progress.check()?;
     if w == 0 || h == 0 {
-        return Err("у улучшенного клипа не прочитался размер".into());
+        return Err(crate::t("у улучшенного клипа не прочитался размер").into());
     }
     let _ = std::fs::write(dir().join("speed.txt"), format!("{spf:.6} {}",h/2));
     Ok((up, w, h))

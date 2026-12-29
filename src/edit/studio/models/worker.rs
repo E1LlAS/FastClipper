@@ -125,9 +125,9 @@ fn local(mut input: impl Read, output: &mut impl Write) -> Result<()> {
         .read(true)
         .share_mode(1)
         .open(&path)
-        .map_err(|_| "Файл модели недоступен.")?;
+        .map_err(|_| crate::t("Файл модели недоступен."))?;
     if !model.valid(&path) {
-        return Err("Проверь целостность модели в настройках.".into());
+        return Err(crate::t("Проверь целостность модели в настройках.").into());
     }
     let network = Native::load(model, &path, device)?;
     drop(lock);
@@ -266,7 +266,7 @@ impl Worker {
         let mut output = worker.child.stdout.take().ok_or(WORKER_ERROR)?;
         let path: Vec<_> = path.as_os_str().encode_wide().collect();
         if path.len() > 32767 {
-            return Err("Слишком длинный путь к модели.".into());
+            return Err(crate::t("Слишком длинный путь к модели.").into());
         }
         // All potentially blocking pipe operations run here. On cancellation
         // Drop terminates the child even when native Evaluate is stuck.
@@ -339,7 +339,7 @@ impl Worker {
                 Ok(result) => return result,
                 Err(RecvTimeoutError::Disconnected) => return Err(DEAD.into()),
                 Err(RecvTimeoutError::Timeout) if start.elapsed() > Duration::from_secs(180) => {
-                    return Err("Модель не отвечает.".into());
+                    return Err(crate::t("Модель не отвечает.").into());
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }

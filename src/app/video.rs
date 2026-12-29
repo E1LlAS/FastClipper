@@ -14,10 +14,10 @@ pub(super) enum Filter {
 impl Filter {
     fn label(self) -> &'static str {
         match self {
-            Self::All => "Все источники",
+            Self::All => crate::t("Все источники"),
             Self::YouTube => "YouTube",
-            Self::File => "С компьютера",
-            Self::Web => "Другие сайты",
+            Self::File => crate::t("С компьютера"),
+            Self::Web => crate::t("Другие сайты"),
         }
     }
     pub(super) fn origin(c: &Clip) -> Option<Self> {
@@ -32,10 +32,10 @@ impl Filter {
     }
     pub(super) fn display(c: &Clip) -> &'static str {
         match Self::origin(c) {
-            Some(Self::File) => "Файл",
-            Some(Self::Web) => "Сайт",
+            Some(Self::File) => crate::t("Файл"),
+            Some(Self::Web) => crate::t("Сайт"),
             Some(Self::YouTube) => "YouTube",
-            _ => "Видео",
+            _ => crate::t("Видео"),
         }
     }
     pub(super) fn includes(self, c: &Clip) -> bool {
@@ -156,20 +156,20 @@ fn classify(input: &str) -> Entry {
             format!("https://{text}")
         };
         let Ok(url) = url::Url::parse(&address) else {
-            return Entry::Invalid("Проверь ссылку на видео.");
+            return Entry::Invalid(crate::t("Проверь ссылку на видео."));
         };
         if url.scheme() == "file" {
             return match url.to_file_path() {
                 Ok(p) => Entry::File(p.to_string_lossy().into_owned()),
-                Err(_) => Entry::Invalid("Не удалось прочитать путь. Нажми «Выбрать файл»."),
+                Err(_) => Entry::Invalid(crate::t("Не удалось прочитать путь. Нажми «Выбрать файл».")),
             };
         }
         if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-            return Entry::Invalid("Подходит ссылка на видео по HTTP или HTTPS.");
+            return Entry::Invalid(crate::t("Подходит ссылка на видео по HTTP или HTTPS."));
         }
         let host = url.host_str().unwrap_or("");
         if domain(host, "t.me") || domain(host, "telegram.me") {
-            return Entry::Invalid("Скачай видео в Telegram и открой его через «Выбрать файл».");
+            return Entry::Invalid(crate::t("Скачай видео в Telegram и открой его через «Выбрать файл»."));
         }
         if domain(host, "youtube.com")
             || domain(host, "youtu.be")
@@ -177,7 +177,7 @@ fn classify(input: &str) -> Entry {
         {
             return match yt_preview::video_id(url.as_str()) {
                 Some(id) => Entry::YouTube(format!("https://www.youtube.com/watch?v={id}")),
-                None => Entry::Invalid("Вставь ссылку на конкретный ролик или эфир YouTube."),
+                None => Entry::Invalid(crate::t("Вставь ссылку на конкретный ролик или эфир YouTube.")),
             };
         }
         if domain(host, "twitch.tv") || domain(host, "kick.com") {
@@ -186,7 +186,7 @@ fn classify(input: &str) -> Entry {
             }
             if crate::twitch::parse_clip_slug(url.as_str()).is_some() {
                 return Entry::Invalid(
-                    "Готовый клип Twitch или Kick можно скачать в разделе «Клипы».",
+                    crate::t("Готовый клип Twitch или Kick можно скачать в разделе «Клипы»."),
                 );
             }
         }
@@ -199,7 +199,7 @@ fn classify(input: &str) -> Entry {
         return Entry::File(text.into());
     }
     if lower.starts_with("http:") || lower.starts_with("https:") {
-        return Entry::Invalid("Проверь ссылку. Она должна начинаться с https:// или http://.");
+        return Entry::Invalid(crate::t("Проверь ссылку. Она должна начинаться с https:// или http://."));
     }
     Entry::Query
 }
@@ -221,13 +221,13 @@ impl App {
             return;
         }
         match self.video.entry.clone() {
-            Entry::Empty => self.video.error = Some("Вставь ссылку, введи запрос или выбери файл."),
+            Entry::Empty => self.video.error = Some(crate::t("Вставь ссылку, введи запрос или выбери файл.")),
             Entry::Invalid(msg) => self.video.error = Some(msg),
             Entry::File(file) => {
                 let path = Path::new(&file);
                 if !path.is_file() {
                     self.video.error =
-                        Some("Файл не найден. Проверь путь или нажми «Выбрать файл».");
+                        Some(crate::t("Файл не найден. Проверь путь или нажми «Выбрать файл»."));
                     return;
                 }
                 let title = path
@@ -269,28 +269,28 @@ impl App {
         let (mut go, mut file, mut clear) = (false, false, false);
         let mut pick = std::mem::take(&mut self.desk.pick);
         let text = !self.video.input.is_empty();
-        let action = if crate::cinema::catalog::title_link(&self.video.input).is_some() { "Открыть в кинотеке" } else { match &self.video.entry {
-            Entry::Empty | Entry::Query if self.youtube.loading => "Ищу…",
-            Entry::Empty => "Открыть",
-            Entry::Query => "Найти на YouTube",
-            Entry::YouTube(_) if self.youtube.loading => "Проверяю…",
-            Entry::YouTube(_) if self.youtube.error.is_some() => "Повторить",
+        let action = if crate::cinema::catalog::title_link(&self.video.input).is_some() { crate::t("Открыть в кинотеке") } else { match &self.video.entry {
+            Entry::Empty | Entry::Query if self.youtube.loading => crate::t("Ищу…"),
+            Entry::Empty => crate::t("Открыть"),
+            Entry::Query => crate::t("Найти на YouTube"),
+            Entry::YouTube(_) if self.youtube.loading => crate::t("Проверяю…"),
+            Entry::YouTube(_) if self.youtube.error.is_some() => crate::t("Повторить"),
             Entry::YouTube(_) if self.youtube.selected().is_some_and(|v| v.live) => {
-                "Следить за эфиром"
+                crate::t("Следить за эфиром")
             }
-            _ => "Разобрать видео",
+            _ => crate::t("Разобрать видео"),
         }};
         let enabled =
             !self.youtube.loading && !matches!(self.video.entry, Entry::Empty | Entry::Invalid(_));
         let hint = if ui.available_width() < 740. {
-            "Ссылка, название или путь к файлу"
+            crate::t("Ссылка, название или путь к файлу")
         } else {
-            "Ссылка на видео, название или путь к файлу"
+            crate::t("Ссылка на видео, название или путь к файлу")
         };
         let r = w::input_row(ui, p, &mut self.video.input, hint, |ui| {
             if text {go = w::button_dim(ui, p, action, Kind::Accent, enabled, false).clicked() && enabled;}
             file = w::button(ui, p, "Выбрать файл", if text {Kind::Soft}else{Kind::Accent})
-                .on_hover_text("Открыть видео с компьютера")
+                .on_hover_text(crate::t("Открыть видео с компьютера"))
                 .clicked();
             if text {
                 clear = w::clear_button(ui, p, "Очистить поле и закрыть результаты").clicked();
@@ -314,7 +314,7 @@ impl App {
         pick |= file;
         if pick
             && let Some(path) = rfd::FileDialog::new()
-            .add_filter("Видео", EXTENSIONS)
+            .add_filter(crate::t("Видео"), EXTENSIONS)
             .pick_file()
             {
             self.youtube.clear();
@@ -393,17 +393,17 @@ impl App {
                         paint.line_segment([top,top+offset+arm*vec2(2.,-0.45)],stroke);
                     }
                 }
-                w::title(ui, p, "Из какого видео сделать клип?", w::T_TITLE);
+                w::title(ui, p, crate::t("Из какого видео сделать клип?"), w::T_TITLE);
             });
             input.add_space(w::GAP_S);
             self.video_input(&mut input, p);
             if self.video.error.is_none() && !matches!(self.video.entry, Entry::Invalid(_)) {
                 input.vertical_centered(|ui| {
                     w::label(ui,p,match self.video.entry {
-                        Entry::Query => "По названию найдём ролики на YouTube.",
-                        Entry::File(_) | Entry::Web(_) => "Видео можно открыть целиком, найти в нём фразу или нарезать на клипы.",
-                        Entry::Vod(_) => "Клипы из записи эфира появятся в разделе «Клипы».",
-                        _ => "Подойдут ссылки на YouTube, VK Видео, Rutube и другие сайты.",
+                        Entry::Query => crate::t("По названию найдём ролики на YouTube."),
+                        Entry::File(_) | Entry::Web(_) => crate::t("Видео можно открыть целиком, найти в нём фразу или нарезать на клипы."),
+                        Entry::Vod(_) => crate::t("Клипы из записи эфира появятся в разделе «Клипы»."),
+                        _ => crate::t("Подойдут ссылки на YouTube, VK Видео, Rutube и другие сайты."),
                     },w::T_HINT,true);
                 });
             }
@@ -433,9 +433,9 @@ impl App {
                     ui,
                     p,
                     if self.youtube.direct {
-                        "Видео на YouTube"
+                        crate::t("Видео на YouTube")
                     } else {
-                        "Поиск на YouTube"
+                        crate::t("Поиск на YouTube")
                     },
                     w::T_HINT,
                     true,

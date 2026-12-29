@@ -3,6 +3,118 @@
 use super::S;
 use crate::app::App;
 
+pub(super) const LANGUAGE: &[S] = &[
+    S::Wait(0.5),
+    S::Do(|a,_,_|a.test_language(true, 7)), S::Wait(0.52), S::Shot("en-welcome"),
+    S::Do(|a,ctx,_| { a.test_language(false, 7); a.test_theme(ctx, "oled"); }),
+    S::Wait(0.4), S::Shot("ru-welcome"),
+    S::Do(|a,ctx,_| { a.test_onboarding(true); ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100.,680.))); }),
+    S::Wait(0.6), S::Shot("ru-welcome-more"),
+    S::Do(|a,ctx,_| { a.test_language(true, 7); a.test_theme(ctx, "glass_dark"); ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(860.,620.))); }),
+    S::Wait(0.7), S::Shot("en-welcome-glass"),
+    S::Do(|a,ctx,_| { a.test_onboarding(false); a.test_theme(ctx, "dark"); ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.,820.))); }),
+    S::Do(|a,_,_|a.test_language(true, 0)), S::Wait(0.52), S::Shot("en-home"),
+    S::Do(|a,_,_|a.test_language(true, 2)), S::Wait(0.52), S::Shot("en-vod"),
+    S::Do(|a,_,_|a.test_language(true, 4)), S::Wait(0.52), S::Shot("en-desktop"),
+    S::Do(|a,_,_|a.test_language(true, 3)), S::Wait(0.52), S::Shot("en-videos"),
+    S::Do(|a,_,_|a.test_language(true, 6)), S::Wait(0.52), S::Shot("en-history"),
+    S::Do(|a,_,_|a.test_language(true, 1)), S::Wait(0.52), S::Shot("en-editor"),
+    S::Do(|a,_,_|a.test_preferences(0)), S::Wait(0.52), S::Shot("en-saving"),
+    S::Do(|a,_,_|a.test_preferences(1)), S::Wait(0.52), S::Shot("en-live"),
+    S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.52), S::Shot("en-appearance"),
+    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.52), S::Shot("en-models"),
+    S::Do(|a,_,_|a.test_preferences(4)), S::Wait(0.52), S::Shot("en-app"),
+    S::Do(|a,_,_|a.test_preferences(5)), S::Wait(0.52), S::Shot("en-performance"),
+    S::Do(|a,_,_|a.test_preferences(6)), S::Wait(0.52), S::Shot("en-storage"),
+    S::Do(|a,_,_|a.test_preferences(7)), S::Wait(0.52), S::Shot("en-obs"),
+    S::Do(|a,_,_|a.test_preferences(8)), S::Wait(0.52), S::Shot("en-shortcuts"),
+    S::Do(|a,_,_|a.test_language(false, 0)), S::Wait(0.55), S::Shot("ru-home"),
+    S::Do(|a,_,_|a.test_language(true, 0)), S::Wait(0.3),
+];
+
+// Exercise the real inspector, which isn't laid out on the empty editor screen.
+pub(super) const EDITOR_LANGUAGE: &[S] = &[
+    S::Do(|a,ctx,_| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360., 820.)));
+        let src = std::env::var("FC_TEST_LOCALE_VIDEO").unwrap();
+        let clip = crate::store::Clip {
+            id: "qa-inspector".into(),
+            title: "Test recording".into(),
+            src,
+            ..Default::default()
+        };
+        a.open_editor(Some(clip), a.now());
+        a.editor.tool_top_test(0);
+    }),
+    S::Wait(1.0), S::WaitEditor, S::Wait(0.35), S::Shot("en-frames"),
+    S::Do(|a,_,_|a.editor.tool_top_test(1)), S::Wait(0.42), S::Shot("en-titles"),
+    S::Do(|a,_,_|a.editor.tool_top_test(2)), S::Wait(0.42), S::Shot("en-captions"),
+    S::Do(|a,_,_|a.editor.tool_top_test(3)), S::Wait(0.42), S::Shot("en-media"),
+    S::Do(|a,_,_|a.editor.tool_top_test(4)), S::Wait(0.42), S::Shot("en-background"),
+    S::Do(|a,_,_|a.editor.tool_top_test(5)), S::Wait(0.42), S::Shot("en-picture"),
+    S::Do(|a,_,_|a.editor.tool_top_test(6)), S::Wait(0.42), S::Shot("en-blur"),
+    S::Do(|a,_,_|a.editor.survey_test(7)), S::Wait(0.48), S::Shot("en-audio"),
+    S::Do(|a,_,_|a.editor.survey_test(8)), S::Wait(0.48), S::Shot("en-more"),
+    S::Do(|a,_,_|a.editor.survey_test(9)), S::Wait(0.48), S::Shot("en-director"),
+    S::Do(|a,_,_|a.editor.survey_test(10)), S::Wait(0.48), S::Shot("en-export"),
+    S::Do(|a,_,_|a.editor.survey_test(11)), S::Wait(0.48), S::Shot("en-tracks"),
+    S::Do(|a,_,_|a.editor.survey_test(12)), S::Wait(0.65), S::Shot("en-sequence"),
+    S::Do(|a,_,_|a.editor.survey_test(0)),
+    S::Wait(0.3),
+];
+
+pub(super) fn record_ui_text(ctx: &egui::Context, dir: &std::path::Path, name: &str) {
+    // Debug fixtures only. List the text actually laid out by egui, including custom painters.
+    let layers = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+    let mut labels = Vec::new();
+    ctx.graphics(|g| {
+        for id in layers {
+            if let Some(list) = g.get(id) {
+                for entry in list.all_entries() {
+                    if let egui::Shape::Text(t) = &entry.shape {
+                        let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                        if entry.clip_rect.intersects(bounds) {
+                            labels.push(t.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let _ = std::fs::write(dir.join(format!("{name}.txt")), labels.join("\n"));
+}
+
+pub(super) const PUBLISH:&[S]=&[
+    S::Wait(0.55),
+    S::Do(|a,ctx,_|{a.test_theme(ctx,"dark");a.editor.test_publishing(ctx,0);}),
+    S::Wait(1.7), S::Shot("post-studio"),
+    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,1)),
+    S::Wait(0.65), S::Shot("post-youtube"),
+    S::Do(|a,ctx,_|a.test_theme(ctx,"glass_dark")),
+    S::Wait(1.0), S::Shot("post-glass-youtube"),
+    S::Do(|a,ctx,_|a.test_theme(ctx,"dark")),
+    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,6)),
+    S::Wait(0.45), S::Shot("post-time"),
+    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,7)),
+    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,2)),
+    S::Wait(0.65), S::Shot("post-tiktok"),
+    S::Do(|a,ctx,_|a.test_theme(ctx,"glass_light")),
+    S::Wait(0.8), S::Shot("post-glass-tiktok"),
+    S::Do(|a,ctx,_|a.test_theme(ctx,"dark")),
+    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,3)),
+    S::Wait(0.65), S::Shot("post-review"),
+    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,8)),
+    S::Wait(0.35), S::Shot("post-skipped"),
+    S::Do(|a,ctx,_|{a.test_theme(ctx,"light");a.editor.test_publishing(ctx,4);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(960.,620.)));}),
+    S::Wait(0.9), S::Shot("post-compact"),
+    S::Do(|a,ctx,_|{a.editor.test_publishing(ctx,5);a.test_export_panel(true);}),
+    S::Wait(0.6), S::Shot("post-queue"),
+    S::Do(|a,_,_|{a.test_export_panel(false);a.test_preferences(7);}),
+    S::Wait(0.8), S::Shot("post-obs"),
+    S::Wait(0.3),
+];
+
 fn blur(ctx: &egui::Context) {
     ctx.memory_mut(|m| {
         if let Some(id) = m.focused() {
@@ -122,7 +234,7 @@ pub(super) const PLAN: &[S] = &[
 /// No saved credentials, socket, hotkey registration or user media.
 pub(super) const OBS_DOCK:&[S]=&[
     S::Wait(0.7), S::Shot("01-obs-first"),
-    S::Pointer(125.,27.,Some(true)),S::Pointer(125.,27.,Some(false)),
+    S::Do(|a,_,_|{a.test_preferences(7); a.test_scroll(0.);}),
     S::Wait(0.42), S::Shot("02-obs-connect"),
     S::Do(|a,_,_|a.test_obs_dock(false,true)), S::Wait(0.46), S::Shot("03-obs-start"),
     S::Do(|a,_,_|a.test_obs_dock(true,false)), S::Pointer(520.,32.,None),

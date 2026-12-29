@@ -28,22 +28,22 @@ fn catalog() -> Vec<Model> {
         let (label, use_for, bytes) = match spec.name {
             "nudenet-320n-ir9.onnx" => (
                 "NudeNet 320n · IR9",
-                "Размытие 18+ во всех режимах · CPU / GPU",
+                crate::t("Размытие 18+ во всех режимах · CPU / GPU"),
                 12_000_000,
             ),
             "nudenet-640m-ir9.onnx" => (
                 "NudeNet 640m · IR9",
-                "Точное и строгое размытие вместе с 320n · CPU / GPU",
+                crate::t("Точное и строгое размытие вместе с 320n · CPU / GPU"),
                 103_538_690,
             ),
             subs::tiny::FILE => (
                 spec.label,
-                "По умолчанию для клипов, субтитров, расшифровок и команд",
+                crate::t("По умолчанию для клипов, субтитров, расшифровок и команд"),
                 subs::tiny::BYTES,
             ),
             "ggml-large-v3-turbo-q5_0.bin" => (
                 "Whisper large-v3-turbo · Q5_0",
-                "Для шумных записей · нужен модуль Whisper",
+                crate::t("Для шумных записей · нужен модуль Whisper"),
                 subs::WHISPER_BYTES,
             ),
             _ => continue,
@@ -58,15 +58,15 @@ fn catalog() -> Vec<Model> {
             hash: "8f4c659275977e7a3bfbfa339a9c769ad793df50f9c0baa8c14b11baa1646430",
             url: "",
         },
-        use_for: "Поиск вебки · DirectX · копируется из приложения без скачивания",
+        use_for: crate::t("Поиск вебки · DirectX · копируется из приложения без скачивания"),
         bytes: 1_588_012,
     });
     for (name, label, use_for) in [
-        (SPEECH, "Модуль Whisper", "Нужен только для распознавания через Whisper"),
+        (SPEECH, crate::t("Модуль Whisper"), crate::t("Нужен только для распознавания через Whisper")),
         (
             QWEN,
             "Qwen3‑VL 2B Instruct",
-            "Оценка клипов · 1,93 ГБ модель и 1,43 ГБ локальная Ollama",
+            crate::t("Оценка клипов · 1,93 ГБ модель и 1,43 ГБ локальная Ollama"),
         ),
     ] {
         list.push(Model {
@@ -104,12 +104,12 @@ fn whisper_bundle(models: &[Model], root: &Path) -> Option<Model> {
 
 fn size(bytes: u64) -> String {
     if bytes == 0 {
-        return "0 МБ".into();
+        return crate::t("0 МБ").into();
     }
     if bytes >= 1_000_000_000 {
-        format!("{:.2} ГБ", bytes as f64 / 1e9)
+        crate::tf!("{:.2} ГБ", bytes as f64 / 1e9)
     } else {
-        format!("{:.1} МБ", bytes as f64 / 1e6)
+        crate::tf!("{:.1} МБ", bytes as f64 / 1e6)
     }
     .replace('.', ",")
 }
@@ -142,7 +142,7 @@ fn remove(root: &Path, s: Spec, stop: &AtomicBool) -> R<()> {
     }
     let path = s.target(root);
     if !allowed(root, &path) {
-        return Err("Нет локальной копии".into());
+        return Err(crate::t("Нет локальной копии").into());
     }
     let before = path.metadata().map_err(err)?;
     inspect(s, &path, stop, true)?;
@@ -152,7 +152,7 @@ fn remove(root: &Path, s: Spec, stop: &AtomicBool) -> R<()> {
         || before.len() != now.len()
         || before.modified().map_err(err)? != now.modified().map_err(err)?
     {
-        return Err("Файл изменился".into());
+        return Err(crate::t("Файл изменился").into());
     }
     fs::remove_file(path).map_err(err)
 }
@@ -179,7 +179,7 @@ impl Manager {
             Ok(Completion::Message(msg)) => self.message = msg,
             Ok(Completion::Catalogue(Ok(report))) => self.versions = Some(*report),
             Ok(Completion::Catalogue(Err(e))) => self.message = e,
-            Err(mpsc::TryRecvError::Disconnected) => self.message = "Операция прервана".into(),
+            Err(mpsc::TryRecvError::Disconnected) => self.message = crate::t("Операция прервана").into(),
             Err(mpsc::TryRecvError::Empty) => return false,
         }
         self.job = None;
@@ -199,7 +199,7 @@ impl Manager {
                     ui,
                     p,
                     if progress.stop.load(Relaxed) {
-                        "Останавливаю…"
+                        crate::t("Останавливаю…")
                     } else {
                         msg.as_str()
                     },
@@ -260,10 +260,10 @@ impl Manager {
                 }
                 let step = |msg: String| {
                     if let Ok(mut text) = progress.current.lock() {
-                        *text = format!("{} из {} · {} · {msg}", index + 1, items.len(), s.label);
+                        *text = crate::tf!("{} из {} · {} · {msg}", index + 1, items.len(), s.label);
                     }
                 };
-                step("Проверка".into());
+                step(crate::t("Проверка").into());
                 let result = if delete {
                     remove(&root, s, &progress.stop)
                 } else if pack::is_pack(s.name) {
@@ -273,7 +273,7 @@ impl Manager {
                     if row.installed {
                         Ok(())
                     } else if row.repair {
-                        Err("Файл повреждён. Восстанови в разделе «Программа».".into())
+                        Err(crate::t("Файл повреждён. Восстанови в разделе «Программа».").into())
                     } else {
                         install_tracked(&root, &row, &progress.stop, &step, &|| false).map(|_| ())
                     }
@@ -284,13 +284,13 @@ impl Manager {
                 }
             }
             let action = if progress.stop.load(Relaxed) {
-                "Остановлено · завершено"
+                crate::t("Остановлено · завершено")
             } else if delete {
-                "Удалено"
+                crate::t("Удалено")
             } else {
-                "Установлено"
+                crate::t("Установлено")
             };
-            let _ = tx.send(Completion::Message(format!(
+            let _ = tx.send(Completion::Message(crate::tf!(
                 "{action} {ok} из {}. {}",
                 items.len(),
                 errors.join(" · ")
@@ -326,7 +326,7 @@ impl Panel {
                 match install_tracked(root, &row, &progress.stop, &|_| {}, &|| false) {
                     Ok(_) => cfg.tinyasr_setup_done = true,
                     Err(error) => {
-                        panel.models.message = format!("Не удалось установить TinyASR. {error}");
+                        panel.models.message = crate::tf!("Не удалось установить TinyASR. {error}");
                     }
                 }
             } else {
@@ -427,17 +427,17 @@ impl Panel {
                     }
                     w::title(ui, p, spec.label, w::T_TEXT);
                     if self.models.external_qwen && spec.name == QWEN && disk.is_none() {
-                        w::label(ui, p, "Уже в Ollama · 1,93 ГБ", w::T_HINT, true);
+                        w::label(ui, p, crate::t("Уже в Ollama · 1,93 ГБ"), w::T_HINT, true);
                     } else if let Some(len) = disk {
                         let status = if len.abs_diff(m.bytes) > m.bytes / 5 {
-                            "Проверь файл"
+                            crate::t("Проверь файл")
                         } else {
-                            "На диске"
+                            crate::t("На диске")
                         };
                         w::label(ui, p, format!("{status} · {}", size(len)), w::T_HINT, true);
                         if !busy
                             && w::button_sized(ui, p, "✕", Kind::Ghost, 32.)
-                                .on_hover_text(format!("Удалить {}", spec.label))
+                                .on_hover_text(crate::tf!("Удалить {}", spec.label))
                                 .clicked()
                         {
                             self.models.all = false;
@@ -456,11 +456,11 @@ impl Panel {
                     }
                 });
                 let desc = if companion.is_some() {
-                    "Для шумных записей. Установятся модель и модуль Whisper."
+                    crate::t("Для шумных записей. Установятся модель и модуль Whisper.")
                 } else if spec.name == QWEN && self.models.external_qwen && disk.is_none() {
-                    "Внешняя модель. FastClipper не удаляет файлы общей Ollama."
+                    crate::t("Внешняя модель. FastClipper не удаляет файлы общей Ollama.")
                 } else if spec.name == subs::tiny::FILE && !subs::tiny::available() {
-                    "Положи speech-tools/tinyasr-cli.exe рядом с FastClipper и нажми «Установить»."
+                    crate::t("Положи speech-tools/tinyasr-cli.exe рядом с FastClipper и нажми «Установить».")
                 } else {
                     m.use_for
                 };
@@ -494,7 +494,7 @@ impl Panel {
         w::wrap(
             ui,
             p,
-            format!("Удалить {names} ({})? Клипы и исходники сохранятся.", size(bytes)),
+            crate::tf!("Удалить {names} ({})? Клипы и исходники сохранятся.", size(bytes)),
             w::T_TEXT,
             false,
         );
@@ -528,13 +528,13 @@ impl Panel {
         w::title(
             ui,
             p,
-            format!("Общий размер моделей FastClipper · ≈ {}", size(disk + left)),
+            crate::tf!("Общий размер моделей FastClipper · ≈ {}", size(disk + left)),
             w::T_HEAD,
         );
         w::wrap(
             ui,
             p,
-            format!(
+            crate::tf!(
                 "Установлено {} из {} · Занято {} · Осталось установить ≈ {}",
                 added.len(),
                 added.len() + missing.len(),
@@ -551,7 +551,7 @@ impl Panel {
             w::label(
                 ui,
                 p,
-                format!("Свободно на диске · {}", size(bytes)),
+                crate::tf!("Свободно на диске · {}", size(bytes)),
                 w::T_HINT,
                 true,
             );
@@ -563,7 +563,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Чтобы установить модели, включи «Использовать нейросети».",
+                crate::t("Чтобы установить модели, включи «Использовать нейросети»."),
                 w::T_HINT,
                 true,
             );
@@ -573,13 +573,13 @@ impl Panel {
             if enabled && !missing.is_empty() && w::button(ui, p, "Установить все", Kind::Accent).clicked()
             {
                 if free.is_some_and(|v| v < left) {
-                    self.models.message = "Недостаточно места на диске".into();
+                    self.models.message = crate::t("Недостаточно места на диске").into();
                 } else {
                     self.start_models(ui, missing, false);
                 }
             }
             scan = w::button(ui, p, "Проверить версии", Kind::Soft)
-                .on_hover_text("Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания.")
+                .on_hover_text(crate::t("Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания."))
                 .clicked();
             if !added.is_empty() && w::button(ui, p, "Удалить все", Kind::Danger).clicked() {
                 self.models.all = true;
@@ -614,9 +614,9 @@ impl Panel {
         }
         if locked || self.job.is_some() {
             let hint = if locked {
-                "Проверь доступ к папке моделей и дождись завершения операций с хранилищем."
+                crate::t("Проверь доступ к папке моделей и дождись завершения операций с хранилищем.")
             } else {
-                "Дождись завершения поиска компонентов."
+                crate::t("Дождись завершения поиска компонентов.")
             };
             w::wrap(ui, p, hint, w::T_HINT, true);
             return;

@@ -361,7 +361,7 @@ impl Edit {
                         }
                         let list = self
                             .blur_sequence(work, &group, total, &late_all)
-                            .map_err(|reason| format!("Не удалось подготовить размытие: {reason}"))?;
+                            .map_err(|reason| crate::tf!("Не удалось подготовить размытие: {reason}"))?;
                         let idx = 1 + count_inputs(&inputs);
                         inputs.extend([
                             "-f".into(),
@@ -471,7 +471,7 @@ impl Edit {
                     if bn.video && bn.sound && bn.vol > 0.01 {
                         let needed = bn.d.min((total - t0).max(0.));
                         let end = if bn.max > 0. { needed.min(bn.max) } else { needed };
-                        audio_source::require(&bn.path, end, "видеовставки", studio.stop)?;
+                        audio_source::require(&bn.path, end, crate::t("видеовставки"), studio.stop)?;
                         chain += &format!(
                             ";[{idx}:a]atrim=0:{:.2},asetpts=PTS-STARTPTS,adelay={}:all=1,volume={:.2}[ba{k}]",
                             bn.d,
@@ -606,7 +606,7 @@ impl Edit {
             audio_source::require(
                 &m.path,
                 m.required_end(end - at),
-                "добавленной дорожки",
+                crate::t("добавленной дорожки"),
                 studio.stop,
             )?;
             let idx = 1 + count_inputs(&inputs);

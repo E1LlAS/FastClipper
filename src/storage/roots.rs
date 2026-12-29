@@ -102,13 +102,13 @@ fn read_manifest(profile: &Path) -> R<(Roots, Option<Manifest>)> {
     }
     let (bytes, file) = checked::bytes(&path, 1024 * 1024)?;
     let saved: Roots = serde_json::from_slice(&bytes)
-        .map_err(|_| "Не удалось прочитать список папок. Исходный файл сохранён.")?;
+        .map_err(|_| crate::t("Не удалось прочитать список папок. Исходный файл сохранён."))?;
     if [saved.cache.as_deref(), saved.models.as_deref()]
         .into_iter()
         .flatten()
         .any(|p| !checked::local(p))
     {
-        return Err("В списке папок есть небезопасный путь. Проверь файл resource-folders.json.".into());
+        return Err(crate::t("В списке папок есть небезопасный путь. Проверь файл resource-folders.json.").into());
     }
     Ok((
         saved,
@@ -126,7 +126,7 @@ pub(super) fn anchor(path: &Path, profile: &Path) -> R<Anchor> {
     let directory = checked::directory(path).map_err(|e| store::disk_hint(&e))?;
     let (content, stamp) = checked::bytes(&path.join(".fc-data"), 128)?;
     if content != marker(profile).as_bytes() {
-        return Err("Папка не принадлежит этому профилю.".into());
+        return Err(crate::t("Папка не принадлежит этому профилю.").into());
     }
     Ok(Anchor {
         directory,
@@ -151,7 +151,7 @@ impl State {
         let load = || -> R<(Identity, Roots, Option<Manifest>)> {
             let id = checked::directory(&profile).map_err(|e| store::disk_hint(&e))?;
             if previous.and_then(|s| s.profile_id).is_some_and(|old| old != id) {
-                return Err("Диск профиля изменился. Верни исходный диск.".into());
+                return Err(crate::t("Диск профиля изменился. Верни исходный диск.").into());
             }
             let (selected, saved) = read_manifest(&profile)?;
             if let Some(old) = previous
@@ -159,7 +159,7 @@ impl State {
                 && old.manifest != saved
             {
                 return Err(
-                    "Список папок изменился вне приложения. Проверь профиль и перезапусти FastClipper.".into(),
+                    crate::t("Список папок изменился вне приложения. Проверь профиль и перезапусти FastClipper.").into(),
                 );
             }
             Ok((id, selected, saved))
@@ -196,7 +196,7 @@ impl State {
         }
         if state.overlaps() {
             state.online = [false; 2];
-            state.error = Some("Папки кэша, расшифровок и моделей пересекаются. Проверь их расположение.".into());
+            state.error = Some(crate::t("Папки кэша, расшифровок и моделей пересекаются. Проверь их расположение.").into());
         }
         state
     }
@@ -256,26 +256,26 @@ impl State {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        let id = self.profile_id.ok_or("Профиль не загружен.")?;
+        let id = self.profile_id.ok_or(crate::t("Профиль не загружен."))?;
         let _profile = checked::locked_directory(&self.profile, id)?;
         let (roots, manifest) = read_manifest(&self.profile)?;
         if manifest != self.manifest || roots != self.selected {
-            return Err("Список папок изменился. Проверь подключение диска и перезапусти приложение.".into());
+            return Err(crate::t("Список папок изменился. Проверь подключение диска и перезапусти приложение.").into());
         }
         Ok(())
     }
 
     pub fn check_root(&self, model: bool) -> R<()> {
         if self.offline(model) {
-            return Err("Выбранная папка отключена. Подключи диск и нажми «Проверить диски».".into());
+            return Err(crate::t("Выбранная папка отключена. Подключи диск и нажми «Проверить диски».").into());
         }
         let root = self.root(model);
         if self.selected.path(model).is_some() {
             if anchor(&root, &self.profile).ok() != self.observed[usize::from(model)] {
-                return Err("Папка или диск изменились. Подключи исходный диск и нажми «Проверить диски».".into());
+                return Err(crate::t("Папка или диск изменились. Подключи исходный диск и нажми «Проверить диски».").into());
             }
         } else if !checked::absent(&root) && checked::directory(&root).is_err() {
-            return Err("Папка профиля недоступна или содержит ссылку.".into());
+            return Err(crate::t("Папка профиля недоступна или содержит ссылку.").into());
         }
         Ok(())
     }
@@ -288,7 +288,7 @@ impl State {
     pub fn save(&mut self, model: bool, path: PathBuf, seal: Anchor) -> R<()> {
         self.ready(model)?;
         if anchor(&path, &self.profile)? != seal {
-            return Err("Папка назначения изменилась.".into());
+            return Err(crate::t("Папка назначения изменилась.").into());
         }
         let mut updated = self.selected.clone();
         updated.select(model, path, seal);
@@ -296,7 +296,7 @@ impl State {
             .map_err(|e| store::disk_hint(&e))?;
         let (saved, version) = read_manifest(&self.profile)?;
         if saved != updated {
-            return Err("Не удалось подтвердить сохранение папок.".into());
+            return Err(crate::t("Не удалось подтвердить сохранение папок.").into());
         }
         self.manifest = version;
         self.selected = updated;

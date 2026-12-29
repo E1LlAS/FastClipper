@@ -60,12 +60,12 @@ impl App {
             .frame(w::card(p).inner_margin(20))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 72.).clamp(240., 520.));
-                w::title(ui, p, "Настройки не сохранились", w::T_HEAD);
+                w::title(ui, p, crate::t("Настройки не сохранились"), w::T_HEAD);
                 w::wrap(ui, p, reason, w::T_TEXT, false);
                 w::wrap(
                     ui,
                     p,
-                    "Если выйти сейчас, последние изменения настроек будут потеряны.",
+                    crate::t("Если выйти сейчас, последние изменения настроек будут потеряны."),
                     w::T_HINT,
                     true,
                 );

@@ -51,9 +51,9 @@ pub(super) fn running() -> Option<bool> {
 
 pub(super) fn status(found: Option<bool>) -> &'static str {
     match found {
-        Some(true) => "OBS запущена, но WebSocket недоступен. Проверь сервер и порт в OBS.",
-        Some(false) => "OBS не запущена. Запусти OBS Studio и включи сервер WebSocket.",
-        None => "Не удалось определить, запущена ли OBS. Проверь сервер WebSocket и порт.",
+        Some(true) => crate::t("OBS запущена, но WebSocket недоступен. Проверь сервер и порт в OBS."),
+        Some(false) => crate::t("OBS не запущена. Запусти OBS Studio и включи сервер WebSocket."),
+        None => crate::t("Не удалось определить, запущена ли OBS. Проверь сервер WebSocket и порт."),
     }
 }
 #[cfg(test)]

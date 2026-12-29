@@ -6,14 +6,14 @@ impl EditorUi {
     pub fn load(&mut self, c: &Clip) -> Result<Option<String>, String> {
         let path = self
             .editor_path(c)
-            .ok_or("Файл клипа не найден: его удалили или переместили.")?;
+            .ok_or(crate::t("Файл клипа не найден: его удалили или переместили."))?;
         let media = PreparedMedia::read(path, false, &AtomicBool::new(false))?;
         self.load_prepared(c, media, false)
     }
 
     pub(crate) fn draft_gate(&mut self, c: &Clip, media: &PreparedMedia) -> Result<DraftGate, String> {
         if !media.is_current() || (!media.chosen && self.editor_path(c) != Some(media.path())) {
-            return Err("Исходник изменился во время проверки. Открой его снова.".into());
+            return Err(crate::t("Исходник изменился во время проверки. Открой его снова.").into());
         }
         // If the current editor still has unsaved work, capture its original
         // proof before admitting any other source for the same clip ID.
@@ -44,23 +44,23 @@ impl EditorUi {
         confirm_legacy: bool,
     ) -> Result<Option<String>, String> {
         if self.board.as_ref().is_some_and(sequence::Board::pending) {
-            return Err("Сначала примени изменения основной дорожки или закрой её.".into());
+            return Err(crate::t("Сначала примени изменения основной дорожки или закрой её.").into());
         }
         self.collect_asset_results();
         if self.assets_pending() {
-            return Err("Дождись завершения загрузки медиа перед сменой клипа.".into());
+            return Err(crate::t("Дождись завершения загрузки медиа перед сменой клипа.").into());
         }
         let gate = self.draft_gate(c, &media)?;
         match gate {
             DraftGate::Ready => (),
             DraftGate::Legacy if confirm_legacy => (),
             DraftGate::Legacy => {
-                return Err("Исходник старого черновика не подтверждён. Правки сохранены.".into());
+                return Err(crate::t("Исходник старого черновика не подтверждён. Правки сохранены.").into());
             }
-            DraftGate::Different => return Err("Это другой исходник. Старый черновик не изменён.".into()),
-            DraftGate::Unread => return Err("Не удалось прочитать черновик. Файл сохранён.".into()),
+            DraftGate::Different => return Err(crate::t("Это другой исходник. Старый черновик не изменён.").into()),
+            DraftGate::Unread => return Err(crate::t("Не удалось прочитать черновик. Файл сохранён.").into()),
             DraftGate::Geometry => {
-                return Err("Размеры или длина исходника не подходят черновику. Правки сохранены.".into());
+                return Err(crate::t("Размеры или длина исходника не подходят черновику. Правки сохранены.").into());
             }
         }
         let path = media.path().to_owned();
@@ -90,7 +90,7 @@ impl EditorUi {
             && d.edit.reel.is_some()
             && !Path::new(&d.edit.path).is_file()
         {
-            return Err("Не найден файл собранной дорожки. Черновик сохранён.".into());
+            return Err(crate::t("Не найден файл собранной дорожки. Черновик сохранён.").into());
         }
         self.board = None;
         self.opened_horizontal = horizontal;
@@ -193,7 +193,7 @@ impl EditorUi {
                     for tag in &mut self.e.speech_signals {
                         tag.invalidate();
                     }
-                    note=Some("Черновик открыт. Проверь субтитры, сигналы и области 18+; автоматические проверки нужно запустить заново.".into());
+                    note=Some(crate::t("Черновик открыт. Проверь субтитры, сигналы и области 18+; автоматические проверки нужно запустить заново.").into());
                 }
                 self.e.size = size;
                 self.e.dur = dur;
@@ -230,7 +230,7 @@ impl EditorUi {
                 self.prepare_auto_cam(&path);
             } else {
                 self.e.apply_cam_scenes(&shots);
-                note = Some("Рамки вебки взяты из сцен OBS".into());
+                note = Some(crate::t("Рамки вебки взяты из сцен OBS").into());
             }
         }
         self.beep_sound = self
@@ -302,7 +302,7 @@ impl EditorUi {
         }
         Ok(
             (self.e.mode == "frame" && self.e.size.1 > self.e.size.0 && self.e.crop.is_none())
-                .then(|| "Вертикальный ролик открыт в исходных пропорциях.".into()),
+                .then(|| crate::t("Вертикальный ролик открыт в исходных пропорциях.").into()),
         )
     }
 
@@ -391,7 +391,7 @@ impl EditorUi {
         }
         match self.load(&next) {
             Ok(_) => {
-                self.say(format!(
+                self.say(crate::tf!(
                     "Клип {} из {}: {}",
                     to + 1,
                     self.queue.len(),

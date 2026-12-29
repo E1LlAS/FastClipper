@@ -23,6 +23,7 @@ pub(crate) fn connection_vault(bytes:&[u8],seal:bool)->std::io::Result<Vec<u8>> 
     if seal { credential::System.protect(&app_dir(),bytes) }
     else { credential::System.unprotect(&app_dir(),bytes) }
 }
+pub(crate) use credential::publication_vault;
 
 
 /// Выставляется при удалении программы: после этого на диск ничего не сохраняется.
@@ -32,12 +33,20 @@ fn portable_profile() -> io::Result<Option<PathBuf>> {
     if let Some(value) = std::env::var_os("FC_PROFILE_DIR") {
         let path = PathBuf::from(value);
         if !path.is_absolute() || path.parent().is_none() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "FC_PROFILE_DIR должен указывать на отдельную папку полным путём."));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, crate::t("FC_PROFILE_DIR должен указывать на отдельную папку полным путём.")));
         }
         Ok(Some(path))
     } else if let Some(output) = std::env::var_os("FC_TEST") {
         if output.is_empty() { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
         Ok(Some(std::path::absolute(output)?.join("FastClipperProfile")))
+    } else if option_env!("FC_SHARE_LOCAL_TEST") == Some("1") {
+        // A double click on the private build must open the same isolated
+        // profile as tools/publish-auth/local.mjs, never the main outbox.
+        let root = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(Some(root.join("FastClipper").join("PublishTest").join("Profile")))
     } else { Ok(None) }
 }
 
@@ -78,7 +87,7 @@ pub fn neural_gpu()->bool {
 }
 pub fn neural() -> bool { NEURAL.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn require_neural() -> Result<(),String> {
-    if neural() {Ok(())} else {Err("Включи нейросети в «Настройки → Нейросети».".into())}
+    if neural() {Ok(())} else {Err(crate::t("Включи нейросети в «Настройки → Нейросети».").into())}
 }
 pub fn models_dir() -> PathBuf { crate::storage::models() }
 pub fn cache_dir() -> PathBuf { crate::storage::cache() }
@@ -191,6 +200,7 @@ pub struct Config {
     pub(crate) twitch_storage: credential::Status,
     pub twitch_clips: bool,
     pub theme: String,
+    pub ui_language: crate::i18n::Language,
     #[serde(deserialize_with = "deserialize_ui_layout")]
     pub ui_layout: String,
     pub ui_font: String,
@@ -283,6 +293,7 @@ impl Default for Config {
             twitch_storage: Default::default(),
             twitch_clips: true,
             theme: "dark".into(),
+            ui_language: crate::i18n::Language::default(),
             ui_layout: "classic".into(),
             ui_font: "auto".into(),
             imported_ui_fonts: vec![],
@@ -495,7 +506,7 @@ pub(crate) struct OwnedMedia {
 
 pub(crate) fn note_catalog_error(error: &io::Error) {
     if let Ok(mut notice) = SAVE_ERROR.lock() {
-        *notice = Some(format!("Список клипов не сохранился. {}", disk_hint(error)));
+        *notice = Some(crate::tf!("Список клипов не сохранился. {}", disk_hint(error)));
     }
 }
 
@@ -763,6 +774,18 @@ impl Clip {
             .filter(|s| !s.is_empty())
     }
 
+    /// Generated names are read across UI language changes and profile upgrades.
+    pub(crate) fn original_title(title: &str) -> &str {
+        let mut current = title;
+        while let Some(previous) = current
+            .strip_suffix(" · правка")
+            .or_else(|| current.strip_suffix(" · edit"))
+        {
+            current = previous;
+        }
+        current
+    }
+
     pub fn is_full_recording(&self) -> bool {
         self.source == "Полная запись" && self.rest.get("full_recording").and_then(|v|v.as_bool())==Some(true)
     }
@@ -776,24 +799,24 @@ impl Clip {
         if self.is_full_recording() || self.is_compilation() {return None;}
         let clock = |sec: u64| format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60);
         let mut label = if let Some(sec) = self.rest.get("moment_offset").and_then(Value::as_u64) {
-            if self.rest.contains_key("moment_clock") {format!("Эфир ≈ {}",clock(sec))} else {format!("Момент в записи {}", clock(sec))}
+            if self.rest.contains_key("moment_clock") {crate::tf!("Эфир ≈ {}",clock(sec))} else {crate::tf!("Момент в записи {}", clock(sec))}
         } else if let Some(time) = self.rest.get("moment_clock").and_then(Value::as_str) {
-            format!("Момент эфира {time}")
+            crate::tf!("Момент эфира {time}")
         } else if let Some(time) = self.rest.get("clip_clock").and_then(Value::as_str) {
-            format!("Создан в {time}")
+            crate::tf!("Создан в {time}")
         } else if let Some(sec) = self.rest.get("source_offset").and_then(Value::as_f64) {
             let ms = (sec.max(0.0) * 1000.0).round() as u64;
             let mut time = clock(ms / 1000);
             if !ms.is_multiple_of(1000) { time += format!(".{:03}", ms % 1000).trim_end_matches('0'); }
-            format!("Начало в записи {time}")
+            crate::tf!("Начало в записи {time}")
         } else if matches!(self.source.as_str(), "Запись стрима" | "YouTube" | "Фильм" | "Редактор") {
-            let part = self.title.trim_end_matches(" · правка").rsplit_once(" · ")?.1;
+            let part = Self::original_title(&self.title).rsplit_once(" · ")?.1;
             let (h, mm) = part.split_once('ч')?;
             let (m, ss) = mm.split_once('м')?;
             let sec = h.parse::<u64>().ok()?.checked_mul(3600)?
                 .checked_add(m.parse::<u64>().ok()?.checked_mul(60)?)?
                 .checked_add(ss.strip_suffix('с')?.parse::<u64>().ok()?)?;
-            format!("Начало в записи {}", clock(sec))
+            crate::tf!("Начало в записи {}", clock(sec))
         } else {
             return None;
         };
@@ -821,9 +844,9 @@ impl Clip {
     pub(crate) fn version_title(title:&str, path:&Path) -> Option<String> {
         let (_, suffix) = path.file_stem()?.to_str()?.rsplit_once("_edit")?;
         let number = suffix.parse::<u32>().ok().filter(|n| *n>0)?;
-        let name = title.trim_end_matches(" · правка").trim();
-        Some(if name.is_empty() { format!("Версия {number}") }
-            else { format!("Версия {number} · {name}") })
+        let name = Self::original_title(title).trim();
+        Some(if name.is_empty() { crate::tf!("Версия {number}") }
+            else { crate::tf!("Версия {number} · {name}") })
     }
 
     /// Only catalog identifiers can be used as links. Never treat arbitrary
@@ -1325,7 +1348,7 @@ fn finish_legacy_credential_cleanup(old: &Path, protection: &impl credential::Pr
         Ok(()) => { let _ = std::fs::write(old.join(MIGRATED_MARK), "1"); }
         Err(_) => {
             if let Ok(mut notice) = SAVE_ERROR.lock() {
-                *notice = Some("Не удалось обновить защиту токена в старом профиле TwitchClipper. Исходный файл не изменён.".into());
+                *notice = Some(crate::t("Не удалось обновить защиту токена в старом профиле TwitchClipper. Исходный файл не изменён.").into());
             }
         }
     }
@@ -1347,7 +1370,7 @@ fn copy_profile_tree(from: &Path, into: &Path) -> io::Result<()> {
             io::copy(&mut input, &mut output)?;
             output.sync_all()?;
         } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "В старом профиле есть нестандартные файлы. Исходная папка не изменена."));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, crate::t("В старом профиле есть нестандартные файлы. Исходная папка не изменена.")));
         }
     }
     sync_directory(into)
@@ -1514,7 +1537,7 @@ pub(crate) fn write_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
 fn stage_json<T: Serialize>(p: &Path, v: &T) -> io::Result<(PendingFile, document::Target)> {
     let target = document::Target::begin(p)?;
     if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).iter().any(|path|path==p) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData,"Исходный файл не прочитан и оставлен без изменений"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData,crate::t("Исходный файл не прочитан и оставлен без изменений")));
     }
     let text = serde_json::to_vec_pretty(v)?;
     let (tmp, mut file) = PendingFile::create(p, "tmp")?;
@@ -1619,19 +1642,19 @@ pub(crate) fn import_asset_stoppable(source: &Path, folder: &Path, stopped: &dyn
 pub(crate) fn disk_hint(err: &io::Error) -> String {
     #[cfg(windows)]
     match err.raw_os_error() {
-        Some(32 | 33) => return "Файл занят. Закрой его в другой программе и повтори.".into(),
-        Some(39 | 112) => return "На диске нет места. Освободи место и повтори.".into(),
-        Some(123 | 206) => return "Проверь имя и выбери папку с более коротким путём.".into(),
+        Some(32 | 33) => return crate::t("Файл занят. Закрой его в другой программе и повтори.").into(),
+        Some(39 | 112) => return crate::t("На диске нет места. Освободи место и повтори.").into(),
+        Some(123 | 206) => return crate::t("Проверь имя и выбери папку с более коротким путём.").into(),
         _ => {}
     }
     match err.kind() {
-        io::ErrorKind::InvalidData => "Не удалось прочитать исходный файл. Он оставлен без изменений. Проверь файл и перезапусти приложение.".into(),
-        io::ErrorKind::ResourceBusy => "Файл или папка изменились во время работы. Содержимое на диске не заменено.".into(),
-        io::ErrorKind::AlreadyExists => "Имя уже занято. Повтори сохранение с другим именем.".into(),
-        io::ErrorKind::PermissionDenied => "Нет доступа на запись. Проверь права на папку.".into(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "Папка недоступна. Проверь путь и подключение диска.".into(),
-        io::ErrorKind::StorageFull => "На диске нет места. Освободи место и повтори.".into(),
-        _ => format!("Ошибка записи на диск ({}).", err.raw_os_error().map_or_else(|| err.kind().to_string(), |v| v.to_string())),
+        io::ErrorKind::InvalidData => crate::t("Не удалось прочитать исходный файл. Он оставлен без изменений. Проверь файл и перезапусти приложение.").into(),
+        io::ErrorKind::ResourceBusy => crate::t("Файл или папка изменились во время работы. Содержимое на диске не заменено.").into(),
+        io::ErrorKind::AlreadyExists => crate::t("Имя уже занято. Повтори сохранение с другим именем.").into(),
+        io::ErrorKind::PermissionDenied => crate::t("Нет доступа на запись. Проверь права на папку.").into(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => crate::t("Папка недоступна. Проверь путь и подключение диска.").into(),
+        io::ErrorKind::StorageFull => crate::t("На диске нет места. Освободи место и повтори.").into(),
+        _ => crate::tf!("Ошибка записи на диск ({}).", err.raw_os_error().map_or_else(|| err.kind().to_string(), |v| v.to_string())),
     }
 }
 
@@ -1803,12 +1826,12 @@ impl Store {
         if let Err(err) = recover_publications(&dir, &mut clips)
             .and_then(|_| output::repair_descriptions(&dir,&mut clips)) {
             if let Ok(mut notice) = SAVE_ERROR.lock() {
-                *notice = Some(format!("Восстановление списка готовых клипов отложено. {}", disk_hint(&err)));
+                *notice = Some(crate::tf!("Восстановление списка готовых клипов отложено. {}", disk_hint(&err)));
             }
         }
         if let Err(e) = layout::migrate_clips(&dir, Path::new(&cfg.out_dir), &mut clips) {
             if let Ok(mut notice) = SAVE_ERROR.lock() {
-                notice.get_or_insert_with(||format!("Перенос клипов отложен. {}",disk_hint(&e)));
+                notice.get_or_insert_with(||crate::tf!("Перенос клипов отложен. {}",disk_hint(&e)));
             }
         }
         Self { cfg, clips }
@@ -1822,11 +1845,11 @@ impl Store {
         }
         let dir = app_dir();
         let failed = match document::check_profile(&dir).and_then(|_|std::fs::create_dir_all(&dir)) {
-            Err(err) => Some(("Папка настроек недоступна.", err)),
+            Err(err) => Some((crate::t("Папка настроек недоступна."), err)),
             Ok(()) => match (if include_preferences {self.cfg.save_config(&dir.join("config.json"))} else {Ok(())}, write_json(&dir.join("clips.json"), &self.clips)) {
-                (Err(err), Err(_)) => Some(("Настройки и список клипов не сохранились.", err)),
-                (Err(err), _) => Some(("Настройки не сохранились.", err)),
-                (_, Err(err)) => Some(("Список клипов не сохранился.", err)),
+                (Err(err), Err(_)) => Some((crate::t("Настройки и список клипов не сохранились."), err)),
+                (Err(err), _) => Some((crate::t("Настройки не сохранились."), err)),
+                (_, Err(err)) => Some((crate::t("Список клипов не сохранился."), err)),
                 _ => None,
             },
         };
@@ -2145,7 +2168,7 @@ pub fn new_edit_path(root: &Path, login: &str, stem: &str, format: ExportFormat)
 pub(crate) fn edit_directory(root:&Path,login:&str) -> Result<PathBuf,String> {
     let root_len = root.to_string_lossy().encode_utf16().count();
     let room = 250usize.saturating_sub(root_len + 2);
-    if room < 40 { return Err("слишком длинный путь. Выбери папку экспорта ближе к корню диска.".into()); }
+    if room < 40 { return Err(crate::t("слишком длинный путь. Выбери папку экспорта ближе к корню диска.").into()); }
     let dir = root.join(shortened(login, (room-30).min(80)));
     Ok(dir)
 }
@@ -2153,7 +2176,7 @@ pub(crate) fn edit_directory(root:&Path,login:&str) -> Result<PathBuf,String> {
 /// The queue also reserves the description path across simultaneous formats.
 pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, format: ExportFormat, aspect:&'static str, reserved: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
     let dir = edit_directory(root,login)?;
-    std::fs::create_dir_all(&dir).map_err(|e|format!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
+    std::fs::create_dir_all(&dir).map_err(|e|crate::tf!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
     let max = 250usize.saturating_sub(dir.to_string_lossy().encode_utf16().count()+16);
     let stem = shortened(&layout::named(login,stem),max.saturating_sub(aspect.len()));
     for n in 1..=99_999 {
@@ -2161,7 +2184,7 @@ pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, forma
         let exists = |path:&Path| path.try_exists().map_err(|e|disk_hint(&e));
         if !reserved(&out) && !exists(&out)? && !exists(&out.with_extension("txt"))? {return Ok(out);}
     }
-    Err("в папке слишком много версий этого клипа. Выбери другую папку экспорта.".into())
+    Err(crate::t("в папке слишком много версий этого клипа. Выбери другую папку экспорта.").into())
 }
 
 #[cfg(test)]

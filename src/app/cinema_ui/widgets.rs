@@ -35,7 +35,7 @@ pub(super) fn source_name(path: &str) -> String {
     Path::new(path)
         .file_name()
         .and_then(|v| v.to_str())
-        .unwrap_or("Видеофайл")
+        .unwrap_or(crate::t("Видеофайл"))
         .to_owned()
 }
 
@@ -147,10 +147,10 @@ impl Covers {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = w::GAP_L;
                     if let Some(link) = catalog::kinopoisk(t) {
-                        ui.hyperlink_to("Кинопоиск", link);
+                        ui.hyperlink_to(crate::t("Кинопоиск"), link);
                     }
                     if !t.wiki.is_empty() {
-                        ui.hyperlink_to("Википедия", catalog::wikipedia(&t.wiki));
+                        ui.hyperlink_to(crate::t("Википедия"), catalog::wikipedia(&t.wiki));
                     }
                 });
             });
@@ -170,9 +170,9 @@ pub(super) fn episode_picker(
     let mut n = current;
     let season_label = |s: u16| {
         if s == 0 {
-            "Спецвыпуски".to_owned()
+            crate::t("Спецвыпуски").to_owned()
         } else {
-            format!("Сезон {s}")
+            crate::tf!("Сезон {s}")
         }
     };
     egui::ComboBox::from_id_salt(("season", &t.id))
@@ -192,15 +192,15 @@ pub(super) fn episode_picker(
         });
     let label = |e: &Episode| {
         if e.name.is_empty() {
-            format!("Серия {}", e.number.episode)
+            crate::tf!("Серия {}", e.number.episode)
         } else {
-            format!("Серия {} · {}", e.number.episode, e.name)
+            crate::tf!("Серия {} · {}", e.number.episode, e.name)
         }
     };
     let prev = t.next(n, false);
     let next = t.next(n, true);
     if w::button_dim(ui, p, "‹", Kind::Soft, prev.is_some(), true)
-        .on_hover_text("Предыдущая серия")
+        .on_hover_text(crate::t("Предыдущая серия"))
         .clicked()
         && let Some(v) = prev
     {
@@ -210,11 +210,11 @@ pub(super) fn episode_picker(
         .width(if compact { 100. } else { 225. })
         .truncate()
         .selected_text(if compact {
-            format!("Серия {}", n.episode)
+            crate::tf!("Серия {}", n.episode)
         } else {
             t.get(n)
                 .map(label)
-                .unwrap_or_else(|| format!("Серия {}", n.episode))
+                .unwrap_or_else(|| crate::tf!("Серия {}", n.episode))
         })
         .show_combo(ui, |ui| {
             let season = n.season;
@@ -223,9 +223,9 @@ pub(super) fn episode_picker(
                 if ep.connected() {
                     text.push_str("  ·  ");
                     text.push_str(if ep.position > 0. {
-                        "продолжить"
+                        crate::t("продолжить")
                     } else {
-                        "добавлена"
+                        crate::t("добавлена")
                     });
                 }
                 let text = fit_text(ui.painter(), &text, w::f(w::T_TEXT), 320., false);
@@ -238,7 +238,7 @@ pub(super) fn episode_picker(
             }
         });
     if w::button_dim(ui, p, "›", Kind::Soft, next.is_some(), true)
-        .on_hover_text("Следующая серия")
+        .on_hover_text(crate::t("Следующая серия"))
         .clicked()
         && let Some(v) = next
     {
@@ -270,7 +270,7 @@ pub(super) fn voice_picker(ui: &mut Ui, ed: &mut EditorUi) {
             }
         })
         .response
-        .on_hover_text(format!(
+        .on_hover_text(crate::tf!(
             "Звук в плеере, распознавании речи и экспорте\n{caption}"
         ));
     if idx != current {

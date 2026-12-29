@@ -16,26 +16,26 @@ struct Animation {
 }
 
 fn unpack(bytes: &[u8]) -> Result<Animation, String> {
-    if bytes.len() > 256 * 1024 { return Err("Размер TGS превышает 256 КБ.".into()); }
+    if bytes.len() > 256 * 1024 { return Err(crate::t("Размер TGS превышает 256 КБ.").into()); }
     let mut json = Vec::new();
     GzDecoder::new(bytes).take(LIMIT+1).read_to_end(&mut json)
-        .map_err(|_| "Не удалось распаковать стикер TGS.")?;
-    if json.len() as u64 > LIMIT { return Err("Слишком сложная анимация TGS.".into()); }
-    let obj: serde_json::Value = serde_json::from_slice(&json).map_err(|_| "Повреждён файл TGS.")?;
+        .map_err(|_| crate::t("Не удалось распаковать стикер TGS."))?;
+    if json.len() as u64 > LIMIT { return Err(crate::t("Слишком сложная анимация TGS.").into()); }
+    let obj: serde_json::Value = serde_json::from_slice(&json).map_err(|_| crate::t("Повреждён файл TGS."))?;
     let n = |k:&str| obj[k].as_f64().unwrap_or_default();
     let (w,h,fps,len) = (n("w"),n("h"),n("fr"),n("op")-n("ip"));
     if !(1.0..=1024.0).contains(&w) || w!=h || !(1.0..=120.0).contains(&fps)
         || !(1.0..=480.0).contains(&len) || len/fps>4.0
         || !obj["layers"].as_array().is_some_and(|a| !a.is_empty() && a.len()<=1024) {
-        return Err("Нужен квадратный стикер TGS длительностью до 4 секунд.".into());
+        return Err(crate::t("Нужен квадратный стикер TGS длительностью до 4 секунд.").into());
     }
     if let Some(assets) = obj["assets"].as_array()
         && (assets.len()>1024 || assets.iter().any(|a| a.get("p").is_some() || a.get("u").is_some())) {
-            return Err("Внешние изображения в TGS не поддерживаются.".into());
+            return Err(crate::t("Внешние изображения в TGS не поддерживаются.").into());
         }
-    if obj["fonts"].is_object() || json.contains(&0) { return Err("В TGS нужны только векторные слои.".into()); }
+    if obj["fonts"].is_object() || json.contains(&0) { return Err(crate::t("В TGS нужны только векторные слои.").into()); }
     // Передаём тот же набор проверенных полей без дубликатов ключей.
-    let json = serde_json::to_vec(&obj).map_err(|_| "Повреждённый стикер.")?;
+    let json = serde_json::to_vec(&obj).map_err(|_| crate::t("Повреждённый стикер."))?;
     Ok(Animation {json,frames: (30.0*len/fps).round().max(1.0) as u32})
 }
 
@@ -55,7 +55,7 @@ impl Drop for Scene {
 }
 
 fn check(result:tvg::Tvg_Result) -> Result<(),String> {
-    result.ok().map_err(|code|format!("Не удалось отрисовать стикер TGS ({}).",code.name()))
+    result.ok().map_err(|code|crate::tf!("Не удалось отрисовать стикер TGS ({}).",code.name()))
 }
 
 pub fn render(bytes:&[u8], target:&Path) -> Result<(),String> {
@@ -72,9 +72,9 @@ pub fn render(bytes:&[u8], target:&Path) -> Result<(),String> {
             canvas: tvg::tvg_swcanvas_create(tvg::Tvg_Engine_Option::TVG_ENGINE_OPTION_NONE),
             anim: tvg::tvg_animation_new(),
         };
-        if scene.canvas.is_null() || scene.anim.is_null() { return Err("Не удалось открыть стикер.".into()); }
+        if scene.canvas.is_null() || scene.anim.is_null() { return Err(crate::t("Не удалось открыть стикер.").into()); }
         let picture = tvg::tvg_animation_get_picture(scene.anim);
-        if picture.is_null() { return Err("Стикер не содержит изображения.".into()); }
+        if picture.is_null() { return Err(crate::t("Стикер не содержит изображения.").into()); }
         check(tvg::tvg_swcanvas_set_target(scene.canvas,pixels.as_mut_ptr(),SIDE,SIDE,SIDE,
             tvg::Tvg_Colorspace::TVG_COLORSPACE_ABGR8888S))?;
         check(tvg::tvg_picture_load_data(picture, source.json.as_ptr().cast(),source.json.len() as u32,
@@ -82,7 +82,7 @@ pub fn render(bytes:&[u8], target:&Path) -> Result<(),String> {
         check(tvg::tvg_picture_set_size(picture,SIDE as f32,SIDE as f32))?;
         let mut count=0.0;
         check(tvg::tvg_animation_get_total_frame(scene.anim,&mut count))?;
-        if !(1.0..=481.0).contains(&count) {return Err("Нет кадров в TGS.".into());}
+        if !(1.0..=481.0).contains(&count) {return Err(crate::t("Нет кадров в TGS.").into());}
         check(tvg::tvg_canvas_add(scene.canvas,picture))?;
         for i in 0..source.frames {
             if i>0 && count>1.0 {
@@ -93,11 +93,11 @@ pub fn render(bytes:&[u8], target:&Path) -> Result<(),String> {
             check(tvg::tvg_canvas_sync(scene.canvas))?;
             let frame = std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(),pixels.len()*4);
             visible |= pixels.iter().any(|c| *c >> 24 != 0);
-            out.write_all(frame).map_err(|e| format!("Не удалось подготовить TGS. {e}"))?;
+            out.write_all(frame).map_err(|e| crate::tf!("Не удалось подготовить TGS. {e}"))?;
         }
     }
     out.flush().map_err(|e| e.to_string())?;
-    if !visible { return Err("В стикере нет видимых кадров.".into()); }
+    if !visible { return Err(crate::t("В стикере нет видимых кадров.").into()); }
     Ok(())
 }
 

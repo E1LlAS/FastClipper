@@ -37,7 +37,7 @@ pub fn describe(login: &str, name: &str, game: &str, title: &str, key: &str) -> 
     }
     let platform = if yt { "#youtube" } else if kick { "#kick" } else { "#twitch" };
     tagged_description(&title, [tag(login), tag(name), tag(game)].into_iter().chain(
-        [platform, "#стрим", "#клипы", "#моменты", "#нарезка"].map(String::from)
+        [platform, crate::t("#стрим"), crate::t("#клипы"), crate::t("#моменты"), crate::t("#нарезка")].map(String::from)
     ))
 }
 
@@ -107,7 +107,7 @@ pub fn ytdlp_path() -> PathBuf {
 pub fn ensure_ytdlp(_say: &dyn Fn(String)) -> R<PathBuf> {
     let p = ytdlp_path();
     if p.is_file() { Ok(p) } else {
-        Err(format!("Для YouTube установи официальный yt-dlp.exe рядом с FastClipper, в PATH или в {}.", tools_dir().join("manual").display()))
+        Err(crate::tf!("Для YouTube установи официальный yt-dlp.exe рядом с FastClipper, в PATH или в {}.", tools_dir().join("manual").display()))
     }
 }
 
@@ -136,7 +136,7 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
     c.args(["--no-warnings", "--no-playlist", "--newline", "--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s"]);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if cancelled() { return Err("остановлено".into()); }
-    let mut child = ff::spawn_owned(&mut c).map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+    let mut child = ff::spawn_owned(&mut c).map_err(|e| crate::tf!("yt-dlp не запустился: {e}"))?;
     let err = child.stderr.take();
     let mut out = String::new();
     // сторож: «Стоп» и молчание дольше IDLE секунд. Чтение вывода само этого не заметит, пока yt-dlp молчит.
@@ -212,7 +212,7 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
         }
         2 => {
             kill_tree(&mut child);
-            return Err(format!("сайт молчит дольше {IDLE} секунд. Похоже на блокировку — включи обход (zapret или VPN) для всей системы и повтори"));
+            return Err(crate::tf!("сайт молчит дольше {IDLE} секунд. Похоже на блокировку — включи обход (zapret или VPN) для всей системы и повтори"));
         }
         _ => {}
     }
@@ -224,15 +224,15 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
         let low = msg.to_lowercase();
         // включён прокси, а за ним никого: обычно VPN-программу закрыли, а прокси в настройках Windows остался
         if low.contains("connect to proxy") || low.contains("proxyerror") {
-            return Err("прокси не отвечает. Похоже на блокировку связи: VPN-программа, через которую идёт интернет, не запущена. Запусти её или выключи прокси в настройках Windows и повтори".into());
+            return Err(crate::t("прокси не отвечает. Похоже на блокировку связи: VPN-программа, через которую идёт интернет, не запущена. Запусти её или выключи прокси в настройках Windows и повтори").into());
         }
         if low.contains("failed to resolve") || low.contains("getaddrinfo") || low.contains("name or service not known") {
-            return Err("сайт не открывается с этого компьютера: адрес не находится. Похоже на блокировку — включи обход (zapret или VPN) для всей системы, а не только для браузера, и повтори".into());
+            return Err(crate::t("сайт не открывается с этого компьютера: адрес не находится. Похоже на блокировку — включи обход (zapret или VPN) для всей системы, а не только для браузера, и повтори").into());
         }
         if low.contains("timed out") || low.contains("connection reset") || low.contains("ssl") && low.contains("eof") {
-            return Err("сайт не отвечает: соединение обрывается. Похоже на блокировку — включи обход (zapret или VPN) для всей системы и повтори".into());
+            return Err(crate::t("сайт не отвечает: соединение обрывается. Похоже на блокировку — включи обход (zapret или VPN) для всей системы и повтори").into());
         }
-        return Err(if msg.is_empty() { "yt-dlp завершился с ошибкой".into() } else { msg.chars().take(240).collect() });
+        return Err(if msg.is_empty() { crate::t("yt-dlp завершился с ошибкой").into() } else { msg.chars().take(240).collect() });
     }
     Ok(out)
 }
@@ -283,7 +283,7 @@ pub fn yt_preview_info(id: &str, stop: &AtomicBool) -> R<YtVideo> {
     let out = ytdlp(&["-J".into(), "--skip-download".into(), "--ignore-no-formats-error".into(), "--".into(), url], Some(stop), |_| {})?;
     let data: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     let video = yv(&data);
-    if video.id != id || video.title.is_empty() { return Err("YouTube не вернул данные ролика.".into()); }
+    if video.id != id || video.title.is_empty() { return Err(crate::t("YouTube не вернул данные ролика.").into()); }
     Ok(video)
 }
 
@@ -296,10 +296,10 @@ pub fn yt_info_with_stop(url: &str, stop: &AtomicBool) -> R<YtVideo> {
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     let video = yv(&d);
     if video.live {
-        return Err("Эфир ещё идёт. Для нарезки записи дождись его завершения.".into());
+        return Err(crate::t("Эфир ещё идёт. Для нарезки записи дождись его завершения.").into());
     }
     if matches!(d["live_status"].as_str(), Some("is_upcoming" | "post_live")) {
-        return Err("Запись этого эфира пока недоступна.".into());
+        return Err(crate::t("Запись этого эфира пока недоступна.").into());
     }
     Ok(video)
 }
@@ -313,13 +313,13 @@ fn find_out(folder: &Path, stem: &str) -> Option<PathBuf> {
 /// Скачивает только звук для разбора.
 pub fn yt_audio(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
     ytdlp(&["-f".into(), "ba[abr<=80]/ba/worstaudio/b".into(), "-o".into(), folder.join("audio.%(ext)s").to_string_lossy().into(), "--".into(), url.into()], Some(stop), progress)?;
-    find_out(folder, "audio").ok_or("звук не скачался".into())
+    find_out(folder, "audio").ok_or(crate::t("звук не скачался").into())
 }
 
 /// Скачивает ролик в низком качестве без звука: нужен только чтобы следить за чатом на картинке.
 pub fn yt_video_low(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
     ytdlp(&["-f".into(), "bv*[height<=480][height>=240]/bv*[height<=720]/b[height<=480]/b".into(), "-o".into(), folder.join("low.%(ext)s").to_string_lossy().into(), "--".into(), url.into()], Some(stop), progress)?;
-    find_out(folder, "low").ok_or("видео не скачалось".into())
+    find_out(folder, "low").ok_or(crate::t("видео не скачалось").into())
 }
 
 /// Фильм или серия по ссылке с любого сайта, который понимает yt-dlp: лёгкая копия со звуком для разбора.
@@ -334,7 +334,7 @@ pub fn movie_low(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnM
         Some(stop),
         progress,
     )?;
-    find_out(folder, "movie").ok_or("видео не скачалось".into())
+    find_out(folder, "movie").ok_or(crate::t("видео не скачалось").into())
 }
 
 /// Одна локальная копия видео для последовательной нарезки.
@@ -350,7 +350,7 @@ pub fn download_video(url: &str, folder: &Path, max_h: u32, stop: &AtomicBool, p
         Some(stop),
         progress,
     )?;
-    find_out(folder, "source").ok_or("видео не скачалось".into())
+    find_out(folder, "source").ok_or(crate::t("видео не скачалось").into())
 }
 
 /// Скачивает отрезок ролика в mp4.
@@ -379,7 +379,7 @@ pub fn cut_url(url: &str, start: f64, dur: f64, out: &Path, max_h: u32, stop: &A
     let result=ytdlp(&args, Some(stop), |_| {});
     crate::diagnostics::record(format_args!("yt-dlp | отрезок получен={}",result.is_ok() && out.exists()));
     result?;
-    if out.exists() { Ok(out.to_path_buf()) } else { Err("YouTube не отдал отрезок".into()) }
+    if out.exists() { Ok(out.to_path_buf()) } else { Err(crate::t("YouTube не отдал отрезок").into()) }
 }
 
 /// Прогноз сетевого трафика по выбранным видео- и аудиодорожкам, без скачивания записи.
@@ -456,14 +456,14 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
             "Mountain Biking TV",
             "https://commons.wikimedia.org/wiki/File:Mountain_biking_Downhill.webm",
         ),
-        _ => return Err("нет такой подборки".into()),
+        _ => return Err(crate::t("нет такой подборки").into()),
     };
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let Some((url, out)) = urls.iter().enumerate().find_map(|(i, url)| {
         let path = folder.join(format!("{name} {:02}.mp4", i + 1));
         (!path.exists() && !path.with_extension("credits.txt").exists()).then_some((url,path))
     }) else {
-        return Err("Все видео этой темы уже скачаны.".into());
+        return Err(crate::t("Все видео этой темы уже скачаны.").into());
     };
 
     let tmp = folder.join(format!("_stock_{:016x}", rand::random::<u64>()));
@@ -479,7 +479,7 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
         } else {
             args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20"]);
         }
-        let attribution = format!("{name} | {author} | {source} | {LICENSE} | Без звука.");
+        let attribution = crate::tf!("{name} | {author} | {source} | {LICENSE} | Без звука.");
         let comment = format!("comment={attribution}");
         args.extend(["-metadata", &comment, "-movflags", "+faststart", &dst_path]);
         let encoded = ff::run_stoppable(&args, stop, Duration::from_secs(600));
@@ -491,12 +491,12 @@ pub fn stock_download(name: &str, folder: &Path, stop: &AtomicBool, progress: im
         }
         use std::io::Write;
         let credits=out.with_extension("credits.txt");
-        let mut f=std::fs::File::create_new(&credits).map_err(|e|format!("Не удалось сохранить сведения об авторе: {e}"))?;
+        let mut f=std::fs::File::create_new(&credits).map_err(|e|crate::tf!("Не удалось сохранить сведения об авторе: {e}"))?;
         let written=f.write_all(attribution.replace(" | ","\n").as_bytes()).and_then(|_|f.sync_all());
         drop(f);
         if let Err(err)=written.and_then(|_|crate::store::publish_created(&converted,&out)){
             let _=std::fs::remove_file(&credits);
-            return Err(format!("Не удалось сохранить фон и сведения об авторе: {err}"));
+            return Err(crate::tf!("Не удалось сохранить фон и сведения об авторе: {err}"));
         }
         progress(1.0);
         Ok(out)

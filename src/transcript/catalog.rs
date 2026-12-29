@@ -107,7 +107,7 @@ impl Info {
         if let Source::FileOrUrl(url) = &info.source
             && info.source.local_file().is_none()
         {
-            let parsed = url::Url::parse(url).map_err(|_| "Проверь адрес записи.")?;
+            let parsed = url::Url::parse(url).map_err(|_| crate::t("Проверь адрес записи."))?;
             if !parsed.username().is_empty()
                 || parsed.password().is_some()
                 || parsed.query_pairs().any(|(key, _)| {
@@ -119,7 +119,7 @@ impl Info {
                     .any(|k| key.contains(k))
                 })
             {
-                return Err("Временная или приватная ссылка не сохраняется в каталоге. Добавь локальный файл.".into());
+                return Err(crate::t("Временная или приватная ссылка не сохраняется в каталоге. Добавь локальный файл.").into());
             }
         }
         Ok(info)
@@ -176,11 +176,11 @@ impl Entry {
     }
     pub fn text(&self) -> Result<Transcript, String> {
         if self.source_state() != State::Ready {
-            return Err("Исходник изменился или недоступен. Обнови индекс.".into());
+            return Err(crate::t("Исходник изменился или недоступен. Обнови индекс.").into());
         }
         store::read_json::<Transcript>(&self.transcript_file())
             .filter(valid_cache)
-            .ok_or("Сохранённая расшифровка повреждена. Проверь индекс.".into())
+            .ok_or(crate::t("Сохранённая расшифровка повреждена. Проверь индекс.").into())
     }
     fn refresh(&mut self, text: &Transcript) -> Result<bool, String> {
         let changed = ensure_postings(&self.index_file(), &self.transcript_file(), &text.words)?;
@@ -266,7 +266,7 @@ pub fn inspect(task: &Control) -> Result<(Vec<Entry>, String), String> {
     for (i, e) in entries.iter_mut().enumerate() {
         task.wait()?;
         task.report(
-            format!("Проверяю индекс · {} / {total}", i + 1),
+            crate::tf!("Проверяю индекс · {} / {total}", i + 1),
             i as f64 / total as f64,
         );
         if e.state == State::Ready {
@@ -282,7 +282,7 @@ pub fn inspect(task: &Control) -> Result<(Vec<Entry>, String), String> {
     }
     task.wait()?;
     let status = if repaired > 0 || damaged > 0 {
-        format!("Восстановлено из расшифровок {repaired} · требуют проверки {damaged}")
+        crate::tf!("Восстановлено из расшифровок {repaired} · требуют проверки {damaged}")
     } else {
         String::new()
     };
@@ -443,7 +443,7 @@ pub(super) fn register_verified(info: &Info, version: &super::SourceVersion, mod
     version.verify(&info.source)?;
     let cache = super::cache_path_for_id(&speech(), &version.key, model, lang);
     if !cache.is_file() {
-        return Err("Сначала сохрани расшифровку.".into());
+        return Err(crate::t("Сначала сохрани расшифровку.").into());
     }
     std::fs::create_dir_all(root()).map_err(|e| e.to_string())?;
     let previous = store::read_json::<Entry>(&location(&info)?);
@@ -556,7 +556,7 @@ impl Control {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if self.stop.load(Ordering::Acquire) {
-            Err("Остановлено.".into())
+            Err(crate::t("Остановлено.").into())
         } else {
             Ok(())
         }
@@ -586,7 +586,7 @@ pub fn index(
             );
             let _ = task.wait();
         };
-        report("Проверяю индекс".into(), 0.);
+        report(crate::t("Проверяю индекс").into(), 0.);
         let result = (|| -> Result<(), String> {
             let info = info.safe()?;
             if let Some(mut entry) = existing(&info)
@@ -621,9 +621,9 @@ pub fn index(
     let detail = if errors.is_empty() {
         String::new()
     } else {
-        format!(" · ошибок {}. {}", errors.len(), errors[0])
+        crate::tf!(" · ошибок {}. {}", errors.len(), errors[0])
     };
-    Ok(format!(
+    Ok(crate::tf!(
         "Готово {done} из {total} · из кэша {reused}{detail}"
     ))
 }
@@ -636,6 +636,22 @@ pub const SOURCES: [&str; 6] = [
     "Файл",
     "Ссылка",
 ];
+
+#[test]
+fn language_changes_the_source_label_without_changing_the_filter() {
+    use crate::i18n::{self, Language};
+    let file = Info::file("Сырой клип.mp4".into());
+    let link = Info::new(Source::FileOrUrl("https://example.org/render".into()), String::new());
+    i18n::set(Language::En);
+    assert_eq!(file.site(), SOURCES[4]);
+    assert_eq!(link.site(), SOURCES[5]);
+    assert_eq!(crate::t(file.site()), "File");
+    assert_eq!(crate::t(link.site()), "Link");
+    assert_eq!(file.title, "Сырой клип");
+    i18n::set(Language::Ru);
+    assert_eq!(crate::t(file.site()), "Файл");
+}
+
 #[derive(Clone, Default)]
 pub struct Query {
     pub text: String,
@@ -652,10 +668,10 @@ pub(super) fn check_date(date:&str,label:&str) -> Result<(),String> {
     let formatted=date.len()==10 && date.bytes().enumerate().all(|(i,b)|
         if matches!(i,4|7){b==b'-'}else{b.is_ascii_digit()});
     if !formatted {
-        return Err(format!("{label} — введи год, месяц и день, например 2026-03-15."));
+        return Err(crate::tf!("{label} — введи год, месяц и день, например 2026-03-15."));
     }
     if chrono::NaiveDate::parse_from_str(date,"%Y-%m-%d").is_err() {
-        return Err(format!("{label} — такой даты нет. Проверь месяц и число."));
+        return Err(crate::tf!("{label} — такой даты нет. Проверь месяц и число."));
     }
     Ok(())
 }
@@ -683,18 +699,18 @@ impl Query {
     }
     fn validate(&self) -> Result<(), String> {
         if self.text.trim().is_empty() {
-            return Err("Введи фразу.".into());
+            return Err(crate::t("Введи фразу.").into());
         }
         if self.text.chars().count() > 512 {
-            return Err("Сократи запрос до 512 символов.".into());
+            return Err(crate::t("Сократи запрос до 512 символов.").into());
         }
         if self.site >= SOURCES.len() || self.language > 3 || self.mode > 2 {
-            return Err("Проверь параметры поиска.".into());
+            return Err(crate::t("Проверь параметры поиска.").into());
         }
-        check_date(&self.since,"Дата начала")?;
-        check_date(&self.until,"Дата окончания")?;
+        check_date(&self.since,crate::t("Дата начала"))?;
+        check_date(&self.until,crate::t("Дата окончания"))?;
         if !self.until.is_empty() && self.since > self.until {
-            return Err("Дата начала позже конечной даты.".into());
+            return Err(crate::t("Дата начала позже конечной даты.").into());
         }
         Ok(())
     }
@@ -752,7 +768,7 @@ pub fn search(query: &Query, task: &Control) -> Result<Results, String> {
     query.validate()?;
     let terms = tokens(&query.text);
     if terms.is_empty() {
-        return Err("Нужны слова или цифры.".into());
+        return Err(crate::t("Нужны слова или цифры.").into());
     }
     let mut results = Results::default();
     let entries = descriptors()
@@ -769,7 +785,7 @@ pub fn search(query: &Query, task: &Control) -> Result<Results, String> {
     for (i, e) in entries.iter().enumerate() {
         task.wait()?;
         task.report(
-            format!("Поиск · {} / {}", i + 1, entries.len()),
+            crate::tf!("Поиск · {} / {}", i + 1, entries.len()),
             i as f64 / entries.len() as f64,
         );
         if e.state != State::Ready {

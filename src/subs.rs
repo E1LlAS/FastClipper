@@ -46,11 +46,11 @@ pub(crate) fn available_model() -> Option<&'static str> {
 pub(crate) fn elapsed(duration: std::time::Duration) -> String {
     let tenths = (duration.as_secs_f64()*10.).round() as u64;
     match tenths {
-        0 => "менее 0,1 с".into(),
-        1..=599 => format!("{},{} с", tenths/10, tenths%10),
+        0 => crate::t("менее 0,1 с").into(),
+        1..=599 => crate::tf!("{},{} с", tenths/10, tenths%10),
         _ => {
             let secs = (tenths + 5)/10;
-            format!("{} мин {:02} с", secs / 60, secs % 60)
+            crate::tf!("{} мин {:02} с", secs / 60, secs % 60)
         }
     }
 }
@@ -101,7 +101,7 @@ fn trusted_cli(name: &str) -> Option<PathBuf> {
 
 fn whisper_cli() -> R<PathBuf> {
     let path = trusted_cli("whisper-cli.exe")
-        .ok_or("Установи модуль Whisper в «Настройки → Нейросети».")?;
+        .ok_or(crate::t("Установи модуль Whisper в «Настройки → Нейросети»."))?;
     crate::review::install::check_tool(&path)?;
     Ok(path)
 }
@@ -161,7 +161,7 @@ fn checked_model(p:&Path) -> R<PathBuf> {
     }
     cache.retain(|c|c.path!=stamp.path);
     if !verified_cached_model(p) || !stamp.still_owned().unwrap_or(false) {
-        return Err(format!("Модель не прошла проверку SHA-256. Перемести {} в другую папку и повтори загрузку.",p.display()));
+        return Err(crate::tf!("Модель не прошла проверку SHA-256. Перемести {} в другую папку и повтори загрузку.",p.display()));
     }
     cache.push(stamp);
     Ok(p.to_owned())
@@ -180,13 +180,13 @@ fn ensure_model(quality: &str, _stop: &AtomicBool, _step: &dyn Fn(String)) -> R<
     if p.is_file() {
         return checked_model(&p);
     }
-    Err(format!("Установи {quality} в «Настройки → Нейросети»."))
+    Err(crate::tf!("Установи {quality} в «Настройки → Нейросети»."))
 }
 
 pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn Fn(String))->R<PathBuf> {
-    std::fs::create_dir_all(p.parent().ok_or("Нет папки")?).map_err(|e|e.to_string())?;
+    std::fs::create_dir_all(p.parent().ok_or(crate::t("Нет папки"))?).map_err(|e|e.to_string())?;
     let file = MODELS.iter().find(|m| m.0 == model_name(quality) && m.1.ends_with(".bin"))
-        .ok_or("Эта модель не загружается из сети.")?.1;
+        .ok_or(crate::t("Эта модель не загружается из сети."))?.1;
     let repo = "ggerganov/whisper.cpp";
     // Hugging Face у части провайдеров закрыт: тогда берём копию из релизов этого репозитория.
     // Общедоступное зеркало hf-mirror.com не годится: оно само пересылает на huggingface.co
@@ -213,7 +213,7 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
             r = (|| -> R<()> {
                 let f = std::fs::File::open(&got).map_err(|e| e.to_string())?;
                 let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-                let mut inner = z.by_name(file).map_err(|_| "в архиве нет файла модели".to_string())?;
+                let mut inner = z.by_name(file).map_err(|_| crate::t("в архиве нет файла модели").to_string())?;
                 let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
                 std::io::copy(&mut inner, &mut out).map_err(|e| e.to_string())?;
                 Ok(())
@@ -238,7 +238,7 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
                     return Ok(p);
                 }
                 let _ = std::fs::remove_file(&tmp);
-                errs.push(format!("{name}: файл скачался, но не совпал с настоящим"));
+                errs.push(crate::tf!("{name}: файл скачался, но не совпал с настоящим"));
             }
             Err(e) if e == "остановлено" => {
                 let _ = std::fs::remove_file(&tmp);
@@ -252,7 +252,7 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
             }
         }
     }
-    Err(format!("модель не скачалась ни с Hugging Face, ни с GitHub ({}). {}. Модель можно поставить вручную: кнопка ниже откроет страницу с архивом и инструкцией", errs.join("; "), twitch::net_hint()))
+    Err(crate::tf!("модель не скачалась ни с Hugging Face, ни с GitHub ({}). {}. Модель можно поставить вручную: кнопка ниже откроет страницу с архивом и инструкцией", errs.join("; "), twitch::net_hint()))
 }
 
 /// Готовы ли программа распознавания и модель (без докачки).
@@ -287,12 +287,12 @@ impl Recognizer {
         if stop.load(Ordering::Acquire) { return Err("остановлено".into()); }
         match model_name(quality) {
             tiny::NAME if tiny::installed() => Ok(Self::Tiny(model_path(tiny::NAME))),
-            tiny::NAME => Err("Установи TinyASR в «Настройки → Нейросети».".into()),
+            tiny::NAME => Err(crate::t("Установи TinyASR в «Настройки → Нейросети».").into()),
             WHISPER => Ok(Self::Whisper {
                 model: ensure_model(WHISPER, stop, step)?,
                 cli: whisper_cli()?,
             }),
-            _ => Err("Неизвестная модель речи.".into()),
+            _ => Err(crate::t("Неизвестная модель речи.").into()),
         }
     }
 
@@ -313,7 +313,7 @@ impl Recognizer {
 /// Для эфира: клип на Twitch ждать нельзя.
 pub fn transcribe_now(path: &str, a: f64, b: f64, quality: &str, lang: &str, stop: &AtomicBool) -> R<Vec<Word>> {
     let _ai = crate::performance::try_ai(stop)?;
-    let g = LOCK.try_lock().map_err(|_| "распознавание занято")?;
+    let g = LOCK.try_lock().map_err(|_| crate::t("распознавание занято"))?;
     transcribe_locked(g, path, a, b, quality, lang, stop, &|_| {}, None)
 }
 
@@ -335,19 +335,19 @@ pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &
     report: &dyn Fn(String, f64), track: Option<usize>) -> R<Vec<Word>> {
     crate::store::require_neural()?;
     let span = end - start;
-    if span <= 0.0 || !span.is_finite() { return Err("Не задан отрезок для распознавания.".into()); }
+    if span <= 0.0 || !span.is_finite() { return Err(crate::t("Не задан отрезок для распознавания.").into()); }
     let mut words = Vec::new();
     const CHUNK:f64 = 180.0;
     let parts = (span / CHUNK).ceil() as usize;
     for i in 0..parts {
-        if stop.load(Ordering::Relaxed) { return Err("Распознавание остановлено.".into()); }
+        if stop.load(Ordering::Relaxed) { return Err(crate::t("Распознавание остановлено.").into()); }
         let base = start + i as f64 * CHUNK;
         let edge = (base + CHUNK).min(end);
         let progress = (base-start)/span;
         let from = (base - 1.5).max(start);
         let to = (edge + 1.5).min(end);
         let step = |detail:String| {
-            let msg=if parts>1 { format!("Часть {} из {parts} · {detail}",i+1) } else { detail };
+            let msg=if parts>1 { crate::tf!("Часть {} из {parts} · {detail}",i+1) } else { detail };
             report(msg,progress);
         };
         step("Распознаю речь…".into());
@@ -360,7 +360,7 @@ pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &
             middle>=base && (middle<edge || (i+1==parts && middle<=edge))
         }));
     }
-    if stop.load(Ordering::Relaxed) {return Err("Распознавание остановлено.".into());}
+    if stop.load(Ordering::Relaxed) {return Err(crate::t("Распознавание остановлено.").into());}
     words.sort_by(|a,b|a.t0.total_cmp(&b.t0));
     Ok(words)
 }
@@ -384,7 +384,7 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
         return Err("остановлено".into());
     }
     if !ff::ok(&r) || std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 2000 {
-        return Err("в этом клипе нет звука".into());
+        return Err(crate::t("в этом клипе нет звука").into());
     }
     step("Слушаю речь…".into());
     engine.listen(SpeechWindow {
@@ -436,7 +436,7 @@ fn speech_run(
         let stderr = std::fs::File::create(&log).map_err(|e|e.to_string())?;
         let stdout = if capture_stdout {Stdio::from(stderr.try_clone().map_err(|e|e.to_string())?)} else {Stdio::null()};
         c.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
-        let mut child = crate::ff::spawn_owned(&mut c).map_err(|e|format!("программа распознавания не запустилась ({e})"))?;
+        let mut child = crate::ff::spawn_owned(&mut c).map_err(|e|crate::tf!("программа распознавания не запустилась ({e})"))?;
         let (t0, mut shown) = (std::time::Instant::now(), 0u64);
         let status = loop {
             let sec = t0.elapsed().as_secs();
@@ -463,7 +463,7 @@ fn speech_run(
             continue;
         }
         let last = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
-        return Err(format!("распознавание не получилось ({last})"));
+        return Err(crate::tf!("распознавание не получилось ({last})"));
     }
 }
 
@@ -471,7 +471,7 @@ fn poll_speech(child: &mut std::process::Child) -> R<Option<std::process::ExitSt
     child.try_wait().map_err(|error| {
         let _ = child.kill();
         let _ = child.wait();
-        format!("не удалось проверить процесс распознавания ({error})")
+        crate::tf!("не удалось проверить процесс распознавания ({error})")
     })
 }
 
@@ -496,9 +496,9 @@ fn whisper_words(cli: &Path, model: &Path, threads: usize, window: SpeechWindow<
     } else {
         args.push("-oj".into());
     }
-    let slow = " Whisper может обрабатывать звук дольше самого отрезка.";
+    let slow = crate::t(" Whisper может обрабатывать звук дольше самого отрезка.");
     speech_run(cli,&args,&help,wav,false,slow,stop,step)?;
-    let text = std::fs::read(out.with_extension("json")).map_err(|e| format!("распознавание ничего не вернуло ({e})"))?;
+    let text = std::fs::read(out.with_extension("json")).map_err(|e| crate::tf!("распознавание ничего не вернуло ({e})"))?;
     let offline_levels;
     let env = match live_levels {
         Some(levels) => levels,

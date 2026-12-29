@@ -23,15 +23,15 @@ pub enum Stage {
 impl Stage {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Prepare => "Готовлю клип",
-            Self::Analyze => "Анализирую исходник",
-            Self::Extract => "Извлекаю кадры",
-            Self::Enhance => "Улучшаю кадры",
-            Self::Captions => "Готовлю субтитры",
-            Self::Assemble => "Собираю видео",
-            Self::Encode => "Кодирую видео",
-            Self::Verify => "Проверяю файл",
-            Self::Publish => "Записываю файл",
+            Self::Prepare => crate::t("Готовлю клип"),
+            Self::Analyze => crate::t("Анализирую исходник"),
+            Self::Extract => crate::t("Извлекаю кадры"),
+            Self::Enhance => crate::t("Улучшаю кадры"),
+            Self::Captions => crate::t("Готовлю субтитры"),
+            Self::Assemble => crate::t("Собираю видео"),
+            Self::Encode => crate::t("Кодирую видео"),
+            Self::Verify => crate::t("Проверяю файл"),
+            Self::Publish => crate::t("Записываю файл"),
         }
     }
 }

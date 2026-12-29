@@ -8,8 +8,8 @@ impl App {
             Destination::Video => VIDEO_TAB,
             Destination::Clips => 0,
         };
-        let (text, kind) = message(&report, TABS[tab]);
-        let link = (report.saved > 0 && !self.shows_new_clips(tab)).then_some(("Показать клипы", tab));
+        let (text, kind) = message(&report, crate::t(TABS[tab]));
+        let link = (report.saved > 0 && !self.shows_new_clips(tab)).then_some((crate::t("Показать клипы"), tab));
         self.pop(text.clone(), kind, link);
         self.status = text;
         self.progress = 0.;
@@ -19,28 +19,28 @@ impl App {
 fn message(report: &ClipReport, tab: &str) -> (String, u8) {
     let n = report.saved;
     let suffix = || match report.planned {
-        Some(total) => format!(" Сохранено {n} из {total}."),
-        None if n > 0 => format!(" Новых клипов: {n}."),
+        Some(total) => crate::tf!(" Сохранено {n} из {total}."),
+        None if n > 0 => crate::tf!(" Новых клипов: {n}."),
         None => String::new(),
     };
     match &report.outcome {
-        Outcome::AlreadyPresent => ("Этот клип уже в списке.".into(), 0),
-        Outcome::Stopped => (format!("Остановлено.{}", suffix()), 0),
+        Outcome::AlreadyPresent => (crate::t("Этот клип уже в списке.").into(), 0),
+        Outcome::Stopped => (crate::tf!("Остановлено.{}", suffix()), 0),
         Outcome::Failed(reason) => {
             let reason = friendly(crate::diagnostics::redact(reason));
             (format!("{reason}{}", suffix()), 2)
         }
         Outcome::Complete => match report.planned {
             Some(total) if n == total => {
-                let noun = crate::app::count_noun(n, ["часть", "части", "частей"]);
-                (format!("Нарезка готова · {n} {noun}."), 1)
+                let noun = crate::app::count_noun(n, [crate::t("часть"), crate::t("части"), crate::t("частей")]);
+                (crate::tf!("Нарезка готова · {n} {noun}."), 1)
             }
-            Some(total) => (format!("Сохранено {n} из {total}. Ошибки в журнале."), 2),
+            Some(total) => (crate::tf!("Сохранено {n} из {total}. Ошибки в журнале."), 2),
             None if n > 0 => {
-                let noun = crate::app::count_noun(n, ["клип", "клипа", "клипов"]);
-                (format!("Готово · {n} {noun} на вкладке «{tab}»."), 1)
+                let noun = crate::app::count_noun(n, [crate::t("клип"), crate::t("клипа"), crate::t("клипов")]);
+                (crate::tf!("Готово · {n} {noun} на вкладке «{tab}»."), 1)
             }
-            None => ("Новых клипов не нашлось. Подробности в журнале работы.".into(), 0),
+            None => (crate::t("Новых клипов не нашлось. Подробности в журнале работы.").into(), 0),
         },
     }
 }

@@ -24,7 +24,7 @@ fn glass_interval(
         // Measure the actual face at the current scale. A clipped interval
         // and a long scene number can both require the short form.
         let full = (visible.width() >= 48.)
-            .then(|| painter.layout_no_wrap(format!("Сцена {}", index + 1), w::fb(11.), ink))
+            .then(|| painter.layout_no_wrap(crate::tf!("Сцена {}", index + 1), w::fb(11.), ink))
             .filter(|text| text.size().x + 14. <= visible.width());
         let left_align = full.is_some();
         let label = full.unwrap_or_else(|| {
@@ -66,7 +66,7 @@ impl EditorUi {
             self.e.layer = None;
             self.time_sel = None;
         } else {
-            self.say("В клипе должна остаться хотя бы одна рамка.");
+            self.say(crate::t("В клипе должна остаться хотя бы одна рамка."));
         }
     }
     fn new_scene(&mut self, at: f64) {
@@ -89,9 +89,9 @@ impl EditorUi {
             .enumerate()
             .map(|(i, f)| {
                 if short && f.name != "Игра" {
-                    format!("Кам. {}", i + 1)
+                    crate::tf!("Кам. {}", i + 1)
                 } else {
-                    f.name.clone()
+                    crate::i18n::region_label(&f.name).into_owned()
                 }
             })
             .collect();
@@ -125,9 +125,9 @@ impl EditorUi {
                     }
                 }
                 let tip = if remove {
-                    format!("Убрать «{}» · Del", self.e.rects[self.e.active].name)
+                    crate::tf!("Убрать «{}» · Del", crate::i18n::region_label(&self.e.rects[self.e.active].name))
                 } else {
-                    "Нужна хотя бы одна рамка".into()
+                    crate::t("Нужна хотя бы одна рамка").into()
                 };
                 if w::button_dim(ui, p, "Убрать рамку", Kind::Soft, remove, true)
                     .on_hover_text(tip)
@@ -144,9 +144,9 @@ impl EditorUi {
         let at = self.player.now_pos();
         let enabled = self.e.can_split_scene(at);
         ui.horizontal_wrapped(|ui| {
-            if btn_if(ui, p, "Новая сцена", Kind::Soft, enabled)
-                .on_hover_text("Скопировать вид с этого кадра. Меняй режим и рамки новой сцены независимо.")
-                .on_disabled_hover_text("Поставь курсор внутри сцены, отступив от края хотя бы на один кадр.")
+            if btn_if(ui, p, crate::t("Новая сцена"), Kind::Soft, enabled)
+                .on_hover_text(crate::t("Скопировать вид с этого кадра. Меняй режим и рамки новой сцены независимо."))
+                .on_disabled_hover_text(crate::t("Поставь курсор внутри сцены, отступив от края хотя бы на один кадр."))
                 .clicked()
                 && enabled
             {
@@ -166,9 +166,9 @@ impl EditorUi {
                     let last=*selected.last().unwrap();
                     let valid=first<last && last-first+1==selected.len();
                     let keep=if selected.contains(&self.e.scene) {self.e.scene} else {first};
-                    let tip=if valid {format!("Сцены {}–{}. Оставить рамки сцены {}",first+1,last+1,keep+1)}
-                        else {"Выдели две или больше соседних сцен".into()};
-                    if btn_if(ui,p,"Объединить",Kind::Soft,valid).on_hover_text(tip).clicked() && valid {
+                    let tip=if valid {crate::tf!("Сцены {}–{}. Оставить рамки сцены {}",first+1,last+1,keep+1)}
+                        else {crate::t("Выдели две или больше соседних сцен").into()};
+                    if btn_if(ui,p,crate::t("Объединить"),Kind::Soft,valid).on_hover_text(tip).clicked() && valid {
                         self.commit_step();
                         self.e.merge_selected(first,last,keep);
                         self.sync_scene(at);
@@ -177,7 +177,7 @@ impl EditorUi {
                         self.commit_step();
                     }
                 } else if self.e.scene>0 && w::button(ui,p,"С предыдущей",Kind::Soft)
-                    .on_hover_text("Объединить с предыдущей сценой и оставить её рамки").clicked() {
+                    .on_hover_text(crate::t("Объединить с предыдущей сценой и оставить её рамки")).clicked() {
                     self.e.merge_scene();
                     self.clear_frame_drag();
                 }
@@ -250,7 +250,7 @@ impl EditorUi {
             lane_label(
                 &painter,
                 area,
-                &format!("Сцена {}", i + 1),
+                &crate::tf!("Сцена {}", i + 1),
                 if on { p.on_accent } else { p.text },
             );
             if i > 0 {
@@ -269,13 +269,13 @@ impl EditorUi {
             });
             if p.glass {
                 let tip = if let Some(i) = hot {
-                    format!("Граница сцен {} и {} · {}\nПеретащи, чтобы изменить время смены рамок.",
+                    crate::tf!("Граница сцен {} и {} · {}\nПеретащи, чтобы изменить время смены рамок.",
                         i, i + 1, w::time_label(scenes[i].at, 2))
                 } else {
                     let t = time(at.x);
                     let i = scenes.iter().rposition(|s| s.at <= t).unwrap_or(0);
                     let end = scenes.get(i + 1).map_or(self.e.dur, |s| s.at);
-                    format!("Сцена {} · {} – {}\nНажми для перехода.",
+                    crate::tf!("Сцена {} · {} – {}\nНажми для перехода.",
                         i + 1, w::time_label(scenes[i].at, 2), w::time_label(end, 2))
                 };
                 // The pinned timeline already owns a single shared tooltip.
@@ -286,7 +286,7 @@ impl EditorUi {
                 }
             } else {
                 resp.clone().on_hover_text(
-                    "Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок.",
+                    crate::t("Нажми для перехода. Потяни за границу, чтобы изменить время смены рамок."),
                 );
             }
         }

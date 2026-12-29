@@ -89,17 +89,17 @@ impl Scope {
     fn show(&mut self, ui: &mut Ui, p: &Pal, e: &Edit, at: f64) -> (f64, f64) {
         let scene = e.scene_at(at);
         let mut choices = vec![
-            (0, "Выбранный отрезок"),
-            (1, "Весь исходник"),
-            (2, "Задать границы"),
+            (0, crate::t("Выбранный отрезок")),
+            (1, crate::t("Весь исходник")),
+            (2, crate::t("Задать границы")),
         ];
         if !e.scenes.is_empty() {
-            choices.push((3, "Текущая сцена"))
+            choices.push((3, crate::t("Текущая сцена")))
         }
         if self.mode >= choices.len() {
             self.mode = 0;
         }
-        combo(ui, p, "Область", &mut self.mode, &choices);
+        combo(ui, p, crate::t("Область"), &mut self.mode, &choices);
         let range = match self.mode {
             1 => (0., e.dur),
             2 => {
@@ -110,11 +110,11 @@ impl Scope {
                 let hi = (range.1 - min).max(0.);
                 let lo = (range.0 + min).min(e.dur);
                 for (title, v, lo, hi) in
-                    [("С", &mut range.0, 0., hi), ("До", &mut range.1, lo, e.dur)]
+                    [(crate::t("С"), &mut range.0, 0., hi), (crate::t("До"), &mut range.1, lo, e.dur)]
                 {
                     ui.horizontal_wrapped(|ui| {
                         w::form_label(ui, p, title, 28., true);
-                        w::stepper(ui, p, v, 0.1, lo, hi, 2, " с");
+                        w::stepper(ui, p, v, 0.1, lo, hi, 2, crate::t(" с"));
                         if w::button(ui, p, "Здесь", Kind::Soft).clicked() {
                             *v = at.clamp(lo, hi);
                         }
@@ -155,7 +155,7 @@ fn combo<T: Copy + PartialEq>(
         let name = choices
             .iter()
             .find(|(k, _)| *k == *value)
-            .map_or("Выбрать", |k| k.1);
+            .map_or(crate::t("Выбрать"), |k| k.1);
         let full = ui.available_width();
         let label = w::label(ui, p, title, w::T_HINT, true);
         let width = if ui.available_width() < 124. {
@@ -214,15 +214,15 @@ fn knob(ui: &mut Ui, p: &Pal, title: &str, val: &mut f32, lo: f64, hi: f64, step
 fn disclosure(ui: &mut Ui, p: &Pal, title: &str, open: &mut bool, applied: bool) -> bool {
     let mark = if *open { "−" } else { "+" };
     let label = if applied {
-        format!("{mark}  {title} · в клипе")
+        crate::tf!("{mark}  {title} · в клипе")
     } else {
         format!("{mark}  {title}")
     };
     if w::button(ui, p, &label, Kind::Soft)
         .on_hover_text(if *open {
-            "Свернуть настройки"
+            crate::t("Свернуть настройки")
         } else {
-            "Раскрыть настройки"
+            crate::t("Раскрыть настройки")
         })
         .clicked()
     {
@@ -239,7 +239,7 @@ fn model_note(ui: &mut Ui, p: &Pal, m: Model) -> bool {
         w::wrap(
             ui,
             p,
-            format!(
+            crate::tf!(
                 "При запуске загрузится {} · {:.1} МБ. Обработка на этом компьютере.",
                 m.label(),
                 m.size() as f64 / 1048576.
@@ -269,7 +269,7 @@ impl EditorUi {
         let e = self.e.clone();
         let ctx = self.ctx.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new("Готовлю обработку…".to_string()));
+        let progress = Arc::new(Mutex::new(crate::t("Готовлю обработку…").to_string()));
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.studio.status = None;
         self.studio.job = Some(Job {
@@ -292,7 +292,7 @@ impl EditorUi {
             };
             let result = (|| {
                 let _guard = if neural {
-                    report("Ожидаю доступную модель…".into());
+                    report(crate::t("Ожидаю доступную модель…").into());
                     Some(crate::performance::acquire_ai(&stop)?)
                 } else {
                     None
@@ -332,7 +332,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Включи нейросети в настройках программы.",
+                crate::t("Включи нейросети в настройках программы."),
                 w::T_HINT,
                 true,
             );
@@ -349,7 +349,7 @@ impl EditorUi {
         let result = match job.rx.try_recv() {
             Ok(result) => result,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                Err("Обработка прервана. Попробуй более короткий отрезок.".into())
+                Err(crate::t("Обработка прервана. Попробуй более короткий отрезок.").into())
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {
                 self.ctx.request_repaint_after(Duration::from_millis(120));
@@ -366,9 +366,9 @@ impl EditorUi {
                 job.layout != analysis_scope::visual_layout_key(&self.e)
             };
         let result = if job.stop.load(Ordering::Acquire) {
-            Err("Обработка отменена.".into())
+            Err(crate::t("Обработка отменена.").into())
         } else if changed {
-            Err("Исходник, рамки или озвучка изменились. Запусти обработку заново.".into())
+            Err(crate::t("Исходник, рамки или озвучка изменились. Запусти обработку заново.").into())
         } else {
             result
         };
@@ -379,7 +379,7 @@ impl EditorUi {
                 self.studio.candidate = 0;
                 self.studio.candidate_tex = None;
                 self.studio.current = Some(Arc::new(c));
-                "Выбери человека на кадре.".into()
+                crate::t("Выбери человека на кадре.").into()
             }
             Ok(Outcome::Motion(path)) => {
                 let n = path.points.len();
@@ -391,7 +391,7 @@ impl EditorUi {
                 self.studio.current = None;
                 self.studio.candidate_tex = None;
                 self.tracks_preview = 1;
-                format!("Слежение готово · {n} точек. Проверь переходы между сценами.")
+                crate::tf!("Слежение готово · {n} точек. Проверь переходы между сценами.")
             }
             Ok(Outcome::Cutout(c)) => {
                 self.e
@@ -400,16 +400,16 @@ impl EditorUi {
                     .retain(|old| old.slot != c.slot || old.from < c.from || old.to > c.to);
                 self.e.studio.cutouts.push(c);
                 self.tracks_preview = 1;
-                "Фон обработан. Проверь края при движении.".into()
+                crate::t("Фон обработан. Проверь края при движении.").into()
             }
             Ok(Outcome::Voice(mix, preview)) => {
                 if preview {
                     self.studio.sample = Some(mix);
-                    "Проба готова. Сравни звук до и после разделения.".into()
+                    crate::t("Проба готова. Сравни звук до и после разделения.").into()
                 } else {
                     self.e.studio.mix = Some(mix);
                     self.studio.sample = None;
-                    "Голос отделён. Настрой громкость двух дорожек.".into()
+                    crate::t("Голос отделён. Настрой громкость двух дорожек.").into()
                 }
             }
             Ok(Outcome::Privacy(from, to, list)) => {
@@ -423,7 +423,7 @@ impl EditorUi {
                 if let Some(at) = first {
                     self.seek_preview(at)
                 }
-                format!("Найдено областей · {count}. Проверь видео вручную.")
+                crate::tf!("Найдено областей · {count}. Проверь видео вручную.")
             }
         };
         self.commit_step();

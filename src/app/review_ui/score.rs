@@ -56,27 +56,27 @@ fn popup(
         .interact(rect, parent.with(("review", &clip.id)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let kind = if clip.neural_review.is_some() {
-        "Оценка ИИ"
+        crate::t("Оценка ИИ")
     } else {
-        "Первичная оценка"
+        crate::t("Первичная оценка")
     };
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Button,
             true,
-            format!("{kind} · {points} из 100. Показать разбор"),
+            crate::tf!("{kind} · {points} из 100. Показать разбор"),
         )
     });
     let menu = egui::Popup::from_toggle_button_response(&resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     if !menu.is_open() && !resp.clicked() {
-        resp.on_hover_text("Нажми, чтобы посмотреть разбор и пересчитать оценку");
+        resp.on_hover_text(crate::t("Нажми, чтобы посмотреть разбор и пересчитать оценку"));
     }
     let mut action = None;
     menu.show(|ui| {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 48.).clamp(180., 332.));
-        w::title(ui, p, format!("{kind} · {points} из 100"), w::T_HEAD);
+        w::title(ui, p, crate::tf!("{kind} · {points} из 100"), w::T_HEAD);
         ui.add_space(3.);
         egui::ScrollArea::vertical()
             .max_height((screen.height() - 160.).clamp(72., 258.))
@@ -92,12 +92,12 @@ fn popup(
             });
         ui.separator();
         match state() {
-            State::Pending => w::wrap(ui, p, "Клип уже в очереди на оценку.", w::T_TEXT, true),
+            State::Pending => w::wrap(ui, p, crate::t("Клип уже в очереди на оценку."), w::T_TEXT, true),
             State::Unavailable => {
                 let why = if clip.duration > review::MAX_SECONDS + 0.5 {
-                    "ИИ оценивает клипы длиной до трёх минут."
+                    crate::t("ИИ оценивает клипы длиной до трёх минут.")
                 } else {
-                    "Для пересчёта нужен исходный файл клипа."
+                    crate::t("Для пересчёта нужен исходный файл клипа.")
                 };
                 w::wrap(ui, p, why, w::T_HINT, true);
             }
@@ -105,7 +105,7 @@ fn popup(
                 w::wrap(
                     ui,
                     p,
-                    "Для пересчёта включи оценку клипов и установи модель в настройках.",
+                    crate::t("Для пересчёта включи оценку клипов и установи модель в настройках."),
                     w::T_HINT,
                     true,
                 );
@@ -115,13 +115,13 @@ fn popup(
             }
             State::Ready => {
                 let label = if clip.neural_review.is_some() {
-                    "Пересчитать"
+                    crate::t("Пересчитать")
                 } else {
-                    "Оценить ИИ"
+                    crate::t("Оценить ИИ")
                 };
                 if w::button(ui, p, label, Kind::Accent)
                     .on_hover_text(
-                        "Повторно разобрать только этот клип. При ошибке прежний балл сохранится.",
+                        crate::t("Повторно разобрать только этот клип. При ошибке прежний балл сохранится."),
                     )
                     .clicked()
                 {

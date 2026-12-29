@@ -5,6 +5,11 @@ use egui::{Id, Ui};
 use std::collections::HashMap;
 use std::time::Duration;
 
+fn loading_recordings(message: &str) -> bool {
+    // Language can change while the channel request is in flight.
+    message.ends_with("загружаю список записей…") || message.ends_with("loading recordings…")
+}
+
 #[derive(Default)]
 pub(super) struct Covers {
     // At most the current channel's 15 entries; dropping the receiver cancels
@@ -163,7 +168,7 @@ impl App {
     pub(super) fn load_vods(&mut self) {
         let login = self.vod_login.clone();
         if login.is_empty() {
-            self.say_hint("Сначала добавь канал в панели «Стримеры».");
+            self.say_hint(crate::t("Сначала добавь канал в панели «Стримеры»."));
             return;
         }
         self.vods_for = login.clone();
@@ -171,7 +176,7 @@ impl App {
         self.vods_failed = false;
         self.vods.clear();
         self.vod_sel = None;
-        self.say(format!("{login}: загружаю список записей…"));
+        self.say(crate::tf!("{login}: загружаю список записей…"));
         // A → B → A may leave two requests for A in flight. Only the
         // receiver for the current selection may change cards or status.
         self.vod_job = Some(Job::run(self.editor.ctx(), move |_| {
@@ -186,7 +191,7 @@ impl App {
         if self.vods_for != self.vod_login {
             self.vod_job = None;
             self.vods_for.clear();
-            if self.status.ends_with("загружаю список записей…") {
+            if loading_recordings(&self.status) {
                 self.status.clear();
             }
             return;
@@ -197,9 +202,9 @@ impl App {
         self.vods_failed = result.is_err();
         match result {
             Ok(vods) => {
-                if self.status.ends_with("загружаю список записей…") {
+                if loading_recordings(&self.status) {
                     self.status = if vods.is_empty() {
-                        format!(
+                        crate::tf!(
                             "{}: сохранённых записей нет. Поищи ролик в разделе «Видео».",
                             self.vod_login
                         )
@@ -209,7 +214,7 @@ impl App {
                 }
                 self.vods = vods;
             }
-            Err(error) => self.say_err(format!("Записи не загрузились: {error}")),
+            Err(error) => self.say_err(crate::tf!("Записи не загрузились: {error}")),
         }
     }
 
@@ -275,7 +280,7 @@ impl App {
                     format!("{date}  ·  {}", v.game)
                 };
                 let title = if v.title.is_empty() {
-                    "Запись эфира"
+                    crate::t("Запись эфира")
                 } else {
                     &v.title
                 };
@@ -296,11 +301,11 @@ impl App {
                     open = resp.double_clicked();
                 }
                 let views = if v.views > 0 {
-                    format!("  ·  Просмотры {}", super::human(v.views))
+                    crate::tf!("  ·  Просмотры {}", super::human(v.views))
                 } else {
                     String::new()
                 };
-                resp.on_hover_text(format!(
+                resp.on_hover_text(crate::tf!(
                     "{title}\n{meta}{views}\nДвойной клик открывает разбор записи"
                 ));
             },

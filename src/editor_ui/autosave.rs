@@ -45,7 +45,7 @@ impl Writes {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
-                Err(io::Error::other("Запись черновика прервалась."))
+                Err(io::Error::other(crate::t("Запись черновика прервалась.")))
             }
         };
         let (id, _) = self.active.take()?;
@@ -65,7 +65,7 @@ pub(super) fn persist(id: &str, draft: Option<&Draft>) -> io::Result<()> {
     store::verify_document(&path)?;
     if path.try_exists()? && store::read_json::<Draft>(&path).is_none() {
         return Err(io::Error::other(
-            "Исходный черновик не прочитан и оставлен без изменений",
+            crate::t("Исходный черновик не прочитан и оставлен без изменений"),
         ));
     }
     if let Some(draft) = draft {

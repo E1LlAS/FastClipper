@@ -34,7 +34,7 @@ pub(crate) fn verify_final(
     let actual = ff::export_duration(&path.to_string_lossy(), &progress.stop);
     progress.check()?;
     if !duration_matches(seconds, actual?) {
-        return Err("Длительность видео не совпала с монтажом. Проверь исходник и свободное место.".into());
+        return Err(crate::t("Длительность видео не совпала с монтажом. Проверь исходник и свободное место.").into());
     }
     verify(path, seconds, exact, audio_end, progress)
 }
@@ -85,12 +85,12 @@ pub(super) fn verify(
         || target == 0
         || audio_end.is_some_and(|t| !t.is_finite() || t <= 0. || t > seconds)
     {
-        return Err("Не удалось определить длительность дорожек. Проверь монтаж.".into());
+        return Err(crate::t("Не удалось определить длительность дорожек. Проверь монтаж.").into());
     }
     let complete = ff::complete_container(path, &progress.stop);
     progress.check()?;
     if !complete {
-        return Err("Файл видео неполный или не читается. Проверь свободное место и доступ к папке.".into());
+        return Err(crate::t("Файл видео неполный или не читается. Проверь свободное место и доступ к папке.").into());
     }
     let path = path.to_string_lossy();
     let video = format!("trim=start={:.6}", seconds - 0.25_f64.min(seconds * 0.5));
@@ -111,18 +111,18 @@ pub(super) fn verify(
                     .any(|line| line.contains("aost#") && line.contains("empty output stream")))
         {
             return Err(
-                "Нет звука или дорожка закончилась раньше времени. Проверь источник звука и монтаж.".into(),
+                crate::t("Нет звука или дорожка закончилась раньше времени. Проверь источник звука и монтаж.").into(),
             );
         }
-        return Err("Полная проверка декодирования не пройдена. Видео не опубликовано.".into());
+        return Err(crate::t("Полная проверка декодирования не пройдена. Видео не опубликовано.").into());
     }
     if !frames_match(target, frames, exact) {
         let next = if exact {
-            "Выбери «С начала», чтобы собрать клип за один проход."
+            crate::t("Выбери «С начала», чтобы собрать клип за один проход.")
         } else {
-            "Проверь исходник и границы монтажа."
+            crate::t("Проверь исходник и границы монтажа.")
         };
-        return Err(format!(
+        return Err(crate::tf!(
             "Число кадров не совпало с планом ({frames} вместо {target}). {next}"
         ));
     }

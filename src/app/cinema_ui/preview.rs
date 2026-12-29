@@ -31,7 +31,7 @@ impl Preview {
                 ui.ctx().request_repaint_after(delay);
             } else if crate::ff::ffmpeg().is_none() {
                 self.pending = None;
-                self.error = "Для кадра нужен FFmpeg".into();
+                self.error = crate::t("Для кадра нужен FFmpeg").into();
             } else {
                 // За целый жест создаётся один запрос, когда ползунок остановится.
                 self.pending = None;
@@ -70,13 +70,13 @@ impl Preview {
                 .rect_filled(label, 5, Color32::from_black_alpha(170));
             ui.painter()
                 .galley(label.min + vec2(6., 2.), galley, Color32::WHITE);
-            response.on_hover_text("Первый кадр отрывка");
+            response.on_hover_text(crate::t("Первый кадр отрывка"));
         } else {
             ui.painter().rect_filled(r, 8, p.card);
             let state = if self.waiting() {
-                "Загружаю кадр…"
+                crate::t("Загружаю кадр…")
             } else {
-                "Кадр недоступен"
+                crate::t("Кадр недоступен")
             };
             ui.painter().text(
                 r.center(),
@@ -99,7 +99,7 @@ pub(super) fn scrub(ui: &mut Ui, p: &Pal, times: &mut (f64, f64), total: f64) {
     let (a, b) = times;
     let length = (*b - *a).clamp(0.5, total);
     ui.horizontal(|ui| {
-        w::label(ui, p, "Начало", w::T_HINT, true);
+        w::label(ui, p, crate::t("Начало"), w::T_HINT, true);
         let width = (ui.available_width() - 78.).clamp(95., 600.);
         ui.spacing_mut().slider_width = width;
         let mut start = *a;
@@ -107,7 +107,7 @@ pub(super) fn scrub(ui: &mut Ui, p: &Pal, times: &mut (f64, f64), total: f64) {
             .show_value(false)
             .step_by(0.1);
         if crate::w::number(ui,slider)
-            .on_hover_text("Сдвинуть отрывок, сохранив его длину")
+            .on_hover_text(crate::t("Сдвинуть отрывок, сохранив его длину"))
             .changed()
         {
             *a = start.min((total - length).max(0.0));
@@ -188,12 +188,12 @@ impl Sample {
         let length = duration.min(15.);
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Предпросмотр", Kind::Soft)
-                .on_hover_text("Загрузить только короткий фрагмент с выбранной озвучкой")
+                .on_hover_text(crate::t("Загрузить только короткий фрагмент с выбранной озвучкой"))
                 .clicked()
             {
                 self.start(ui.ctx(), eng, offer, selection.voice);
             }
-            ui.label("С");
+            ui.label(crate::t("С"));
             if crate::w::number(ui,w::time_field(&mut self.at, 1).range(0.0..=max))
                 .changed()
             {
@@ -212,7 +212,7 @@ impl Sample {
             w::label(
                 ui,
                 p,
-                format!("{} с · без добавления в библиотеку", length.ceil() as u32),
+                crate::tf!("{} с · без добавления в библиотеку", length.ceil() as u32),
                 w::T_HINT,
                 true,
             );
@@ -237,7 +237,7 @@ impl Sample {
         if self.job.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Готовлю фрагмент…");
+                ui.label(crate::t("Готовлю фрагмент…"));
                 if w::button(ui, p, "Отмена", Kind::Soft).clicked() {
                     self.clear();
                 }

@@ -20,9 +20,9 @@ fn bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .call()
-        .map_err(|_| "Нет ответа от каталога. Проверь подключение или открой файл.".to_owned())?;
+        .map_err(|_| crate::t("Нет ответа от каталога. Проверь подключение или открой файл.").to_owned())?;
     if !res.status().is_success() {
-        return Err(format!(
+        return Err(crate::tf!(
             "Каталог недоступен ({}). Попробуй позже.",
             res.status().as_u16()
         ));
@@ -31,11 +31,11 @@ fn bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .with_config()
         .limit(limit)
         .read_to_vec()
-        .map_err(|_| "Не удалось загрузить данные каталога.".into())
+        .map_err(|_| crate::t("Не удалось загрузить данные каталога.").into())
 }
 pub(super) fn json(url: &str) -> Result<Value, String> {
     serde_json::from_slice(&bytes(url, 10 * 1024 * 1024)?)
-        .map_err(|_| "Каталог прислал неполные данные. Повтори поиск.".into())
+        .map_err(|_| crate::t("Каталог прислал неполные данные. Повтори поиск.").into())
 }
 fn encoded(v: &str) -> String {
     url::form_urlencoded::byte_serialize(v.as_bytes())
@@ -135,7 +135,7 @@ fn results(q: &str, series: bool) -> Result<Vec<Title>, String> {
     ))?;
     let rows = data["metas"]
         .as_array()
-        .ok_or("Не удалось прочитать список фильмов.")?;
+        .ok_or(crate::t("Не удалось прочитать список фильмов."))?;
     Ok(rows
         .iter()
         .filter_map(|m| parse_card(m, series))
@@ -266,7 +266,7 @@ fn localize(q: &str, stop: &AtomicBool) -> Vec<Localized> {
 
 fn details_for(id: &str, series: bool) -> Result<Title, String> {
     if !imdb(id) {
-        return Err("Проверь ссылку на произведение.".into());
+        return Err(crate::t("Проверь ссылку на произведение.").into());
     }
     let ty = if series { "series" } else { "movie" };
     let meta = json(&format!("{CINE}/meta/{ty}/{id}.json"))?;
@@ -279,11 +279,11 @@ fn details_for(id: &str, series: bool) -> Result<Title, String> {
                     .any(|ep| ep["episode"].is_number() || ep["number"].is_number())
             })
     {
-        return Err("Карточка не соответствует типу видео.".into());
+        return Err(crate::t("Карточка не соответствует типу видео.").into());
     }
     let mut t = parse_card(m, series)
         .filter(|m| m.id == id)
-        .ok_or("Нет данных по этому названию.")?;
+        .ok_or(crate::t("Нет данных по этому названию."))?;
     enrich(&mut t, &meta["meta"]);
     Ok(t)
 }
@@ -305,7 +305,7 @@ fn enrich(t: &mut Title, m: &Value) {
         .and_then(|v| v.parse::<u16>().ok())
     {
         t.minutes = minutes.into();
-        facts.push(format!("{minutes} мин"));
+        facts.push(crate::tf!("{minutes} мин"));
     }
     if let Some(s) = m["imdbRating"]
         .as_str()
@@ -397,13 +397,13 @@ fn by_link(series: bool, id: &str) -> Result<Title, String> {
             let show = details_for(id, true);
             let movie = film
                 .join()
-                .unwrap_or_else(|_| Err("Запрос фильма прервался.".into()));
+                .unwrap_or_else(|_| Err(crate::t("Запрос фильма прервался.").into()));
             let title = show.or(movie);
             title.map(|t| (t, loc.join().unwrap_or_default()))
         })?
     } else {
         let loc =
-            resolve(id).ok_or("Не удалось сопоставить ссылку. Попробуй поиск по названию.")?;
+            resolve(id).ok_or(crate::t("Не удалось сопоставить ссылку. Попробуй поиск по названию."))?;
         (
             details_for(&loc.id, series).or_else(|_| details_for(&loc.id, !series))?,
             Some(loc),
@@ -422,7 +422,7 @@ pub fn search(q: &str, stop: &AtomicBool) -> Result<Vec<Title>, String> {
         return by_link(series, &id).map(|t| vec![t]);
     }
     if q.is_empty() || q.chars().count() > 180 || q.contains("://") || q.contains('\\') {
-        return Err("Напиши название или вставь ссылку на Кинопоиск или IMDb.".into());
+        return Err(crate::t("Напиши название или вставь ссылку на Кинопоиск или IMDb.").into());
     }
     let (a, b, local) = std::thread::scope(|s| {
         let a = s.spawn(|| results(q, false));
@@ -430,9 +430,9 @@ pub fn search(q: &str, stop: &AtomicBool) -> Result<Vec<Title>, String> {
         let local = localize(q, stop);
         (
             a.join()
-                .unwrap_or_else(|_| Err("Поиск фильмов прервался.".into())),
+                .unwrap_or_else(|_| Err(crate::t("Поиск фильмов прервался.").into())),
             b.join()
-                .unwrap_or_else(|_| Err("Поиск сериалов прервался.".into())),
+                .unwrap_or_else(|_| Err(crate::t("Поиск сериалов прервался.").into())),
             local,
         )
     });

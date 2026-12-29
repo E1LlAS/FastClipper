@@ -24,7 +24,7 @@ impl Selection {
     pub(super) fn owns_focus(&self,ui:&Ui)->bool{self.owner.is_some_and(|id|ui.memory(|m|m.focused()==Some(id)))}
 }
 impl Track {
-    fn name(self)->&'static str{match self{Self::Source=>"Фрагменты клипа",Self::Subs=>"Субтитры",Self::Music=>"Музыка",Self::AutoBlur=>"Авторазмытие 18+",Self::Text(_)|Self::EmptyText=>"Надписи",Self::Banner(_)|Self::EmptyBanner=>"Медиа",Self::Blur(_)=>"Размытие",Self::Scenes=>"Сцены"}}
+    fn name(self)->&'static str{match self{Self::Source=>crate::t("Фрагменты клипа"),Self::Subs=>crate::t("Субтитры"),Self::Music=>crate::t("Музыка"),Self::AutoBlur=>crate::t("Авторазмытие 18+"),Self::Text(_)|Self::EmptyText=>crate::t("Надписи"),Self::Banner(_)|Self::EmptyBanner=>crate::t("Медиа"),Self::Blur(_)=>crate::t("Размытие"),Self::Scenes=>crate::t("Сцены")}}
     pub(super) fn row(row:&tracks::Row,e:&Edit)->Self{match(row.kind,row.index){(Lane::Text,Some(i))=>Self::Text(i),(Lane::Text,None)=>Self::EmptyText,(Lane::Banner,Some(i))=>Self::Banner(i),(Lane::Banner,None)=>Self::EmptyBanner,(Lane::Blur,Some(i))if e.blurs[i].auto=>Self::AutoBlur,(Lane::Blur,Some(i))=>Self::Blur(i),(Lane::Blur,None)=>Self::AutoBlur,(Lane::Music,_)=>Self::Music,(Lane::Sub,_)=>Self::Subs}}
     pub(super) fn object(self,i:usize)->Object{match self{Self::Source=>Object::Range(i),Self::Subs=>Object::Sub(i),Self::Music=>Object::Music,Self::AutoBlur|Self::Blur(_)=>Object::Blur(i),Self::Text(_)|Self::EmptyText=>Object::Text(i),Self::Banner(_)|Self::EmptyBanner=>Object::Banner(i),Self::Scenes=>Object::Scene(i)}}
     pub(super) fn objects(self,e:&Edit)->Vec<Object>{
@@ -35,7 +35,7 @@ impl Track {
         order.sort_by(|(a,i),(b,j)|a.total_cmp(b).then(i.cmp(j)));order.into_iter().map(|(_,i)|self.object(i)).collect()
     }
     pub(super) fn id(self,owner:egui::Id)->egui::Id{owner.with(("track-select",self))}
-    pub(super) fn access(self,ui:&Ui,owner:egui::Id,area:Rect)->egui::Response{let row=ui.interact(area,self.id(owner),Sense::focusable_noninteractive());row.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,row.enabled(),format!("{} · Ctrl+A: выделить дорожку",self.name())));row}
+    pub(super) fn access(self,ui:&Ui,owner:egui::Id,area:Rect)->egui::Response{let row=ui.interact(area,self.id(owner),Sense::focusable_noninteractive());row.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,row.enabled(),crate::tf!("{} · Ctrl+A: выделить дорожку",self.name())));row}
 }
 pub(super) fn shortcut(key:egui::Key,event:&egui::Event)->bool{matches!(*event,egui::Event::Key{key:k,pressed:true,modifiers,..}if k==key&&modifiers.command&&!modifiers.alt&&!modifiers.shift)}
 pub(super) fn selection_modifier(m:egui::Modifiers)->Option<Mode>{if m.alt{None}else if m.command{Some(Mode::Toggle)}else if m.shift{Some(Mode::Extend)}else{None}}

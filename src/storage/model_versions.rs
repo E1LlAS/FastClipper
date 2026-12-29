@@ -92,7 +92,7 @@ impl Revision {
         } else {
             // The multi-file speech and Qwen packs are verified using their
             // complete manifests. There is no single file digest for a pack.
-            format!("{} · комплект", self.label)
+            crate::tf!("{} · комплект", self.label)
         }
     }
 

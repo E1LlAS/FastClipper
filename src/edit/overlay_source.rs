@@ -17,13 +17,13 @@ impl Edit {
             let path = Path::new(&b.path);
             if !path.is_file() {
                 return Err(
-                    "файл добавленного медиа недоступен. Верни его в папку или замени в редакторе.".into(),
+                    crate::t("файл добавленного медиа недоступен. Верни его в папку или замени в редакторе.").into(),
                 );
             }
             if !decodable(&b.path, stop) {
                 studio::check(stop)?;
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                return Err(format!(
+                return Err(crate::tf!(
                     "Не удалось прочитать кадр из «{name}». Замени файл в разделе «Медиа» или убери его с дорожки."
                 ));
             }

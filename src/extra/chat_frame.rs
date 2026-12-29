@@ -34,14 +34,14 @@ fn location(output: &str) -> R<(&str, u64)> {
         (lines.next().unwrap_or_default(), (duration as u64 / 3).min(1800))
     };
     if !src.starts_with("https://") && !src.starts_with("http://") {
-        return Err("YouTube не отдал видео".into());
+        return Err(crate::t("YouTube не отдал видео").into());
     }
     Ok((src, at))
 }
 
 fn capture(src: &str, at: u64, stop: &AtomicBool) -> R<egui::ColorImage> {
     if stop.load(Ordering::Relaxed) {
-        return Err("Загрузка отменена".into());
+        return Err(crate::t("Загрузка отменена").into());
     }
     let dir = store::tmp_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -53,7 +53,7 @@ fn capture(src: &str, at: u64, stop: &AtomicBool) -> R<egui::ColorImage> {
     if src.starts_with("https://") || src.starts_with("http://") {
         args.extend(["-user_agent", ff::UA]);
     }
-    let target = file.path().to_str().ok_or("Недоступен путь к временному файлу")?;
+    let target = file.path().to_str().ok_or(crate::t("Недоступен путь к временному файлу"))?;
     args.extend([
         "-i",
         src,
@@ -71,7 +71,7 @@ fn capture(src: &str, at: u64, stop: &AtomicBool) -> R<egui::ColorImage> {
     ]);
     let result = ff::run_stoppable(&args, stop, Duration::from_secs(40));
     if !ff::ok(&result) || stop.load(Ordering::Relaxed) {
-        return Err("не удалось прочитать видео".into());
+        return Err(crate::t("не удалось прочитать видео").into());
     }
     let img = image::open(file.path()).map_err(|e| e.to_string())?.to_rgb8();
     Ok(egui::ColorImage::from_rgb(

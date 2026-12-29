@@ -32,6 +32,7 @@ mod captions;
 mod media;
 mod tools;
 mod output;
+pub(crate) mod share;
 mod qa;
 pub(crate) mod file_drop;
 mod asset_preview;
@@ -436,7 +437,7 @@ struct ExportProblem {
 
 impl ExportProblem {
     fn title(&self) -> &'static str {
-        if self.registration_failed { "Видео создано, но не в библиотеке" } else { "Экспорт не завершён" }
+        if self.registration_failed { crate::t("Видео создано, но не в библиотеке") } else { crate::t("Экспорт не завершён") }
     }
 }
 
@@ -590,6 +591,7 @@ pub struct EditorUi {
     narrow_page: usize,
     narrow_tool_view: Option<(usize, usize)>,
     last_saved: Option<String>,
+    share: share::Share,
     pub want_editor: bool,
     /// нажали «К списку клипов»: приложение должно открыть вкладку «Клипы»
     pub from_desktop:bool,
@@ -870,16 +872,16 @@ fn speed_row(ui: &mut Ui, p: &Pal, current: f64, width: f32) -> (egui::Response,
     let mut preset = VALUES.iter().position(|v| (v - current).abs() < 0.0001).unwrap_or(VALUES.len());
     ui.spacing_mut().item_spacing.x = 6.0;
     if width >= 285.0 {
-        w::label(ui, p, "Скорость", w::T_HINT, true);
+        w::label(ui, p, crate::t("Скорость"), w::T_HINT, true);
     }
     let padding = if width >= 380.0 { 10.0 } else if width >= 285.0 { 7.0 } else { 5.0 };
     let clicked = w::seg_padded(ui, p, "clip_speed", &["1×", "1.25×", "1.5×", "2×"], &mut preset, padding);
     let mut value = if clicked { VALUES[preset] } else { current };
     let response = crate::w::number(ui,egui::DragValue::new(&mut value).range(edit::SPEED_RANGE)
         .min_size(vec2(58.0, w::CTL_H)).speed(0.01).fixed_decimals(2)
-        .custom_formatter(|n, _| if VALUES.contains(&n) { "Своя…".to_string() } else { format!("{n:.2}×") })
+        .custom_formatter(|n, _| if VALUES.contains(&n) { crate::t("Своя…").to_string() } else { format!("{n:.2}×") })
         .custom_parser(parse_speed).update_while_editing(false))
-        .on_hover_text("Своя скорость. Нажми и введи число или потяни мышью.");
+        .on_hover_text(crate::t("Своя скорость. Нажми и введи число или потяни мышью."));
     if !p.glass {
         let outline = if response.has_focus() || response.hovered() { p.accent } else { w::lerp(p.border, p.muted, 0.55) };
         ui.painter().rect_stroke(response.rect, CornerRadius::same(8), Stroke::new(1.0, outline), StrokeKind::Inside);
@@ -1036,6 +1038,7 @@ impl EditorUi {
             narrow_page: 0,
             narrow_tool_view: None,
             last_saved: None,
+            share: share::Share::default(),
             want_editor: false,
             from_desktop:false,
             want_clips: false,
@@ -1152,7 +1155,7 @@ impl EditorUi {
         self.trim_job = None;
         self.censor_matches=None;
         self.censor_words=None;
-        self.sub_note=("Озвучка изменена. Для проверки речи на этой дорожке запусти распознавание.".into(),false);
+        self.sub_note=(crate::t("Озвучка изменена. Для проверки речи на этой дорожке запусти распознавание.").into(),false);
         let resume=self.player.playing;
         let pos=self.player.now_pos();
         self.player.audio_track=self.e.audio_track;
@@ -1174,15 +1177,15 @@ impl EditorUi {
         match step {
             0 => {
                 self.e.volume = 1.7;
-                format!("очередь {}/{}: «{}», громкость {}", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
+                crate::tf!("очередь {}/{}: «{}», громкость {}", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
             }
             1 => {
                 self.queue_go(1);
-                format!("перешёл: {}/{} «{}», громкость {}", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
+                crate::tf!("перешёл: {}/{} «{}», громкость {}", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
             }
             _ => {
                 self.queue_go(0);
-                format!("вернулся: {}/{} «{}», громкость {} (ждём 1.7)", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
+                crate::tf!("вернулся: {}/{} «{}», громкость {} (ждём 1.7)", self.queue_pos().map_or(0, |x| x + 1), self.queue.len(), t(self), self.e.volume)
             }
         }
     }
@@ -1256,7 +1259,7 @@ impl EditorUi {
     fn apply_preset_now(&mut self, pr: &edit::Preset) -> String {
         self.collect_asset_results();
         if self.assets_pending() {
-            return "Сначала дождись загрузки медиа.".into();
+            return crate::t("Сначала дождись загрузки медиа.").into();
         }
         // шаблону с фоновым видео нужен файл: если своего нет, берётся первый из папки «стоки»
         if pr.sdvg && self.e.stock.is_none() {
@@ -1277,76 +1280,76 @@ impl EditorUi {
         }
         self.player.set_volume(self.e.volume);
         self.preset_pick = pr.name.clone();
-        if miss.is_empty() { format!("Шаблон «{}» применён.", pr.name) } else { format!("Шаблон «{}» применён, но не нашлось: {}.", pr.name, miss.join(", ")) }
+        if miss.is_empty() { crate::tf!("Шаблон «{}» применён.", pr.name) } else { crate::tf!("Шаблон «{}» применён, но не нашлось: {}.", pr.name, miss.join(", ")) }
     }
 
     /// Строка пресетов: выбрать, поставить, сохранить текущую настройку, удалить, ставить каждому новому клипу.
     fn presets_row(&mut self, ui: &mut Ui, p: &Pal) {
         let cw = ui.available_width();
         let names: Vec<String> = self.presets.list.iter().map(|x| x.name.clone()).collect();
-        let shown = if self.preset_pick.is_empty() { "Выбрать шаблон".to_string() } else { self.preset_pick.clone() };
+        let shown = if self.preset_pick.is_empty() { crate::t("Выбрать шаблон").to_string() } else { self.preset_pick.clone() };
         egui::ComboBox::from_id_salt("preset").selected_text(shown.clone()).width(cw).truncate().show_combo(ui, |ui| {
             if names.is_empty() {
-                ui.label("Шаблонов пока нет");
+                ui.label(crate::t("Шаблонов пока нет"));
             }
             for n in &names {
                 let auto = self.presets.auto.as_deref() == Some(n.as_str());
-                ui.fc_value(&mut self.preset_pick, n.clone(), if auto { format!("{n} · для новых") } else { n.clone() });
+                ui.fc_value(&mut self.preset_pick, n.clone(), if auto { crate::tf!("{n} · для новых") } else { n.clone() });
             }
         }).response.on_hover_text(shown);
         ui.horizontal_wrapped(|ui| {
             let has = self.presets.get(&self.preset_pick).cloned();
-            if btn_if(ui, p, "Применить", Kind::Soft, has.is_some()).on_hover_text("Поставить выбранный шаблон на этот клип").clicked() {
+            if btn_if(ui, p, crate::t("Применить"), Kind::Soft, has.is_some()).on_hover_text(crate::t("Поставить выбранный шаблон на этот клип")).clicked() {
                 match has.clone() {
                     Some(pr) => {
                         let t = self.apply_preset_now(&pr);
                         self.say(t);
                     }
-                    None => self.say("Выбери шаблон в списке."),
+                    None => self.say(crate::t("Выбери шаблон в списке.")),
                 }
             }
             let more = w::button_compact(ui, p, "Сохранить как шаблон", Kind::Soft, true);
             egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(270.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                w::wrap(ui, p, "Шаблон запоминает вид клипа, рамки, фоновое видео, субтитры, надписи и медиа.", w::T_HINT, true);
+                w::wrap(ui, p, crate::t("Шаблон запоминает вид клипа, рамки, фоновое видео, субтитры, надписи и медиа."), w::T_HINT, true);
                 let r = w::input(ui, p, &mut self.preset_name, "название шаблона", 250.0);
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if w::button(ui, p, "Сохранить как шаблон", Kind::Accent).clicked() || enter {
                     if !self.asset_snapshot_ready() { return; }
                     let n = self.preset_name.trim().to_string();
                     if n.is_empty() {
-                        self.say("Впиши название шаблона, например «Вебка сверху».");
+                        self.say(crate::t("Впиши название шаблона, например «Вебка сверху»."));
                     } else {
                         let again = self.presets.get(&n).is_some();
                         match self.presets.put(self.e.to_preset(&n)) {
                             Ok(()) => {
                                 self.preset_pick = n.clone();
                                 self.preset_name.clear();
-                                self.say(if again { format!("Шаблон «{n}» обновлён.") } else { format!("Шаблон «{n}» сохранён.") });
+                                self.say(if again { crate::tf!("Шаблон «{n}» обновлён.") } else { crate::tf!("Шаблон «{n}» сохранён.") });
                                 ui.close();
                             }
-                            Err(err) => self.say(format!("Шаблон не сохранён. {}", store::disk_hint(&err))),
+                            Err(err) => self.say(crate::tf!("Шаблон не сохранён. {}", store::disk_hint(&err))),
                         }
                     }
                 }
                 if let Some(pr) = &has {
                     w::line(ui, p);
-                    w::label(ui, p, format!("Шаблон «{}»", pr.name), w::T_HINT, true);
+                    w::label(ui, p, crate::tf!("Шаблон «{}»", pr.name), w::T_HINT, true);
                     let mut auto = self.presets.auto.as_deref() == Some(pr.name.as_str());
                     if w::check(ui, p, &mut auto, "Ставить каждому новому клипу").changed()
                         && let Err(err) = self.presets.set_auto(auto.then(|| pr.name.clone())) {
-                        self.say(format!("Автоматический шаблон не изменён. {}", store::disk_hint(&err)));
+                        self.say(crate::tf!("Автоматический шаблон не изменён. {}", store::disk_hint(&err)));
                         }
                     if w::button(ui, p, "Удалить", Kind::Ghost).clicked() {
                         let n = self.preset_pick.clone();
                         match self.presets.remove(&n) {
                             Ok(()) => {
                                 self.preset_pick.clear();
-                                self.say(format!("Шаблон «{n}» удалён."));
+                                self.say(crate::tf!("Шаблон «{n}» удалён."));
                                 ui.close();
                             }
-                            Err(err) => self.say(format!("Шаблон не удалён. {}", store::disk_hint(&err))),
+                            Err(err) => self.say(crate::tf!("Шаблон не удалён. {}", store::disk_hint(&err))),
                         }
                     }
                 }
@@ -1379,7 +1382,7 @@ impl EditorUi {
             }
         }
         self.sub_sel = None;
-        self.sub_note = (format!("Готово: {} фраз.", self.e.subs.len()), false);
+        self.sub_note = (crate::tf!("Готово: {} фраз.", self.e.subs.len()), false);
     }
 
     // ---------- экран ----------
@@ -1387,13 +1390,13 @@ impl EditorUi {
     fn time_summary(&mut self, ui: &mut Ui, p: &Pal, width: f32, height: f32) {
         let (mut r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         if self.clip.as_ref().is_some_and(crate::extend::available) {
-            let label = if width >= 480.0 { "Изменить границы" } else { "Границы" };
+            let label = if width >= 480.0 { crate::t("Изменить границы") } else { crate::t("Границы") };
             let bw = w::button_width(ui, label);
             let area = Rect::from_min_size(pos2(r.right() - bw, r.center().y - w::CTL_H / 2.0), vec2(bw, w::CTL_H));
             let mut action = ui.new_child(egui::UiBuilder::new().id_salt("extend_recording").max_rect(area));
             let busy = self.eng.is_busy() || self.is_exporting();
-            let hint = if busy { "Дождись завершения текущей задачи." } else {
-                "Добавить секунды из записи в начало или конец. Копия будет без монтажа."
+            let hint = if busy { crate::t("Дождись завершения текущей задачи.") } else {
+                crate::t("Добавить секунды из записи в начало или конец. Копия будет без монтажа.")
             };
             if w::button_dim(&mut action, p, label, Kind::Soft, !busy, false).on_hover_text(hint).clicked() && !busy {
                 if self.watching() { self.toggle_play(); }
@@ -1408,10 +1411,10 @@ impl EditorUi {
         let painter = ui.painter_at(r);
         let layout = |s: String| painter.layout_no_wrap(s, w::f(w::T_HINT), p.muted);
         let output = w::time_label(self.e.out_dur(), 1);
-        let mut hint = format!("Отрезок {} – {} · На выходе {output}",t_fmt(self.e.a),t_fmt(self.e.b));
-        if self.e.cut_total() > 0.0 { hint += &format!("\nВырезано {}", w::time_label(self.e.cut_total(), 1)); }
-        if self.e.stop_total() > 0.0 { hint += &format!("\nОстановки под медиа {}", w::time_label(self.e.stop_total(), 1)); }
-        let result=self.output_length_changed().then(||layout(format!("Итог {output}")));
+        let mut hint = crate::tf!("Отрезок {} – {} · На выходе {output}",t_fmt(self.e.a),t_fmt(self.e.b));
+        if self.e.cut_total() > 0.0 { hint += &crate::tf!("\nВырезано {}", w::time_label(self.e.cut_total(), 1)); }
+        if self.e.stop_total() > 0.0 { hint += &crate::tf!("\nОстановки под медиа {}", w::time_label(self.e.stop_total(), 1)); }
+        let result=self.output_length_changed().then(||layout(crate::tf!("Итог {output}")));
         let left_w=result.as_ref().map_or(0.,|g|g.size().x+12.);
         let moment=self.clip.as_ref().and_then(Clip::moment_label);
         let stacked=moment.is_some() && result.is_some() && width<275. && r.height()>=2.*layout(output).size().y;
@@ -1584,14 +1587,14 @@ impl EditorUi {
             if side==2 {w::label(ui,p,"–",w::T_HINT,true);}
             let ph=&self.e.subs[index];
             let mut value=if side==1{ph.t0}else{ph.t1};
-            let tip=if side==1{"Начало фразы"}else{"Конец фразы"};
+            let tip=if side==1{crate::t("Начало фразы")}else{crate::t("Конец фразы")};
             let response=ui.push_id(("phrase_time",index,side),|ui|{
                 ui.spacing_mut().button_padding.x=5.;
                 ui.spacing_mut().interact_size.x=52.;
                 ui.style_mut().override_font_id=Some(w::f(w::T_TEXT));
                 crate::w::number(ui,w::time_field(&mut value,2).speed(0.01)
                     .custom_formatter(|v,_|w::time_label(v,2).trim_end_matches(" с").to_owned()))
-            }).inner.on_hover_text(format!("{tip}. Нажми для ввода или потяни. Длина {}",w::time_label(ph.t1-ph.t0,2)));
+            }).inner.on_hover_text(crate::tf!("{tip}. Нажми для ввода или потяни. Длина {}",w::time_label(ph.t1-ph.t0,2)));
             #[cfg(test)]
             subtitle_panel::record(ui,if side==1 {"start"} else {"end"},&response);
             selected|=response.clicked() || response.drag_started() || response.gained_focus();
@@ -1743,7 +1746,7 @@ fn editor_chevron(ui: &Ui, resp: &egui::Response, half: f32, height: f32) -> [Ve
 /// Expand one monitor without changing the app window or either crop.
 fn expand_monitor(ui:&mut Ui,p:&Pal,source:bool)->egui::Response {
     let (r,resp)=ui.allocate_exact_size(Vec2::splat(w::CTL_H),Sense::click());
-    let label = if source { "Увеличить исходник" } else { "Увеличить результат" };
+    let label = if source { crate::t("Увеличить исходник") } else { crate::t("Увеличить результат") };
     let paint=ui.painter();
     let r = if p.glass {
         w::paint_named_button_frame(ui, p, r, &resp, label, Kind::Soft, true);
@@ -1758,11 +1761,12 @@ fn expand_monitor(ui:&mut Ui,p:&Pal,source:bool)->egui::Response {
     let ink=if p.glass || active {p.text}else{p.muted};
     w::icon_hover_for(ui,r.center(),'\u{e0a6}',18.,ink,resp.id,resp.enabled() && active);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{label} · Esc для возврата"))
+        .on_hover_text(crate::tf!("{label} · Esc для возврата"))
 }
 
 /// Кнопка вида клипа: на всю ширину колонки, выбранная подсвечена, подсветка плавная.
 fn mode_button(ui: &mut Ui, p: &Pal, text: &str, key: &str, on: bool, width: f32) -> egui::Response {
+    let text = crate::t(text);
     let (r, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
     resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),on,text));
     let fg=w::choice_face(ui,p,&resp,r,on);
@@ -1858,7 +1862,7 @@ fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> 
     let fid = egui::Id::unique(("fontq", id));
     egui::ComboBox::from_id_salt(id).selected_text(cur.clone()).width(width).height(420.0).truncate().show_combo(ui, |ui| {
         let mut q: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
-        let r = crate::w::edit_field(ui,p,true,egui::TextEdit::singleline(&mut q).hint_text("поиск шрифта").desired_width(width.max(200.0)));
+        let r = crate::w::edit_field(ui,p,true,egui::TextEdit::singleline(&mut q).hint_text(crate::t("поиск шрифта")).desired_width(width.max(200.0)));
         if r.changed() {
             ui.data_mut(|d| d.insert_temp(fid, q.clone()));
         }
@@ -1870,13 +1874,13 @@ fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> 
             if e.group != group {
                 group = e.group;
                 let head = match group {
-                    0 => "Основные",
-                    1 => "Свои шрифты",
-                    _ => "Системные шрифты",
+                    0 => crate::t("Основные"),
+                    1 => crate::t("Свои шрифты"),
+                    _ => crate::t("Системные шрифты"),
                 };
                 ui.label(egui::RichText::new(head).font(w::fb(w::T_HINT)).color(p.muted));
             }
-            let label = if e.cyr { e.name.clone() } else { format!("{} · без кириллицы", e.name) };
+            let label = if e.cyr { e.name.clone() } else { crate::tf!("{} · без кириллицы", e.name) };
             if ui.fc_choice(*cur == e.name, label).clicked() && *cur != e.name {
                 *cur = e.name.clone();
                 changed = true;
@@ -1890,13 +1894,13 @@ fn font_picker(ui: &mut Ui, p: &Pal, id: &str, cur: &mut String, width: f32) -> 
 /// Кнопки «Добавить шрифт» и «Папка шрифтов». Возвращает подсказку для строки состояния.
 fn font_buttons(ui: &mut Ui, p: &Pal) -> Option<String> {
     let mut note = None;
-    if w::button_compact(ui, p, "Добавить шрифт…", Kind::Soft, true).on_hover_text("Файлы .ttf, .otf, .ttc копируются в папку fonts программы").clicked()
-        && let Some(files) = rfd::FileDialog::new().add_filter("Шрифты", &["ttf", "otf", "ttc"]).pick_files() {
+    if w::button_compact(ui, p, "Добавить шрифт…", Kind::Soft, true).on_hover_text(crate::t("Файлы .ttf, .otf, .ttc копируются в папку fonts программы")).clicked()
+        && let Some(files) = rfd::FileDialog::new().add_filter(crate::t("Шрифты"), &["ttf", "otf", "ttc"]).pick_files() {
         let n = paint::add_files(&files);
-        note = Some(if n > 0 { format!("Добавлено шрифтов: {n}. Они в начале списка, в разделе «Свои шрифты».") } else { "Не получилось скопировать шрифт.".into() });
+        note = Some(if n > 0 { crate::tf!("Добавлено шрифтов: {n}. Они в начале списка, в разделе «Свои шрифты».") } else { crate::t("Не получилось скопировать шрифт.").into() });
         }
     // список шрифтов перечитывается сам, когда в папке что-то меняется: кнопка «Обновить» больше не нужна
-    if w::button_compact(ui, p, "Папка шрифтов", Kind::Soft, true).on_hover_text("Положи туда свои шрифты: они появятся в списке сами").clicked() {
+    if w::button_compact(ui, p, "Папка шрифтов", Kind::Soft, true).on_hover_text(crate::t("Положи туда свои шрифты: они появятся в списке сами")).clicked() {
         crate::app::open_path(&paint::user_fonts_dir().to_string_lossy());
     }
     note

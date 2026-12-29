@@ -83,7 +83,7 @@ pub fn ffmpeg() -> Option<PathBuf> {
 /// Existing bundled or explicitly installed copies only. Never run a
 /// binary from the old mutable-release cache without a publisher pin.
 pub fn ensure_ffmpeg(_step: &dyn Fn(String)) -> Result<PathBuf, String> {
-    ffmpeg().ok_or_else(|| format!(
+    ffmpeg().ok_or_else(|| crate::tf!(
         "FFmpeg не установлен: скачай проверенную сборку с официального сайта и положи ffmpeg.exe рядом с FastClipper, в PATH или в {}. Старые автоматически скачанные копии не запускаются.",
         crate::store::tools_dir().join("manual").display()
     ))
@@ -121,7 +121,7 @@ pub fn run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Output {
     c.output().unwrap_or_else(|e| Output {
         status: failed_status(),
         stdout: vec![],
-        stderr: format!("ffmpeg не запустился: {e}").into_bytes(),
+        stderr: crate::tf!("ffmpeg не запустился: {e}").into_bytes(),
     })
 }
 
@@ -139,10 +139,10 @@ fn export_memory(child: &Child) -> (String, bool) {
     // Both buffers live through these calls. The borrowed process handle stays owned by Child.
     let mut info = String::new();
     if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
-        info.push_str(&format!("свободно ОЗУ={} МиБ, резерв commit={} МиБ", mem.ullAvailPhys >> 20, mem.ullAvailPageFile >> 20));
+        info.push_str(&crate::tf!("свободно ОЗУ={} МиБ, резерв commit={} МиБ", mem.ullAvailPhys >> 20, mem.ullAvailPageFile >> 20));
     }
     if unsafe { K32GetProcessMemoryInfo(HANDLE(child.as_raw_handle() as isize), &mut proc, size) }.as_bool() {
-        info.push_str(&format!(" | FFmpeg ОЗУ={} МиБ, пик={} МиБ, commit={} МиБ", proc.WorkingSetSize >> 20, proc.PeakWorkingSetSize >> 20, proc.PagefileUsage >> 20));
+        info.push_str(&crate::tf!(" | FFmpeg ОЗУ={} МиБ, пик={} МиБ, commit={} МиБ", proc.WorkingSetSize >> 20, proc.PeakWorkingSetSize >> 20, proc.PagefileUsage >> 20));
     }
     // Only interrupt a large job when the system is close to its commit limit.
     let critical = mem.ullTotalPageFile > 0 && mem.ullAvailPageFile < 512 * 1024 * 1024
@@ -305,7 +305,7 @@ fn analysis_log(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
             Err(e) => return Err(e),
         }
     }
-    if exceeded { return Err(std::io::Error::other("Журнал анализа звука превысил лимит. Выбери меньший отрезок.")); }
+    if exceeded { return Err(std::io::Error::other(crate::t("Журнал анализа звука превысил лимит. Выбери меньший отрезок."))); }
     Ok(log)
 }
 
@@ -346,7 +346,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
         .stdout(if progress.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = match spawn_owned(&mut c) {
         Ok(c) => c,
-        Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: format!("ffmpeg не запустился: {e}").into_bytes() },
+        Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: crate::tf!("ffmpeg не запустился: {e}").into_bytes() },
     };
     // ошибки читаются в отдельном потоке: иначе при длинном выводе ffmpeg встанет, упёршись в полный канал
     let reader = child.stderr.take().map(|s| std::thread::spawn(move || {
@@ -385,7 +385,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {}
-            Err(_) => note = "ffmpeg перестал отвечать",
+            Err(_) => note = crate::t("ffmpeg перестал отвечать"),
         }
         if stop.load(Ordering::Relaxed) {
             note = "остановлено";
@@ -425,7 +425,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     let mut stderr = match reader.and_then(|t| t.join().ok()) {
         Some(Ok(log)) => log,
         Some(Err(e)) => return Output{status:failed_status(),stdout:vec![],stderr:e.to_string().into_bytes()},
-        None if whole_log => return Output{status:failed_status(),stdout:vec![],stderr:"Не удалось прочитать анализ звука.".as_bytes().into()},
+        None if whole_log => return Output{status:failed_status(),stdout:vec![],stderr:crate::t("Не удалось прочитать анализ звука.").as_bytes().into()},
         None => vec![],
     };
     if !note.is_empty() {
@@ -828,7 +828,7 @@ pub(crate) fn probe_for_analysis(path: &str, track: Option<usize>) -> Result<(f6
     let Some(index) = track else { return Ok(probe(path)); };
     let (duration, size, voices) = editor_info(path);
     if voices.get(index).is_none() {
-        return Err("Не удалось прочитать выбранную звуковую дорожку. Открой запись заново.".into());
+        return Err(crate::t("Не удалось прочитать выбранную звуковую дорожку. Открой запись заново.").into());
     }
     Ok((duration, size, true))
 }
@@ -977,11 +977,11 @@ pub fn video_duration_hint(path: &str) -> Option<f64> {
 /// resource or time limit rather than evidence of broken media.
 pub(crate) fn inspection_failure(out: &Output) -> Option<&'static str> {
     if memory_error(out.status.code(), &out.stderr) {
-        Some("Не хватило памяти для проверки видео. Снизь число одновременных экспортов и повтори попытку.")
-    } else if out.stderr.starts_with("ffmpeg не запустился".as_bytes()) {
-        Some("Не удалось запустить FFmpeg для проверки. Проверь установку FFmpeg.")
+        Some(crate::t("Не хватило памяти для проверки видео. Снизь число одновременных экспортов и повтори попытку."))
+    } else if out.stderr.starts_with(crate::t("ffmpeg не запустился").as_bytes()) {
+        Some(crate::t("Не удалось запустить FFmpeg для проверки. Проверь установку FFmpeg."))
     } else if stalled(out) || out.stderr.ends_with(PROCESS_TIMEOUT.as_bytes()) {
-        Some("Время проверки видео истекло. Файл не опубликован. Дождись завершения других задач и повтори экспорт.")
+        Some(crate::t("Время проверки видео истекло. Файл не опубликован. Дождись завершения других задач и повтори экспорт."))
     } else {
         None
     }
@@ -997,7 +997,7 @@ pub(crate) fn export_duration(path: &str, stop: &AtomicBool) -> Result<f64, Stri
     // With no destination FFmpeg exits unsuccessfully even for a valid header.
     let seconds = probe_info(&String::from_utf8_lossy(&out.stderr), (0, 0)).0;
     (seconds.is_finite() && seconds > 0.).then_some(seconds)
-        .ok_or_else(|| "Не удалось прочитать длительность сохранённого видео.".into())
+        .ok_or_else(|| crate::t("Не удалось прочитать длительность сохранённого видео.").into())
 }
 
 /// Check the declared bounds of our seekable, non-fragmented FFmpeg exports.
@@ -1262,7 +1262,7 @@ fn read_metadata<T: Send + 'static>(
         spawn_vod_audio(&args).map(|(child, report)| (child, Some(report)))
     } else {
         spawn(&args, true).map(|child| (child, None))
-    }.map_err(|_| "Не удалось запустить FFmpeg.")?;
+    }.map_err(|_| crate::t("Не удалось запустить FFmpeg."))?;
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = sync_channel(256);
     let reader = std::thread::spawn(move || {
@@ -1292,7 +1292,7 @@ fn read_metadata<T: Send + 'static>(
     let status = child.wait();
     let _ = reader.join();
     if let Some(report) = report {
-        if let Some(reason) = report.join().map_err(|_| "Не удалось проверить аудиопоток.")? {
+        if let Some(reason) = report.join().map_err(|_| crate::t("Не удалось проверить аудиопоток."))? {
             return Err(reason.into());
         }
         if !finished || !status.is_ok_and(|s| s.success()) { return Err(VOD_LOST.into()); }
@@ -1451,7 +1451,7 @@ fn render_vertical(src: &str, out: &str, mode: &str, gpu: bool, stop: Option<&At
     }
     if !ok(&result) || !Path::new(out).is_file() {
         let _ = std::fs::remove_file(out);
-        return Err(format!("ffmpeg не смог сделать вертикальный клип: {}", err_text(&result)));
+        return Err(crate::tf!("ffmpeg не смог сделать вертикальный клип: {}", err_text(&result)));
     }
     Ok(())
 }
@@ -1480,12 +1480,12 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
     a.push(source_path.clone());
     let r = encode(&a);
     if !ok(&r) || video_duration(&source_path) <= 0.0 {
-        return Err(format!("ffmpeg не смог вырезать клип: {}", err_text(&r)));
+        return Err(crate::tf!("ffmpeg не смог вырезать клип: {}", err_text(&r)));
     }
     let vertical = matches!(fmt, "vertical" | "both");
     let target_exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
     if (fmt != "vertical" && target_exists(&horiz)) || (vertical && target_exists(&vert)) {
-        return Err("Имя клипа уже занято. Исходный файл не изменён.".into());
+        return Err(crate::t("Имя клипа уже занято. Исходный файл не изменён.").into());
     }
     let mut files = vec![];
     let portrait = if vertical {
@@ -1501,11 +1501,11 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
     }
     match portrait {
         Some(output) if fmt == "vertical" => {
-            output.publish_new(&vert).map_err(|e| format!("Не удалось сохранить вертикальный клип: {e}"))?;
+            output.publish_new(&vert).map_err(|e| crate::tf!("Не удалось сохранить вертикальный клип: {e}"))?;
         }
         other => {
             source.publish_video(&horiz, other.map(|output| (output, vert.as_path())))
-                .map_err(|e| format!("Не удалось сохранить клип: {e}"))?;
+                .map_err(|e| crate::tf!("Не удалось сохранить клип: {e}"))?;
             files.push(horiz.to_string_lossy().into_owned());
         }
     }
@@ -1589,13 +1589,13 @@ fn nvenc_driver_reason(stderr: &str) -> Option<String> {
         {
             let (required, found) = (numeric(required), numeric(found));
             if !required.is_empty() && !found.is_empty() {
-                return Some(format!("Основному FFmpeg нужен NVENC {required}, а драйвер поддерживает {found}."));
+                return Some(crate::tf!("Основному FFmpeg нужен NVENC {required}, а драйвер поддерживает {found}."));
             }
         }
     }
     let lower=stderr.to_ascii_lowercase();
     let version = numeric(lower.split_once("minimum required nvidia driver for nvenc is ")?.1);
-    (!version.is_empty()).then(||format!("Для NVENC в основном FFmpeg нужен драйвер NVIDIA {version} или новее."))
+    (!version.is_empty()).then(||crate::tf!("Для NVENC в основном FFmpeg нужен драйвер NVIDIA {version} или новее."))
 }
 
 pub(crate) fn known_hardware_init_failure(stderr: &[u8]) -> bool {
@@ -1624,17 +1624,17 @@ fn hardware_startup_errors_do_not_match_general_pipeline_errors() {
 
 pub(crate) fn editor_gpu_notice() -> Option<String> {
     if !GPU_ON.load(Ordering::Relaxed) {
-        return Some("Ускорение выключено. Экспорт работает на процессоре.".into());
+        return Some(crate::t("Ускорение выключено. Экспорт работает на процессоре.").into());
     }
     let has_alternate=EXPORT_FFMPEG.lock().unwrap_or_else(|e|e.into_inner()).is_some()
         || std::env::var_os("FASTCLIPPER_EXPORT_FFMPEG").is_some();
     match (gpu_known(),has_alternate) {
         (Some(None),false) => {
             let why=gpu_why();
-            Some(if why.is_empty() {"Аппаратный кодировщик не запустился. Экспорт работает на процессоре.".into()}
-                else {format!("{why} Экспорт работает на процессоре.")})
+            Some(if why.is_empty() {crate::t("Аппаратный кодировщик не запустился. Экспорт работает на процессоре.").into()}
+                else {crate::tf!("{why} Экспорт работает на процессоре.")})
         }
-        (_,true) => Some("Совместимый FFmpeg проверит NVENC перед экспортом. Если не подходит, останется обычный режим.".into()),
+        (_,true) => Some(crate::t("Совместимый FFmpeg проверит NVENC перед экспортом. Если не подходит, останется обычный режим.").into()),
         _ => None,
     }
 }

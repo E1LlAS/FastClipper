@@ -36,13 +36,13 @@ impl App {
                 &mut self.history.filter,
             );
             let width = ui.available_width().clamp(140.0, 300.0);
-            catalog_ui::search_field(ui, p, &mut self.history.query, "  Поиск по истории", width, None);
+            catalog_ui::search_field(ui, p, &mut self.history.query, crate::t("  Поиск по истории"), width, None);
         });
         if !self.history.entries.is_empty() {
             w::label(
                 ui,
                 p,
-                "Недавние проекты. Видео здесь не хранится.",
+                crate::t("Недавние проекты. Видео здесь не хранится."),
                 w::T_HINT,
                 true,
             );
@@ -155,11 +155,11 @@ impl App {
                     };
                     let x = media.right() + 14.0;
                     let action = match missing {
-                        Some(Missing::Restore) => "Восстановить…",
-                        Some(Missing::ChooseSource) => "Выбрать исходник…",
-                        Some(Missing::Import) => "Импорт в «Клипы»…",
-                        None if draft => "Продолжить монтаж",
-                        None => "Редактор",
+                        Some(Missing::Restore) => crate::t("Восстановить…"),
+                        Some(Missing::ChooseSource) => crate::t("Выбрать исходник…"),
+                        Some(Missing::Import) => crate::t("Импорт в «Клипы»…"),
+                        None if draft => crate::t("Продолжить монтаж"),
+                        None => crate::t("Редактор"),
                     };
                     let right = r.right() - (w::button_width(ui, action) + 108.0).max(208.0);
                     let info = Rect::from_min_max(r.min, pos2(right, r.bottom()));
@@ -194,7 +194,7 @@ impl App {
                     );
                     let meta = [
                         crate::kick::show(&c.login),
-                        c.source.clone(),
+                        crate::t(&c.source).to_owned(),
                         media_duration(self.editor.library_duration(c)),
                     ]
                     .into_iter()
@@ -227,10 +227,10 @@ impl App {
                             .layout(egui::Layout::top_down(egui::Align::Max)),
                     );
                     let state = match (draft, online) {
-                        (true, false) => "В работе · Нет файла клипа",
-                        (true, true) => "В работе",
-                        (false, true) => "На диске",
-                        (false, false) => "Файла нет",
+                        (true, false) => crate::t("В работе · Нет файла клипа"),
+                        (true, true) => crate::t("В работе"),
+                        (false, true) => crate::t("На диске"),
+                        (false, false) => crate::t("Файла нет"),
                     };
                     row.label(egui::RichText::new(state).font(w::f(w::T_HINT)).color(if online {
                         p.muted
@@ -240,23 +240,23 @@ impl App {
                     row.add_space(2.0);
                     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if w::button(ui, p, "✕", Kind::Soft)
-                            .on_hover_text("Убрать из истории. Файлы и черновики останутся.")
+                            .on_hover_text(crate::t("Убрать из истории. Файлы и черновики останутся."))
                             .clicked()
                         {
                             forget = Some(c.id.clone());
                         }
                         if !c.url.is_empty()
                             && w::button_dim(ui, p, "Скопировать", Kind::Soft, true, true)
-                                .on_hover_text("Скопировать ссылку на клип или исходную запись")
+                                .on_hover_text(crate::t("Скопировать ссылку на клип или исходную запись"))
                                 .clicked()
                         {
                             ui.ctx().copy_text(c.url.clone());
-                            self.say_ok("Ссылка скопирована.");
+                            self.say_ok(crate::t("Ссылка скопирована."));
                         }
                         let mut button = w::button(ui, p, action, Kind::Soft);
                         if missing == Some(Missing::Import) {
                             button = button.on_hover_text(
-                                "Выбрать видео с компьютера. Эта запись в истории останется без изменений.",
+                                crate::t("Выбрать видео с компьютера. Эта запись в истории останется без изменений."),
                             );
                         }
                         if button.clicked() || click.clicked() {
@@ -271,14 +271,14 @@ impl App {
             });
         if let Some(id) = forget {
             match self.history.remove(&id) {
-                Ok(()) => self.say_ok("Карточка убрана из истории."),
-                Err(e) => self.say_err(format!("История не сохранилась. {e}")),
+                Ok(()) => self.say_ok(crate::t("Карточка убрана из истории.")),
+                Err(e) => self.say_err(crate::tf!("История не сохранилась. {e}")),
             }
         } else if import {
             // Ordinary catalogue import. Never bind a new file to a stale history ID.
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Добавить видео в «Клипы»")
-                .add_filter("Видео", crate::cinema::import::EXTENSIONS)
+                .set_title(crate::t("Добавить видео в «Клипы»"))
+                .add_filter(crate::t("Видео"), crate::cinema::import::EXTENSIONS)
                 .pick_file()
             {
                 self.cancel_editor_open();
@@ -307,18 +307,18 @@ impl App {
     fn ask_restore(&mut self, clip: Clip) {
         if clip.edited() {
             self.say_hint(if self.editor.linked_project(&clip).is_some() {
-                "Готовый файл не найден. Верни его в прежнюю папку или выбери «Продолжить проект» и экспортируй заново."
+                crate::t("Готовый файл не найден. Верни его в прежнюю папку или выбери «Продолжить проект» и экспортируй заново.")
             } else {
-                "Готовый файл не найден. Верни его в прежнюю папку или добавь заново через «Клипы»."
+                crate::t("Готовый файл не найден. Верни его в прежнюю папку или добавь заново через «Клипы».")
             });
             return;
         }
         if self.eng.is_busy() {
-            self.say_hint("Файла нет на диске. Дождись конца текущей задачи, чтобы восстановить его.");
+            self.say_hint(crate::t("Файла нет на диске. Дождись конца текущей задачи, чтобы восстановить его."));
             return;
         }
         let Some(source) = history::Source::for_restore(&clip) else {
-            self.say_hint("Файл не найден. Видео с компьютера можно добавить в разделе «Клипы».");
+            self.say_hint(crate::t("Файл не найден. Видео с компьютера можно добавить в разделе «Клипы»."));
             return;
         };
         let size = self
@@ -343,13 +343,13 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(440.0);
                 let title = if d.clip.is_full_recording() {
-                    "Скачать всю запись ещё раз?"
+                    crate::t("Скачать всю запись ещё раз?")
                 } else if local {
-                    "Восстановить клип?"
+                    crate::t("Восстановить клип?")
                 } else if direct {
-                    "Скачать клип ещё раз?"
+                    crate::t("Скачать клип ещё раз?")
                 } else {
-                    "Скачать фрагмент записи?"
+                    crate::t("Скачать фрагмент записи?")
                 };
                 w::title(ui, p, title, w::T_TITLE);
                 w::wrap(ui, p, d.clip.title.clone(), w::T_TEXT, false);
@@ -362,18 +362,18 @@ impl App {
                     w::label(
                         ui,
                         p,
-                        format!("Отрезок {} — {}", fmt_offset(start), fmt_offset(start + len)),
+                        crate::tf!("Отрезок {} — {}", fmt_offset(start), fmt_offset(start + len)),
                         w::T_HINT,
                         true,
                     );
                 }
                 w::wrap(ui, p, d.estimate.clone(), w::T_TEXT, false);
                 let note = if d.clip.edited() {
-                    "Сохранилась ссылка на исходник. Экспортированные правки по ней восстановить нельзя."
+                    crate::t("Сохранилась ссылка на исходник. Экспортированные правки по ней восстановить нельзя.")
                 } else if self.editor.has_draft(&d.clip.id) {
-                    "Черновик сохранён. После восстановления FastClipper проверит, тот ли это исходник."
+                    crate::t("Черновик сохранён. После восстановления FastClipper проверит, тот ли это исходник.")
                 } else {
-                    "После восстановления клип откроется в редакторе."
+                    crate::t("После восстановления клип откроется в редакторе.")
                 };
                 if let Some(warning) = d.recording.notice() {
                     w::wrap(ui, p, warning, w::T_TEXT, false);
@@ -466,7 +466,7 @@ impl App {
     pub fn open_editor(&mut self, c: Option<Clip>, now: f64) {
         self.cancel_editor_open();
         let Some(c) = c else {
-            self.say_hint("Сначала выбери клип в списке.");
+            self.say_hint(crate::t("Сначала выбери клип в списке."));
             return;
         };
         let Some(path) = self.editor.editor_path(&c).map(str::to_owned) else {
@@ -510,7 +510,7 @@ impl App {
         let multiple = group.clips.len() > 1;
         self.pending_editor_group = None;
         if multiple {
-            self.say_err("Не удалось открыть ни один выбранный клип. Проверь исходники и FFmpeg.");
+            self.say_err(crate::t("Не удалось открыть ни один выбранный клип. Проверь исходники и FFmpeg."));
         } else {
             self.say_err(error);
         }
@@ -536,7 +536,7 @@ impl App {
             }
         }
         self.opening_editor = Some(scope.clone());
-        self.say("Проверяю исходник…");
+        self.say(crate::t("Проверяю исходник…"));
         let tx = self.eng.tx.clone();
         let ctx = self.editor.ctx().clone();
         std::thread::spawn(move || {
@@ -610,7 +610,7 @@ impl App {
                     self.editor.preview_cinema_cue(at);
                 }
                 if grouped && skipped {
-                    let hint = "Часть клипов не открылась. Перешёл к следующему. Проверь файлы в пропущенных вкладках.";
+                    let hint = crate::t("Часть клипов не открылась. Перешёл к следующему. Проверь файлы в пропущенных вкладках.");
                     self.say_hint(match msg {
                         Some(note) => format!("{hint} {note}"),
                         None => hint.to_owned(),
@@ -618,7 +618,7 @@ impl App {
                 } else if let Some(note) = msg {
                     self.say(note);
                 } else if grouped && self.editor.queue.len() > 1 {
-                    self.say(format!(
+                    self.say(crate::tf!(
                         "Клипов в очереди: {}. Переключай вкладки стрелками ‹ › или клавишами Alt+← и Alt+→.",
                         self.editor.queue.len()
                     ));
@@ -642,24 +642,24 @@ impl App {
             .frame(w::card(p).inner_margin(22)).show(ui.ctx(),|ui| {
                 ui.set_width(444.);
                 let (title,body)=match choice.gate {
-                    Some(DraftGate::Unread)=>("Не удалось прочитать черновик",
-                        "Старый файл останется на диске. Можно закрыть это окно и повторить попытку или начать отдельный проект."),
-                    Some(DraftGate::Legacy)=>("Подтвердить исходник старого черновика?",
-                        "Этот черновик создан до проверки исходников. Длина и пропорции совпадают, но этого недостаточно. Если это точно тот же ролик, можно продолжить. Субтитры и области останутся; автоматические проверки нужно выполнить заново."),
-                    Some(DraftGate::Geometry)=>("Этот файл не подходит черновику",
-                        "Длина или пропорции изменились. Черновик остался без изменений. Найди оригинал или открой этот файл как отдельный проект без старых правок."),
-                    None=>("Исходник черновика не найден",
-                        "Черновик остался без изменений. Если файл перенесли или переименовали, укажи, где он находится."),
-                    _=>("Это не исходник черновика",
-                        "Содержимое файла отличается. Старые правки и маски не будут применены к этому видео. Найди оригинал или открой отдельный проект без старых правок."),
+                    Some(DraftGate::Unread)=>(crate::t("Не удалось прочитать черновик"),
+                        crate::t("Старый файл останется на диске. Можно закрыть это окно и повторить попытку или начать отдельный проект.")),
+                    Some(DraftGate::Legacy)=>(crate::t("Подтвердить исходник старого черновика?"),
+                        crate::t("Этот черновик создан до проверки исходников. Длина и пропорции совпадают, но этого недостаточно. Если это точно тот же ролик, можно продолжить. Субтитры и области останутся; автоматические проверки нужно выполнить заново.")),
+                    Some(DraftGate::Geometry)=>(crate::t("Этот файл не подходит черновику"),
+                        crate::t("Длина или пропорции изменились. Черновик остался без изменений. Найди оригинал или открой этот файл как отдельный проект без старых правок.")),
+                    None=>(crate::t("Исходник черновика не найден"),
+                        crate::t("Черновик остался без изменений. Если файл перенесли или переименовали, укажи, где он находится.")),
+                    _=>(crate::t("Это не исходник черновика"),
+                        crate::t("Содержимое файла отличается. Старые правки и маски не будут применены к этому видео. Найди оригинал или открой отдельный проект без старых правок.")),
                 };
                 w::title(ui,p,title,w::T_TITLE);
                 w::wrap(ui,p,body,w::T_TEXT,false);
                 if let Some(old)=self.editor.draft_source_name(&choice.clip.id) {
-                    w::wrap(ui,p,format!("В черновике: {old}"),w::T_HINT,true);
+                    w::wrap(ui,p,crate::tf!("В черновике: {old}"),w::T_HINT,true);
                 }
                 if let Some(new)=choice.media.as_ref().and_then(|media|Path::new(media.path()).file_name()) {
-                    w::wrap(ui,p,format!("Выбран: {}",new.to_string_lossy()),w::T_HINT,true);
+                    w::wrap(ui,p,crate::tf!("Выбран: {}",new.to_string_lossy()),w::T_HINT,true);
                 }
                 ui.add_space(w::GAP_S);
                 ui.horizontal_wrapped(|ui| {
@@ -678,13 +678,13 @@ impl App {
             }
         } else if choose {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Видео", crate::edit::VID_EXT)
+                .add_filter(crate::t("Видео"), crate::edit::VID_EXT)
                 .pick_file()
             {
                 if let Some(path) = path.to_str() {
                     self.open_editor_at(choice.clip, path.to_owned(), true, self.now());
                 } else {
-                    self.say_err("Имя выбранного файла не удалось прочитать. Черновик сохранён.");
+                    self.say_err(crate::t("Имя выбранного файла не удалось прочитать. Черновик сохранён."));
                     self.draft_open_choice = Some(choice);
                 }
             } else {
@@ -703,7 +703,7 @@ impl App {
                 src: file.clone(),
                 files: vec![file.clone()],
                 duration: media.duration(),
-                title: format!("{} · новый проект", choice.clip.title),
+                title: crate::tf!("{} · новый проект", choice.clip.title),
                 created: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
                 ..Default::default()
             };

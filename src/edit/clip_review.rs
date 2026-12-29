@@ -340,14 +340,14 @@ pub(crate) fn find_visual_duplicates(
     checked: &AtomicUsize,
 ) -> Result<DuplicateResult, String> {
     let dir = std::env::temp_dir().join(format!("fc_dup_{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).map_err(|_| "Не удалось создать временную папку.")?;
+    std::fs::create_dir(&dir).map_err(|_| crate::t("Не удалось создать временную папку."))?;
     let file = dir.join("sample.rgb");
     let result = (|| {
         let baseline = thumbnail_hashes(&source.0, source.1, &file, stop)
-            .ok_or("Не удалось прочитать кадры текущего клипа.")?;
+            .ok_or(crate::t("Не удалось прочитать кадры текущего клипа."))?;
         let mut result = DuplicateResult::default();
         for (id, path, duration) in candidates.iter().filter(|(_, _, d)| comparable_length(source.1,*d)) {
-            if stop.load(Ordering::Relaxed) { return Err("Проверка остановлена."); }
+            if stop.load(Ordering::Relaxed) { return Err(crate::t("Проверка остановлена.")); }
             match thumbnail_hashes(path, *duration, &file, stop) {
                 Some(other) if similar(&baseline,&other) => result.matches.push(id.clone()),
                 Some(_) => (),
@@ -445,10 +445,10 @@ impl SemanticAvailability {
     pub(crate) fn reason(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
-            Self::Offline => Some("Ollama не отвечает. Запусти его и проверь снова."),
-            Self::OfflineInstalled => Some("bge-m3 найдена на диске. Запусти Ollama и проверь снова."),
-            Self::Missing => Some("Ollama работает, но модель bge-m3 не установлена."),
-            Self::Unregistered => Some("bge-m3 найдена на диске, но запущенный Ollama её не видит. Проверь папку моделей Ollama."),
+            Self::Offline => Some(crate::t("Ollama не отвечает. Запусти его и проверь снова.")),
+            Self::OfflineInstalled => Some(crate::t("bge-m3 найдена на диске. Запусти Ollama и проверь снова.")),
+            Self::Missing => Some(crate::t("Ollama работает, но модель bge-m3 не установлена.")),
+            Self::Unregistered => Some(crate::t("bge-m3 найдена на диске, но запущенный Ollama её не видит. Проверь папку моделей Ollama.")),
         }
     }
     pub(crate) fn offers_install(self) -> bool { self == Self::Missing }
@@ -548,7 +548,7 @@ fn only_a_confirmed_missing_model_shows_the_install_action() {
 pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<usize>, String> {
     crate::store::require_neural()?;
     if query.trim().is_empty() || phrases.is_empty() || phrases.len() > MAX_SEMANTIC_PHRASES {
-        return Err("Для поиска по смыслу выбери клип с 1–240 фразами.".into());
+        return Err(crate::t("Для поиска по смыслу выбери клип с 1–240 фразами.").into());
     }
     let http: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None).max_redirects(0).timeout_global(Some(Duration::from_secs(60))).build().into();
@@ -558,16 +558,16 @@ pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<
     let began = std::time::Instant::now();
     for batch in input.chunks(32) {
         if began.elapsed() >= Duration::from_secs(120) {
-            return Err("Локальная модель не успела проверить все фразы.".into());
+            return Err(crate::t("Локальная модель не успела проверить все фразы.").into());
         }
         let _ai = crate::performance::acquire_ai_while(&||began.elapsed()<Duration::from_secs(120))?;
         let mut response = http.post("http://127.0.0.1:11434/api/embed")
             .send_json(serde_json::json!({"model":"bge-m3:latest", "input":batch, "keep_alive":0, "options":crate::performance::ollama_options()}))
-            .map_err(|_| "Локальный поиск не ответил. Проверь Ollama и bge-m3. Поиск по словам доступен.")?;
+            .map_err(|_| crate::t("Локальный поиск не ответил. Проверь Ollama и bge-m3. Поиск по словам доступен."))?;
         let text = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
-            .map_err(|_| "Не удалось прочитать ответ локальной модели.")?;
-        let decoded: LocalVectors = serde_json::from_str(&text).map_err(|_|"Неверный ответ локальной модели.")?;
-        if decoded.embeddings.len() != batch.len() { return Err("Модель вернула неполный результат.".into()); }
+            .map_err(|_| crate::t("Не удалось прочитать ответ локальной модели."))?;
+        let decoded: LocalVectors = serde_json::from_str(&text).map_err(|_|crate::t("Неверный ответ локальной модели."))?;
+        if decoded.embeddings.len() != batch.len() { return Err(crate::t("Модель вернула неполный результат.").into()); }
         vectors.extend(decoded.embeddings);
     }
     let nearest = rank(&vectors[0], &vectors[1..]);

@@ -158,7 +158,7 @@ pub(in crate::w) fn segments(
             lerp(p.card, p.text, 0.55)
         };
         resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), selected, items[i])
+            egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), selected, crate::t(items[i]))
         });
         let centered = hit.center() + vec2(0., 0.6 * press - 0.68 * light.flow[2]);
         paint_content_with_icon(ui, centered, items[i], fb(T_TEXT), ink, ink, Some((resp.id, resp.hovered())));

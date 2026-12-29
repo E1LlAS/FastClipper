@@ -26,11 +26,11 @@ impl Process {
                 Ok(Some(status)) if status.success() => return Ok(()),
                 Ok(Some(_)) | Err(_) => {
                     return Err(
-                        "FFmpeg не смог обработать дорожку. Проверь файл и свободное место.".into(),
+                        crate::t("FFmpeg не смог обработать дорожку. Проверь файл и свободное место.").into(),
                     );
                 }
                 Ok(None) if at.elapsed() >= TIMEOUT => {
-                    return Err("FFmpeg не завершил обработку дорожки.".into());
+                    return Err(crate::t("FFmpeg не завершил обработку дорожки.").into());
                 }
                 _ => std::thread::sleep(TICK),
             }
@@ -79,7 +79,7 @@ impl Decoder {
             || h == 0
             || w.saturating_mul(h) > 40_000_000
         {
-            return Err("Проверь размер и длительность видео.".into());
+            return Err(crate::t("Проверь размер и длительность видео.").into());
         }
         let seek = format!("{from:.9}");
         let limit = format!("{duration:.9}");
@@ -119,8 +119,8 @@ impl Decoder {
     }
     fn start(args:&[&str],bytes:usize,partial:bool,analysis:bool)->Result<Self> {
         let child = if analysis {ff::spawn_analysis(args)} else {ff::spawn(args,true)};
-        let mut child = Process(child.map_err(|_| "Не удалось открыть FFmpeg.")?);
-        let mut stdout = child.0.stdout.take().ok_or("Недоступен вывод FFmpeg.")?;
+        let mut child = Process(child.map_err(|_| crate::t("Не удалось открыть FFmpeg."))?);
+        let mut stdout = child.0.stdout.take().ok_or(crate::t("Недоступен вывод FFmpeg."))?;
         let (sender, receiver) = bounded(1);
         std::thread::spawn(move || {
             loop {
@@ -134,7 +134,7 @@ impl Decoder {
                             break;
                         }
                         Ok(0) | Err(_) => {
-                            let _ = sender.send(Err("Неполный кадр при чтении дорожки.".into()));
+                            let _ = sender.send(Err(crate::t("Неполный кадр при чтении дорожки.").into()));
                             return;
                         }
                         Ok(k) => n += k,
@@ -170,7 +170,7 @@ impl Decoder {
         // Restart the identical filter from the original seek point. Seeking
         // to an approximate VFR timestamp would duplicate or skip a frame.
         for _ in 0..delivered {
-            self.read(stop)?.ok_or("Не удалось восстановить позицию в видео.")?;
+            self.read(stop)?.ok_or(crate::t("Не удалось восстановить позицию в видео."))?;
         }
         self.read(stop)
     }
@@ -189,7 +189,7 @@ impl Decoder {
                     return Ok(None);
                 }
                 Err(RecvTimeoutError::Timeout) if at.elapsed() > TIMEOUT => {
-                    return Err("FFmpeg не выдаёт новые кадры.".into());
+                    return Err(crate::t("FFmpeg не выдаёт новые кадры.").into());
                 }
                 _ => {}
             }
@@ -229,9 +229,9 @@ impl Encoder {
                 .stdin(Stdio::piped())
                 .stderr(Stdio::null())
                 .stdout(Stdio::null()))
-                .map_err(|_| "Не удалось запустить FFmpeg.")?,
+                .map_err(|_| crate::t("Не удалось запустить FFmpeg."))?,
         );
-        let mut input = child.0.stdin.take().ok_or("Недоступен ввод FFmpeg.")?;
+        let mut input = child.0.stdin.take().ok_or(crate::t("Недоступен ввод FFmpeg."))?;
         let (sender, rx) = bounded::<Vec<u8>>(1);
         let written = std::thread::spawn(move || {
             for frame in rx {
@@ -254,7 +254,7 @@ impl Encoder {
                 Err(SendTimeoutError::Timeout(d)) if at.elapsed() < TIMEOUT => data = d,
                 Err(_) => {
                     return Err(
-                        "Не удалось записать дорожку. Проверь FFmpeg и свободное место.".into(),
+                        crate::t("Не удалось записать дорожку. Проверь FFmpeg и свободное место.").into(),
                     );
                 }
             }
@@ -265,7 +265,7 @@ impl Encoder {
         self.child.finish(stop)?;
         self.written
             .join()
-            .map_err(|_| "Не удалось собрать дорожку.")?
+            .map_err(|_| crate::t("Не удалось собрать дорожку."))?
             .map_err(|e| crate::store::disk_hint(&e))
     }
 }

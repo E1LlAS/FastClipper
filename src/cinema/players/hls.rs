@@ -26,7 +26,7 @@ impl Media {
             .parts
             .get(begin..end)
             .filter(|s| !s.is_empty())
-            .ok_or("В этом промежутке нет данных.")?;
+            .ok_or(crate::t("В этом промежутке нет данных."))?;
         Ok((parts, (from - parts[0].start).max(0.)))
     }
 }
@@ -37,24 +37,24 @@ pub(super) fn media(frame: &Embed, source: &Url, stop: &AtomicBool) -> R<Media> 
 fn parse_playlist(frame: &Embed, source: &Url, body: &str) -> R<Media> {
     let total = crate::full_recording::closed_hls_duration(body)?;
     if total > 24. * 3600. {
-        return Err("Плеер вернул неожиданную длину видео.".into());
+        return Err(crate::t("Плеер вернул неожиданную длину видео.").into());
     }
     let mut parts = vec![];
     let mut start = 0.;
     let mut len = None;
     for line in body.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-SESSION-KEY:") {
-            return Err("Защищённое видео недоступно для монтажа.".into());
+            return Err(crate::t("Защищённое видео недоступно для монтажа.").into());
         }
         if line.starts_with("#EXT-X-MAP:")
             || line.starts_with("#EXT-X-BYTERANGE:")
             || line == "#EXT-X-DISCONTINUITY"
         {
-            return Err("Формат сегментов не поддерживается.".into());
+            return Err(crate::t("Формат сегментов не поддерживается.").into());
         }
         if let Some(duration) = line.strip_prefix("#EXTINF:") {
             if len.is_some() {
-                return Err("Пропущен фрагмент видео.".into());
+                return Err(crate::t("Пропущен фрагмент видео.").into());
             }
             len = duration
                 .split(',')
@@ -62,7 +62,7 @@ fn parse_playlist(frame: &Embed, source: &Url, body: &str) -> R<Media> {
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v > 0. && *v <= 120.);
         } else if !line.starts_with('#') {
-            let sec = len.take().ok_or("Нет длительности фрагмента.")?;
+            let sec = len.take().ok_or(crate::t("Нет длительности фрагмента."))?;
             let url = frame.media(source, line)?;
             parts.push(Part {
                 url,
@@ -73,7 +73,7 @@ fn parse_playlist(frame: &Embed, source: &Url, body: &str) -> R<Media> {
         }
     }
     if len.is_some() || parts.is_empty() || (total - start).abs() > 0.05 {
-        return Err("Список фрагментов неполный.".into());
+        return Err(crate::t("Список фрагментов неполный.").into());
     }
     Ok(Media {
         parts,
@@ -91,7 +91,7 @@ struct Variant {
 }
 fn variants(frame: &Embed, base: &Url, body: &str, quality: u32) -> R<Vec<Variant>> {
     if !body.trim_start().starts_with("#EXTM3U") || body.contains("#EXT-X-SESSION-KEY:") {
-        return Err("Плеер не вернул открытое видео.".into());
+        return Err(crate::t("Плеер не вернул открытое видео.").into());
     }
     let mut groups = HashMap::<&str, Vec<(&str, Option<Url>)>>::new();
     for line in body
@@ -173,7 +173,7 @@ fn variants(frame: &Embed, base: &Url, body: &str, quality: u32) -> R<Vec<Varian
         }
     });
     if found.is_empty() {
-        return Err("Нет подходящей видеодорожки.".into());
+        return Err(crate::t("Нет подходящей видеодорожки.").into());
     }
     Ok(found)
 }
@@ -211,7 +211,7 @@ fn track_names(raw: Vec<String>, labels: &[String], order: &[u16], in_band: Opti
             .unwrap_or(key)
             .clone();
         if name.is_empty() {
-            name = format!("Дорожка {}", i + 1);
+            name = crate::tf!("Дорожка {}", i + 1);
         }
         if names.contains(&name) {
             name = format!("{name} · {}", i + 1);
@@ -224,7 +224,7 @@ fn track_names(raw: Vec<String>, labels: &[String], order: &[u16], in_band: Opti
 pub(super) fn resolve(frame: &Embed, entry: Entry, quality: u32, stop: &AtomicBool) -> R<Offer> {
     let base = frame.media(&frame.url, &entry.hls)?;
     let body = get(base.as_str(), Some(frame), 10, 1024 * 1024, stop)?;
-    let mut problem = "Нет видео.".to_owned();
+    let mut problem = crate::t("Нет видео.").to_owned();
     for stream in variants(frame, &base, &body, quality)?.into_iter().take(4) {
         check(stop)?;
         let video = match media(frame, &stream.video, stop) {

@@ -83,7 +83,7 @@ impl Preview {
         let id = video_id(&query).map(str::to_owned);
         self.direct = id.is_some();
         if !self.direct && (query.starts_with("https://") || query.starts_with("http://")) {
-            self.error = Some("Нужна ссылка на конкретный ролик YouTube или запись эфира.".into());
+            self.error = Some(crate::t("Нужна ссылка на конкретный ролик YouTube или запись эфира.").into());
             return;
         }
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -93,7 +93,7 @@ impl Preview {
         let ctx = ctx.clone();
         if let Some(id) = &id {
             self.selected = Some(id.clone());
-            self.rows = vec![YtVideo { id: id.clone(), title: "Загружаю данные ролика…".into(),
+            self.rows = vec![YtVideo { id: id.clone(), title: crate::t("Загружаю данные ролика…").into(),
                 url: format!("https://www.youtube.com/watch?v={id}"), ..Default::default() }];
         }
         std::thread::spawn(move || {
@@ -141,7 +141,7 @@ impl Preview {
                         Err(e) => {
                             self.error = Some(e);
                             if let Some(v) = self.rows.first_mut() {
-                                v.title = "Не удалось получить данные ролика".into();
+                                v.title = crate::t("Не удалось получить данные ролика").into();
                             }
                         }
                     }
@@ -188,10 +188,10 @@ impl Preview {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         inner.set_clip_rect(r.intersect(ui.clip_rect()));
         if self.rows.is_empty() {
-            let (title, hint) = if let Some(e) = self.error.as_deref() { ("Не удалось найти ролик", e) }
-                else if self.loading { ("Ищу на YouTube…", "") }
-                else if self.rx.is_some() { ("Ничего не нашлось", "Попробуй другой запрос или вставь ссылку на ролик.") }
-                else { ("Вставь ссылку или напиши запрос", "Здесь появятся превью роликов и найденные клипы.") };
+            let (title, hint) = if let Some(e) = self.error.as_deref() { (crate::t("Не удалось найти ролик"), e) }
+                else if self.loading { (crate::t("Ищу на YouTube…"), "") }
+                else if self.rx.is_some() { (crate::t("Ничего не нашлось"), crate::t("Попробуй другой запрос или вставь ссылку на ролик.")) }
+                else { (crate::t("Вставь ссылку или напиши запрос"), crate::t("Здесь появятся превью роликов и найденные клипы.")) };
             w::empty(&mut inner, p, '\u{e4fc}', title, hint);
             return Action::None;
         }
@@ -199,7 +199,7 @@ impl Preview {
         let single = self.rows.len() == 1;
         egui::ScrollArea::vertical().id_salt(("yt_results", self.generation)).auto_shrink([false, false]).show(&mut inner, |ui| {
             if !single {
-                w::label(ui, p, format!("Найдено роликов — {}", self.rows.len()), w::T_HINT, true);
+                w::label(ui, p, crate::tf!("Найдено роликов — {}", self.rows.len()), w::T_HINT, true);
             }
             for video in &self.rows {
                 let selected = self.selected.as_deref() == Some(&video.id);
@@ -224,15 +224,15 @@ impl Preview {
             ui.add_space(4.0);
             if found.is_empty() {
                 if video.live {
-                    w::wrap(ui,p,"Нажми «Следить за эфиром». Моменты появятся в разделе «Клипы».", w::T_HINT,true);
+                    w::wrap(ui,p,crate::t("Нажми «Следить за эфиром». Моменты появятся в разделе «Клипы»."), w::T_HINT,true);
                 } else if !self.loading && self.error.is_none() {
-                    w::label(ui, p, "Открой видео, чтобы найти моменты, фразу или нарезать его на части.", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Открой видео, чтобы найти моменты, фразу или нарезать его на части."), w::T_HINT, true);
                 }
             } else {
                 ui.horizontal(|ui| {
-                    w::title(ui, p, format!("Клипы из этого ролика ({})", found.len()), w::T_HEAD);
+                    w::title(ui, p, crate::tf!("Клипы из этого ролика ({})", found.len()), w::T_HEAD);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        w::label(ui, p, "Нажми на клип, чтобы открыть редактор", w::T_HINT, true);
+                        w::label(ui, p, crate::t("Нажми на клип, чтобы открыть редактор"), w::T_HINT, true);
                     });
                 });
                 for (idx, c) in found.iter().enumerate() {
@@ -259,7 +259,7 @@ impl Preview {
         self.direct = true;
         self.selected = Some(id.clone());
         self.rows.push(YtVideo {
-            id: id.clone(), title: "Тестовая запись трансляции — проверка нарезки и таймкодов в FastClipper".into(),
+            id: id.clone(), title: crate::t("Тестовая запись трансляции — проверка нарезки и таймкодов в FastClipper").into(),
             channel: "FastClipper".into(), length: 60, views: 15400, url: url.clone(), live: false, date:String::new(),
         });
         if let Ok(img) = image::open(crate::store::app_dir().join("preview-test.jpg")) {
@@ -294,7 +294,7 @@ fn video_card(ui: &mut Ui, p: &Pal, v: &YtVideo, cover: Option<&egui::TextureHan
             resp.enabled() && (resp.hovered() || resp.has_focus()));
     }
     if v.live || v.length > 0 {
-        let time = if v.live { "В ЭФИРЕ".to_owned() } else { fmt_len(v.length as f64) };
+        let time = if v.live { crate::t("В ЭФИРЕ").to_owned() } else { fmt_len(v.length as f64) };
         let galley = painter.layout_no_wrap(time, w::fb(w::T_HINT), Color32::WHITE);
         let size = galley.size() + vec2(10.0, 4.0);
         let rect = Rect::from_min_size(thumb.max - vec2(6.0, 6.0) - size, size);
@@ -311,7 +311,7 @@ fn video_card(ui: &mut Ui, p: &Pal, v: &YtVideo, cover: Option<&egui::TextureHan
     let title = painter.layout_job(job);
     let mut meta = Vec::new();
     if !v.channel.is_empty() { meta.push(v.channel.clone()); }
-    if v.views > 0 { meta.push(format!("Просмотры — {}", human(v.views))); }
+    if v.views > 0 { meta.push(crate::tf!("Просмотры — {}", human(v.views))); }
     let total = title.size().y + if meta.is_empty() { 0.0 } else { 25.0 };
     painter.galley(pos2(x, center - total * 0.5), title, p.text);
     let line = fit_text(painter, &meta.join("    ·    "), w::f(w::T_TEXT), max_w, false);
@@ -332,19 +332,19 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
     painter.rect_filled(r, CornerRadius::same(7), row_fill);
     let time = offset(clip).map(crate::app::fmt_offset).unwrap_or_else(|| "—".into());
     let y = r.center().y;
-    painter.text(pos2(r.left()+12.0, y), Align2::LEFT_CENTER, format!("Начало {time}"), w::fb(w::T_TEXT), p.text);
+    painter.text(pos2(r.left()+12.0, y), Align2::LEFT_CENTER, crate::tf!("Начало {time}"), w::fb(w::T_TEXT), p.text);
     let name = if clip.is_slice() { clip.title.split(" · ").next().unwrap_or(&clip.title).to_owned() }
-        else if clip.why.is_empty() { clip.title.clone() } else { format!("{} баллов  ·  {}", clip.score, clip.why) };
+        else if clip.why.is_empty() { clip.title.clone() } else { crate::tf!("{} баллов  ·  {}", clip.score, clip.why) };
     let shown = fit_text(painter, &name, w::f(w::T_TEXT), r.width()-300.0, false);
     painter.text(pos2(r.left()+144.0, y), Align2::LEFT_CENTER, shown, w::f(w::T_TEXT), p.text);
-    painter.text(pos2(r.right()-51.0, y), Align2::RIGHT_CENTER, format!("Длина {}", crate::app::media_duration(clip.duration)), w::f(w::T_TEXT), p.muted);
+    painter.text(pos2(r.right()-51.0, y), Align2::RIGHT_CENTER, crate::tf!("Длина {}", crate::app::media_duration(clip.duration)), w::f(w::T_TEXT), p.muted);
     let tint = if resp.enabled() {
         w::accent_glyph_between(p, p.muted, base_fill, p.soft_hover, row_fill, false)
     } else { p.muted };
     w::icon_hover_for(ui, pos2(r.right()-20.0, y), '\u{e3b4}', 16.0, tint, resp.id,
         resp.enabled() && (resp.hovered() || resp.has_focus()));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{}\nНачало {}  ·  Длина {}", clip.title, time, crate::app::media_duration(clip.duration))).clicked()
+        .on_hover_text(crate::tf!("{}\nНачало {}  ·  Длина {}", clip.title, time, crate::app::media_duration(clip.duration))).clicked()
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ impl SourceVersion {
             Source::YouTube(url) => format!("youtube:{}", crate::yt_preview::video_id(url).unwrap_or(url)),
             Source::FileOrUrl(url) if source.local_file().is_none() => format!("url:{url}"),
             Source::FileOrUrl(file) => {
-                let path = std::fs::canonicalize(file).map_err(|e| format!("Не удалось открыть файл записи: {e}"))?;
+                let path = std::fs::canonicalize(file).map_err(|e| crate::tf!("Не удалось открыть файл записи: {e}"))?;
                 match store::OwnedMedia::inspect(&path) {
                     Ok(item) => {
                         let key = item.cache_key();
@@ -86,14 +86,14 @@ impl SourceVersion {
                     Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
                         // Some removable filesystems have no reliable file index.
                         let meta = path.metadata().map_err(|e| e.to_string())?;
-                        if !meta.is_file() { return Err("Для распознавания нужен файл записи.".into()); }
+                        if !meta.is_file() { return Err(crate::t("Для распознавания нужен файл записи.").into()); }
                         let stamp = |t: std::io::Result<std::time::SystemTime>| {
                             t.ok().and_then(|v| v.duration_since(UNIX_EPOCH).ok())
                                 .map(|v| v.as_nanos()).unwrap_or_default()
                         };
                         format!("file2-weak:{}:{}:{}:{}", meta.len(), stamp(meta.created()), stamp(meta.modified()), path.display())
                     }
-                    Err(err) => return Err(format!("Не удалось прочитать исходный файл: {err}")),
+                    Err(err) => return Err(crate::tf!("Не удалось прочитать исходный файл: {err}")),
                 }
             }
         };
@@ -249,13 +249,13 @@ impl Dialog {
         // Это пример при указанном битрейте, а не размер видеозаписи.
         // Если у сервиса нет отдельного звука, FFmpeg читает общий поток.
         let seconds = self.duration_hint.unwrap_or(3600.);
-        let unit = if self.duration_hint.is_some() { "" } else { " за час" };
+        let unit = if self.duration_hint.is_some() { "" } else { crate::t(" за час") };
         if matches!(self.source, Source::Twitch(_)) {
             let size = crate::app::download_size((seconds * 128_000. / 8.).ceil() as u64);
-            return Some(format!("Если звук доступен отдельно, при 128 кбит/с это ≈ {size}{unit}. Иначе для распознавания придётся загрузить поток с видео."));
+            return Some(crate::tf!("Если звук доступен отдельно, при 128 кбит/с это ≈ {size}{unit}. Иначе для распознавания придётся загрузить поток с видео."));
         }
         let size = crate::app::audio_size_example(seconds);
-        Some(format!("Если текст ещё не готов, понадобится звук{unit} {size}. Без отдельной звуковой дорожки загрузка будет больше."))
+        Some(crate::tf!("Если текст ещё не готов, понадобится звук{unit} {size}. Без отдельной звуковой дорожки загрузка будет больше."))
     }
 
     pub fn test_run(&mut self,eng:&Engine) {
@@ -303,7 +303,7 @@ impl Dialog {
                 if err==STALE_SOURCE {self.index=None;self.source_version=None;self.refresh_query();}
                 self.error=err;
             }
-            Err(mpsc::TryRecvError::Disconnected) => self.error = "Обработка записи прервалась.".into(),
+            Err(mpsc::TryRecvError::Disconnected) => self.error = crate::t("Обработка записи прервалась.").into(),
             Err(mpsc::TryRecvError::Empty) => return,
         };
         self.job = None;
@@ -319,7 +319,7 @@ impl Dialog {
         self.error.clear();
         self.saved = None;
         self.job = Some(rx);
-        *progress.lock().unwrap() = ("Проверяю, готова ли расшифровка…".into(), 0.0);
+        *progress.lock().unwrap() = (crate::t("Проверяю, готова ли расшифровка…").into(), 0.0);
         eng.start(move |e| {
             let report = |name: String, ratio: f64| {
                 *progress.lock().unwrap() = (name.clone(), ratio as f32);
@@ -334,12 +334,12 @@ impl Dialog {
                 let info=catalog::Info::new(source.clone(),title).enrich(&e.stop);
                 version.verify(&source)?;
                 if let Err(err)=catalog::register_verified(&info,&version,model,lang,&text){
-                    e.log(format!("Поиск по всем записям · {err}"));
+                    e.log(crate::tf!("Поиск по всем записям · {err}"));
                 }
                 Ok((text,cached,version,elapsed))
             });
             if let Err(err) = &result {
-                e.log(format!("Поиск по тексту: {err}"));
+                e.log(crate::tf!("Поиск по тексту: {err}"));
             }
             let _ = tx.send(Finished::Text(result));
         });
@@ -362,7 +362,7 @@ impl Dialog {
         self.error.clear();
         self.saved = None;
         self.job = Some(rx);
-        *progress.lock().unwrap() = ("Открываю исходную запись…".into(), 0.0);
+        *progress.lock().unwrap() = (crate::t("Открываю исходную запись…").into(), 0.0);
         eng.start(move |e| {
             let report = |name: String, ratio: f64| {
                 *progress.lock().unwrap() = (name.clone(), ratio as f32);
@@ -374,7 +374,7 @@ impl Dialog {
                 Ok(Retry::new(c).register(&e))
             });
             if let Err(err) = &result {
-                e.log(format!("Клип из текста: {err}"));
+                e.log(crate::tf!("Клип из текста: {err}"));
             }
             let _ = tx.send(Finished::Clip(result.map(Box::new)));
         });
@@ -386,8 +386,8 @@ impl Dialog {
     fn poll_preview(&mut self, ctx: &Context) {
         let Some(preview) = &self.preview else { return };
         match preview.pos() {
-            Pos::NoTrack => self.preview_error = "В записи нет звука.",
-            Pos::NoDevice => self.preview_error = "Устройство вывода звука недоступно.",
+            Pos::NoTrack => self.preview_error = crate::t("В записи нет звука."),
+            Pos::NoDevice => self.preview_error = crate::t("Устройство вывода звука недоступно."),
             Pos::Done(_) => (),
             Pos::Waiting | Pos::At(_) => {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -428,44 +428,44 @@ impl Dialog {
             .show(ctx, |ui| {
                 let area = ui.ctx().content_rect().size();
                 ui.set_width((area.x - 64.0).clamp(240.0, 620.0));
-                w::title(ui, p, "Поиск по тексту записи", w::T_TITLE);
+                w::title(ui, p, crate::t("Поиск по тексту записи"), w::T_TITLE);
                 ui.add(egui::Label::new(RichText::new(&self.title).color(p.muted)).truncate()).on_hover_text(&self.title);
                 ui.add_space(w::GAP_S);
                 if self.index.is_none() {
                     ui.add_enabled_ui(available, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            w::label(ui, p, "Модель", w::T_TEXT, false);
+                            w::label(ui, p, crate::t("Модель"), w::T_TEXT, false);
                             w::speech_picker(ui, p, "index_model", &mut self.model);
-                            egui::ComboBox::from_id_salt("index_language").selected_text(LANGS[self.lang].0)
+                            egui::ComboBox::from_id_salt("index_language").selected_text(crate::t(LANGS[self.lang].0))
                                 .width(130.0).show_combo(ui, |ui| {
                                     for (i, (name, _)) in LANGS.iter().enumerate() {
-                                        ui.fc_value(&mut self.lang, i, *name);
+                                        ui.fc_value(&mut self.lang, i, crate::t(name));
                                     }
                                 });
                         });
-                        w::wrap(ui, p, "Речь распознаётся на компьютере. Подготовленный текст сохранится для следующих поисков.", w::T_HINT, true);
+                        w::wrap(ui, p, crate::t("Речь распознаётся на компьютере. Подготовленный текст сохранится для следующих поисков."), w::T_HINT, true);
                         if let Some(hint) = self.audio_download_hint() {
                             w::wrap(ui, p, hint, w::T_HINT, true);
                         }
                     });
                 } else {
                     if self.cached {
-                        w::label(ui, p, "Загружена сохранённая расшифровка", w::T_HINT, true);
+                        w::label(ui, p, crate::t("Загружена сохранённая расшифровка"), w::T_HINT, true);
                     } else if let Some(elapsed) = self.processing_time {
-                        w::label(ui, p, format!("{} · подготовка текста за {}", MODELS[self.model].0, subs::elapsed(elapsed)), w::T_HINT, true);
+                        w::label(ui, p, crate::tf!("{} · подготовка текста за {}", MODELS[self.model].0, subs::elapsed(elapsed)), w::T_HINT, true);
                     }
-                    if crate::w::edit_field(ui,p,!working, egui::TextEdit::singleline(&mut self.query).hint_text("Слово или фраза").desired_width(f32::INFINITY)).changed() {
+                    if crate::w::edit_field(ui,p,!working, egui::TextEdit::singleline(&mut self.query).hint_text(crate::t("Слово или фраза")).desired_width(f32::INFINITY)).changed() {
                         self.refresh_query();
                     }
                     let summary = if tokens(&self.query).is_empty() {
-                        "Введи слово или фразу.".into()
+                        crate::t("Введи слово или фразу.").into()
                     } else {
-                        format!("Найдено: {}", self.hits.len())
+                        crate::tf!("Найдено: {}", self.hits.len())
                     };
                     w::label(ui, p, summary, w::T_HINT, true);
                     if let Some(index) = &self.index {
                         if index.transcript.words.is_empty() {
-                            w::wrap(ui, p, "У этой записи не удалось распознать речь.", w::T_HINT, true);
+                            w::wrap(ui, p, crate::t("У этой записи не удалось распознать речь."), w::T_HINT, true);
                         }
                         if !self.hits.is_empty() {
                             let first = self.page * RESULTS_PER_PAGE;
@@ -506,7 +506,7 @@ impl Dialog {
                             let back = !working && self.page > 0;
                             let forward = !working && self.page + 1 < pages;
                             let previous = w::button_dim(ui, p, "Предыдущая", Kind::Soft, back, true).clicked() && back;
-                            w::label(ui, p, format!("{} из {pages}", self.page + 1), w::T_HINT, true);
+                            w::label(ui, p, crate::tf!("{} из {pages}", self.page + 1), w::T_HINT, true);
                             let next = w::button_dim(ui, p, "Следующая", Kind::Soft, forward, true).clicked() && forward;
                             if previous || next {
                                 self.page = if previous { self.page - 1 } else { self.page + 1 };
@@ -522,27 +522,27 @@ impl Dialog {
                         ui.add_space(w::GAP_S);
                         ui.add_enabled_ui(available, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                w::label(ui, p, "До фразы", w::T_TEXT, false);
-                                crate::w::number(ui,egui::DragValue::new(&mut self.before).range(0..=120).suffix(" с"));
-                                w::label(ui, p, "После фразы", w::T_TEXT, false);
-                                crate::w::number(ui,egui::DragValue::new(&mut self.after).range(0..=120).suffix(" с"));
+                                w::label(ui, p, crate::t("До фразы"), w::T_TEXT, false);
+                                crate::w::number(ui,egui::DragValue::new(&mut self.before).range(0..=120).suffix(crate::t(" с")));
+                                w::label(ui, p, crate::t("После фразы"), w::T_TEXT, false);
+                                crate::w::number(ui,egui::DragValue::new(&mut self.after).range(0..=120).suffix(crate::t(" с")));
                             });
                         });
                         let (a, b) = index.moment(hit);
                         let (start, length) = clip_window(a, b, index.transcript.duration, self.before, self.after);
                         ui.horizontal_wrapped(|ui| {
-                            let mut range = format!("Отрезок {} — {}", subs::stamp(start), subs::stamp(start + length));
+                            let mut range = crate::tf!("Отрезок {} — {}", subs::stamp(start), subs::stamp(start + length));
                             if self.source.local_file().is_none() {
                                 if let Some(bytes) = self.video_bytes {
                                     let size = (bytes as f64 * (length / index.transcript.duration).min(1.)).ceil() as u64;
-                                    range += &format!(" · загрузка ≈ {}", crate::app::download_size(size));
+                                    range += &crate::tf!(" · загрузка ≈ {}", crate::app::download_size(size));
                                 } else {
-                                    range += " · размер загрузки неизвестен";
+                                    range += crate::t(" · размер загрузки неизвестен");
                                 }
                             }
                             w::label(ui, p, range, w::T_HINT, true);
                             if self.source.local_file().is_some() {
-                                let label = if self.preview.is_some() { "Остановить звук" } else { "Прослушать фразу" };
+                                let label = if self.preview.is_some() { crate::t("Остановить звук") } else { crate::t("Прослушать фразу") };
                                 if w::button_dim(ui, p, label, Kind::Soft, available, true).clicked() && available {
                                     let from = (a - 0.18).max(0.0);
                                     let to = (b + 0.18).min(index.transcript.duration);
@@ -563,10 +563,10 @@ impl Dialog {
                     ui.add(egui::ProgressBar::new(fraction).text(label));
                     ctx.request_repaint_after(Duration::from_millis(120));
                 } else if eng.is_busy() {
-                    w::label(ui, p, "Дождись завершения текущей задачи.", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Дождись завершения текущей задачи."), w::T_HINT, true);
                 }
                 if self.saved.is_some() {
-                    w::label(ui, p, "Клип сохранён.", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Клип сохранён."), w::T_HINT, true);
                 }
                 if let Some(item)=&self.retry {
                     retry=item.ui(ui,p,available);
@@ -607,7 +607,7 @@ impl Dialog {
         if retry && let Some(item)=self.retry.clone() {
             let (tx,rx)=mpsc::channel();
             self.job=Some(rx);
-            *self.progress.lock().unwrap()=("Обновляю библиотеку".into(),0.);
+            *self.progress.lock().unwrap()=(crate::t("Обновляю библиотеку").into(),0.);
             eng.start(move |e|{let _=tx.send(Finished::Clip(Ok(Box::new(item.register(&e)))));});
         }
         !(close || (!working && modal.should_close()))
@@ -674,9 +674,9 @@ fn audio_source(eng: &Engine, source: &Source, work: &Path, report: &dyn Fn(Stri
     let path = match source {
         Source::Twitch(id) => {
             let (video, audio) = crate::twitch::vod_urls(id, 480)?;
-            let url = audio.or(video).ok_or("У записи нет доступного потока.")?;
+            let url = audio.or(video).ok_or(crate::t("У записи нет доступного потока."))?;
             let path = work.join("audio.mka");
-            report("Скачиваю звук записи…".into(), 0.05);
+            report(crate::t("Скачиваю звук записи…").into(), 0.05);
             let args = ["-rw_timeout", crate::ff::RW_TIMEOUT, "-user_agent", crate::ff::UA,
                 "-i", &url, "-map", "0:a:0", "-vn", "-c:a", "copy", &path.to_string_lossy()];
             let result = crate::ff::run_stoppable(&args, &eng.stop, Duration::from_secs(8 * 60 * 60));
@@ -687,9 +687,9 @@ fn audio_source(eng: &Engine, source: &Source, work: &Path, report: &dyn Fn(Stri
         }
         Source::YouTube(url) | Source::FileOrUrl(url) => {
             crate::extra::ensure_ytdlp(&|label| report(label, 0.03))?;
-            report("Скачиваю звук записи…".into(), 0.05);
+            report(crate::t("Скачиваю звук записи…").into(), 0.05);
             crate::extra::yt_audio(url, work, &eng.stop, |fraction| {
-                report("Скачиваю звук записи…".into(), 0.05 + fraction * 0.15);
+                report(crate::t("Скачиваю звук записи…").into(), 0.05 + fraction * 0.15);
             })?
         }
     };
@@ -704,11 +704,11 @@ fn prepare(eng: &Engine, source: &Source, quality: &str, lang: &str, cache: &Pat
 fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quality: &str, lang: &str, cache: &Path, report: &dyn Fn(String, f64)) -> Result<(Transcript, bool), String> {
     version.verify(source)?;
     if let Some(text) = store::read_json::<Transcript>(cache).filter(valid_cache) {
-        report("Расшифровка найдена".into(), 1.0);
+        report(crate::t("Расшифровка найдена").into(), 1.0);
         return Ok((text, true));
     }
     if eng.stopped() {
-        return Err("Распознавание остановлено.".into());
+        return Err(crate::t("Распознавание остановлено.").into());
     }
     crate::ff::ensure_ffmpeg(&|label| report(label, 0.02))?;
     let work = Temporary::new()?;
@@ -716,10 +716,10 @@ fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quali
     let path = path.to_string_lossy();
     let (duration, _, has_audio) = crate::ff::probe(&path);
     if !has_audio {
-        return Err("В записи нет звуковой дорожки.".into());
+        return Err(crate::t("В записи нет звуковой дорожки.").into());
     }
     if !duration.is_finite() || duration < 0.05 {
-        return Err("Не удалось определить длительность записи.".into());
+        return Err(crate::t("Не удалось определить длительность записи.").into());
     }
 
     let words = subs::transcribe_range(&path,0.0,duration,quality,lang,&eng.stop,&|msg,progress|{
@@ -730,10 +730,10 @@ fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quali
     if let Some(dir) = cache.parent() {
         match std::fs::create_dir_all(dir).and_then(|_| store::write_json(cache, &text)) {
             Ok(()) => crate::storage::remember(cache),
-            Err(err) => eng.log(format!("Расшифровка готова, кэш не записан: {err}")),
+            Err(err) => eng.log(crate::tf!("Расшифровка готова, кэш не записан: {err}")),
         }
     }
-    report("Расшифровка готова".into(), 1.0);
+    report(crate::t("Расшифровка готова").into(), 1.0);
     Ok((text, false))
 }
 
@@ -783,7 +783,7 @@ fn save_labeled_clip(eng:&Engine,source:&Source,version:&SourceVersion,cfg:&Conf
     clip.remember_source_audio(track);
     claim_search_outputs(&mut clip)?;
 
-    report("Добавляю видео в библиотеку".into(), 0.99);
+    report(crate::t("Добавляю видео в библиотеку").into(), 0.99);
     Ok(clip)
 }
 
@@ -832,7 +832,7 @@ fn render_verified(
     version.verify(source)?;
     let (start, length) = window;
     if !start.is_finite() || start < 0. || !length.is_finite() || length<=0. {
-        return Err("Проверь границы отрезка.".into());
+        return Err(crate::t("Проверь границы отрезка.").into());
     }
     crate::ff::ensure_ffmpeg(&|stage| report(stage, 0.01))?;
     let work = Temporary::new()?;
@@ -842,10 +842,10 @@ fn render_verified(
         match source {
             Source::Twitch(id) => {
                 let (video, _) = crate::twitch::vod_urls(id, cfg.quality)?;
-                (video.ok_or("У записи нет доступного видео.")?, start)
+                (video.ok_or(crate::t("У записи нет доступного видео."))?, start)
             }
             Source::YouTube(url) | Source::FileOrUrl(url) => {
-                report("Скачиваю выбранный отрезок…".into(), 0.05);
+                report(crate::t("Скачиваю выбранный отрезок…").into(), 0.05);
                 let path = crate::extra::cut_url(url, start, length, &work.0.join("moment.mp4"), cfg.quality, &eng.stop, true)?;
                 (path.to_string_lossy().into_owned(), 0.0)
             }
@@ -858,24 +858,24 @@ fn render_verified(
     version.verify(source)?;
     crate::ff::slice_exact_on_track(&media, (trim_start, length), &horiz, vertical.then_some((&vert, cfg.vertical_mode.as_str())),
         &mut gpu, &eng.stop, track.filter(|_| source.local_file().is_some()),
-        |v| report("Сохраняю выбранный клип…".into(), 0.28 + 0.69 * v))?;
+        |v| report(crate::t("Сохраняю выбранный клип…").into(), 0.28 + 0.69 * v))?;
     if eng.stopped() {
-        return Err("Сохранение клипа остановлено.".into());
+        return Err(crate::t("Сохранение клипа остановлено.").into());
     }
     let duration = crate::ff::video_duration_hint(&horiz.to_string_lossy())
         .unwrap_or_else(|| crate::ff::media_duration(&horiz.to_string_lossy()));
     if !duration.is_finite() || duration <= 0.0 {
-        return Err("У сохранённого клипа нет кадров видео.".into());
+        return Err(crate::t("У сохранённого клипа нет кадров видео.").into());
     }
     let tolerance=(length*0.1).clamp(1.0/30.0,0.30);
     if require_full_range && duration + tolerance < length {
-        return Err("Исходная запись оказалась короче выбранного отрезка. Проверь её длительность.".into());
+        return Err(crate::t("Исходная запись оказалась короче выбранного отрезка. Проверь её длительность.").into());
     }
     if vertical && require_full_range {
         let output=crate::ff::video_duration_hint(&vert.to_string_lossy())
             .unwrap_or_else(||crate::ff::media_duration(&vert.to_string_lossy()));
         if !output.is_finite() || output<=0. || output+tolerance<length {
-            return Err("Вертикальная версия оказалась короче выбранного отрезка.".into());
+            return Err(crate::t("Вертикальная версия оказалась короче выбранного отрезка.").into());
         }
     }
     version.verify(source)?;
@@ -884,7 +884,7 @@ fn render_verified(
     let horiz_out = if cfg.format == "vertical" {
         let originals = base.parent().unwrap_or(Path::new(".")).join("исходники");
         std::fs::create_dir_all(&originals).map_err(|e| e.to_string())?;
-        originals.join(Path::new(&base).with_extension("mp4").file_name().ok_or("У файла нет имени.")?)
+        originals.join(Path::new(&base).with_extension("mp4").file_name().ok_or(crate::t("У файла нет имени."))?)
     } else {
         base.with_extension("mp4")
     };
@@ -903,7 +903,7 @@ fn render_verified(
     let mut written = Vec::<store::OwnedMedia>::new();
     for (temp,to) in staged {
         let result=version.verify(source).and_then(|_|{
-            if eng.stopped() {return Err("Сохранение клипа остановлено.".into());}
+            if eng.stopped() {return Err(crate::t("Сохранение клипа остановлено.").into());}
             temp.publish_new(to).map_err(|e|store::disk_hint(&e))
         });
         if let Err(err)=result {

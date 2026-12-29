@@ -71,7 +71,7 @@ struct Form { draft:String, saved:String, error:String }
 
 pub fn controls(ui:&mut egui::Ui,p:&Pal) {
     let count=CURRENT.read().unwrap_or_else(|e|e.into_inner()).as_ref().map(|list|list.lines.len()).unwrap_or_default();
-    let label=if count==0 {"Свои слова для сигнала".into()} else {format!("Свои слова для сигнала · {count}")};
+    let label=if count==0 {crate::t("Свои слова для сигнала").into()} else {crate::tf!("Свои слова для сигнала · {count}")};
     egui::CollapsingHeader::new(egui::RichText::new(label).font(w::fb(w::T_TEXT)).color(p.text))
         .id_salt("personal-word-list").show(ui,|ui|{
             let id=ui.make_persistent_id("personal-word-list-edit");
@@ -81,9 +81,9 @@ pub fn controls(ui:&mut egui::Ui,p:&Pal) {
                     Err(error)=>Form{error:error.clone(),..Default::default()}
                 }
             });
-            w::wrap(ui,p,"Через запятую или с новой строки. Например, спойлер* скроет «спойлер» и «спойлеры».",w::T_HINT,true);
+            w::wrap(ui,p,crate::t("Через запятую или с новой строки. Например, спойлер* скроет «спойлер» и «спойлеры»."),w::T_HINT,true);
             if crate::w::edit_field(ui,p,true,egui::TextEdit::multiline(&mut form.draft).desired_rows(3).desired_width(ui.available_width())
-                .hint_text("Слово или начало слова со *")).changed() {form.error.clear();}
+                .hint_text(crate::t("Слово или начало слова со *"))).changed() {form.error.clear();}
             let dirty=form.saved!=form.draft;
             ui.horizontal_wrapped(|ui|{
                 if w::button_dim(ui,p,"Сохранить слова",Kind::Accent,dirty,false).clicked() && dirty {
@@ -98,8 +98,8 @@ pub fn controls(ui:&mut egui::Ui,p:&Pal) {
                 }
                 if dirty && w::button(ui,p,"Отменить",Kind::Soft).clicked(){form.draft=form.saved.clone();form.error.clear();}
             });
-            if !form.error.is_empty(){ui.label(egui::RichText::new(&form.error).color(p.danger));}
-            else if !dirty {w::wrap(ui,p,"Список действует для всех клипов. Нажми «Запикать мат», чтобы добавить найденные сигналы.",w::T_HINT,true);}
+            if !form.error.is_empty(){ui.label(egui::RichText::new(crate::t(&form.error)).color(p.danger));}
+            else if !dirty {w::wrap(ui,p,crate::t("Список действует для всех клипов. Нажми «Запикать мат», чтобы добавить найденные сигналы."),w::T_HINT,true);}
             ui.data_mut(|d|d.insert_temp(id,form));
         });
 }

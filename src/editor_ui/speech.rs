@@ -69,10 +69,10 @@ impl EditorUi {
     pub(super) fn visual_review_note(&self, mode: analysis_scope::VisualMode) -> Option<&'static str> {
         match &self.e.visual_coverage {
             Some(coverage) if !coverage.is_current(&self.e, mode) => Some(
-                "Исходник, отрезок, раскладка или режим изменились. Прежние области сохранены, но актуальная 18+ проверка ещё не пройдена.",
+                crate::t("Исходник, отрезок, раскладка или режим изменились. Прежние области сохранены, но актуальная 18+ проверка ещё не пройдена."),
             ),
             None if self.e.blurs.iter().any(|b| b.auto) => Some(
-                "Прежние области сохранены. Нет подтверждения, что 18+ проверка покрыла текущий отрезок.",
+                crate::t("Прежние области сохранены. Нет подтверждения, что 18+ проверка покрыла текущий отрезок."),
             ),
             _ => None,
         }
@@ -86,7 +86,7 @@ impl EditorUi {
             !tag.belongs_to(current.as_ref()) && self.e.ranges.iter().any(|r| tag.identifies(&self.e, r))
         }) {
             Some(
-                "Некоторые сигналы относятся к прежней озвучке. Они не удалены: проверь эти участки на текущей дорожке.",
+                crate::t("Некоторые сигналы относятся к прежней озвучке. Они не удалены: проверь эти участки на текущей дорожке."),
             )
         } else if self
             .e
@@ -95,12 +95,12 @@ impl EditorUi {
             .is_some_and(|o| !o.matches_track(&self.e))
         {
             Some(
-                "Субтитры и уже добавленные сигналы сохранены. Они могли относиться к прежней озвучке, проверь их. Для автоматических подсказок распознай текущую дорожку.",
+                crate::t("Субтитры и уже добавленные сигналы сохранены. Они могли относиться к прежней озвучке, проверь их. Для автоматических подсказок распознай текущую дорожку."),
             )
         } else if (!self.e.words.is_empty() || self.e.speech_origin.is_some())
             && self.cached_transcript().is_none()
         {
-            Some("Нет подтверждённого распознавания для всего отрезка. Субтитры и сигналы не менялись.")
+            Some(crate::t("Нет подтверждённого распознавания для всего отрезка. Субтитры и сигналы не менялись."))
         } else {
             None
         }
@@ -164,7 +164,7 @@ impl EditorUi {
             self.timeline_position(),
             Some(0.45),
         );
-        self.say(format!("Сигналов добавлено: {count}. Проверь границы на слух."));
+        self.say(crate::tf!("Сигналов добавлено: {count}. Проверь границы на слух."));
     }
 
     pub(super) fn add_beep(&mut self) {
@@ -217,7 +217,7 @@ impl EditorUi {
     pub(super) fn pick_music(&mut self) {
         let exts: Vec<&str> = [edit::AUD_EXT, edit::VID_EXT].concat();
         let Some(f) = rfd::FileDialog::new()
-            .add_filter("Аудио и видео", &exts)
+            .add_filter(crate::t("Аудио и видео"), &exts)
             .pick_file()
         else {
             return;
@@ -225,7 +225,7 @@ impl EditorUi {
         let path = f.to_string_lossy().to_string();
         let (dur, _, has_sound) = crate::ff::probe(&path);
         if !has_sound {
-            self.say("В этом файле нет звука. Выбери другой.");
+            self.say(crate::t("В этом файле нет звука. Выбери другой."));
             return;
         }
         self.add_sound(path, dur);

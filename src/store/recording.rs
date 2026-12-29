@@ -81,7 +81,7 @@ impl Clip {
             return RecordingCheck::Ready;
         }
         self.remember_recording(&current);
-        RecordingCheck::Legacy(format!(
+        RecordingCheck::Legacy(crate::tf!(
             "Для этого клипа нет данных о прежней записи. Убедись, что это исходный файл.\n{path}"
         ))
     }

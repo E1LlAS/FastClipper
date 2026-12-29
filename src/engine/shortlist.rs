@@ -49,12 +49,12 @@ pub(super) fn model(e: &Engine, enabled: bool) -> Option<Shortlist> {
     if !enabled || e.stopped() {
         return None;
     }
-    e.progress("Проверяю локальную модель Qwen…", 0.);
+    e.progress(crate::t("Проверяю локальную модель Qwen…"), 0.);
     match Shortlist::open(&e.stop) {
         Ok(m) => Some(m),
         Err(reason) => {
             if !e.stopped() {
-                e.log(format!(
+                e.log(crate::tf!(
                     "Отбор Qwen недоступен. {reason} Использую обычную оценку."
                 ));
             }
@@ -97,7 +97,7 @@ pub(super) fn review_viewers(
             break;
         }
         e.progress(
-            format!("Qwen · клип зрителей {} из {n}", i + 1),
+            crate::tf!("Qwen · клип зрителей {} из {n}", i + 1),
             i as f64 / n.max(1) as f64,
         );
         c.4 = model
@@ -107,7 +107,7 @@ pub(super) fn review_viewers(
     }
     clips.sort_by_key(|r| Reverse(order(r.0, r.4.as_ref())));
     if !e.stopped() {
-        e.log(format!("Клипы зрителей · Qwen оценила {assessed} из {n}. Остальные сохраню по первичной оценке, если останутся места."));
+        e.log(crate::tf!("Клипы зрителей · Qwen оценила {assessed} из {n}. Остальные сохраню по первичной оценке, если останутся места."));
     }
 }
 
@@ -328,13 +328,13 @@ impl Selection<'_> {
                 || !rows.iter().all(|c| c.valid(length))
                 || rows.iter().map(|r| r.event).collect::<HashSet<_>>().len() != rows.len()
             {
-                return Err("Повреждён список моментов. Начни разбор заново.".into());
+                return Err(crate::t("Повреждён список моментов. Начни разбор заново.").into());
             }
             rows
         } else {
             if cp.saving() {
                 return Err(
-                    "Не найден список уже сохранённых моментов. Начни разбор заново.".into(),
+                    crate::t("Не найден список уже сохранённых моментов. Начни разбор заново.").into(),
                 );
             }
             let cap = limit(cfg.vod_top, model.is_some());
@@ -371,7 +371,7 @@ impl Selection<'_> {
         };
         let n = rows.len();
         if n == 0 {
-            e.log(format!(
+            e.log(crate::tf!(
                 "С выбранным порогом {} моментов не найдено.",
                 cfg.min_score
             ));
@@ -388,11 +388,11 @@ impl Selection<'_> {
                 continue;
             }
             if !space(work) || !store::neural() {
-                e.log("Недостаточно места для временных проб или оценка выключена. Продолжаю по имеющимся оценкам.");
+                e.log(crate::t("Недостаточно места для временных проб или оценка выключена. Продолжаю по имеющимся оценкам."));
                 break;
             }
             e.progress(
-                format!("Qwen · временный фрагмент {} из {n}", i + 1),
+                crate::tf!("Qwen · временный фрагмент {} из {n}", i + 1),
                 i as f64 / n as f64,
             );
             let transcript =
@@ -427,7 +427,7 @@ impl Selection<'_> {
         drop(model.take());
         let assessed = rows.iter().filter(|r| r.review.is_some()).count();
         if cfg.smart_selection && !e.stopped() {
-            e.log(format!("Qwen · оценено {assessed} из {n}. Сохраняю до {target} лучших. Для неоценённых доступен первичный балл."));
+            e.log(crate::tf!("Qwen · оценено {assessed} из {n}. Сохраняю до {target} лучших. Для неоценённых доступен первичный балл."));
         }
         rows.sort_by_key(|r| Reverse(order(r.score, r.review.as_ref())));
         // A crash between publication and the checkpoint write must not result
@@ -450,7 +450,7 @@ impl Selection<'_> {
                 continue;
             }
             e.progress(
-                format!("Сохраняю момент {} из {target}", cp.count() + 1),
+                crate::tf!("Сохраняю момент {} из {target}", cp.count() + 1),
                 cp.count() as f64 / target as f64,
             );
             if !rows[i].checked_words
@@ -475,7 +475,7 @@ impl Selection<'_> {
                     if e.stopped() {
                         return Err("остановлено".into());
                     }
-                    e.log(format!("Момент {} пропущен. {why}", stamp(c.start)));
+                    e.log(crate::tf!("Момент {} пропущен. {why}", stamp(c.start)));
                     failures += 1;
                     continue;
                 }
@@ -504,13 +504,13 @@ impl Selection<'_> {
                     if e.stopped() {
                         return Err("остановлено".into());
                     }
-                    e.log(format!("Момент {} не сохранился. {why}", stamp(c.start)));
+                    e.log(crate::tf!("Момент {} не сохранился. {why}", stamp(c.start)));
                     failures += 1;
                 }
             }
         }
         if cp.count() < target && failures > 0 {
-            return Err(format!(
+            return Err(crate::tf!(
                 "Сохранено {} из {target}. Разбор можно продолжить в окне записи.",
                 cp.count()
             ));

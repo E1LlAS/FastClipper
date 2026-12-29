@@ -45,8 +45,7 @@ impl App {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(TG_CHANNEL));
                         }
 
-                        // The OBS command never moves on connect, when the buffer
-                        // starts, or on entering a different section of the app.
+                        // Configured OBS controls keep the same width when the buffer starts.
                         let row: Vec<&str> = TAB_ORDER.iter().map(|&i| TABS[i]).collect();
                         let native = w::seg_width(ui, &row);
                         let stream_overlay = streamers_use_overlay(ui.ctx().content_rect().width());
@@ -94,7 +93,7 @@ impl App {
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
                             let r = w::button_exact(&mut stream, p, "Стримеры", Kind::Soft, stream_width)
-                                .on_hover_text("Открыть список стримеров, не сжимая рабочую область");
+                                .on_hover_text(crate::t("Открыть список стримеров, не сжимая рабочую область"));
                             if std::mem::take(&mut self.compact_streamers_refocus) {
                                 r.request_focus();
                             }
@@ -133,7 +132,7 @@ impl App {
                         } else {
                             let before = self.tab;
                             let combo = egui::ComboBox::from_id_salt("narrow_tabs")
-                                .selected_text(TABS[before])
+                                .selected_text(crate::t(TABS[before]))
                                 .width((room - 7.).clamp(74., 230.))
                                 .show_combo(ui, |ui| {
                                     for &tab in TAB_ORDER {
@@ -147,7 +146,7 @@ impl App {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::ComboBox,
                                     true,
-                                    format!("Раздел: {}", TABS[before]),
+                                    crate::tf!("Раздел: {}", crate::t(TABS[before])),
                                 )
                             });
                         }
@@ -175,7 +174,7 @@ impl App {
     /// Плашка с итогом действия: по центру под карточкой вкладки, сама гаснет через несколько секунд.
     pub(super) fn obs_button_hidden_notice(&mut self, now: f64) {
         self.toast = Some(Toast {
-            text: "Кнопка скрыта. Вернуть её можно в «Настройки → OBS Studio».".into(),
+            text: crate::t("Кнопка скрыта. Вернуть её можно в «Настройки → OBS Studio».").into(),
             kind: 0,
             t0: now,
             action: Some(ToastAction::RestoreObsButton),
@@ -238,7 +237,7 @@ impl App {
                         if std::path::Path::new(&file).is_file() {
                             reveal(&file);
                         } else {
-                            self.say_hint("Не удалось найти готовый файл. Проверь папку экспорта.");
+                            self.say_hint(crate::t("Не удалось найти готовый файл. Проверь папку экспорта."));
                         }
                         return;
                     }
@@ -278,8 +277,8 @@ impl App {
                 self.obs_quick.close();
                 self.open_editor(Some(clip), now);
             }
-            Some(None) => self.say_hint("Этого повтора уже нет в библиотеке."),
-            None => self.say_hint("Библиотека обновляется. Повтори попытку через секунду."),
+            Some(None) => self.say_hint(crate::t("Этого повтора уже нет в библиотеке.")),
+            None => self.say_hint(crate::t("Библиотека обновляется. Повтори попытку через секунду.")),
         }
     }
 
@@ -327,10 +326,10 @@ impl App {
                                     (c.streamers.len(), c.streamers.iter().filter(|s| s.watch).count())
                                 });
                                 match (all, on) {
-                                    (0, _) => "Чтобы следить за эфиром, добавь канал в панели «Стримеры»."
+                                    (0, _) => crate::t("Чтобы следить за эфиром, добавь канал в панели «Стримеры».")
                                         .to_string(),
-                                    (_, 0) => "Слежение отключено.".to_string(),
-                                    _ => format!("Слежу за каналами · {on}"),
+                                    (_, 0) => crate::t("Слежение отключено.").to_string(),
+                                    _ => crate::tf!("Слежу за каналами · {on}"),
                                 }
                             };
                             ui.add(
@@ -352,7 +351,7 @@ impl App {
                     if t > 0.01 {
                         ui.multiply_opacity(t);
                         ui.label(
-                            egui::RichText::new(format!("Этап · {:.0}%", self.progress * 100.0))
+                            egui::RichText::new(crate::tf!("Этап · {:.0}%", self.progress * 100.0))
                                 .font(w::f(w::T_HINT))
                                 .color(p.muted),
                         );

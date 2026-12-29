@@ -5,22 +5,22 @@ fn state_line(row: &Streamer, status: Option<&LiveStatus>) -> String {
     if !row.watch {
         return match status {
             Some(live) if live.live => {
-                format!("В эфире · {} зр. · слежение выключено", human(live.viewers))
+                crate::tf!("В эфире · {} зр. · слежение выключено", human(live.viewers))
             }
-            _ => "Не слежу".to_owned(),
+            _ => crate::t("Не слежу").to_owned(),
         };
     }
     match status {
         Some(live) if live.live => {
             let state = match live.chat.filter(|_| live.rec) {
                 Some(chat) => chat,
-                None if live.rec => "В эфире",
-                None => "Подключаюсь",
+                None if live.rec => crate::t("В эфире"),
+                None => crate::t("Подключаюсь"),
             };
-            format!("{state} · {} зр.", human(live.viewers))
+            crate::tf!("{state} · {} зр.", human(live.viewers))
         }
-        Some(_) => "Жду эфира".to_owned(),
-        None => "Проверяю…".to_owned(),
+        Some(_) => crate::t("Жду эфира").to_owned(),
+        None => crate::t("Проверяю…").to_owned(),
     }
 }
 
@@ -32,13 +32,13 @@ fn watch(ui: &mut Ui, p: &Pal, row: &Streamer) -> Option<(String, bool)> {
             egui::Role::CheckBox,
             resp.enabled(),
             on,
-            format!("Следить за эфиром {}", crate::kick::show(&row.login)),
+            crate::tf!("Следить за эфиром {}", crate::kick::show(&row.login)),
         )
     });
     let tip = if row.watch {
-        "Слежение за этим каналом включено. Нажми, чтобы выключить автоматический поиск клипов только на нём."
+        crate::t("Слежение за этим каналом включено. Нажми, чтобы выключить автоматический поиск клипов только на нём.")
     } else {
-        "Слежение за этим каналом выключено. Включи, чтобы автоматически сохранять моменты его эфиров."
+        crate::t("Слежение за этим каналом выключено. Включи, чтобы автоматически сохранять моменты его эфиров.")
     };
     resp.on_hover_text(tip).changed().then(|| (row.login.clone(), on))
 }
@@ -47,7 +47,7 @@ fn more(ui: &mut Ui, p: &Pal) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(29., w::CTL_H), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), "Действия с каналом")
+        egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), crate::t("Действия с каналом"))
     });
     let hovered = w::glide(ui, resp.id.with("ink"), f32::from(resp.hovered()), 0.1);
     let paint = ui.painter();
@@ -69,7 +69,7 @@ fn more(ui: &mut Ui, p: &Pal) -> egui::Response {
         let rise = 4. * u * (1. - u);
         paint.circle_filled(r.center() + vec2(dx, -3.2 * rise * rise), 1.55, w::lerp(p.muted, p.text, hovered));
     }
-    resp.on_hover_text("Добавить на рабочий стол или убрать канал из списка")
+    resp.on_hover_text(crate::t("Добавить на рабочий стол или убрать канал из списка"))
 }
 
 fn identity(
@@ -162,14 +162,14 @@ impl App {
             let first = w::button_exact(ui, p, a, Kind::Soft, share);
             let second = w::button_exact(ui, p, b, Kind::Soft, room - share);
             if youtube {
-                if first.on_hover_text("Открыть канал на YouTube").clicked() {
+                if first.on_hover_text(crate::t("Открыть канал на YouTube")).clicked() {
                     ui.ctx()
                         .open_url(egui::OpenUrl::new_tab(crate::youtube_live::channel_url(
                             &row.login,
                         )));
                 }
                 if second
-                    .on_hover_text("Показать клипы этого канала в библиотеке")
+                    .on_hover_text(crate::t("Показать клипы этого канала в библиотеке"))
                     .clicked()
                 {
                     self.lists[0].search = row.login.clone();
@@ -179,14 +179,14 @@ impl App {
                 }
             } else {
                 if first
-                    .on_hover_text("Выбрать период и скачать лучшие клипы зрителей этого канала")
+                    .on_hover_text(crate::t("Выбрать период и скачать лучшие клипы зрителей этого канала"))
                     .clicked()
                 {
                     self.compact_streamers_open = false;
                     self.ask_ready(Some(row.login.clone()));
                 }
                 if second
-                    .on_hover_text("Показать прошедшие эфиры этого канала")
+                    .on_hover_text(crate::t("Показать прошедшие эфиры этого канала"))
                     .clicked()
                 {
                     self.vod_login = row.login.clone();
@@ -201,7 +201,7 @@ impl App {
         let (mut streamers, folded, shared_live) =
             self.cfg(|c| (c.streamers.clone(), c.folded_cards.clone(), c.shared_live));
         if streamers.is_empty() {
-            w::wrap(ui, p, "Добавь канал с Twitch, Kick или YouTube.", w::T_HINT, true);
+            w::wrap(ui, p, crate::t("Добавь канал с Twitch, Kick или YouTube."), w::T_HINT, true);
             return;
         }
         let status = self.eng.status.lock().unwrap().clone();
@@ -271,9 +271,9 @@ impl App {
                         let hit = identity(ui, p, row, name, &detail, group_live, width, Some(expand))
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         let action = if closed {
-                            "Развернуть"
+                            crate::t("Развернуть")
                         } else {
-                            "Свернуть"
+                            crate::t("Свернуть")
                         };
                         hit.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -283,13 +283,13 @@ impl App {
                             )
                         });
                         hit.context_menu(|ui| {
-                            if ui.fc_button("На рабочий стол…").clicked() {
+                            if ui.fc_button(crate::t("На рабочий стол…")).clicked() {
                                 self.pin_channel(&row.login);
                                 ui.close();
                             }
                         });
                         if hit
-                            .on_hover_text(format!("{name} · {detail}\n{action} карточку"))
+                            .on_hover_text(crate::tf!("{name} · {detail}\n{action} карточку"))
                             .clicked()
                         {
                             self.remove_ask = None;
@@ -303,7 +303,7 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if removing {
                                 if w::button(ui, p, "Удалить?", Kind::Danger)
-                                    .on_hover_text("Убрать канал из списка. Клипы сохранятся.")
+                                    .on_hover_text(crate::t("Убрать канал из списка. Клипы сохранятся."))
                                     .clicked()
                                 {
                                     remove = Some(row.login.clone());
@@ -316,18 +316,18 @@ impl App {
                             egui::Popup::menu(&menu)
                                 .align(egui::RectAlign::BOTTOM_END)
                                 .show(|ui| {
-                                    if ui.fc_button("На рабочий стол…").clicked() {
+                                    if ui.fc_button(crate::t("На рабочий стол…")).clicked() {
                                         self.pin_channel(&row.login);
                                         ui.close();
                                     }
                                     let label = if others.is_some() {
-                                        "Убрать площадки…"
+                                        crate::t("Убрать площадки…")
                                     } else {
-                                        "Убрать канал…"
+                                        crate::t("Убрать канал…")
                                     };
                                     if ui
                                         .fc_button(label)
-                                        .on_hover_text("Клипы останутся в библиотеке")
+                                        .on_hover_text(crate::t("Клипы останутся в библиотеке"))
                                         .clicked()
                                     {
                                         if others.is_some() {
@@ -340,9 +340,9 @@ impl App {
                                 });
                             let own = !shared_live && row.live.is_some();
                             let hint = if own {
-                                "Площадки и личные настройки эфира"
+                                crate::t("Площадки и личные настройки эфира")
                             } else {
-                                "Площадки и общие настройки эфира"
+                                crate::t("Площадки и общие настройки эфира")
                             };
                             if w::button_compact(
                                 ui,

@@ -29,15 +29,15 @@ impl Target{
     }
     pub(crate) fn action(self)->&'static str {
         match self{
-            Editor=>"Открыть в редакторе",Clips=>"Добавить в клипы",Desktop=>"Добавить на рабочий стол",
-            Timeline=>"Вставить видео у курсора",Media=>"Добавить поверх видео",Stock=>"Установить фоновое видео",
-            Music=>"Добавить звук",Subtitles=>"Импортировать субтитры",
+            Editor=>crate::t("Открыть в редакторе"),Clips=>crate::t("Добавить в клипы"),Desktop=>crate::t("Добавить на рабочий стол"),
+            Timeline=>crate::t("Вставить видео у курсора"),Media=>crate::t("Добавить поверх видео"),Stock=>crate::t("Установить фоновое видео"),
+            Music=>crate::t("Добавить звук"),Subtitles=>crate::t("Импортировать субтитры"),
         }
     }
     pub(crate) fn formats(self)->&'static str {
         match self {
-            Timeline=>"видео, аудио, изображения, GIF, SRT или VTT", Media=>"PNG, JPG, WebP, GIF, TGS или видео",
-            Stock=>"MP4, MOV, MKV или WebM", Music=>"аудио или видео со звуком", Subtitles=>"SRT или VTT",_=>"видеофайлы",
+            Timeline=>crate::t("видео, аудио, изображения, GIF, SRT или VTT"), Media=>crate::t("PNG, JPG, WebP, GIF, TGS или видео"),
+            Stock=>crate::t("MP4, MOV, MKV или WebM"), Music=>crate::t("аудио или видео со звуком"), Subtitles=>crate::t("SRT или VTT"),_=>crate::t("видеофайлы"),
         }
     }
     pub(crate) fn single(self)->bool{matches!(self,Music|Subtitles|Stock)}
@@ -91,16 +91,16 @@ impl EditorUi{
     }
     pub(crate) fn confirm_drop(&self,target:Target)->Option<&'static str>{
         match target {
-            Editor if !self.e.path.is_empty() && self.draft_baseline!=draft_stamp(&self.e,&self.desc)=>Some("В проекте есть правки. Сохранить их в черновике и открыть выбранное видео?"),
-            Subtitles if !self.e.subs.is_empty()=>Some("Заменить текущие субтитры? Предыдущие фразы можно вернуть через «Отменить»."),
-            Music if self.e.music.is_some()=>Some("Заменить добавленную звуковую дорожку?"),
-            Stock if self.e.sdvg&&self.e.stock.is_some()=>Some("Заменить фоновое видео?"),
+            Editor if !self.e.path.is_empty() && self.draft_baseline!=draft_stamp(&self.e,&self.desc)=>Some(crate::t("В проекте есть правки. Сохранить их в черновике и открыть выбранное видео?")),
+            Subtitles if !self.e.subs.is_empty()=>Some(crate::t("Заменить текущие субтитры? Предыдущие фразы можно вернуть через «Отменить».")),
+            Music if self.e.music.is_some()=>Some(crate::t("Заменить добавленную звуковую дорожку?")),
+            Stock if self.e.sdvg&&self.e.stock.is_some()=>Some(crate::t("Заменить фоновое видео?")),
             _=>None,
         }
     }
     pub(crate) fn drop_timeline(&mut self,files:Vec<PathBuf>)->Result<(),String>{
         if self.board.is_none(){self.start_board();}
-        let board=self.board.as_mut().ok_or("Сначала открой видео и выбери место вставки.")?;
+        let board=self.board.as_mut().ok_or(crate::t("Сначала открой видео и выбери место вставки."))?;
         board.insert_files(self.ctx.clone(),files)
     }
     pub(crate) fn on_board(&self)->bool{self.board.is_some()}
@@ -112,7 +112,7 @@ impl EditorUi{
         let msg=match payload{
             Payload::Sound(path,dur)=>{
                 self.add_sound(path,dur);
-                "Аудиодорожка добавлена".to_owned()
+                crate::t("Аудиодорожка добавлена").to_owned()
             }
             Payload::Captions(cues)=>{
                 self.e.subs=cues;
@@ -120,7 +120,7 @@ impl EditorUi{
                 self.e.speech_origin=None;
                 self.censor_matches=None;
                 self.tool=2;self.sub_sel=None;
-                let msg=format!("Импортировано фраз · {}",self.e.subs.len());
+                let msg=crate::tf!("Импортировано фраз · {}",self.e.subs.len());
                 self.sub_note=(msg.clone(),false);
                 msg
             }
@@ -133,7 +133,7 @@ impl EditorUi{
                 self.set_stock_frame(media);
                 self.e.refit();
                 self.tool=4;
-                if matches!(self.e.mode.as_str(),"wide"|"frame"){"Фон добавлен. Чтобы увидеть его, выбери 9:16."}else{"Фоновое видео добавлено"}.to_owned()
+                if matches!(self.e.mode.as_str(),"wide"|"frame"){crate::t("Фон добавлен. Чтобы увидеть его, выбери 9:16.")}else{crate::t("Фоновое видео добавлено")}.to_owned()
             }
             Payload::Overlays(media,files,skipped)=>{
                 let settings=stamp.map(|s|s.banner).unwrap_or_else(||self.banner_settings());
@@ -144,7 +144,7 @@ impl EditorUi{
                     if let Some(i)=self.banner_files.iter().position(|f|Path::new(&m.path).file_name()==Some(std::ffi::OsStr::new(f))){self.banner_pick=i;}
                     self.place_banner(m.path,m.aspect,m.duration,m.sound,&settings);
                 }
-                if skipped==0{format!("Добавлено на видео · {n}")}else{format!("Добавлено · {n}   Пропущено · {skipped}")}
+                if skipped==0{crate::tf!("Добавлено на видео · {n}")}else{crate::tf!("Добавлено · {n}   Пропущено · {skipped}")}
             }
         };
         self.commit_step();
@@ -177,15 +177,15 @@ fn overlay(file:&Path,dir:&Path,stopped:&dyn Fn()->bool)->Result<Overlay,String>
 }
 
 pub(crate) fn prepare(target:Target,files:Vec<PathBuf>,store:&Shared,duration:f64,stopped:impl Fn()->bool)->Result<Payload,String>{
-    let file=files.first().ok_or("Выбери файл.")?;
-    let path=file.to_str().ok_or("Не удалось прочитать имя файла.")?;
-    if stopped(){return Err("Импорт отменён.".into())}
-    if target.single() && files.len()!=1{return Err("Выбери один файл для этой дорожки.".into())}
-    if target.single() && !file.is_file(){return Err("Файл перемещён или недоступен.".into())}
+    let file=files.first().ok_or(crate::t("Выбери файл."))?;
+    let path=file.to_str().ok_or(crate::t("Не удалось прочитать имя файла."))?;
+    if stopped(){return Err(crate::t("Импорт отменён.").into())}
+    if target.single() && files.len()!=1{return Err(crate::t("Выбери один файл для этой дорожки.").into())}
+    if target.single() && !file.is_file(){return Err(crate::t("Файл перемещён или недоступен.").into())}
     match target{
         Music=>{
             let (dur,_,has)=crate::ff::probe(path);
-            if !has || !dur.is_finite() || dur<=0.{return Err("Звук в этом файле не найден.".into())}
+            if !has || !dur.is_finite() || dur<=0.{return Err(crate::t("Звук в этом файле не найден.").into())}
             Ok(Payload::Sound(path.to_owned(),dur))
         }
         Stock=>{
@@ -200,19 +200,19 @@ pub(crate) fn prepare(target:Target,files:Vec<PathBuf>,store:&Shared,duration:f6
             let mut media=Vec::new();
             let mut last_error=None;
             for file in files{
-                if stopped(){return Err("Импорт отменён.".into())}
+                if stopped(){return Err(crate::t("Импорт отменён.").into())}
                 if !file.is_file(){continue}
                 match overlay(&file,&dir,&stopped){
                     Ok(o)=>media.push(o),Err(err)=>last_error=Some(err),
                 }
             }
-            if stopped(){return Err("Импорт отменён.".into())}
-            if media.is_empty(){return Err(last_error.unwrap_or_else(||"Файлы недоступны.".into()))}
+            if stopped(){return Err(crate::t("Импорт отменён.").into())}
+            if media.is_empty(){return Err(last_error.unwrap_or_else(||crate::t("Файлы недоступны.").into()))}
             let skipped=count-media.len();
             let names=list_files(&dir,&[edit::IMG_EXT,edit::VID_EXT,&["gif","apng","tgs"]].concat());
             Ok(Payload::Overlays(media,names,skipped))
         }
-        _=>Err("Выбери подходящую область для импорта.".into()),
+        _=>Err(crate::t("Выбери подходящую область для импорта.").into()),
     }
 }
 

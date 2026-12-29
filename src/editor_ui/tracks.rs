@@ -15,14 +15,14 @@ impl Row {
     fn label(self, auto: bool) -> String {
         let n = self.index.map_or(0, |i| i + 1);
         match self.kind {
-            Lane::Text if n > 0 => format!("Текст {n}"),
-            Lane::Text => "Текст".into(),
-            Lane::Banner if n > 0 => format!("Медиа {n}"),
-            Lane::Banner => "Медиа".into(),
-            Lane::Blur if auto => "18+ авто".into(),
-            Lane::Blur => format!("Размытие {n}"),
-            Lane::Sub => "Субтитры".into(),
-            Lane::Music => "Музыка".into(),
+            Lane::Text if n > 0 => crate::tf!("Текст {n}"),
+            Lane::Text => crate::t("Текст").into(),
+            Lane::Banner if n > 0 => crate::tf!("Медиа {n}"),
+            Lane::Banner => crate::t("Медиа").into(),
+            Lane::Blur if auto => crate::t("18+ авто").into(),
+            Lane::Blur => crate::tf!("Размытие {n}"),
+            Lane::Sub => crate::t("Субтитры").into(),
+            Lane::Music => crate::t("Музыка").into(),
         }
     }
 
@@ -208,9 +208,9 @@ impl EditorUi {
             // At a distant zoom an interval may only fit its number. Keep
             // the lane identifiable even while its first cut is offscreen.
             if p.glass && self.has_scene_lane()
-                && title(logical_rows.bottom() - 28., 24., "Сцены", None, Some('\u{e8c2}'))
+                && title(logical_rows.bottom() - 28., 24., crate::t("Сцены"), None, Some('\u{e8c2}'))
             {
-                self.lane_hint = Some(format!("Сцена {} из {}", self.e.scene + 1, self.e.scenes.len()));
+                self.lane_hint = Some(crate::tf!("Сцена {} из {}", self.e.scene + 1, self.e.scenes.len()));
             }
         }
         let mut auto_label_drawn=false;
@@ -231,7 +231,7 @@ impl EditorUi {
             let rect = Rect::from_center_size(center,vec2(22.,row.rect.height()));
             let response = ui.interact(rect,ui.scope_id().with(("track_grip",t)),Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(
-                egui::Role::Button, response.enabled(), format!("Выбрать дорожку «{}»", row.label(auto)),
+                egui::Role::Button, response.enabled(), crate::tf!("Выбрать дорожку «{}»", row.label(auto)),
             ));
             if response.clicked()
                 && !self.track_selection.suspended && !ui.ctx().text_edit_focused()
@@ -278,9 +278,9 @@ impl EditorUi {
             }
             let response=response.on_hover_cursor(egui::CursorIcon::Grab);
             if sticky {
-                if hot { self.lane_hint=Some("Перетащи дорожку · верхние дорожки рисуются поверх нижних".into()); }
+                if hot { self.lane_hint=Some(crate::t("Перетащи дорожку · верхние дорожки рисуются поверх нижних").into()); }
             } else {
-                response.on_hover_text("Тяни вверх или вниз. Верхние дорожки видны поверх нижних.");
+                response.on_hover_text(crate::t("Тяни вверх или вниз. Верхние дорожки видны поверх нижних."));
             }
         }
         if let Some(t) = self.track_drag {
@@ -330,8 +330,8 @@ pub(super) fn blur_hint(ui:&mut Ui,p:&Pal) {
     let ink = if resp.hovered() || resp.has_focus() {p.text} else {p.muted};
     w::icon_hover_for(ui, r.center(), '\u{e2ce}', 19., ink, resp.id,
         resp.enabled() && (resp.hovered() || resp.has_focus()));
-    let text = "Пока идёт баннер, размываются видео и все дорожки ниже него. Сам баннер и дорожки выше остаются чёткими.\n\nЧтобы текст остался чётким, перетащи его дорожку выше баннера за точки слева. После баннера размытие выключится.";
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, resp.enabled(), "Размытие под баннером"));
+    let text = crate::t("Пока идёт баннер, размываются видео и все дорожки ниже него. Сам баннер и дорожки выше остаются чёткими.\n\nЧтобы текст остался чётким, перетащи его дорожку выше баннера за точки слева. После баннера размытие выключится.");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, resp.enabled(), crate::t("Размытие под баннером")));
     if resp.has_focus() && !resp.hovered() {
         resp.show_tooltip_text(text);
     } else {

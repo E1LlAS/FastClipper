@@ -146,7 +146,7 @@ impl EditorUi {
                     .hover_pos()
                     .is_some_and(|at| scene_row.contains(at))
             {
-                self.lane_hint = Some("Сцены · щелчок: перейти · перетащи границу: изменить время".into());
+                self.lane_hint = Some(crate::t("Сцены · щелчок: перейти · перетащи границу: изменить время").into());
             }
             self.scene_lane(
                 ui,

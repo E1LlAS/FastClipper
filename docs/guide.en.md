@@ -9,6 +9,10 @@
 3. Set the start and end points, check the preview and click **Export MP4** (Экспорт MP4). The arrow next to it opens the other formats.
 4. You can edit another clip during export. Open **Queue** (Очередь) at the top to check progress or open the output folder.
 
+Choose English on first launch or go to **Settings → Appearance → Interface language**.
+
+Click **Share** in the editor to export in the background while you write a title and description. On a finished clip, click **Share** to preview it, choose a cover frame and save it as a JPG. In this version, you upload the video manually.
+
 If Windows reports a missing `MSVCP140.dll` or `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). Video processing needs FFmpeg and FFprobe. If FastClipper reports a missing tool, follow its link to Settings, install the tool and click **Retry import**.
 
 ## Capture a live stream
@@ -61,7 +65,7 @@ Reopen the draft to continue editing. The exported video stays unchanged. **Из
 
 1. Run OBS Studio 28 or later on the same PC. Under **Tools → WebSocket Server Settings**, enable the server and check the port and password.
 2. Under **Settings → Output**, enable Replay Buffer and choose a duration, for example 60 seconds. Apply the changes.
-3. Open **Settings → OBS Studio** in FastClipper. In version 1.1.1.1 you can also click **Подключить OBS** in the upper left. Enter the port and password. Click **Запустить буфер** if the buffer is off.
+3. In FastClipper, open **Settings → OBS Studio**, enter the port and password, and connect. Click **Start buffer** if needed.
 4. After the moment you want to keep, click **OBS · Сохранить 60 с**. Open the clip from the notification or the Clips tab. A buffer that has been running for 20 seconds can only save those 20 seconds.
 
 You can save a replay without going live. Configure automatic replays, the shortcut and the toolbar button separately under **Settings → OBS Studio**.

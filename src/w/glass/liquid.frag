@@ -9,6 +9,7 @@ uniform vec4 box;         // center and half size in points
 uniform vec4 motion;      // point influence, hold, release phase, activation
 uniform vec4 pointer;     // light and contact in normalized local coordinates
 uniform vec4 flow;        // delayed point, lift, response (shift, lens, inertia)
+uniform vec4 dye;         // local pigment, zero alpha keeps ordinary glass
 uniform vec4 settings;    // sample LOD, radius, selection or surface depth, contact shadow
 uniform int kind;         // -2 panel, -1 wall, 0 field, 2 prism, 4 switch, 5 sphere, 6 thumb, 7 tab, 8 mascot, 9 notification
 const vec3 one=vec3(1.);
@@ -123,6 +124,15 @@ vec2 carriedScene(vec2 point, float edgePt, float over, float hold){
   vec2 limit=max(vec2(1.),min(halfSpan*.86,vec2(66.,32.)));
   return clamp(amount,-limit,limit)*over;
 }
+// Optical density follows the refracted wallpaper. Only its brightness
+// modulates the pigment, so a blue wallpaper cannot turn a red pane purple.
+vec3 stained(vec3 ray, float polish, float light){
+ float scene=sat((lum(ray)-grade.x)/max(.26,grade.w-grade.x));
+ float bright=step(.5,max(max(dye.r,dye.g),dye.b));
+ vec3 base=mix(dye.rgb*(.957+.075*scene),dye.rgb,bright*.21);
+ float sheen=mix(.013+.102*scene,.058*scene,bright)+light;
+ return mix(base,one,sat(sheen+polish));
+}
 void main(){
  if(kind==-1){color=grade.z*vec4(displayTone(sampleScene(pixel,0.)),1.);return;}
  if(kind==-2){
@@ -132,12 +142,14 @@ void main(){
    // Enter and leave the bevel on the same ray as the bare wallpaper.
    float boundary=sat(-sd/max(1.,min(9.,settings.y)));
    vec2 norm=outward(pixel-box.xy,box.zw,settings.y);
-   vec2 contact=norm*sq(4.*boundary*(1.-boundary))*.92;
+   vec2 contact=norm*sq(4.*boundary*(1.-boundary))*mix(.92,3.8,dye.a);
    // The pane remains the wallpaper. Only its curved edge redirects light.
-   vec3 base=displayTone(sampleScene(pixel-contact*(1.+settings.z),.1));
+   vec3 ray=sampleScene(pixel-contact*(1.+settings.z),.1);
+   vec3 base=displayTone(ray);
    float top=sat(dot(norm,vec2(-.54,-.84)));
    float incidence=exp(-abs(sd)*1.6);
    base=mix(base,vec3(.99),(.013+.102*top)*incidence);
+   if(dye.a>0.)base=stained(ray,(.08+.39*top)*incidence,0.);
    float alpha=grade.z*mask;
    color=vec4(base*alpha,alpha);
    return;
@@ -199,7 +211,8 @@ void main(){
    float hollow=band*.285*sq(4.*v*(1.-v));
    float displacement=kind==0?hollow:edge*edge*unit*4.;
    vec2 drag=carriedScene(pixel-box.xy,depth*unit,hover,sat(press));
-   vec3 base=displayTone(sampleScene(pixel-n*displacement-drag*(kind==0?.58:.62),.20+edge*1.35));
+   vec3 ray=sampleScene(pixel-n*displacement-drag*(kind==0?.58:.62),.20+edge*1.35);
+   vec3 base=displayTone(ray);
    float bottom=sat(.5+.5*n.y);
    float lip=exp(-depth*.83);
    bool field=kind==0;
@@ -209,6 +222,7 @@ void main(){
    base=mix(base,vec3(1.-grade.y),settings.z+inset+(field?.10:.040)*lip*bottom);
    base*=1.-(field?.053:.024)*(1.-.72*bottom)*edge;
    base+=.016*edge*bottom;
+   if(dye.a>0.)base=stained(ray,lip*bottom*.10,.115+.046*hover+settings.z);
    color=grade.z*vec4(mix(outside,base,coverage),mix(shadow,1.,coverage));
    return;
  }
@@ -284,5 +298,9 @@ void main(){
  body=mix(body,reflected,shoulder*(.006+.090*crest+.03*hover)*mix(1.,.48,grade.y));
  vec3 spec=mix(reflected,mix(.49*sun,one,.16+.84*key),grade.y);
  body=mix(body,spec,shine);
+ if(dye.a>0.){
+   float activity=sat(.09*hover+.12*motion.w+.09*selected);
+   body=stained(surface,shine*.92,.083+activity);
+ }
  color=grade.z*vec4(mix(outside,clamp(body,0.,1.),coverage),mix(shadow,1.,coverage));
 }

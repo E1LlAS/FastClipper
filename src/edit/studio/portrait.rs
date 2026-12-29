@@ -86,7 +86,7 @@ impl Cutout {
     }
     pub fn validate(&self) -> Result<()> {
         if self.external().is_some_and(|p| !Path::new(p).is_file()) {
-            return Err("Не найден файл фона камеры. Выбери изображение или видео заново.".into());
+            return Err(crate::t("Не найден файл фона камеры. Выбери изображение или видео заново.").into());
         }
         let _ = MatteReader::open(self)?;
         Ok(())
@@ -193,9 +193,9 @@ fn cache_key(e: &Edit, slot: usize, from: f64, to: f64, opts: &Options) -> Resul
 fn validate_background(path: &str, bg: Background, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
     check(stop)?;
     if !Path::new(path).is_file() {
-        return Err("Выбери доступный файл фона.".into());
+        return Err(crate::t("Выбери доступный файл фона.").into());
     }
-    let error = "Не удалось открыть выбранный фон.";
+    let error = crate::t("Не удалось открыть выбранный фон.");
     if bg == Background::Image {
         // A truncated PNG can still report valid dimensions from its header.
         // Verify the pixels before reusing a cached mask or starting inference.
@@ -244,10 +244,10 @@ pub(crate) fn remove(
     let (side, hz) = opts.size_hz();
     let count = ((to - from) * hz as f64 - 1e-8).ceil().max(1.) as usize;
     if count > 10_000_000 {
-        return Err("Раздели длинную запись на части перед удалением фона.".into());
+        return Err(crate::t("Раздели длинную запись на части перед удалением фона.").into());
     }
     let path = cache_path(&cutout.key, "fcm")?;
-    let dir = path.parent().ok_or("Недоступен кэш маски.")?;
+    let dir = path.parent().ok_or(crate::t("Недоступен кэш маски."))?;
     fs::create_dir_all(dir).map_err(|e| crate::store::disk_hint(&e))?;
     let temp = TempFile::new(dir);
     let mut file = temp.create()?;
@@ -283,7 +283,7 @@ pub(crate) fn remove(
             if i + 1 == count && i > 0 {
                 break;
             }
-            return Err("Не удалось прочитать все кадры для маски камеры.".into());
+            return Err(crate::t("Не удалось прочитать все кадры для маски камеры.").into());
         };
         let scene = e.scene_at(at);
         let uv = crop_at(e, slot, at);
@@ -322,11 +322,11 @@ pub(crate) fn remove(
         let mut zip = ZlibEncoder::new(&mut file, Compression::fast());
         zip.write_all(&parts).map_err(disk)?;
         zip.finish().map_err(disk)?;
-        work.progress(&format!("Удаляю фон · {}", net.device()), i + 1, count)?;
+        work.progress(&crate::tf!("Удаляю фон · {}", net.device()), i + 1, count)?;
     }
     if !found {
         return Err(
-            "Не удалось отделить человека. Проверь рамку камеры и чувствительность.".into(),
+            crate::t("Не удалось отделить человека. Проверь рамку камеры и чувствительность.").into(),
         );
     }
     file.seek(SeekFrom::Start(8)).map_err(disk)?;
@@ -341,7 +341,7 @@ pub(crate) fn remove(
     drop(file);
     check(work.stop)?;
     if cache_key(e, slot, from, to, opts)? != cutout.key {
-        return Err("Исходник изменился во время обработки маски.".into());
+        return Err(crate::t("Исходник изменился во время обработки маски.").into());
     }
     temp.publish(&path)?;
     Ok(cutout)

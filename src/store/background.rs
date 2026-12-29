@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 fn access(store: &Shared) -> io::Result<std::sync::MutexGuard<'_, Store>> {
     store
         .lock()
-        .map_err(|_| io::Error::other("Ошибка доступа к библиотеке"))
+        .map_err(|_| io::Error::other(crate::t("Ошибка доступа к библиотеке")))
 }
 
 fn writable(path: &Path) -> io::Result<()> {
@@ -175,7 +175,7 @@ fn publish_settings(shared: &Shared, path: &Path, progress: &Progress) {
         && !NO_SAVE.load(Ordering::Acquire)
     {
         *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(format!("Настройки не сохранились. {reason}"));
+            Some(crate::tf!("Настройки не сохранились. {reason}"));
     }
 }
 
@@ -236,7 +236,7 @@ impl Preferences {
         {
             return PreferenceState::Failed(
                 writes.requested,
-                "Служба сохранения остановлена. Повтори запись.".into(),
+                crate::t("Служба сохранения остановлена. Повтори запись.").into(),
             );
         }
         writes.state()

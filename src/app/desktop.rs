@@ -32,17 +32,17 @@ enum Smart {
 }
 impl Smart {
     fn label(self) -> &'static str { match self {
-        Self::Normal => "Папки", Self::Favorite => "Избранное", Self::Streamer => "По стримерам",
-        Self::Score => "По оценке", Self::Date => "По дате",
+        Self::Normal => crate::t("Папки"), Self::Favorite => crate::t("Избранное"), Self::Streamer => crate::t("По стримерам"),
+        Self::Score => crate::t("По оценке"), Self::Date => crate::t("По дате"),
     } }
     fn group(self, c: &Clip) -> String { match self {
-        Self::Streamer => if c.login.is_empty() { "Без стримера".into() } else { crate::kick::slug(&c.login).into() },
-        Self::Score => c.displayed_rating().map_or_else(|| "Без оценки".into(), |score| format!("Оценка: {score}")),
+        Self::Streamer => if c.login.is_empty() { crate::t("Без стримера").into() } else { crate::kick::slug(&c.login).into() },
+        Self::Score => c.displayed_rating().map_or_else(|| crate::t("Без оценки").into(), |score| crate::tf!("Оценка: {score}")),
         Self::Date => {
             let time = c.created.trim();
             time.get(..10).filter(|day| day.as_bytes().iter().enumerate().all(|(i,b)|
                 if matches!(i,4|7) {*b==b'-'} else {b.is_ascii_digit()}))
-                .or_else(||time.split_whitespace().next()).unwrap_or("Без даты").into()
+                .or_else(||time.split_whitespace().next()).unwrap_or(crate::t("Без даты")).into()
         },
         _ => String::new(),
     } }
@@ -111,7 +111,7 @@ impl Desktop {
         v
     }
     fn title(&self, id: u64) -> &str {
-        self.folder(id).map_or("Рабочий стол", |f| f.name.as_str())
+        self.folder(id).map_or(crate::t("Рабочий стол"), |f| f.name.as_str())
     }
     fn breadcrumb(&self, id: u64) -> String {
         self.path(id)
@@ -141,13 +141,13 @@ impl Desktop {
     fn name(&mut self, id: Option<u64>, text: &str) -> Result<(), &'static str> {
         let name = text.trim();
         if name.is_empty() || name.chars().count() > Self::NAME_LIMIT {
-            return Err("Введи название от 1 до 60 символов");
+            return Err(crate::t("Введи название от 1 до 60 символов"));
         }
         let parent = id
             .and_then(|k| self.folder(k))
             .map_or(self.current, |f| f.parent);
         if self.duplicate(parent, name, id.unwrap_or(0)) {
-            return Err("Такая папка уже есть");
+            return Err(crate::t("Такая папка уже есть"));
         }
         if let Some(id) = id {
             if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
@@ -171,18 +171,18 @@ impl Desktop {
     }
     fn place(&mut self, items: &[Item], target: u64, moving: bool) -> Result<(), &'static str> {
         if target != 0 && self.folder(target).is_none() {
-            return Err("Папка не найдена");
+            return Err(crate::t("Папка не найдена"));
         }
         for item in items {
             if let Item::Folder(k) = item {
                 let Some(f) = self.folder(*k) else {
-                    return Err("Папка не найдена");
+                    return Err(crate::t("Папка не найдена"));
                 };
                 if self.path(target).contains(k) {
-                    return Err("Нельзя переместить папку внутрь себя");
+                    return Err(crate::t("Нельзя переместить папку внутрь себя"));
                 }
                 if self.duplicate(target, &f.name, *k) {
-                    return Err("Внутри уже есть папка с таким именем");
+                    return Err(crate::t("Внутри уже есть папка с таким именем"));
                 }
             }
         }
@@ -263,7 +263,7 @@ impl Desktop {
     }
 
     fn restore(&mut self, index: usize) -> Result<(), &'static str> {
-        match self.trash.get(index).cloned().ok_or("Элемент не найден")? {
+        match self.trash.get(index).cloned().ok_or(crate::t("Элемент не найден"))? {
             Trash::Pin { parent, item, slot } => {
                 let parent = if self.folder(parent).is_some() { parent } else { 0 };
                 if !self.pins(parent).contains(&item) { self.pins_mut(parent).push(item.clone()); }
@@ -273,7 +273,7 @@ impl Desktop {
             }
             Trash::Tree { mut folders, slots } => {
                 let ids: HashSet<_> = folders.iter().map(|f| f.id).collect();
-                if self.folders.iter().any(|f| ids.contains(&f.id)) { return Err("Папка уже существует"); }
+                if self.folders.iter().any(|f| ids.contains(&f.id)) { return Err(crate::t("Папка уже существует")); }
                 for f in &mut folders {
                     if !ids.contains(&f.parent) {
                         if self.folder(f.parent).is_none() { f.parent = 0; }
@@ -611,9 +611,9 @@ impl HoverVideo {
             ui.image((self.frames[frame].id(),vec2(240.,135.)));
             ui.ctx().request_repaint_after(Duration::from_millis(83));
         } else if self.pending.is_some() {
-            ui.label("Загрузка превью…");
+            ui.label(crate::t("Загрузка превью…"));
         } else {
-            ui.label("Превью недоступно");
+            ui.label(crate::t("Превью недоступно"));
         }
     }
 }
@@ -651,15 +651,15 @@ fn desktop_hover_decodes_smooth_local_clip_and_respects_cancellation() {
 impl State {
     pub(super) fn plan_drop(&self, files: &mut Vec<std::path::PathBuf>) -> Result<usize, String> {
         if self.smart != Smart::Normal {
-            return Err("Для импорта открой обычную папку на рабочем столе.".into());
+            return Err(crate::t("Для импорта открой обычную папку на рабочем столе.").into());
         }
         if self.imports.is_some() {
-            return Err("Дождись завершения импорта на рабочий стол.".into());
+            return Err(crate::t("Дождись завершения импорта на рабочий стол.").into());
         }
         let total = files.len();
         files.retain(|file| crate::cinema::import::supported(file));
         if files.is_empty() {
-            return Err("Перетащи видео из Проводника.".into());
+            return Err(crate::t("Перетащи видео из Проводника.").into());
         }
         Ok(total - files.len())
     }
@@ -864,7 +864,7 @@ fn clip_name(c: &Clip) -> String {
     } else if !c.login.is_empty() {
         crate::kick::slug(&c.login).into()
     } else {
-        "Клип".into()
+        crate::t("Клип").into()
     }
 }
 fn nick(s: &Streamer) -> &str {
@@ -886,7 +886,7 @@ fn desktop_tile_access(ui: &Ui, p: &Pal, r: &egui::Response, label: &str) {
     }
 }
 fn desktop_video_activate(ui: &Ui, p: &Pal, r: &egui::Response, title: &str) -> (bool, bool) {
-    desktop_tile_access(ui, p, r, &format!("Открыть клип: {title}"));
+    desktop_tile_access(ui, p, r, &crate::tf!("Открыть клип: {title}"));
     let pointer = r.clicked_by(egui::PointerButton::Primary);
     // Keep multi-selection on pointer clicks. Enter, Space and accessibility
     // activation must open the named clip even when other clips are selected.
@@ -922,7 +922,7 @@ impl App {
             ui.set_width(410.);
             match &mut dialog{
                 Dialog::Name(id,text,focus)=>{
-                    w::title(ui,p,if id.is_some(){"Переименовать папку"}else{"Новая папка"},w::T_TITLE);
+                    w::title(ui,p,if id.is_some(){crate::t("Переименовать папку")}else{crate::t("Новая папка")},w::T_TITLE);
                     let input=w::input(ui,p,text,"Название",ui.available_width());
                     if *focus{input.request_focus();*focus=false;}
                     if input.changed(){self.desk.error.clear()}
@@ -934,8 +934,8 @@ impl App {
                     });
                 }
                 Dialog::Trash=>{
-                    w::title(ui,p,"Корзина рабочего стола",w::T_TITLE);
-                    if d.trash.is_empty() { ui.label("Корзина пуста"); }
+                    w::title(ui,p,crate::t("Корзина рабочего стола"),w::T_TITLE);
+                    if d.trash.is_empty() { ui.label(crate::t("Корзина пуста")); }
                     let mut restore = None;
                     let titles = {
                         let needed: HashSet<_> = d.trash.iter().filter_map(|entry| match entry {
@@ -952,10 +952,10 @@ impl App {
                         for (index, entry) in d.trash.iter().enumerate().rev() {
                             let title = match entry {
                                 Trash::Tree{folders,..} => folders.iter().find(|f| !folders.iter().any(|p| p.id==f.parent))
-                                    .map(|f| f.name.clone()).unwrap_or_else(|| "Папка".into()),
-                                Trash::Pin{item:Item::Video(key),..} => titles.get(key).cloned().unwrap_or_else(|| "Клип недоступен".into()),
+                                    .map(|f| f.name.clone()).unwrap_or_else(|| crate::t("Папка").into()),
+                                Trash::Pin{item:Item::Video(key),..} => titles.get(key).cloned().unwrap_or_else(|| crate::t("Клип недоступен").into()),
                                 Trash::Pin{item:Item::Channel(key),..} => crate::kick::slug(key).to_owned(),
-                                _ => "Ярлык".into(),
+                                _ => crate::t("Ярлык").into(),
                             };
                             ui.horizontal(|ui|{
                                 ui.label(title);
@@ -970,15 +970,15 @@ impl App {
                     cancel|=w::button(ui,p,"Закрыть",Kind::Soft).clicked();
                 }
                 Dialog::Delete(k)=>{
-                    w::title(ui,p,"Удалить папку?",w::T_TITLE);
-                    w::wrap(ui,p,format!("«{}» и все вложенные папки вместе с ярлыками попадут в корзину. Клипы останутся в библиотеке, слежение продолжится.",d.title(*k)),w::T_TEXT,false);
+                    w::title(ui,p,crate::t("Удалить папку?"),w::T_TITLE);
+                    w::wrap(ui,p,crate::tf!("«{}» и все вложенные папки вместе с ярлыками попадут в корзину. Клипы останутся в библиотеке, слежение продолжится.",d.title(*k)),w::T_TEXT,false);
                     ui.horizontal(|ui|{
                         cancel|=w::button(ui,p,"Отмена",Kind::Soft).clicked();
                         if w::button(ui,p,"Удалить папку",Kind::Danger).clicked(){d.discard(&Item::Folder(*k));done=true;}
                     });
                 }
                 Dialog::To(items,moving)=>{
-                    w::title(ui,p,if *moving{"Переместить"}else{"Добавить на рабочий стол"},w::T_TITLE);
+                    w::title(ui,p,if *moving{crate::t("Переместить")}else{crate::t("Добавить на рабочий стол")},w::T_TITLE);
                     let mut targets=vec![0];
                     targets.extend(d.folders.iter().map(|f|f.id));
                     let mut dest=None;
@@ -1022,7 +1022,7 @@ impl App {
                     }
                     drop(store);
                     rows.retain(|(i,name)|!existing.contains(i)&&name.to_lowercase().contains(&q));
-                    if rows.is_empty(){w::label(ui,p,if q.is_empty(){"Больше нечего добавить"}else{"Ничего не найдено"},w::T_HINT,true);}
+                    if rows.is_empty(){w::label(ui,p,if q.is_empty(){crate::t("Больше нечего добавить")}else{crate::t("Ничего не найдено")},w::T_HINT,true);}
                     if rows.is_empty() && q.is_empty() && w::button(ui,p,if *kind==0{"Добавить стримера"}else{"К клипам"},Kind::Soft).clicked(){
                         self.desk.start=*kind==0;
                         self.desk.focus=*kind==0;
@@ -1049,7 +1049,7 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui|{
-                        if w::button_dim(ui,p,&format!("Добавить ({})",selected.len()),Kind::Accent,!selected.is_empty(),false).clicked()&&!selected.is_empty(){
+                        if w::button_dim(ui,p,&crate::tf!("Добавить ({})",selected.len()),Kind::Accent,!selected.is_empty(),false).clicked()&&!selected.is_empty(){
                             done=d.place(selected,d.current,false).is_ok();
                         }
                         cancel|=w::button(ui,p,"Отмена",Kind::Soft).clicked();
@@ -1060,7 +1060,7 @@ impl App {
         });
         if done {
             if let Some(k) = added {
-                self.say_ok(format!("Готово · {}", d.title(k)));
+                self.say_ok(crate::tf!("Готово · {}", d.title(k)));
                 if self.tab != DESKTOP_TAB {
                     d.current = k
                 }
@@ -1074,7 +1074,7 @@ impl App {
     pub(super) fn start_checked_desktop_import(&mut self,ui:&Ui,parent:u64,drops:Vec<std::path::PathBuf>) {
         if self.tab!=DESKTOP_TAB || self.desk.smart!=Smart::Normal || self.desk.imports.is_some()
             || !self.cfg(|c| c.desktop.current==parent && (parent==0 || c.desktop.folder(parent).is_some())) {
-            self.say_hint("Папка изменилась или занята. Перетащи видео ещё раз.");
+            self.say_hint(crate::t("Папка изменилась или занята. Перетащи видео ещё раз."));
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1108,11 +1108,11 @@ impl App {
         if matches!(outcome, Err(TryRecvError::Empty)) { return true; }
         self.desk.imports = None;
         match outcome {
-            Err(_) => self.say_err("Не удалось импортировать видео"),
+            Err(_) => self.say_err(crate::t("Не удалось импортировать видео")),
             Ok((_, Err(e))) if e.kind() == std::io::ErrorKind::Interrupted =>
-                self.say_hint("Импорт остановлен"),
-            Ok((_, Err(e))) => self.say_err(format!("Не удалось сохранить импорт. {}", store::disk_hint(&e))),
-            Ok((_, Ok(ids))) if ids.is_empty() => self.say_err("Нет файлов с видеодорожкой"),
+                self.say_hint(crate::t("Импорт остановлен")),
+            Ok((_, Err(e))) => self.say_err(crate::tf!("Не удалось сохранить импорт. {}", store::disk_hint(&e))),
+            Ok((_, Ok(ids))) if ids.is_empty() => self.say_err(crate::t("Нет файлов с видеодорожкой")),
             Ok((parent, Ok(ids))) => {
                 let (count, saved) = {
                     let mut st = self.store.lock().unwrap();
@@ -1122,8 +1122,8 @@ impl App {
                     (count, saved)
                 };
                 match saved {
-                    Ok(()) => self.say_ok(format!("Добавлено на рабочий стол: {count}")),
-                    Err(e) => self.say_err(format!("Видео в библиотеке, но ярлыки не сохранены. {}", store::disk_hint(&e))),
+                    Ok(()) => self.say_ok(crate::tf!("Добавлено на рабочий стол: {count}")),
+                    Err(e) => self.say_err(crate::tf!("Видео в библиотеке, но ярлыки не сохранены. {}", store::disk_hint(&e))),
                 }
             }
         }
@@ -1158,9 +1158,9 @@ impl App {
         let bounds = Rect::from_min_size(pos2(area.center().x - width / 2., y), vec2(width, area.bottom() - y));
         let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(bounds).layout(egui::Layout::top_down(egui::Align::Min)));
         egui::ScrollArea::vertical().id_salt("first_source").auto_shrink([false,true]).show(&mut panel, |ui| {
-            w::title(ui, p, if streamer { "За кем следить?" } else { "Скачать клип по ссылке" }, w::T_TITLE);
+            w::title(ui, p, if streamer { crate::t("За кем следить?") } else { crate::t("Скачать клип по ссылке") }, w::T_TITLE);
             if streamer {
-                w::wrap(ui, p, "Введи ник и выбери площадку или вставь ссылку на канал.", w::T_TEXT, true);
+                w::wrap(ui, p, crate::t("Введи ник и выбери площадку или вставь ссылку на канал."), w::T_TEXT, true);
             }
             ui.add_space(w::GAP_S);
             if streamer {
@@ -1192,12 +1192,12 @@ impl App {
         let top = mid.y - 143.;
         let left=mid.x-width*0.5;
         let ink=if p.glass {p.text}else{w::legible_ink(p.accent,p.card)};
-        ui.painter().text(pos2(left+6.,top+12.),Align2::LEFT_CENTER,"Новый клип",w::fb(32.),p.text);
-        ui.painter().text(pos2(left+6.,top+46.),Align2::LEFT_CENTER,"Выбери источник видео",w::f(15.),p.muted);
+        ui.painter().text(pos2(left+6.,top+12.),Align2::LEFT_CENTER,crate::t("Новый клип"),w::fb(32.),p.text);
+        ui.painter().text(pos2(left+6.,top+46.),Align2::LEFT_CENTER,crate::t("Выбери источник видео"),w::f(15.),p.muted);
         let options = [
-            ("Следить за эфиром", "Twitch, Kick, YouTube", "Эфир"),
-            ("Найти моменты", "Запись Twitch или Kick", "Записи"),
-            ("Открыть файл", "Видео с компьютера", "Фильмы"),
+            (crate::t("Следить за эфиром"), "Twitch, Kick, YouTube", "Эфир"),
+            (crate::t("Найти моменты"), crate::t("Запись Twitch или Kick"), "Записи"),
+            (crate::t("Открыть файл"), crate::t("Видео с компьютера"), "Фильмы"),
         ];
         for (i, (label, sub, icon)) in options.iter().enumerate() {
             let size=width/3.;
@@ -1253,7 +1253,7 @@ impl App {
         let resp = ui
             .interact(link, ui.make_persistent_id("first_link"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,"Добавить клип по ссылке"));
+        resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,crate::t("Добавить клип по ссылке")));
         if !p.glass && resp.has_focus(){ui.painter().rect_stroke(link.expand(2.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
         if !w::light_action(ui, p, &resp, 16.) {
             ui.painter().rect_filled(link, 8, if resp.hovered() { p.soft_hover } else { p.soft });
@@ -1261,7 +1261,7 @@ impl App {
         ui.painter().text(
             w::painted_rect(ui, p, &resp, link).center(),
             Align2::CENTER_CENTER,
-            "Добавить клип по ссылке",
+            crate::t("Добавить клип по ссылке"),
             w::fb(w::T_TEXT),
             p.text,
         );

@@ -120,7 +120,7 @@ impl EditorUi {
         let width = ui.available_width();
         // По той же системе отсчёта, что и у субтитров, даже после обрезки начала.
         ui.push_id(("overlay_time", self.tool, match layer { Layer::Text(i) | Layer::Blur(i) => i, _=>0 }), |ui| {
-            for (row, label) in ["Начало","Конец","Длина"].iter().enumerate() {
+            for (row, label) in [crate::t("Начало"),crate::t("Конец"),crate::t("Длина")].iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.;
                     w::form_label(ui,p,label,if width >= 294. { 74. } else { 54. },true);
@@ -128,7 +128,7 @@ impl EditorUi {
                     let mut value = [self.e.a + a, self.e.a + b, b-a][row];
                     let field_w = (ui.available_width()-96.).clamp(85.,146.);
                     let input = ui.add_sized(vec2(field_w,w::CTL_H), w::time_field(&mut value,2).speed(0.01))
-                        .on_hover_text("Нажми и введи секунды или время в формате 1:23,45. Можно потянуть мышью.");
+                        .on_hover_text(crate::t("Нажми и введи секунды или время в формате 1:23,45. Можно потянуть мышью."));
                     fields[row] = input.rect;
                     if input.changed() && value.is_finite() {
                         time = if row == 2 { time.drag(2, a+value, span) }
@@ -137,12 +137,12 @@ impl EditorUi {
                     }
                     if row < 2 {
                         let compact = ui.available_width() < w::button_width(ui,"Здесь");
-                        let hint = if row == 0 { "Начать с текущего кадра" } else { "Закончить на текущем кадре" };
+                        let hint = if row == 0 { crate::t("Начать с текущего кадра") } else { crate::t("Закончить на текущем кадре") };
                         if w::button_compact(ui,p,"Здесь",Kind::Soft,compact).on_hover_text(hint).clicked() {
                             time = time.set_edge(row == 1, now, span);
                             show_end = row == 1;
                         }
-                    } else if w::button(ui,p,"До конца",Kind::Soft).on_hover_text("Продлить до конца отрезка").clicked() {
+                    } else if w::button(ui,p,"До конца",Kind::Soft).on_hover_text(crate::t("Продлить до конца отрезка")).clicked() {
                         time.at = time.at.min((span-0.1).max(0.));
                         time.length = None;
                     }
@@ -154,12 +154,12 @@ impl EditorUi {
             if !ui.input(|i| i.pointer.primary_down()) { self.jump_overlay(layer,show_end); }
         }
         ui.horizontal_wrapped(|ui| {
-            play = w::button(ui,p,"Показать",Kind::Soft).on_hover_text("Проиграть с начала эффекта").clicked();
+            play = w::button(ui,p,"Показать",Kind::Soft).on_hover_text(crate::t("Проиграть с начала эффекта")).clicked();
             if matches!(layer, Layer::Text(_)) && w::button(ui,p,"По центру",Kind::Soft)
-                .on_hover_text("Выровнять надпись по горизонтали").clicked()
+                .on_hover_text(crate::t("Выровнять надпись по горизонтали")).clicked()
                 && let Layer::Text(i) = layer { self.e.texts[i].x = 0.5; }
             let compact = ui.available_size_before_wrap().x < w::button_width(ui,"Удалить");
-            if w::button_compact(ui,p,"Удалить",Kind::Ghost,compact).on_hover_text("Удалить выбранный слой · Delete").clicked() {
+            if w::button_compact(ui,p,"Удалить",Kind::Ghost,compact).on_hover_text(crate::t("Удалить выбранный слой · Delete")).clicked() {
                 self.delete_selected();
             }
         });
@@ -173,11 +173,11 @@ impl EditorUi {
     pub(super) fn add_text_at_cursor(&mut self) {
         let fonts = paint::available();
         if self.text_input.trim().is_empty() {
-            self.say("Впиши текст надписи.");
+            self.say(crate::t("Впиши текст надписи."));
             return;
         }
         if fonts.is_empty() {
-            self.say("Не нашёл системных шрифтов.");
+            self.say(crate::t("Не нашёл системных шрифтов."));
             return;
         }
         let n = self.e.texts.len();
@@ -222,10 +222,10 @@ impl EditorUi {
             if !self.e.blurs.is_empty() {
                 let mut index = selected;
                 egui::ComboBox::from_id_salt("blur_items")
-                    .selected_text(index.map_or_else(||"Выбрать".into(),|i|format!("Область {}",i+1)))
+                    .selected_text(index.map_or_else(||crate::t("Выбрать").into(),|i|crate::tf!("Область {}",i+1)))
                     .width(112.).show_combo(ui,|ui| {
                         for i in 0..self.e.blurs.len() {
-                            ui.fc_value(&mut index,Some(i),format!("Область {}",i+1));
+                            ui.fc_value(&mut index,Some(i),crate::tf!("Область {}",i+1));
                         }
                     });
                 if let Some(i) = index.filter(|_| index != selected) {
@@ -235,8 +235,8 @@ impl EditorUi {
                 }
             }
         });
-        w::wrap(ui,p,"Обведи участок на превью результата. Тяни за середину, чтобы переместить, за края — чтобы изменить размер.", w::T_HINT,true);
-        w::wrap(ui,p,"Размываются видео и дорожки ниже этой области. Перетащи надпись выше, чтобы она осталась чёткой.",w::T_HINT,true);
+        w::wrap(ui,p,crate::t("Обведи участок на превью результата. Тяни за середину, чтобы переместить, за края — чтобы изменить размер."), w::T_HINT,true);
+        w::wrap(ui,p,crate::t("Размываются видео и дорожки ниже этой области. Перетащи надпись выше, чтобы она осталась чёткой."),w::T_HINT,true);
         if (self.large_preview == Some(0)
             || (self.large_preview.is_none() && self.tracks_expanded && self.tracks_preview == 0))
             && w::button(ui,p,"Показать результат",Kind::Soft).clicked() {

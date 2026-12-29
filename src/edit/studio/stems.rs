@@ -181,7 +181,7 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
     crate::store::require_neural()?;
     clip_bounds(e, from, to)?;
     if !e.has_audio {
-        return Err("В этом клипе нет звука.".into());
+        return Err(crate::t("В этом клипе нет звука.").into());
     }
     let track = e.audio_track.unwrap_or(0);
     let mix = Mix {
@@ -196,12 +196,12 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
     let path = cache_path(&mix.key, "wav")?;
     let count = samples(from, to);
     if count == 0 {
-        return Err("Выбери более длинный участок.".into());
+        return Err(crate::t("Выбери более длинный участок.").into());
     }
     if valid_file(&path, count) {
         return Ok(mix);
     }
-    let dir = path.parent().ok_or("Недоступен кэш звука.")?;
+    let dir = path.parent().ok_or(crate::t("Недоступен кэш звука."))?;
     fs::create_dir_all(dir).map_err(|e| crate::store::disk_hint(&e))?;
     let temp = TempFile::new(dir);
     let mut file = BufWriter::new(temp.create()?);
@@ -240,7 +240,7 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
             if cursor == next.len() && decoded < count {
                 next = decoder.next(work.stop)?.unwrap_or_default();
                 if !next.len().is_multiple_of(8) {
-                    return Err("Ошибка чтения аудиодорожки.".into());
+                    return Err(crate::t("Ошибка чтения аудиодорожки.").into());
                 }
                 cursor = 0;
             }
@@ -277,7 +277,7 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
         let mut raw = Vec::with_capacity(n * 8);
         for &v in middle[..n].as_flattened() {
             if !v.is_finite() {
-                return Err("Модель вернула некорректный звук.".into());
+                return Err(crate::t("Модель вернула некорректный звук.").into());
             }
             energy += f64::from(v) * f64::from(v);
             raw.extend(v.to_le_bytes());
@@ -286,17 +286,17 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
             .map_err(|e| crate::store::disk_hint(&e))?;
         written += n;
         work.progress(
-            &format!("Отделяю голос · {}", net.device()),
+            &crate::tf!("Отделяю голос · {}", net.device()),
             block + 1,
             blocks,
         )?;
     }
     if written != count || decoded + RATE / 10 < count || decoded == 0 {
-        return Err("Аудиодорожка короче отрезка. Проверь границы и озвучку.".into());
+        return Err(crate::t("Аудиодорожка короче отрезка. Проверь границы и озвучку.").into());
     }
     while decoder.next(work.stop)?.is_some() {}
     if energy <= 1e-12 || !energy.is_finite() {
-        return Err("Не удалось выделить голос на этом участке.".into());
+        return Err(crate::t("Не удалось выделить голос на этом участке.").into());
     }
     file.flush()
         .and_then(|_| file.get_ref().sync_all())
@@ -304,7 +304,7 @@ pub(crate) fn separate(e: &Edit, from: f64, to: f64, work: &Work) -> Result<Mix>
     drop(file);
     check(work.stop)?;
     if id(e, from, to)? != mix.key {
-        return Err("Исходник изменился во время разделения.".into());
+        return Err(crate::t("Исходник изменился во время разделения.").into());
     }
     temp.publish(&path)?;
     Ok(mix)
@@ -337,10 +337,10 @@ impl Mix {
         }
         clip_bounds(e, self.from, self.to)?;
         if id(e, self.from, self.to)? != self.key {
-            return Err("Исходник звука изменился. Повтори разделение или выключи его.".into());
+            return Err(crate::t("Исходник звука изменился. Повтори разделение или выключи его.").into());
         }
         if !valid_file(&cache_path(&self.key, "wav")?, samples(self.from, self.to)) {
-            return Err("Дорожка голоса недоступна. Повтори разделение в разделе «Звук».".into());
+            return Err(crate::t("Дорожка голоса недоступна. Повтори разделение в разделе «Звук».").into());
         }
         Ok(())
     }
@@ -350,7 +350,7 @@ impl Mix {
         }
         let path = cache_path(&self.key, "wav")?;
         if !valid_file(&path, samples(self.from, self.to)) {
-            return Err("Кэш голоса недоступен. Повтори разделение в разделе «Звук».".into());
+            return Err(crate::t("Кэш голоса недоступен. Повтори разделение в разделе «Звук».").into());
         }
         let voice = self.voice.clamp(0., 2.);
         let bed = self.bed.clamp(0., 2.);

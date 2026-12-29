@@ -31,7 +31,7 @@ impl EditorUi {
                 ui,
                 p,
                 &mut self.e.shape,
-                "Форма рамки",
+                crate::t("Форма рамки"),
                 &mut self.shape_panel,
                 tex,
                 region,
@@ -47,9 +47,9 @@ impl EditorUi {
         ui.add_space(4.0);
         let active = self.e.active;
         let heading = match self.e.rects[active].name.as_str() {
-            "Игра" => "Форма игры".to_owned(),
-            "Камера" => "Форма камеры".to_owned(),
-            _ => format!("Форма камеры {}", active + 1),
+            "Игра" => crate::t("Форма игры").to_owned(),
+            "Камера" => crate::t("Форма камеры").to_owned(),
+            _ => crate::tf!("Форма камеры {}", active + 1),
         };
         let region = self.e.rects[active].rect;
         if frame_ui::picker(
@@ -65,7 +65,7 @@ impl EditorUi {
         {
             self.make_blur();
         }
-        let share_help = "Доля — сколько высоты клипа занимает выбранная рамка. Границу между рамками можно тянуть мышью на окне «Что получится». Там же можно тянуть саму картинку в рамке, а колесом мыши приблизить или отдалить её.";
+        let share_help = crate::t("Доля — сколько высоты клипа занимает выбранная рамка. Границу между рамками можно тянуть мышью на окне «Что получится». Там же можно тянуть саму картинку в рамке, а колесом мыши приблизить или отдалить её.");
         let share_text = |edit: &crate::edit::Edit| {
             let hs = edit.heights(edit.main_h());
             let parts: Vec<String> = edit
@@ -73,22 +73,22 @@ impl EditorUi {
                 .iter()
                 .zip(hs)
                 .zip(edit.shares())
-                .map(|((r, h), s)| format!("{} {s:.0}% ({h} px)", r.name.to_lowercase()))
+                .map(|((r, h), s)| format!("{} {s:.0}% ({h} px)", crate::i18n::region_label(&r.name).to_lowercase()))
                 .collect();
             let sd = if edit.has_sdvg() {
-                format!(
+                crate::tf!(
                     " {} ещё фоновое видео {} px.",
                     if edit.sdvg_top {
-                        "Сверху"
+                        crate::t("Сверху")
                     } else {
-                        "Снизу"
+                        crate::t("Снизу")
                     },
                     edit.sdvg_h
                 )
             } else {
                 String::new()
             };
-            format!("Сверху вниз: {}.{sd}", parts.join(", "))
+            crate::tf!("Сверху вниз: {}.{sd}", parts.join(", "))
         };
         if self.e.rects.len() > 1 {
             ui.horizontal(|ui| {
@@ -114,7 +114,7 @@ impl EditorUi {
         ui.horizontal(|ui| {
             let a = self.e.active.min(self.e.rects.len() - 1);
             let mut free = self.e.rects[a].free;
-            if w::check(ui, p, &mut free, "Менять ширину и высоту отдельно").on_hover_text("Потяни за сторону рамки на исходнике. Уголки меняют оба размера. По краям можно оставить чёрные поля или размыть фон.").changed() {
+            if w::check(ui, p, &mut free, "Менять ширину и высоту отдельно").on_hover_text(crate::t("Потяни за сторону рамки на исходнике. Уголки меняют оба размера. По краям можно оставить чёрные поля или размыть фон.")).changed() {
                 self.e.rects[a].free = free;
                 if !free {
                     self.e.refit();
@@ -133,9 +133,9 @@ impl EditorUi {
         };
         if self.e.texts.len() > 1 || (sel_text.is_none() && !self.e.texts.is_empty()) {
             let mut selected = sel_text;
-            let name = |i: usize| format!("{} из {} · {}", i + 1, self.e.texts.len(), self.e.texts[i].text);
+            let name = |i: usize| crate::tf!("{} из {} · {}", i + 1, self.e.texts.len(), self.e.texts[i].text);
             egui::ComboBox::from_id_salt("text_items")
-                .selected_text(sel_text.map_or_else(|| "Выбрать надпись".into(), name))
+                .selected_text(sel_text.map_or_else(|| crate::t("Выбрать надпись").into(), name))
                 .width(ui.available_width())
                 .truncate()
                 .show_combo(ui, |ui| {
@@ -152,12 +152,12 @@ impl EditorUi {
         let mut clicked = false;
         let editing = sel_text.is_some();
         let r = w::input_row(ui, p, &mut self.text_input, "Текст надписи", |ui| {
-            let label = if editing { "Новая" } else { "Добавить" };
+            let label = if editing { crate::t("Новая") } else { crate::t("Добавить") };
             clicked = w::button(ui, p, label, Kind::Accent)
                 .on_hover_text(if editing {
-                    "Начать другую надпись. Текущая уже в клипе."
+                    crate::t("Начать другую надпись. Текущая уже в клипе.")
                 } else {
-                    "Добавить на текущем кадре · Enter"
+                    crate::t("Добавить на текущем кадре · Enter")
                 })
                 .clicked();
         });
@@ -235,7 +235,7 @@ impl EditorUi {
             w::form_label(ui, p, "Размер", 72., true);
             ui.spacing_mut().slider_width = (ui.available_width()-65.).clamp(50.,210.);
             if crate::w::number(ui,egui::Slider::new(&mut self.text_size, 30.0..=180.0).max_decimals(0))
-                .on_hover_text("Длинные надписи переносятся по словам. Если места мало, шрифт временно уменьшается. Сократи текст, чтобы вернуть выбранный размер.")
+                .on_hover_text(crate::t("Длинные надписи переносятся по словам. Если места мало, шрифт временно уменьшается. Сократи текст, чтобы вернуть выбранный размер."))
                 .changed()
                 && let Some(i) = sel_text {
                 self.e.texts[i].size = self.text_size;
@@ -244,11 +244,11 @@ impl EditorUi {
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Начало", 72., true);
             egui::ComboBox::from_id_salt("tanim")
-                .selected_text(TEXT_ANIMS[self.text_anim])
+                .selected_text(crate::t(TEXT_ANIMS[self.text_anim]))
                 .width(170.0)
                 .show_combo(ui, |ui| {
                     for (k, a) in TEXT_ANIMS.iter().enumerate() {
-                        if ui.fc_value(&mut self.text_anim, k, *a).changed()
+                        if ui.fc_value(&mut self.text_anim, k, crate::t(a)).changed()
                             && let Some(i) = sel_text {
                             self.e.texts[i].anim = a.to_string();
                             }
@@ -258,24 +258,24 @@ impl EditorUi {
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Уход", 72., true);
             egui::ComboBox::from_id_salt("text_out")
-                .selected_text(edit::TEXT_OUTS[self.text_out])
+                .selected_text(crate::t(edit::TEXT_OUTS[self.text_out]))
                 .width(170.0)
                 .show_combo(ui, |ui| {
                     for (k, a) in edit::TEXT_OUTS.iter().enumerate() {
-                        if ui.fc_value(&mut self.text_out, k, *a).changed()
+                        if ui.fc_value(&mut self.text_out, k, crate::t(a)).changed()
                             && let Some(i) = sel_text {
                             self.e.texts[i].out = a.to_string();
                             }
                     }
                 })
                 .response
-                .on_hover_text("Анимация заканчивается на правом краю надписи на дорожке.");
+                .on_hover_text(crate::t("Анимация заканчивается на правом краю надписи на дорожке."));
         });
         hint_help(
             ui,
             p,
-            "За середину полоски можно двигать надпись, за края — менять длину.",
-            "Нажми на время и введи секунды или минуты и секунды. Кнопка «Здесь» берёт позицию текущего кадра. Чтобы добавить ещё одну надпись, нажми «Новая».",
+            crate::t("За середину полоски можно двигать надпись, за края — менять длину."),
+            crate::t("Нажми на время и введи секунды или минуты и секунды. Кнопка «Здесь» берёт позицию текущего кадра. Чтобы добавить ещё одну надпись, нажми «Новая»."),
         );
     }
 
@@ -299,7 +299,7 @@ impl EditorUi {
                     }
                 })
                 .response
-                .on_hover_text("Выбрать звук сигнала");
+                .on_hover_text(crate::t("Выбрать звук сигнала"));
             if sound != prior {
                 censor::stop_audition();
             }
@@ -320,9 +320,9 @@ impl EditorUi {
                 play_w,
             )
             .on_hover_text(if playing {
-                "Остановить образец"
+                crate::t("Остановить образец")
             } else {
-                "Послушать только сигнал"
+                crate::t("Послушать только сигнал")
             })
             .clicked()
             {
@@ -350,20 +350,20 @@ impl EditorUi {
         }
         if !self.sub_busy {
             let model = subs::MODELS[self.sub_quality].0;
-            let language = subs::LANGS[self.sub_lang].0;
+            let language = crate::t(subs::LANGS[self.sub_lang].0);
             if let Some(note) = self.speech_note() {
                 w::wrap(ui, p, note, w::T_HINT, true);
             }
             let previous = self.e.mask_subtitles;
             w::check(ui,p,&mut self.e.mask_subtitles,"Скрывать слова в субтитрах")
-                .on_hover_text("Заменить запиканные слова звёздочками в кадре, на шкале и в готовом видео. Исходный текст доступен при редактировании фразы.");
+                .on_hover_text(crate::t("Заменить запиканные слова звёздочками в кадре, на шкале и в готовом видео. Исходный текст доступен при редактировании фразы."));
             if !previous && self.e.mask_subtitles {
                 self.restore_caption_marks();
             }
             if self.censor_transcript().is_none() {
                 if w::button(ui, p, "Найти мат", Kind::Soft)
                     .on_hover_text(
-                        "Распознать речь и найти слова по словарю. Субтитры и их время останутся как есть.",
+                        crate::t("Распознать речь и найти слова по словарю. Субтитры и их время останутся как есть."),
                     )
                     .clicked()
                 {
@@ -374,7 +374,7 @@ impl EditorUi {
                 w::label(
                     ui,
                     p,
-                    "Проверю слова, когда отпустишь край отрезка.",
+                    crate::t("Проверю слова, когда отпустишь край отрезка."),
                     w::T_HINT,
                     true,
                 );
@@ -386,16 +386,16 @@ impl EditorUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.;
                     let hint = if count > 0 {
-                        "Использует уже распознанные слова. Заменит звук на свободных участках. Исходный текст и время фраз сохранятся."
+                        crate::t("Использует уже распознанные слова. Заменит звук на свободных участках. Исходный текст и время фраз сохранятся.")
                     } else {
-                        "Среди уже распознанных слов нет новых совпадений. Добавь свои слова или проверь речь заново."
+                        crate::t("Среди уже распознанных слов нет новых совпадений. Добавь свои слова или проверь речь заново.")
                     };
-                    if w::button_dim(ui, p, &format!("Запикать мат ({count})"), Kind::Soft, count > 0, false)
+                    if w::button_dim(ui, p, &crate::tf!("Запикать мат ({count})"), Kind::Soft, count > 0, false)
                         .on_hover_text(hint).clicked() && count > 0 {
                         self.apply_suggested_beeps();
                     }
                     if w::button(ui, p, "Проверить заново", Kind::Soft)
-                        .on_hover_text(format!("Ещё раз распознать речь для поиска мата. Модель «{model}», язык «{language}». Субтитры, их время и добавленные сигналы останутся как есть.")).clicked() {
+                        .on_hover_text(crate::tf!("Ещё раз распознать речь для поиска мата. Модель «{model}», язык «{language}». Субтитры, их время и добавленные сигналы останутся как есть.")).clicked() {
                         self.start_recognition(true);
                     }
                 });
@@ -413,7 +413,7 @@ impl EditorUi {
         let span = self.e.span();
         let here = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
         if w::button(ui, p, "Назад к инструментам", Kind::Soft)
-            .on_hover_text("Закрыть эти настройки и вернуться к выбранной вкладке")
+            .on_hover_text(crate::t("Закрыть эти настройки и вернуться к выбранной вкладке"))
             .clicked()
         {
             censor::stop_audition();
@@ -425,11 +425,11 @@ impl EditorUi {
             Some(TimeSel::Range(i)) if i < self.e.ranges.len() => {
                 let mut r = self.e.ranges[i].clone();
                 if r.cut {
-                    w::label(ui, p, "Вырезано", w::T_TEXT, false);
-                    w::wrap(ui, p, "Этот участок исчезнет вместе со звуком.", w::T_HINT, true);
+                    w::label(ui, p, crate::t("Вырезано"), w::T_TEXT, false);
+                    w::wrap(ui, p, crate::t("Этот участок исчезнет вместе со звуком."), w::T_HINT, true);
                 } else {
                     ui.horizontal_wrapped(|ui| {
-                        w::label(ui, p, "Звук на участке", w::T_TEXT, false);
+                        w::label(ui, p, crate::t("Звук на участке"), w::T_TEXT, false);
                         let mut mode = usize::from(r.beep > 0.);
                         if w::seg(ui, p, "range_audio", &["Тишина", "Сигнал"], &mut mode) {
                             censor::stop_audition();
@@ -446,7 +446,7 @@ impl EditorUi {
                             w::wrap(
                                 ui,
                                 p,
-                                "Сигнал остался от прежней озвучки. Прослушай участок перед экспортом.",
+                                crate::t("Сигнал остался от прежней озвучки. Прослушай участок перед экспортом."),
                                 w::T_HINT,
                                 true,
                             );
@@ -469,10 +469,10 @@ impl EditorUi {
                     w::form_label(ui, p, "С", 30., true);
                     let lo = r.t0.min(0.0);
                     let hi = (r.t1 - gap).max(r.t0);
-                    w::stepper(ui, p, &mut r.t0, 0.1, lo, hi, 2, " с");
+                    w::stepper(ui, p, &mut r.t0, 0.1, lo, hi, 2, crate::t(" с"));
                     let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
                     if w::button_compact(ui, p, "Здесь", Kind::Soft, compact)
-                        .on_hover_text("Кусок начнётся там, где сейчас стоит просмотр")
+                        .on_hover_text(crate::t("Кусок начнётся там, где сейчас стоит просмотр"))
                         .clicked()
                         && here <= hi
                     {
@@ -484,10 +484,10 @@ impl EditorUi {
                     w::form_label(ui, p, "По", 30., true);
                     let lo = (r.t0 + gap).min(r.t1);
                     let hi = (self.e.dur - self.e.a).max(span).max(r.t1);
-                    w::stepper(ui, p, &mut r.t1, 0.1, lo, hi, 2, " с");
+                    w::stepper(ui, p, &mut r.t1, 0.1, lo, hi, 2, crate::t(" с"));
                     let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
                     if w::button_compact(ui, p, "Здесь", Kind::Soft, compact)
-                        .on_hover_text("Кусок закончится там, где сейчас стоит просмотр")
+                        .on_hover_text(crate::t("Кусок закончится там, где сейчас стоит просмотр"))
                         .clicked()
                         && here >= lo
                     {
@@ -506,7 +506,7 @@ impl EditorUi {
                         },
                         Kind::Soft,
                     )
-                    .on_hover_text("Проиграть участок с полутора секундами до и после него")
+                    .on_hover_text(crate::t("Проиграть участок с полутора секундами до и после него"))
                     .clicked()
                     {
                         self.seek_preview(self.e.a + (r.t0 - 1.5).max(0.0));
@@ -516,7 +516,7 @@ impl EditorUi {
                         self.audition_end = Some((self.e.a + r.t1 + 1.5).min(self.e.b));
                     }
                     if w::button(ui, p, "Удалить", Kind::Danger)
-                        .on_hover_text("Вернуть этот кусок как в исходнике: клавиша Delete")
+                        .on_hover_text(crate::t("Вернуть этот кусок как в исходнике: клавиша Delete"))
                         .clicked()
                     {
                         gone = true;
@@ -532,14 +532,14 @@ impl EditorUi {
                 hint_help(
                     ui,
                     p,
-                    "Тяни участок или его края на шкале.",
-                    "Тяни сам участок, чтобы сдвинуть его, и края, чтобы изменить длину. Вырезанные участки заштрихованы, тишина отмечена тёмной полосой внизу.",
+                    crate::t("Тяни участок или его края на шкале."),
+                    crate::t("Тяни сам участок, чтобы сдвинуть его, и края, чтобы изменить длину. Вырезанные участки заштрихованы, тишина отмечена тёмной полосой внизу."),
                 );
             }
             Some(TimeSel::Music) if self.e.music.is_some() => {
                 let old = self.e.music.clone().unwrap();
                 let mut m = old.clone();
-                w::label(ui, p, "Аудио под клип", w::T_TEXT, false);
+                w::label(ui, p, crate::t("Аудио под клип"), w::T_TEXT, false);
                 let name = Path::new(&m.path)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -549,7 +549,7 @@ impl EditorUi {
                     ui,
                     p,
                     if missing {
-                        format!("Файл «{name}» не найден. Перед экспортом верни его, выбери другой или убери дорожку.")
+                        crate::tf!("Файл «{name}» не найден. Перед экспортом верни его, выбери другой или убери дорожку.")
                     } else {
                         name
                     },
@@ -580,10 +580,10 @@ impl EditorUi {
                         w::form_label(ui, p, "Включить с", TOOL_LABEL, true);
                     }
                     let hi = (span - 0.5).max(m.at).max(0.0);
-                    w::stepper(ui, p, &mut m.at, 0.1, 0.0, hi, 2, " с");
+                    w::stepper(ui, p, &mut m.at, 0.1, 0.0, hi, 2, crate::t(" с"));
                     let compact = ui.available_width() < w::button_width(ui, "Здесь");
                     if w::button_compact(ui, p, "Здесь", Kind::Soft, compact)
-                        .on_hover_text("Аудио включится там, где сейчас стоит просмотр")
+                        .on_hover_text(crate::t("Аудио включится там, где сейчас стоит просмотр"))
                         .clicked()
                     {
                         m.at = here.min((span - 0.5).max(0.0));
@@ -593,9 +593,9 @@ impl EditorUi {
                     w::form_label(ui, p, "Начать трек с", TOOL_LABEL, true);
                     let hi = m.max_offset();
                     let step = if m.dur > 0. && m.dur < 2. { 0.1 } else { 1. };
-                    w::stepper(ui, p, &mut m.from, step, 0.0, hi, 2, " с");
+                    w::stepper(ui, p, &mut m.from, step, 0.0, hi, 2, crate::t(" с"));
                 });
-                w::check(ui, p, &mut m.repeat, "Повторять, если короче клипа").on_hover_text("Музыка пойдёт по кругу до конца клипа. Без галочки аудио сыграет один раз: так нужно голосовому или отдельному звуку");
+                w::check(ui, p, &mut m.repeat, "Повторять, если короче клипа").on_hover_text(crate::t("Музыка пойдёт по кругу до конца клипа. Без галочки аудио сыграет один раз: так нужно голосовому или отдельному звуку"));
                 ui.horizontal_wrapped(|ui| {
                     w::form_label(ui, p, "Длина", 61., true);
                     let mut max = (span - m.at).max(0.);
@@ -603,7 +603,7 @@ impl EditorUi {
                         max = max.min((m.dur - m.from).max(0.));
                     }
                     let mut value = m.plays().min(max);
-                    if w::stepper(ui, p, &mut value, 0.1, max.min(0.1), max, 2, " с") {
+                    if w::stepper(ui, p, &mut value, 0.1, max.min(0.1), max, 2, crate::t(" с")) {
                         m.length = Some(value);
                     }
                     if w::button(ui, p, "До конца", Kind::Soft).clicked() {
@@ -613,7 +613,7 @@ impl EditorUi {
                 let (mut gone, mut other) = (false, false);
                 ui.horizontal_wrapped(|ui| {
                     if w::button(ui, p, "Показать", Kind::Soft)
-                        .on_hover_text("Проиграть клип с места, где включается аудио")
+                        .on_hover_text(crate::t("Проиграть клип с места, где включается аудио"))
                         .clicked()
                     {
                         self.seek_preview(self.e.a + (m.at - 0.5).max(0.0));
@@ -622,10 +622,10 @@ impl EditorUi {
                         }
                     }
                     other = w::button(ui, p, "Другой файл…", Kind::Soft)
-                        .on_hover_text("Заменить аудио другим файлом, настройки останутся")
+                        .on_hover_text(crate::t("Заменить аудио другим файлом, настройки останутся"))
                         .clicked();
                     gone = w::button(ui, p, "Удалить", Kind::Danger)
-                        .on_hover_text("Убрать аудио из клипа: клавиша Delete")
+                        .on_hover_text(crate::t("Убрать аудио из клипа: клавиша Delete"))
                         .clicked();
                 });
                 if gone {
@@ -646,8 +646,8 @@ impl EditorUi {
                 hint_help(
                     ui,
                     p,
-                    "Тяни за середину аудио, чтобы сдвинуть его. За края меняется длина.",
-                    "Чтобы добавить музыку до конца клипа, включи повтор и растяни правый край до конца. Громкость оригинала меняется под роликом, громкость музыки здесь.",
+                    crate::t("Тяни за середину аудио, чтобы сдвинуть его. За края меняется длина."),
+                    crate::t("Чтобы добавить музыку до конца клипа, включи повтор и растяни правый край до конца. Громкость оригинала меняется под роликом, громкость музыки здесь."),
                 );
             }
             // выбранного больше нет (его убрала отмена шага)
@@ -660,10 +660,10 @@ impl EditorUi {
         let lw = (ui.available_width() * 0.39).clamp(102., 118.);
         ui.spacing_mut().slider_width = (ui.available_width() - lw - 74.).clamp(48., 260.);
         ui.horizontal(|ui| {
-            w::title(ui, p, "Цвет", w::T_HEAD);
+            w::title(ui, p, crate::t("Цвет"), w::T_HEAD);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if btn_if(ui, p, "Сбросить", Kind::Soft, self.e.look.color_on())
-                    .on_hover_text("Вернуть цвет как в исходнике")
+                if btn_if(ui, p, crate::t("Сбросить"), Kind::Soft, self.e.look.color_on())
+                    .on_hover_text(crate::t("Вернуть цвет как в исходнике"))
                     .clicked()
                 {
                     self.e.look.reset_color();
@@ -673,17 +673,17 @@ impl EditorUi {
         ui.add_space(4.0);
         let look = &mut self.e.look;
         for (name, v, tip) in [
-            ("Яркость", &mut look.bright, "Темнее или светлее"),
+            (crate::t("Яркость"), &mut look.bright, crate::t("Темнее или светлее")),
             (
-                "Контраст",
+                crate::t("Контраст"),
                 &mut look.contrast,
-                "Мягче или резче переход от тёмного к светлому",
+                crate::t("Мягче или резче переход от тёмного к светлому"),
             ),
-            ("Насыщенность", &mut look.sat, "Бледнее или ярче цвета"),
+            (crate::t("Насыщенность"), &mut look.sat, crate::t("Бледнее или ярче цвета")),
             (
-                "Теплее",
+                crate::t("Теплее"),
                 &mut look.warm,
-                "Вправо: теплее и желтее, влево: холоднее и синее",
+                crate::t("Вправо: теплее и желтее, влево: холоднее и синее"),
             ),
         ] {
             ui.horizontal_wrapped(|ui| {
@@ -705,12 +705,12 @@ impl EditorUi {
         ui.separator();
         ui.add_space(w::GAP_S);
         let where_ = if self.e.mode == "split" {
-            "только в рамке «Камера»"
+            crate::t("только в рамке «Камера»")
         } else {
-            "во всём кадре клипа"
+            crate::t("во всём кадре клипа")
         };
         w::check(ui, p, &mut self.e.look.skin, "Сгладить кожу на вебке")
-            .on_hover_text("Мягко размывает ровные места кожи, края лица и глаза остаются чёткими");
+            .on_hover_text(crate::t("Мягко размывает ровные места кожи, края лица и глаза остаются чёткими"));
         ui.label(egui::RichText::new(where_).font(w::f(w::T_HINT)).color(p.muted));
         if self.e.look.skin && self.e.look.skin_k == 0 {
             self.e.look.skin_k = 40;
@@ -726,17 +726,17 @@ impl EditorUi {
 
     pub(super) fn tool_sdvg(&mut self, ui: &mut Ui, p: &Pal) {
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Фоновое видео", w::T_TEXT, false);
+            w::label(ui, p, crate::t("Фоновое видео"), w::T_TEXT, false);
             let mut on = self.e.sdvg;
             if w::toggle(ui, p, &mut on).changed() {
                 if on && self.e.stock.is_none() {
                     self.refresh_assets();
                 }
                 if on && self.e.stock.is_none() {
-                    self.say("Сначала скачай видео или добавь свой файл.");
+                    self.say(crate::t("Сначала скачай видео или добавь свой файл."));
                 } else {
                     if on && matches!(self.e.mode.as_str(), "wide" | "frame") {
-                        self.say("Для фонового видео выбери формат 9:16.");
+                        self.say(crate::t("Для фонового видео выбери формат 9:16."));
                     }
                     self.e.sdvg = on;
                     self.e.refit();
@@ -747,7 +747,7 @@ impl EditorUi {
                 .stock
                 .as_ref()
                 .map(|s| media_label(Path::new(s), true))
-                .unwrap_or("видео пока нет".into());
+                .unwrap_or(crate::t("видео пока нет").into());
             let mut pick = None;
             let cw = (ui.available_width() - 16.0).clamp(140.0, 220.0);
             egui::ComboBox::from_id_salt("stock")
@@ -781,12 +781,12 @@ impl EditorUi {
             let state = if f > 0.0 {
                 format!("{:.0}%", f * 100.0)
             } else {
-                "ищу ролик и подключаюсь".to_string()
+                crate::t("ищу ролик и подключаюсь").to_string()
             };
             w::label(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Скачиваю {}: {state} · прошло {}:{:02}.",
                     self.stock_what,
                     sec / 60,
@@ -805,20 +805,20 @@ impl EditorUi {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("stockdl").selected_text(extra::STOCK_TOPICS[self.stock_dl]).width(190.0).show_combo(ui, |ui| {
+            egui::ComboBox::from_id_salt("stockdl").selected_text(crate::t(extra::STOCK_TOPICS[self.stock_dl])).width(190.0).show_combo(ui, |ui| {
                 for (i, &topic) in extra::STOCK_TOPICS.iter().enumerate() {
-                    ui.fc_value(&mut self.stock_dl, i, topic);
+                    ui.fc_value(&mut self.stock_dl, i, crate::t(topic));
                 }
             });
-            if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать видео" }, Kind::Accent).on_hover_text("Скачивает следующий ролик из подборки. Автор и лицензия сохраняются в текстовом файле рядом.").clicked() && !self.stock_busy {
+            if w::button(ui, p, if self.stock_busy { "Скачиваю…" } else { "Скачать видео" }, Kind::Accent).on_hover_text(crate::t("Скачивает следующий ролик из подборки. Автор и лицензия сохраняются в текстовом файле рядом.")).clicked() && !self.stock_busy {
                 self.stock_busy = true;
                 let name = extra::STOCK_TOPICS[self.stock_dl].to_string();
-                self.say(format!("Скачиваю видео «{name}»…"));
+                self.say(crate::tf!("Скачиваю видео «{name}»…"));
                 let (dir, eng) = (folder(&self.store, "стоки"), self.eng.clone());
                 self.stock_stop.store(false, Ordering::Relaxed);
                 let stop = self.stock_stop.clone();
                 self.stock_t0 = Some(std::time::Instant::now());
-                self.stock_what = format!("видео «{name}»");
+                self.stock_what = crate::tf!("видео «{name}»");
                 self.stock_pct.store(0, Ordering::Relaxed);
                 let pct = self.stock_pct.clone();
                 let (rev,old)=(self.stock_revision,self.e.stock.clone());
@@ -827,18 +827,18 @@ impl EditorUi {
                     eng.emit(Event::Stock(r,rev,old));
                 });
             }
-            if self.stock_busy && w::button(ui, p, "Отменить", Kind::Soft).on_hover_text("Остановить скачивание").clicked() {
+            if self.stock_busy && w::button(ui, p, "Отменить", Kind::Soft).on_hover_text(crate::t("Остановить скачивание")).clicked() {
                 self.stock_stop.store(true, Ordering::Relaxed);
-                self.say("Останавливаю скачивание…");
+                self.say(crate::t("Останавливаю скачивание…"));
             }
-            if w::button(ui, p, if self.stock_busy { "Качаю…" } else { "Набор" }, Kind::Soft).on_hover_text("Скачать набор по одному ролику каждой темы, по три сразу").clicked() && !self.stock_busy {
+            if w::button(ui, p, if self.stock_busy { "Качаю…" } else { "Набор" }, Kind::Soft).on_hover_text(crate::t("Скачать набор по одному ролику каждой темы, по три сразу")).clicked() && !self.stock_busy {
                 self.stock_busy = true;
-                self.say("Качаю набор видео: по ролику каждой темы, по три сразу…");
+                self.say(crate::t("Качаю набор видео: по ролику каждой темы, по три сразу…"));
                 let (dir, eng) = (folder(&self.store, "стоки"), self.eng.clone());
                 self.stock_stop.store(false, Ordering::Relaxed);
                 let stop = self.stock_stop.clone();
                 self.stock_t0 = Some(std::time::Instant::now());
-                self.stock_what = "набор видео".into();
+                self.stock_what = crate::t("набор видео").into();
                 self.stock_pct.store(0, Ordering::Relaxed);
                 let pct = self.stock_pct.clone();
                 let (rev,old)=(self.stock_revision,self.e.stock.clone());
@@ -850,17 +850,17 @@ impl EditorUi {
                         let r = extra::stock_download(name, &dir, &stop, |_| {});
                         let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         pct.store(k * 1000 / total.max(1), Ordering::Relaxed);
-                        eng.emit(Event::Say(format!("Набор видео: готово {k} из {total}")));
+                        eng.emit(Event::Say(crate::tf!("Набор видео: готово {k} из {total}")));
                         r
                     });
                     let ok = res.iter().filter(|r| r.is_ok()).count();
-                    let last = res.into_iter().rev().find(|r| r.is_ok()).unwrap_or(Err("ни одно видео не скачалось".to_string()));
-                    eng.emit(Event::Say(format!("Набор видео скачан: {ok} из {total}")));
+                    let last = res.into_iter().rev().find(|r| r.is_ok()).unwrap_or(Err(crate::t("ни одно видео не скачалось").to_string()));
+                    eng.emit(Event::Say(crate::tf!("Набор видео скачан: {ok} из {total}")));
                     eng.emit(Event::Stock(last,rev,old));
                 });
             }
-            if w::button(ui, p, "Файл…", Kind::Soft).on_hover_text("Добавить фоновое видео с компьютера").clicked()
-                && let Some(f) = rfd::FileDialog::new().add_filter("Видео", edit::VID_EXT).pick_file() {
+            if w::button(ui, p, "Файл…", Kind::Soft).on_hover_text(crate::t("Добавить фоновое видео с компьютера")).clicked()
+                && let Some(f) = rfd::FileDialog::new().add_filter(crate::t("Видео"), edit::VID_EXT).pick_file() {
                 self.request_stock_file(f, true);
                 }
             if w::button_compact(ui, p, "Открыть папку", Kind::Soft, true).clicked() {
@@ -868,21 +868,21 @@ impl EditorUi {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Где", w::T_TEXT, true);
+            w::label(ui, p, crate::t("Где"), w::T_TEXT, true);
             let mut i = self.e.sdvg_top as usize;
             if w::seg(ui, p, "sdvgpos", &["Снизу", "Сверху"], &mut i) {
                 self.e.sdvg_top = i == 1;
                 self.e.refit();
             }
             if w::button(ui, p, "По центру", Kind::Soft)
-                .on_hover_text("Показать середину фонового видео")
+                .on_hover_text(crate::t("Показать середину фонового видео"))
                 .clicked()
             {
                 self.e.sdvg_pan = [0.5, 0.5];
             }
         });
         ui.horizontal(|ui| {
-            w::label(ui, p, "Высота", w::T_TEXT, true);
+            w::label(ui, p, crate::t("Высота"), w::T_TEXT, true);
             let mut h = self.e.stock_height() as f32 * 100.0 / 1920.0;
             ui.spacing_mut().slider_width = (ui.available_width() - 76.0).clamp(60.0, 180.0);
             if crate::w::number(
@@ -898,8 +898,8 @@ impl EditorUi {
         hint_help(
             ui,
             p,
-            "Снизу или сверху клипа идёт залипательное видео: паркур, чистка ковров и т. п.",
-            "Видео можно двигать мышью в окне «Что получится»: тяни, чтобы выбрать, какая его часть видна. Если перетащить на другую половину клипа, оно переедет наверх или вниз. Видео крутится по кругу, звук остаётся от стрима. «Скачать видео» берёт ролик без авторских прав с YouTube (первые 4 минуты, за 15–45 секунд), каждый раз новый. «Набор» скачивает по ролику каждой темы, три сразу.",
+            crate::t("Снизу или сверху клипа идёт залипательное видео: паркур, чистка ковров и т. п."),
+            crate::t("Видео можно двигать мышью в окне «Что получится»: тяни, чтобы выбрать, какая его часть видна. Если перетащить на другую половину клипа, оно переедет наверх или вниз. Видео крутится по кругу, звук остаётся от стрима. «Скачать видео» берёт ролик без авторских прав с YouTube (первые 4 минуты, за 15–45 секунд), каждый раз новый. «Набор» скачивает по ролику каждой темы, три сразу."),
         );
     }
 }

@@ -74,7 +74,7 @@ fn retry<T>(
         match work(attempt) {
             Ok(value) => {
                 if attempt > 0 {
-                    e.log(format!("{operation} · связь восстановлена."));
+                    e.log(crate::tf!("{operation} · связь восстановлена."));
                 }
                 return Ok(value);
             }
@@ -88,7 +88,7 @@ fn retry<T>(
                 if attempt + 1 == RETRIES {
                     return Err(INTERRUPTED.into());
                 }
-                e.log(format!(
+                e.log(crate::tf!(
                     "{operation} · связь прервалась, повторяю попытку {} из {RETRIES}.",
                     attempt + 2
                 ));
@@ -176,7 +176,7 @@ impl VodStream {
             match consume(self) {
                 Err(reason) if reason == "HTTP 403" && !renewed && !e.stopped() => {
                     renewed = true;
-                    e.log(format!(
+                    e.log(crate::tf!(
                         "{operation} · HTTP 403, заново запрашиваю доступ к записи."
                     ));
                     self.renew()?;
@@ -185,7 +185,7 @@ impl VodStream {
                     }
                     let result = consume(self);
                     if result.is_ok() && attempt == 0 {
-                        e.log(format!("{operation} · связь восстановлена."));
+                        e.log(crate::tf!("{operation} · связь восстановлена."));
                     }
                     result
                 }
@@ -194,7 +194,7 @@ impl VodStream {
         })
     }
     fn fetch(&mut self, e: &Engine, c: &Candidate, out: &Path) -> Result<PathBuf, String> {
-        self.read(e, "Фрагмент записи", |stream| {
+        self.read(e, crate::t("Фрагмент записи"), |stream| {
             let r = ff::cut_vod(&stream.video, c.start as f64, c.len as f64, out, &e.stop);
             verify_transfer(&r, out, c.len, e)?;
             Ok(out.to_owned())
@@ -210,15 +210,15 @@ impl VodStream {
         let seconds = length.max(1.);
         let hours = if editor { 8 } else { 4 };
         let mut displayed = 0.0_f64;
-        self.read(e, "Загрузка записи", |stream| {
+        self.read(e, crate::t("Загрузка записи"), |stream| {
             let mut received = 0.0_f64;
             let mut progress = |fraction: f64| {
                 received = received.max(fraction * seconds);
                 displayed = displayed.max(fraction);
                 if editor {
-                    e.progress("Скачиваю полную запись…", 0.05 + 0.88 * displayed);
+                    e.progress(crate::t("Скачиваю полную запись…"), 0.05 + 0.88 * displayed);
                 } else {
-                    e.progress("Нарезка: скачиваю запись…", 0.05 + 0.3 * displayed);
+                    e.progress(crate::t("Нарезка: скачиваю запись…"), 0.05 + 0.3 * displayed);
                 }
             };
             progress(0.);
@@ -293,7 +293,7 @@ pub(super) fn download_vod(
     file: &Path,
     length: u64,
 ) -> Result<(), String> {
-    retry(e, "Плейлист записи", |_| {
+    retry(e, crate::t("Плейлист записи"), |_| {
         VodStream::open(id, quality)
     })
     .and_then(|mut stream| stream.download(e, file, length as f64, false))
@@ -306,12 +306,12 @@ pub(crate) fn download_for_editor(
     quality: u32,
     file: &Path,
 ) -> Result<f64, String> {
-    let mut stream = retry(e, "Плейлист записи", |_| {
+    let mut stream = retry(e, crate::t("Плейлист записи"), |_| {
         VodStream::open(id, quality)
     })
     .map_err(download_error)?;
     let body = stream
-        .read(e, "Проверка записи", |v| {
+        .read(e, crate::t("Проверка записи"), |v| {
             if crate::kick::is_vod(id) {
                 return crate::kick::playlist(&v.video);
             }
@@ -347,7 +347,7 @@ fn one_sound(
         if s.is_multiple_of(10) {
             let at = (begin + s).min(total);
             e.progress(
-                format!("Звук · {at} из {total} с"),
+                crate::tf!("Звук · {at} из {total} с"),
                 at as f64 / total as f64,
             );
         }
@@ -404,7 +404,7 @@ fn one_sound(
         return Err(HALTED.into());
     }
     if levels.is_empty() || levels.len() + usize::from(begin + n == total) < n {
-        return Err("Звук считан не полностью.".into());
+        return Err(crate::t("Звук считан не полностью.").into());
     }
     levels.resize(n, -90.);
     if model.is_some() {
@@ -425,7 +425,7 @@ fn sound(
 ) -> Result<(Vec<f64>, Vec<Events>), String> {
     let mut model = if weights.neural && store::neural() {
         moments::yamnet::Model::open()
-            .map_err(|_| e.log("YAMNet недоступна. Анализирую громкость."))
+            .map_err(|_| e.log(crate::t("YAMNet недоступна. Анализирую громкость.")))
             .ok()
     } else {
         None
@@ -450,7 +450,7 @@ fn sound(
         } else {
             let read = |src: &mut Audio<'_>, model: &mut Option<moments::yamnet::Model>| {
                 if let Audio::Stream(stream) = src {
-                    stream.read(e, "Читаю звук", |v| {
+                    stream.read(e, crate::t("Читаю звук"), |v| {
                         one_sound(e, &Audio::Stream(v), model, begin, n, total)
                     })
                 } else {
@@ -460,7 +460,7 @@ fn sound(
             let chunk = match read(&mut src, &mut model) {
                 Ok(data) => data,
                 Err(reason) if !e.stopped() && model.is_some() && !should_pause(&reason) => {
-                    e.log("Не удалось завершить анализ YAMNet. Перехожу на громкость без классификации.");
+                    e.log(crate::t("Не удалось завершить анализ YAMNet. Перехожу на громкость без классификации."));
                     model = None;
                     classes.clear();
                     read(&mut src, &mut model)?
@@ -475,7 +475,7 @@ fn sound(
         classes.extend(chunk.events);
     }
     if reused > 0 {
-        e.log(format!(
+        e.log(crate::tf!(
             "Из сохранённого разбора загружено {reused} с звука."
         ));
     }
@@ -506,7 +506,7 @@ fn chat(
                 track::read_chat_range(id, login, begin, n, &e.stop, |f| {
                     let seconds = begin + (n as f64 * f).round() as usize;
                     e.progress(
-                        format!("Читаю чат · {seconds} из {total} с"),
+                        crate::tf!("Читаю чат · {seconds} из {total} с"),
                         seconds as f64 / total as f64,
                     );
                 })
@@ -517,7 +517,7 @@ fn chat(
             }
             let result =
                 if result.as_ref().is_some_and(Chat::has_gaps) || (result.is_none() && begin > 0) {
-                    e.log("Часть чата не получена. Повторяю запрос.");
+                    e.log(crate::t("Часть чата не получена. Повторяю запрос."));
                     read().or(result)
                 } else {
                     result
@@ -526,7 +526,7 @@ fn chat(
                 return Err(HALTED.into());
             }
             if result.is_none() && begin == 0 {
-                e.log("Чат записи недоступен. Использую другие сигналы.");
+                e.log(crate::t("Чат записи недоступен. Использую другие сигналы."));
                 return Ok(None);
             }
             let part = result.unwrap_or_else(|| Chat::missing_range(n));
@@ -569,7 +569,7 @@ fn scene_range(src: &str, begin: usize, n: usize, stop: &AtomicBool) -> Result<V
         Duration::from_secs(600),
     );
     if !ff::ok(&out) {
-        return Err("Не удалось прочитать видеоряд. Готовые части сохранены.".into());
+        return Err(crate::t("Не удалось прочитать видеоряд. Готовые части сохранены.").into());
     }
     let mut result = vec![0; n];
     for line in String::from_utf8_lossy(&out.stderr).lines() {
@@ -607,7 +607,7 @@ fn scene_cuts(
             saved
         } else {
             e.progress(
-                format!("Смотрю монтаж · {begin} из {total} с"),
+                crate::tf!("Смотрю монтаж · {begin} из {total} с"),
                 begin as f64 / total as f64,
             );
             let data = if n == total {
@@ -628,17 +628,17 @@ fn scene_cuts(
 }
 fn length(cp: &Checkpoint, dur: f64) -> Result<usize, String> {
     if !dur.is_finite() || dur < 4. {
-        return Err("Для поиска моментов нужно хотя бы 4 секунды видео.".into());
+        return Err(crate::t("Для поиска моментов нужно хотя бы 4 секунды видео.").into());
     }
     let n = dur.ceil() as usize;
     if n > track::MAX_SECONDS {
-        return Err("Запись превышает 7 суток.".into());
+        return Err(crate::t("Запись превышает 7 суток.").into());
     }
     if cp
         .get::<usize>("duration", 0, 256)
         .is_some_and(|old| old != n)
     {
-        return Err("Изменилась длительность исходника. Начни разбор заново.".into());
+        return Err(crate::t("Изменилась длительность исходника. Начни разбор заново.").into());
     }
     cp.put("duration", 0, &n)?;
     Ok(n)
@@ -705,21 +705,21 @@ pub(super) fn vod(
     work: &Path,
 ) -> Result<usize, String> {
     cp.verify_source(&RecordingSource::Twitch(id.into()))?;
-    let info = retry(e, "Сведения о записи", |_| {
+    let info = retry(e, crate::t("Сведения о записи"), |_| {
         twitch::vod_info(id)
     })?
-    .ok_or("Запись не найдена.")?;
+    .ok_or(crate::t("Запись не найдена."))?;
     let login = &info.login;
     let n = length(cp, info.length as f64)?;
     let is_kick = crate::kick::is_vod(id);
     if is_kick && !cfg.use_audio {
-        return Err("Для записей Kick включи анализ громкости в настройках записей.".into());
+        return Err(crate::t("Для записей Kick включи анализ громкости в настройках записей.").into());
     }
-    e.log(format!(
+    e.log(crate::tf!(
         "{login} · разбираю запись длительностью {} мин",
         n / 60
     ));
-    let mut stream = retry(e, "Плейлист записи", |_| {
+    let mut stream = retry(e, crate::t("Плейлист записи"), |_| {
         VodStream::open(id, cfg.quality)
     })?;
     let weights = &original_weights(cp, &cfg.live_for(login).weights)?;
@@ -750,7 +750,7 @@ pub(super) fn vod(
         map.automatic_save(e, &source);
         if !map.has_chat && !map.has_audio && !map.points.iter().any(|p| p.marks > 0 || p.clips > 0)
         {
-            return Err("Нет ни чата, ни звука для разбора. Готовые части сохранены.".into());
+            return Err(crate::t("Нет ни чата, ни звука для разбора. Готовые части сохранены.").into());
         }
     }
     let batch = cp.key();
@@ -845,13 +845,13 @@ fn internet_cut(
     c: &Candidate,
     out: &Path,
 ) -> Result<PathBuf, String> {
-    retry(e, "Загрузка отрезка", |_| {
+    retry(e, crate::t("Загрузка отрезка"), |_| {
         let path = extra::yt_cut(url, c.start, c.len, out, cfg.quality, &e.stop)?;
         if enough_media(&path, c.len) {
             Ok(path)
         } else {
             let _ = std::fs::remove_file(path);
-            Err("Получен только фрагмент видео.".into())
+            Err(crate::t("Получен только фрагмент видео.").into())
         }
     })
 }
@@ -863,8 +863,8 @@ pub(super) fn youtube(
     work: &Path,
 ) -> Result<usize, String> {
     cp.verify_source(&RecordingSource::YouTube(url.into()))?;
-    e.progress("YouTube · проверяю ролик", 0.);
-    let info = retry(e, "Сведения о ролике", |_| {
+    e.progress(crate::t("YouTube · проверяю ролик"), 0.);
+    let info = retry(e, crate::t("Сведения о ролике"), |_| {
         extra::yt_info_with_stop(url, &e.stop)
     })?;
     let n = length(cp, info.length as f64)?;
@@ -893,14 +893,14 @@ pub(super) fn youtube(
         {
             cached
         } else {
-            let low = retry(e, "YouTube · видео для чата", |_| {
+            let low = retry(e, crate::t("YouTube · видео для чата"), |_| {
                 extra::yt_video_low(url, work, &e.stop, |p| {
-                    e.progress("Загружаю видео для чата", p)
+                    e.progress(crate::t("Загружаю видео для чата"), p)
                 })
             })?;
             let motion = ff::chat_motion(&low.to_string_lossy(), rect, Some(&e.stop), |s| {
                 if s % 30 == 0 {
-                    e.progress("Читаю чат на видео", s as f64 / n as f64);
+                    e.progress(crate::t("Читаю чат на видео"), s as f64 / n as f64);
                 }
             });
             if e.stopped() {
@@ -913,7 +913,7 @@ pub(super) fn youtube(
         if messages.iter().filter(|v| **v > 0).count() >= 20 {
             chat = Some(messages);
         } else {
-            e.log("YouTube · в заданной области мало движения, анализирую звук.");
+            e.log(crate::t("YouTube · в заданной области мало движения, анализирую звук."));
         }
     }
     let need_voice = cfg.context
@@ -921,13 +921,13 @@ pub(super) fn youtube(
         && store::neural()
         && crate::subs::available_model().is_some();
     if (!plan && (cfg.use_audio || chat.is_none())) || need_voice {
-        let download = retry(e, "YouTube · загрузка звука", |_| {
-            extra::yt_audio(url, work, &e.stop, |p| e.progress("Загружаю звук", p))
+        let download = retry(e, crate::t("YouTube · загрузка звука"), |_| {
+            extra::yt_audio(url, work, &e.stop, |p| e.progress(crate::t("Загружаю звук"), p))
         });
         match download {
             Ok(path) => local = Some(path.to_string_lossy().to_string()),
             Err(reason) if !plan && chat.is_none() => return Err(reason),
-            Err(_) => e.log("Звук недоступен. Продолжаю по сохранённым данным."),
+            Err(_) => e.log(crate::t("Звук недоступен. Продолжаю по сохранённым данным.")),
         }
     }
     if !plan {
@@ -1017,16 +1017,16 @@ pub(super) fn movie(
         if source.cache_id().as_deref() == Ok(identity.as_str()) {
             Ok(())
         } else {
-            Err("Исходный файл изменился. Открой его заново и повтори разбор.".into())
+            Err(crate::t("Исходный файл изменился. Открой его заново и повтори разбор.").into())
         }
     };
     let (title, page, file) = if online {
-        let info = retry(e, "Проверяю видео", |_| {
+        let info = retry(e, crate::t("Проверяю видео"), |_| {
             extra::yt_info_with_stop(input, &e.stop)
         })?;
-        let path = retry(e, "Видео для анализа", |_| {
+        let path = retry(e, crate::t("Видео для анализа"), |_| {
             extra::movie_low(input, work, &e.stop, |f| {
-                e.progress("Скачиваю видео для разбора", f)
+                e.progress(crate::t("Скачиваю видео для разбора"), f)
             })
         })?;
         (info.title, safe_page(&info.url), path)
@@ -1102,7 +1102,7 @@ pub(super) fn movie(
             let result =
                 ff::cut_exact_on_track(&path, c.start as f64, c.len as f64, out, &e.stop, track);
             if !ff::ok(&result) {
-                return Err("Не удалось вырезать отрезок из видео.".into());
+                return Err(crate::t("Не удалось вырезать отрезок из видео.").into());
             }
             unchanged()?;
             Ok(out.to_owned())
@@ -1124,7 +1124,7 @@ pub(super) fn movie(
             )?;
             let desc = extra::tagged_description(
                 &title,
-                ["#фильм", "#нарезка", "#моменты"].map(String::from),
+                [crate::t("#фильм"), crate::t("#нарезка"), crate::t("#моменты")].map(String::from),
             );
             let mut clip = base_clip(c, &who, "Фильм", &page, &title, dur, cfg, files, src, desc);
             clip.rest.insert(

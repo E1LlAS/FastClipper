@@ -16,7 +16,7 @@ impl EditorUi {
             if disclosure(
                 ui,
                 p,
-                "Следить за человеком",
+                crate::t("Следить за человеком"),
                 &mut self.studio.open_follow,
                 tracked,
             ) {
@@ -27,7 +27,7 @@ impl EditorUi {
                 && disclosure(
                     ui,
                     p,
-                    "Удалить фон",
+                    crate::t("Удалить фон"),
                     &mut self.studio.open_portrait,
                     removed,
                 )
@@ -41,7 +41,7 @@ impl EditorUi {
         w::wrap(
             ui,
             p,
-            "Останови видео на кадре, где хорошо виден человек.",
+            crate::t("Останови видео на кадре, где хорошо виден человек."),
             w::T_HINT,
             true,
         );
@@ -50,12 +50,12 @@ impl EditorUi {
         let mode = combo(
             ui,
             p,
-            "В кадре",
+            crate::t("В кадре"),
             &mut s.focus,
             &[
-                (Focus::Face, "Лицо"),
-                (Focus::Torso, "По пояс"),
-                (Focus::Body, "В полный рост"),
+                (Focus::Face, crate::t("Лицо")),
+                (Focus::Torso, crate::t("По пояс")),
+                (Focus::Body, crate::t("В полный рост")),
             ],
         );
         let region = w::check(ui, p, &mut s.restrict, "Искать только в рамке").changed();
@@ -78,40 +78,40 @@ impl EditorUi {
             combo(
                 ui,
                 p,
-                "Движение",
+                crate::t("Движение"),
                 &mut s.pace,
                 &[
-                    (Pace::Slow, "Плавное"),
-                    (Pace::Normal, "Обычное"),
-                    (Pace::Fast, "Быстрое"),
+                    (Pace::Slow, crate::t("Плавное")),
+                    (Pace::Normal, crate::t("Обычное")),
+                    (Pace::Fast, crate::t("Быстрое")),
                 ],
             );
             w::check(ui, p, &mut s.automatic, "Масштаб автоматически");
             if !s.automatic {
-                number(ui, p, "Масштаб", &mut s.zoom, 25., 500., 1., " %");
+                number(ui, p, crate::t("Масштаб"), &mut s.zoom, 25., 500., 1., " %");
             }
-            number(ui, p, "Сдвиг X", &mut s.x, -100., 100., 1., " %");
-            number(ui, p, "Сдвиг Y", &mut s.y, -100., 100., 1., " %");
+            number(ui, p, crate::t("Сдвиг X"), &mut s.x, -100., 100., 1., " %");
+            number(ui, p, crate::t("Сдвиг Y"), &mut s.y, -100., 100., 1., " %");
             number(
                 ui,
                 p,
-                "Чувствительность",
+                crate::t("Чувствительность"),
                 &mut s.sensitivity,
                 0.,
                 100.,
                 1.,
                 " %",
             );
-            number(ui, p, "Мёртвая зона", &mut s.dead, 0., 45., 1., " %");
+            number(ui, p, crate::t("Мёртвая зона"), &mut s.dead, 0., 45., 1., " %");
             combo(
                 ui,
                 p,
-                "При потере",
+                crate::t("При потере"),
                 &mut s.lost,
                 &[
-                    (Lost::Hold, "Замереть"),
-                    (Lost::Return, "Вернуться с задержкой"),
-                    (Lost::Reset, "Вернуться сразу"),
+                    (Lost::Hold, crate::t("Замереть")),
+                    (Lost::Return, crate::t("Вернуться с задержкой")),
+                    (Lost::Reset, crate::t("Вернуться сразу")),
                 ],
             );
         }
@@ -126,9 +126,9 @@ impl EditorUi {
             }
         ui.horizontal_wrapped(|ui| {
             let title = if found.is_none() {
-                "Найти людей"
+                crate::t("Найти людей")
             } else {
-                "Новый кадр"
+                crate::t("Новый кадр")
             };
             if btn_if(
                 ui,
@@ -149,7 +149,7 @@ impl EditorUi {
                 });
             }
             if let Some(c) = found
-                && btn_if(ui, p, "Начать слежение", Kind::Accent, ready).clicked()
+                && btn_if(ui, p, crate::t("Начать слежение"), Kind::Accent, ready).clicked()
             {
                 let i = self.studio.candidate;
                 let settings = self.studio.settings.clone();
@@ -168,12 +168,12 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Для поправки задай рамку на исходнике и запомни её на текущем кадре.",
+                crate::t("Для поправки задай рамку на исходнике и запомни её на текущем кадре."),
                 w::T_HINT,
                 true,
             );
             ui.horizontal_wrapped(|ui| {
-                if btn_if(ui, p, "Запомнить рамку", Kind::Soft, hit.is_some()).clicked()
+                if btn_if(ui, p, crate::t("Запомнить рамку"), Kind::Soft, hit.is_some()).clicked()
                     && let Some(i) = hit
                 {
                     let crop = match self.e.mode.as_str() {
@@ -249,7 +249,7 @@ impl EditorUi {
             );
         }
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, format!("Человек · {}", t_fmt(c.at)), w::T_HINT, true);
+            w::label(ui, p, crate::tf!("Человек · {}", t_fmt(c.at)), w::T_HINT, true);
             for i in 0..c.boxes.len() {
                 if w::button(
                     ui,
@@ -282,7 +282,7 @@ impl EditorUi {
             w::label(
                 ui,
                 p,
-                format!("Маска · {} – {}", t_fmt(c.from), t_fmt(c.to)),
+                crate::tf!("Маска · {} – {}", t_fmt(c.from), t_fmt(c.to)),
                 w::T_HINT,
                 true,
             );
@@ -298,14 +298,14 @@ impl EditorUi {
         if combo(
             ui,
             p,
-            "Фон",
+            crate::t("Фон"),
             &mut o.bg,
             &[
-                (Background::Transparent, "Прозрачный"),
-                (Background::Blur, "Размытый"),
-                (Background::Color, "Цвет"),
-                (Background::Image, "Изображение"),
-                (Background::Video, "Видео"),
+                (Background::Transparent, crate::t("Прозрачный")),
+                (Background::Blur, crate::t("Размытый")),
+                (Background::Color, crate::t("Цвет")),
+                (Background::Image, crate::t("Изображение")),
+                (Background::Video, crate::t("Видео")),
             ],
         ) {
             o.file.clear();
@@ -314,7 +314,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Человек останется поверх игры. Положение и размер меняются на превью результата.",
+                crate::t("Человек останется поверх игры. Положение и размер меняются на превью результата."),
                 w::T_HINT,
                 true,
             );
@@ -324,9 +324,9 @@ impl EditorUi {
         }
         if o.file_bg() {
             let (title, ext) = if o.bg == Background::Video {
-                ("Видео", edit::VID_EXT)
+                (crate::t("Видео"), edit::VID_EXT)
             } else {
-                ("Изображение", edit::IMG_EXT)
+                (crate::t("Изображение"), edit::IMG_EXT)
             };
             if w::button(ui, p, "Выбрать файл фона", Kind::Soft).clicked()
                 && let Some(file) = rfd::FileDialog::new().add_filter(title, ext).pick_file()
@@ -340,38 +340,38 @@ impl EditorUi {
         combo(
             ui,
             p,
-            "Качество",
+            crate::t("Качество"),
             &mut o.quality,
             &[
-                (0, "Черновое · 15 к/с"),
-                (1, "Обычное · 24 к/с"),
-                (2, "Высокое · 30 к/с"),
+                (0, crate::t("Черновое · 15 к/с")),
+                (1, crate::t("Обычное · 24 к/с")),
+                (2, crate::t("Высокое · 30 к/с")),
             ],
         );
-        knob(ui, p, "Мягкость краёв", &mut o.softness, 0., 7., 0.1, "");
-        knob(ui, p, "Сглаживание", &mut o.temporal, 0., 95., 1., " %");
+        knob(ui, p, crate::t("Мягкость краёв"), &mut o.softness, 0., 7., 0.1, "");
+        knob(ui, p, crate::t("Сглаживание"), &mut o.temporal, 0., 95., 1., " %");
         knob(
             ui,
             p,
-            "Чувствительность",
+            crate::t("Чувствительность"),
             &mut o.threshold,
             0.,
             100.,
             1.,
             " %",
         );
-        knob(ui, p, "Тень", &mut o.shadow, 0., 100., 1., " %");
-        knob(ui, p, "Обводка", &mut o.outline, 0., 14., 0.5, "");
+        knob(ui, p, crate::t("Тень"), &mut o.shadow, 0., 100., 1., " %");
+        knob(ui, p, crate::t("Обводка"), &mut o.outline, 0., 14., 0.5, "");
         if o.outline > 0. {
             swatch(ui, p, "Цвет линии", &mut o.stroke);
         }
-        knob(ui, p, "Отступ", &mut o.padding, 0., 40., 1., " %");
+        knob(ui, p, crate::t("Отступ"), &mut o.padding, 0., 40., 1., " %");
         let valid = !o.file_bg() || !o.file.is_empty();
         let (from, to) = self.scope(ui, p, Task::Portrait);
         model_note(ui, p, Model::Portrait);
         let ready = self.studio_progress(ui, p, Task::Portrait, true);
         ui.horizontal_wrapped(|ui| {
-            if btn_if(ui, p, "Обработать фон", Kind::Accent, ready && valid).clicked()
+            if btn_if(ui, p, crate::t("Обработать фон"), Kind::Accent, ready && valid).clicked()
             {
                 let options = self.studio.portrait.clone();
                 self.studio_start(Task::Portrait, true, move |e, work| {

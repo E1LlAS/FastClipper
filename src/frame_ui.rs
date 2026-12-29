@@ -136,14 +136,14 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
     panel:&mut Option<String>,tex:Option<TextureId>,region:crate::edit::Rect4,size:(u32,u32))->bool {
     let open = panel.as_deref() == Some(title);
     let current = match *shape {
-        FrameShape::Rect => "Обычная",
-        FrameShape::Circle => "Круг",
-        FrameShape::Oval => "Овал",
-        FrameShape::Portrait => "Овал 4:5",
-        _ => "Скругление",
+        FrameShape::Rect => crate::t("Обычная"),
+        FrameShape::Circle => crate::t("Круг"),
+        FrameShape::Oval => crate::t("Овал"),
+        FrameShape::Portrait => crate::t("Овал 4:5"),
+        _ => crate::t("Скругление"),
     };
     if section(ui,p,title,current,open)
-        .on_hover_text(if open { "Свернуть выбор формы" } else { "Выбрать форму" }).clicked() {
+        .on_hover_text(if open { crate::t("Свернуть выбор формы") } else { crate::t("Выбрать форму") }).clicked() {
         *panel = (!open).then(|| title.to_owned());
     }
     if panel.as_deref() != Some(title) { return false; }
@@ -161,7 +161,7 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
         let rect=Rect::from_min_size(at,vec2(cw,ch));
         let response=ui.interact(rect,group.id.with(i),Sense::click());
         if response.clicked(){*shape=value;}
-        (value,label,response)
+        (value,crate::t(label),response)
     });
     let painter=ui.painter();
     for (value,label,response) in cells {
@@ -196,16 +196,16 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
         painter.text(pos,egui::Align2::CENTER_CENTER,label,font,p.text);
         response.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,ui.is_enabled(),selected,label));
         response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(match value {
-            FrameShape::Circle=>"Круг из центра рамки. Лицо сохраняет пропорции.",
-            FrameShape::Portrait=>"Вертикальный овал 4:5 по центру рамки",
-            FrameShape::Oval=>"Овал по размеру рамки",
-            FrameShape::Rect=>"Вся область без обрезки углов",
-            _=>"Радиус углов можно изменить под миниатюрами",
+            FrameShape::Circle=>crate::t("Круг из центра рамки. Лицо сохраняет пропорции."),
+            FrameShape::Portrait=>crate::t("Вертикальный овал 4:5 по центру рамки"),
+            FrameShape::Oval=>crate::t("Овал по размеру рамки"),
+            FrameShape::Rect=>crate::t("Вся область без обрезки углов"),
+            _=>crate::t("Радиус углов можно изменить под миниатюрами"),
         });
     }
     if let Some(pct)=shape.rounded_pct() {
         ui.horizontal(|ui|{
-            w::label(ui,p,"Радиус углов",w::T_TEXT,true);
+            w::label(ui,p,crate::t("Радиус углов"),w::T_TEXT,true);
             ui.spacing_mut().slider_width=(ui.available_width()-50.).max(60.);
             let mut radius=pct;
             if crate::w::number(ui,egui::Slider::new(&mut radius,1..=50).show_value(false)).changed() {
@@ -215,7 +215,7 @@ pub fn picker(ui:&mut Ui,p:&Pal,shape:&mut FrameShape,title:&str,
         });
     } else if matches!(*shape,FrameShape::Oval|FrameShape::Portrait) {
         let mut portrait=*shape==FrameShape::Portrait;
-        if w::check(ui,p,&mut portrait,"Портретный овал 4:5").on_hover_text("Обрезать по центру без растяжения. Выключи, чтобы овал повторял пропорции рамки.").changed() {
+        if w::check(ui,p,&mut portrait,"Портретный овал 4:5").on_hover_text(crate::t("Обрезать по центру без растяжения. Выключи, чтобы овал повторял пропорции рамки.")).changed() {
             *shape=if portrait {FrameShape::Portrait} else {FrameShape::Oval};
         }
     }

@@ -28,6 +28,7 @@ pub(super) struct Pass {
     pub optics: Optical,
     pub kind: i32,
     pub grade: [f32; 4],
+    pub tint: [f32; 4],
     pub selected: f32,
     pub shadow: f32,
 }
@@ -96,6 +97,7 @@ impl Pass {
             self.optics.motion,
             self.optics.pointer,
             self.optics.flow,
+            self.tint,
         ];
         PIPE.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -136,7 +138,7 @@ thread_local! {
 struct Pipeline {
     program: glow::Program,
     vao: glow::VertexArray,
-    locations: [Option<glow::UniformLocation>; 8],
+    locations: [Option<glow::UniformLocation>; 9],
     kind: Option<glow::UniformLocation>,
 }
 
@@ -190,7 +192,7 @@ impl Pipeline {
                 }
             };
             let locations = [
-                "viewport", "box", "crop", "settings", "grade", "motion", "pointer", "flow",
+                "viewport", "box", "crop", "settings", "grade", "motion", "pointer", "flow", "dye",
             ]
             .map(|name| gl.get_uniform_location(program, name));
             let kind = gl.get_uniform_location(program, "kind");

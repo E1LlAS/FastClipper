@@ -374,7 +374,7 @@ impl View {
             if self.scope == Scope::Grouped {
                 let label = indices[i]
                     .map(|idx| episodes[idx].name.as_str())
-                    .unwrap_or("Эфир неизвестен");
+                    .unwrap_or(crate::t("Эфир неизвестен"));
                 decoration.broadcasts.insert(c.id.clone(), label.to_owned());
             }
             clips.push(c);
@@ -409,24 +409,24 @@ impl View {
         ui.horizontal_wrapped(|ui|{
             if selector {
                 let caption=match &self.scope {
-                    Scope::All=>"Все эфиры".into(),Scope::Grouped=>"По эфирам".into(),
+                    Scope::All=>crate::t("Все эфиры").into(),Scope::Grouped=>crate::t("По эфирам").into(),
                     Scope::Only(key)=>episodes.iter().find(|g|g.key==*key).map(|g|g.name.clone()).unwrap_or_default(),
                 };
                 let width=(ui.available_width()-if projection.groups>0 {208.} else {0.}).clamp(155.,340.);
                 let combo=egui::ComboBox::from_id_salt(("broadcast_filter",mode)).width(width).truncate().selected_text(&caption);
                 w::GlassCombo::show_combo(combo,ui,|ui|{
-                    ui.fc_value(&mut self.scope,Scope::All,"Все эфиры");
-                    ui.fc_value(&mut self.scope,Scope::Grouped,"По эфирам");
+                    ui.fc_value(&mut self.scope,Scope::All,crate::t("Все эфиры"));
+                    ui.fc_value(&mut self.scope,Scope::Grouped,crate::t("По эфирам"));
                     ui.separator();
                     for entry in episodes {
                         let name=format!("{} · {}",entry.name,entry.count);
                         ui.fc_value(&mut self.scope,Scope::Only(entry.key.clone()),&name).on_hover_text(&name);
                     }
-                }).response.on_hover_text("Сгруппировать клипы или оставить один конкретный эфир");
+                }).response.on_hover_text(crate::t("Сгруппировать клипы или оставить один конкретный эфир"));
             }
             if projection.groups>0 {
-                let label=if self.all {"Свернуть дубли"} else {"Все варианты"};
-                if w::button(ui,p,label,Kind::Soft).on_hover_text("Варианты одного момента отсортированы по оценке и просмотрам. Все файлы остаются на диске.").clicked() {
+                let label=if self.all {crate::t("Свернуть дубли")} else {crate::t("Все варианты")};
+                if w::button(ui,p,label,Kind::Soft).on_hover_text(crate::t("Варианты одного момента отсортированы по оценке и просмотрам. Все файлы остаются на диске.")).clicked() {
                     self.all = !self.all;
                     self.exceptions.clear();
                 }
@@ -447,7 +447,7 @@ impl App {
             Original::Web(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
             Original::File(path) => {
                 if !Path::new(&path).is_file() {
-                    self.say_hint("Файл исходной записи не найден.");
+                    self.say_hint(crate::t("Файл исходной записи не найден."));
                 } else {
                     self.open_local_moment(path, at);
                 }
@@ -467,14 +467,18 @@ impl App {
         card: bool,
         decoration: &Decorations,
     ) -> (f32, bool) {
-        let (width, action) = buttons(ui, p, c, li, base, card, decoration);
+        let (share_width, handled) = self.editor.library_share_button(ui, p, c, li, base, card);
+        let mut available = base;
+        available.max.x -= share_width;
+        let (width, action) = buttons(ui, p, c, li, available, card, decoration);
+        let width = width + share_width;
         match action {
             Some(Activation::Variants(key)) => {
                 self.lists[li].moments.toggle(&key);
                 ui.ctx().request_repaint();
             }
             Some(Activation::Source(target, at)) => self.open_original(ui, target, at),
-            None => return (width, false),
+            None => return (width, handled),
         }
         (width, true)
     }
@@ -507,9 +511,9 @@ fn buttons(
                 format!("+{}", v.count - 1)
             }
         } else if v.open {
-            "Свернуть".into()
+            crate::t("Свернуть").into()
         } else {
-            format!("Ещё {}", v.count - 1)
+            crate::tf!("Ещё {}", v.count - 1)
         }
     });
     let count_width = count.as_ref().map_or(0., |s| {
@@ -563,9 +567,9 @@ fn buttons(
     };
     if let (Some(v), Some(text)) = (variant, count) {
         let hint = if v.open {
-            "Свернуть варианты этого момента".into()
+            crate::t("Свернуть варианты этого момента").into()
         } else {
-            format!(
+            crate::tf!(
                 "Показать все варианты этого момента · {}. Сначала клип с лучшей оценкой, затем с большим числом просмотров.",
                 v.count
             )
@@ -578,7 +582,7 @@ fn buttons(
         }
     }
     if let Some((origin, at)) = source {
-        let hint = format!(
+        let hint = crate::tf!(
             "Открыть исходную запись с {}",
             display_time(at.floor() as u64)
         );

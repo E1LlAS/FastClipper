@@ -35,7 +35,7 @@ pub(super) fn import(
     }) else {
         request.answer(Reply::Uncertain);
         return Err(
-            "Не удалось подтвердить новый локальный файл повтора. Проверь папку OBS.".into(),
+            crate::t("Не удалось подтвердить новый локальный файл повтора. Проверь папку OBS.").into(),
         );
     };
     // A real replay exists. Even if the local import fails, another request
@@ -69,7 +69,7 @@ impl ImportRetry {
         match self.run(e, validated) {
             Ok(msg) => Ok(msg),
             Err(error) => {
-                let msg = format!("{error} Открой «Настройки → OBS Studio» и нажми «Повторить импорт».");
+                let msg = crate::tf!("{error} Открой «Настройки → OBS Studio» и нажми «Повторить импорт».");
                 self.error = error;
                 e.emit(Event::ObsImportFailed(self));
                 Err(msg)
@@ -90,9 +90,9 @@ impl ImportRetry {
         let clip = self
             .prepared
             .as_ref()
-            .ok_or("Не удалось подготовить повтор.")?;
+            .ok_or(crate::t("Не удалось подготовить повтор."))?;
         if !clip.intact_outputs() {
-            return Err("Готовый файл изменён или недоступен. Проверь папку клипов.".into());
+            return Err(crate::t("Готовый файл изменён или недоступен. Проверь папку клипов.").into());
         }
         let saved = e.add_clip(clip.clone())?;
         let latest = self
@@ -106,15 +106,15 @@ impl ImportRetry {
         }
         let actual = saved.duration;
         let mut message = if actual + 0.3 < self.seconds as f64 {
-            format!(
+            crate::tf!(
                 "Сохранено {actual:.1} с из {} с. В буфере было меньше видео.",
                 self.seconds
             )
         } else {
-            format!("Повтор OBS добавлен в «Клипы» · {actual:.1} с")
+            crate::tf!("Повтор OBS добавлен в «Клипы» · {actual:.1} с")
         };
         if !preview {
-            message.push_str(" Превью будет создано при открытии библиотеки.");
+            message.push_str(crate::t(" Превью будет создано при открытии библиотеки."));
         }
         // Attach the catalogue id to the message. Multiple saves and renaming by
         // speech analysis must never redirect a click to a different replay.
@@ -125,9 +125,9 @@ impl ImportRetry {
     fn reopen(&self) -> Result<std::fs::File, String> {
         let path = Path::new(&self.path);
         let file = replay_file::open(path, self.at)
-            .ok_or("Не удалось открыть оригинал. Проверь папку OBS.")?;
+            .ok_or(crate::t("Не удалось открыть оригинал. Проверь папку OBS."))?;
         if store::OwnedMedia::inspect(path).ok().as_ref() != Some(&self.original) {
-            return Err("Вместо исходного повтора найден другой файл. Импорт остановлен.".into());
+            return Err(crate::t("Вместо исходного повтора найден другой файл. Импорт остановлен.").into());
         }
         Ok(file)
     }
@@ -135,13 +135,13 @@ impl ImportRetry {
     fn prepare(&mut self, e: &Engine) -> Result<(), String> {
         let duration = ff::video_duration_stoppable(&self.path, &e.stop);
         if !duration.is_finite() || duration <= 0.01 {
-            return Err("Не удалось прочитать повтор OBS. Проверь FFmpeg.".into());
+            return Err(crate::t("Не удалось прочитать повтор OBS. Проверь FFmpeg.").into());
         }
         let len = duration.min(self.seconds as f64);
         let base = Engine::output_base(&e.cfg(), "Клипы", &self.login, "OBS");
         let final_path = base.with_added_extension("mp4");
         let (staged, handle) = store::PendingFile::create(&final_path, "mp4")
-            .map_err(|err| format!("Папка клипов недоступна. {}", store::disk_hint(&err)))?;
+            .map_err(|err| crate::tf!("Папка клипов недоступна. {}", store::disk_hint(&err)))?;
         drop(handle);
         if !ff::ok(&ff::cut_obs_replay(
             &self.path,
@@ -150,17 +150,17 @@ impl ImportRetry {
             staged.path(),
             &e.stop,
         )) {
-            return Err("Импорт не завершён. Оригинал остался в папке OBS.".into());
+            return Err(crate::t("Импорт не завершён. Оригинал остался в папке OBS.").into());
         }
         let actual = ff::video_duration_stoppable(&staged.path().to_string_lossy(), &e.stop);
         if e.stopped() || !actual.is_finite() || actual <= 0. || (actual - len).abs() > 1. {
-            return Err("Проверка повтора не пройдена. Исходная запись OBS сохранена.".into());
+            return Err(crate::t("Проверка повтора не пройдена. Исходная запись OBS сохранена.").into());
         }
         let name = final_path.to_string_lossy().to_string();
         let now = chrono::Local::now();
         let mut clip = Clip {
             id: format!("{:016x}", rand::random::<u64>()),
-            title: format!("Повтор OBS · {}", now.format("%H:%M:%S")),
+            title: crate::tf!("Повтор OBS · {}", now.format("%H:%M:%S")),
             source: "OBS".into(),
             duration: actual,
             files: vec![name.clone()],
@@ -182,13 +182,13 @@ impl ImportRetry {
         }
         clip.grade = crate::score::grade(clip.score).into();
         clip.claim_staged_output(staged.path(), &final_path)
-            .map_err(|_| "Не удалось подтвердить файл повтора. Оригинал остался в папке OBS.")?;
+            .map_err(|_| crate::t("Не удалось подтвердить файл повтора. Оригинал остался в папке OBS."))?;
         let recorded = clip.remember_publication().is_ok();
         if let Err(err) = staged.publish_new(&final_path) {
             if recorded {
                 clip.abandon_publication();
             }
-            return Err(format!(
+            return Err(crate::tf!(
                 "Не удалось сохранить повтор в папке клипов. {}",
                 store::disk_hint(&err)
             ));
@@ -224,7 +224,7 @@ impl Imports {
             w::wrap(
                 ui,
                 p,
-                format!(
+                crate::tf!(
                     "Ещё {} ранних повторов не поместились в список. Их можно открыть из папки OBS.",
                     self.overflow
                 ),
@@ -245,7 +245,7 @@ impl Imports {
         w::title(
             ui,
             p,
-            format!("Повтор ждёт импорта · {}", self.queue.len()),
+            crate::tf!("Повтор ждёт импорта · {}", self.queue.len()),
             w::T_TEXT,
         );
         w::wrap(ui, p, format!("{file} · {}", next.error), w::T_HINT, true);
@@ -262,7 +262,7 @@ impl Imports {
         w::wrap(
             ui,
             p,
-            "Список доступен до закрытия программы. Оригиналы остаются в папке OBS.",
+            crate::t("Список доступен до закрытия программы. Оригиналы остаются в папке OBS."),
             w::T_HINT,
             true,
         );
@@ -279,7 +279,7 @@ impl Imports {
         }
         let Some(_lease) = eng.files.processing() else {
             eng.emit(Event::Notice(Notice::Warning(
-                "Хранилище занято. Повтори импорт после окончания операции.".into(),
+                crate::t("Хранилище занято. Повтори импорт после окончания операции.").into(),
             )));
             return;
         };

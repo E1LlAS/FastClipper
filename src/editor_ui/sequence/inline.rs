@@ -145,9 +145,9 @@ impl Board {
             }
         } else {
             let text = if self.player.pending_frame() {
-                "Открываю кадр…"
+                crate::t("Открываю кадр…")
             } else {
-                "Кадр недоступен"
+                crate::t("Кадр недоступен")
             };
             ui.painter().text(
                 r.center(),
@@ -162,11 +162,11 @@ impl Board {
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 response.enabled(),
-                "Просмотр исходных фрагментов",
+                crate::t("Просмотр исходных фрагментов"),
             )
         });
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("Исходник · {}\nКлик для просмотра. Эффекты и итоговое кадрирование появятся после применения.\n{}",part.name(),part.path)).clicked()
+            .on_hover_text(crate::tf!("Исходник · {}\nКлик для просмотра. Эффекты и итоговое кадрирование появятся после применения.\n{}",part.name(),part.path)).clicked()
     }
 
     fn shortcut(&self, ui: &mut Ui, keys: &crate::bindings::Bindings) -> Option<Cmd> {
@@ -240,14 +240,14 @@ impl Board {
                 if let Some(job) = &self.job {
                     let stopped = job.stop.load(Ordering::Acquire);
                     if w::button_dim(ui, p, "Отмена", Kind::Soft, !stopped, false)
-                        .on_hover_text("Остановить обработку и вернуться к монтажу")
+                        .on_hover_text(crate::t("Остановить обработку и вернуться к монтажу"))
                         .clicked()
                     {
                         job.stop.store(true, Ordering::Release);
                     }
                     let pct = job.percent.load(Ordering::Relaxed).min(100);
                     let label = if stopped {
-                        "Останавливаю…".to_owned()
+                        crate::t("Останавливаю…").to_owned()
                     } else {
                         format!("{} · {pct}%", job.label)
                     };
@@ -257,9 +257,9 @@ impl Board {
                 } else {
                     if w::button_dim(ui, p, "Применить", Kind::Accent, can_apply, false)
                         .on_hover_text(
-                            "Собрать дорожку и вернуться в редактор. Ctrl+Z вернёт прежний монтаж.",
+                            crate::t("Собрать дорожку и вернуться в редактор. Ctrl+Z вернёт прежний монтаж."),
                         )
-                        .on_disabled_hover_text("Сначала измени основную дорожку.")
+                        .on_disabled_hover_text(crate::t("Сначала измени основную дорожку."))
                         .clicked()
                         && can_apply
                     {
@@ -267,7 +267,7 @@ impl Board {
                     }
                     if !self.confirm_discard
                         && w::button(ui, p, "Выйти", Kind::Soft)
-                            .on_hover_text("Выйти из монтажа дорожки · Esc")
+                            .on_hover_text(crate::t("Выйти из монтажа дорожки · Esc"))
                             .clicked()
                     {
                         *cmd = Some(Cmd::Exit);
@@ -291,7 +291,7 @@ impl Board {
                 }
                 if ui.available_width() > 105. {
                     let part = &self.line.parts[self.line.selection];
-                    let source = format!(
+                    let source = crate::tf!(
                         "Исходник · {} из {} · {}",
                         self.line.selection + 1,
                         self.line.parts.len(),
@@ -299,9 +299,9 @@ impl Board {
                     );
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let name = if ui.available_width() < 180. {
-                            "Дорожка"
+                            crate::t("Дорожка")
                         } else {
-                            "Основная дорожка"
+                            crate::t("Основная дорожка")
                         };
                         w::title(ui, p, name, w::T_HEAD);
                         if !busy && ui.available_width() > 90. {
@@ -337,7 +337,7 @@ impl Board {
         let offset = self.line.cursor - self.line.start(i);
         let length = self.line.parts[i].len;
         let response = w::button(ui, p, "Ещё", Kind::Soft)
-            .on_hover_text("Обрезка, порядок фрагментов, переход по кадрам и звук");
+            .on_hover_text(crate::t("Обрезка, порядок фрагментов, переход по кадрам и звук"));
         egui::Popup::menu(&response).align(egui::RectAlign::TOP_START).width(300.).show(|ui|{
             ui.set_width(286.);
             ui.spacing_mut().item_spacing=vec2(4.,4.);
@@ -350,12 +350,12 @@ impl Board {
                     }
                 });
             };
-            if !inline_trim {pair(ui,("Начало здесь",offset>0 && offset<length,Cmd::In),("Конец здесь",offset+1<length,Cmd::Out));}
-            pair(ui,("Левее",i>0,Cmd::Left),("Правее",i<last,Cmd::Right));
-            if !inline_edit {pair(ui,("Дублировать",true,Cmd::Duplicate),("Удалить",last>0,Cmd::Remove));}
-            pair(ui,("В начало",true,Cmd::First),("В конец",true,Cmd::Last));
+            if !inline_trim {pair(ui,(crate::t("Начало здесь"),offset>0 && offset<length,Cmd::In),(crate::t("Конец здесь"),offset+1<length,Cmd::Out));}
+            pair(ui,(crate::t("Левее"),i>0,Cmd::Left),(crate::t("Правее"),i<last,Cmd::Right));
+            if !inline_edit {pair(ui,(crate::t("Дублировать"),true,Cmd::Duplicate),(crate::t("Удалить"),last>0,Cmd::Remove));}
+            pair(ui,(crate::t("В начало"),true,Cmd::First),(crate::t("В конец"),true,Cmd::Last));
             ui.horizontal(|ui|{
-                for (arrow,t,action,hint) in [("‹",-1,KeyAction::Back,"На кадр назад"),("›",1,KeyAction::Forward,"На кадр вперёд")] {
+                for (arrow,t,action,hint) in [("‹",-1,KeyAction::Back,crate::t("На кадр назад")),("›",1,KeyAction::Forward,crate::t("На кадр вперёд"))] {
                     if w::button(ui,p,arrow,Kind::Soft).on_hover_text(keys.hint(action,hint)).clicked() {
                         *cmd=Some(Cmd::Step(t));ui.close();
                     }
@@ -369,8 +369,8 @@ impl Board {
                     *cmd=Some(if key==KeyAction::Undo {Cmd::Undo} else {Cmd::Redo});ui.close();
                 }
             });
-            w::check(ui,p,&mut self.muted,"Без звука при просмотре").on_hover_text("Звук в сборке останется без изменений.");
-            w::wrap(ui,p,"Тяни края фрагментов для обрезки. Alt отключает привязку к стыкам. Сборка идёт с частотой 30 кадров/с.",w::T_HINT,true);
+            w::check(ui,p,&mut self.muted,"Без звука при просмотре").on_hover_text(crate::t("Звук в сборке останется без изменений."));
+            w::wrap(ui,p,crate::t("Тяни края фрагментов для обрезки. Alt отключает привязку к стыкам. Сборка идёт с частотой 30 кадров/с."),w::T_HINT,true);
         });
     }
 
@@ -397,9 +397,9 @@ impl Board {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
             let play = if self.player.playing {
-                "Пауза"
+                crate::t("Пауза")
             } else {
-                "Смотреть"
+                crate::t("Смотреть")
             };
             if w::button_compact(ui, p, play, Kind::Accent, true)
                 .on_hover_text(keys.hint(KeyAction::Play, play))
@@ -411,14 +411,14 @@ impl Board {
                 EditorUi::transport_clock(ui, p, sec(self.line.cursor), sec(self.line.total()));
             }
             if w::button_dim(ui, p, "Разделить", Kind::Soft, split, compact)
-                .on_hover_text(keys.hint(KeyAction::Split, "Разделить в точке курсора"))
+                .on_hover_text(keys.hint(KeyAction::Split, crate::t("Разделить в точке курсора")))
                 .clicked()
                 && split
             {
                 *cmd = Some(Cmd::Split);
             }
             if w::button_compact(ui, p, "Вставить видео", Kind::Soft, compact)
-                .on_hover_text("Вставить в точку курсора со сдвигом правой части")
+                .on_hover_text(crate::t("Вставить в точку курсора со сдвигом правой части"))
                 .clicked()
             {
                 *cmd = Some(Cmd::Add);
@@ -466,8 +466,8 @@ impl Board {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
                     for (label, plus, hint) in [
-                        ("+", true, "Приблизить шкалу"),
-                        ("−", false, "Отдалить шкалу"),
+                        ("+", true, crate::t("Приблизить шкалу")),
+                        ("−", false, crate::t("Отдалить шкалу")),
                     ] {
                         let enabled = if plus {
                             self.zoom < 64.
@@ -512,7 +512,7 @@ impl Board {
                 let edit = edit.clone();
                 let line = self.line.clone();
                 let dir = store::app_dir().join("timeline");
-                self.worker(ctx.clone(), "Собираю", move |stop, progress| {
+                self.worker(ctx.clone(), crate::t("Собираю"), move |stop, progress| {
                     assemble(edit, line, &dir, stop, progress).map(|e| Done::Built(Box::new(e)))
                 });
             }
@@ -523,7 +523,7 @@ impl Board {
             Cmd::Split if offset > 0 && offset < part.len => self.split_here(),
             Cmd::Add => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Видео", edit::VID_EXT)
+                    .add_filter(crate::t("Видео"), edit::VID_EXT)
                     .pick_files()
                 {
                     self.files(ctx.clone(), files);
@@ -582,7 +582,7 @@ impl Board {
             w::wrap(
                 ui,
                 p,
-                "Выйти без сохранения? Изменения на основной дорожке будут потеряны.",
+                crate::t("Выйти без сохранения? Изменения на основной дорожке будут потеряны."),
                 w::T_TEXT,
                 false,
             );

@@ -42,9 +42,9 @@ impl App {
                     ui,
                     p,
                     if names.is_empty() {
-                        "Сейчас никто из списка не в эфире".to_string()
+                        crate::t("Сейчас никто из списка не в эфире").to_string()
                     } else {
-                        format!("Сейчас в эфире: {}", names.join(", "))
+                        crate::tf!("Сейчас в эфире: {}", names.join(", "))
                     },
                     w::T_HEAD,
                 );
@@ -52,7 +52,7 @@ impl App {
                     w::label(
                         ui,
                         p,
-                        "Здесь только клипы, пойманные во время эфира.",
+                        crate::t("Здесь только клипы, пойманные во время эфира."),
                         w::T_HINT,
                         true,
                     );
@@ -122,11 +122,11 @@ impl App {
         }
         if batch_available {
             ui.horizontal(|ui| {
-                w::title(ui, p, format!("Выбрано клипов · {}", sel.len()), w::T_HEAD);
+                w::title(ui, p, crate::tf!("Выбрано клипов · {}", sel.len()), w::T_HEAD);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::button(ui, p, "Применить шаблон", Kind::Soft)
                         .on_hover_text(
-                            "Настроить перенос, проверить каждый клип и сохранить отдельные проекты",
+                            crate::t("Настроить перенос, проверить каждый клип и сохранить отдельные проекты"),
                         )
                         .clicked()
                     {
@@ -162,78 +162,78 @@ impl App {
             let one = sel.first().cloned();
             let linked = project.is_some();
             if let Some(source) = project {
-                let label = if ui.available_width() < 620. { "К проекту" } else { "Продолжить проект" };
+                let label = if ui.available_width() < 620. { crate::t("К проекту") } else { crate::t("Продолжить проект") };
                 if w::button(ui,p,label,Kind::Accent)
-                    .on_hover_text("Последняя правка из «В работе» со всеми фрагментами и дорожками. Готовое видео не изменится.")
+                    .on_hover_text(crate::t("Последняя правка из «В работе» со всеми фрагментами и дорожками. Готовое видео не изменится."))
                     .clicked() {
                     self.open_editor(Some(source),now);
                 }
             }
-            let edit = if drafts { "Продолжить монтаж" } else if linked { "Монтаж файла" } else { "Редактор" };
-            let hint = if linked { "Открыть готовое видео как один ролик. Для отдельных дорожек нажми «Продолжить проект»." }
-                else if sel.len() > 1 { "Открыть выбранные клипы в отдельных вкладках редактора" }
-                else { "Открыть клип в редакторе" };
+            let edit = if drafts { crate::t("Продолжить монтаж") } else if linked { crate::t("Монтаж файла") } else { crate::t("Редактор") };
+            let hint = if linked { crate::t("Открыть готовое видео как один ролик. Для отдельных дорожек нажми «Продолжить проект».") }
+                else if sel.len() > 1 { crate::t("Открыть выбранные клипы в отдельных вкладках редактора") }
+                else { crate::t("Открыть клип в редакторе") };
             if w::button_dim(ui, p, edit, if linked {Kind::Soft} else {Kind::Accent}, has, linked && compact && ui.available_width() < 805.).on_hover_text(hint).clicked() {
                 match &one {
                     // выбрано несколько: открываются все, в редакторе между ними листают стрелками
                     Some(_) if sel.len() > 1 => self.open_editor_group(sel.clone(), now),
                     Some(_) => self.open_editor(one.clone(), now),
-                    None => self.say_hint("Сначала выбери клип в списке, потом жми «Редактор»."),
+                    None => self.say_hint(crate::t("Сначала выбери клип в списке, потом жми «Редактор».")),
                 }
             }
             if extend && w::button(ui, p, if ui.available_width() < 660.0 { "Границы" } else { "Изменить границы" }, Kind::Soft)
-                .on_hover_text("Добавить секунды в начало и конец клипа из исходной записи. Сохранится отдельная копия.").clicked() {
+                .on_hover_text(crate::t("Добавить секунды в начало и конец клипа из исходной записи. Сохранится отдельная копия.")).clicked() {
                 if self.eng.is_busy() {
-                    self.say_hint("Дождись завершения текущей задачи или останови её.");
+                    self.say_hint(crate::t("Дождись завершения текущей задачи или останови её."));
                 } else {
                     self.extend_dlg = crate::extend::Dialog::new(sel[0].clone(), self.eng.cfg());
                 }
             }
-            if sel.len()>1 && w::button(ui,p,"Подборка",Kind::Soft).on_hover_text("Выбрать порядок и собрать выделенные клипы в одно видео").clicked() {
+            if sel.len()>1 && w::button(ui,p,"Подборка",Kind::Soft).on_hover_text(crate::t("Выбрать порядок и собрать выделенные клипы в одно видео")).clicked() {
                 self.open_compilation(sel.clone());
             }
-            if w::button_dim(ui, p, "Смотреть", Kind::Soft, has, compact).on_hover_text("Посмотреть клип в плеере").clicked() {
+            if w::button_dim(ui, p, "Смотреть", Kind::Soft, has, compact).on_hover_text(crate::t("Посмотреть клип в плеере")).clicked() {
                 if let Some(f) = one.as_ref().and_then(|c| c.file().cloned()) {
                     open_path(&f);
                 } else if one.is_some() {
-                    self.say_err("Файл клипа не найден: его удалили или переместили.");
+                    self.say_err(crate::t("Файл клипа не найден: его удалили или переместили."));
                 } else {
-                    self.say_hint("Сначала выбери клип в списке, потом жми «Смотреть».");
+                    self.say_hint(crate::t("Сначала выбери клип в списке, потом жми «Смотреть»."));
                 }
             }
-            if has && w::button_compact(ui,p,"На стол",Kind::Soft,ui.available_width()<500.).on_hover_text("Добавить выбранные клипы на рабочий стол или в папку").clicked(){self.pin_videos(&sel);}
-            if w::button_dim(ui, p, "В проводнике", Kind::Soft, has, compact).on_hover_text("Показать файл клипа в проводнике").clicked() {
+            if has && w::button_compact(ui,p,"На стол",Kind::Soft,ui.available_width()<500.).on_hover_text(crate::t("Добавить выбранные клипы на рабочий стол или в папку")).clicked(){self.pin_videos(&sel);}
+            if w::button_dim(ui, p, "В проводнике", Kind::Soft, has, compact).on_hover_text(crate::t("Показать файл клипа в проводнике")).clicked() {
                 match one.as_ref().and_then(|c| c.file().cloned()) {
                     Some(f) => reveal(&f),
-                    None if one.is_some() => self.say_err("Файл клипа не найден: его удалили или переместили."),
-                    None => self.say_hint("Сначала выбери клип в списке: кнопка покажет его файл в папке."),
+                    None if one.is_some() => self.say_err(crate::t("Файл клипа не найден: его удалили или переместили.")),
+                    None => self.say_hint(crate::t("Сначала выбери клип в списке: кнопка покажет его файл в папке.")),
                 }
             }
             let source = match one.as_ref() {
-                Some(c) if c.home() == "YouTube" || crate::youtube_live::is(&c.login) || yt_preview::video_id(&c.url).is_some() => "На YouTube",
-                _ if mode == VIDEO_LIST => "Источник",
-                Some(c) if c.slug.starts_with(crate::kick::CLIP_PREFIX) || crate::kick::is(&c.login) => "На Kick",
-                _ => "На Twitch",
+                Some(c) if c.home() == "YouTube" || crate::youtube_live::is(&c.login) || yt_preview::video_id(&c.url).is_some() => crate::t("На YouTube"),
+                _ if mode == VIDEO_LIST => crate::t("Источник"),
+                Some(c) if c.slug.starts_with(crate::kick::CLIP_PREFIX) || crate::kick::is(&c.login) => crate::t("На Kick"),
+                _ => crate::t("На Twitch"),
             };
             if one.as_ref().is_some_and(|c| !c.url.trim().is_empty()) &&
-               w::button_dim(ui, p, source, Kind::Soft, has, compact).on_hover_text("Открыть исходное видео").clicked() {
+               w::button_dim(ui, p, source, Kind::Soft, has, compact).on_hover_text(crate::t("Открыть исходное видео")).clicked() {
                 match one.as_ref().filter(|c| !c.url.is_empty()) {
                     Some(c) => ui.ctx().open_url(egui::OpenUrl::new_tab(&c.url)),
-                    None if one.is_some() => self.say_hint("У клипа нет ссылки на источник."),
-                    None => self.say_hint("Выбери клип, чтобы открыть источник."),
+                    None if one.is_some() => self.say_hint(crate::t("У клипа нет ссылки на источник.")),
+                    None => self.say_hint(crate::t("Выбери клип, чтобы открыть источник.")),
                 }
             }
             if let Some(c) = one.as_ref().filter(|c| !c.desc.trim().is_empty()) {
                 let (copy, queued) = ui.push_id(("catalog_copy_clip", &c.id), |ui|
-                    w::clipboard_button(ui, p, "Скопировать описание", true, compact, || Some(c.desc.clone()))).inner;
-                copy.on_hover_text("Скопировать название и хештеги клипа, чтобы вставить при публикации");
-                if queued { self.say_ok("Описание скопировано: название и хештеги."); }
+                    w::clipboard_button(ui, p, crate::t("Скопировать описание"), true, compact, || Some(c.desc.clone()))).inner;
+                copy.on_hover_text(crate::t("Скопировать название и хештеги клипа, чтобы вставить при публикации"));
+                if queued { self.say_ok(crate::t("Описание скопировано: название и хештеги.")); }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w::button_dim(ui, p, if drafts { "Сбросить правки" } else { "Удалить" }, Kind::Danger, has, false).clicked() {
                     self.ask_delete(&sel, drafts);
                 }
-                if w::button_dim(ui, p, "Выбрать все", Kind::Soft, !clips.is_empty(), compact).on_hover_text("Выбрать все клипы в списке (Ctrl+A)").clicked() {
+                if w::button_dim(ui, p, "Выбрать все", Kind::Soft, !clips.is_empty(), compact).on_hover_text(crate::t("Выбрать все клипы в списке (Ctrl+A)")).clicked() {
                     self.lists[li].sel = clips.iter().map(|c| c.id.clone()).collect();
                 }
             });
@@ -346,11 +346,11 @@ impl App {
                 _ => {}
             }
             let tip = match st {
-                1 => format!("{}\nЕсть несохранённые правки", c.title),
-                2 => format!("{}\nВидео экспортировано", c.title),
-                3 => format!("{}\nЧерновик сохранён", c.title),
-                4 => format!("{}\nСохраняю изменения", c.title),
-                5 => format!("{}\nНе удалось записать изменения черновика", c.title),
+                1 => crate::tf!("{}\nЕсть несохранённые правки", c.title),
+                2 => crate::tf!("{}\nВидео экспортировано", c.title),
+                3 => crate::tf!("{}\nЧерновик сохранён", c.title),
+                4 => crate::tf!("{}\nСохраняю изменения", c.title),
+                5 => crate::tf!("{}\nНе удалось записать изменения черновика", c.title),
                 _ => c.title.clone(),
             };
             let resp = resp.on_hover_text(tip);
@@ -423,7 +423,7 @@ impl App {
                     resp.hovered() || resp.has_focus(),
                 );
             } else {
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Смотреть клип"));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::t("Смотреть клип")));
             }
         } else if tex.is_some() {
             let hv = ui
@@ -447,10 +447,10 @@ impl App {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.on_hover_text("Смотреть клип в плеере").clicked() {
+        if resp.on_hover_text(crate::t("Смотреть клип в плеере")).clicked() {
             match c.file().cloned() {
                 Some(f) => open_path(&f),
-                None => self.say_err("Файл клипа не найден: его удалили или переместили."),
+                None => self.say_err(crate::t("Файл клипа не найден: его удалили или переместили.")),
             }
         }
         // подписи справа от кадра: три строки
@@ -464,7 +464,7 @@ impl App {
         let pending = self.eng.reviews.pending(&c.id);
         let cy = r.center().y + if !rated && !pending { 12. } else { 0. };
         let title = if c.title.trim().is_empty() {
-            "Без названия".to_string()
+            crate::t("Без названия").to_string()
         } else {
             c.library_title().into_owned()
         };
@@ -483,7 +483,7 @@ impl App {
         let mark = c.moment_label().unwrap_or_default();
         let meta = [
             crate::kick::show(&c.login),
-            c.source.clone(),
+            crate::t(&c.source).to_owned(),
             media_duration(self.editor.library_duration(c)),
             mark.clone(),
             when,
@@ -523,7 +523,7 @@ impl App {
                 text_clip.text(
                     pos2(x, cy + 24.),
                     Align2::LEFT_CENTER,
-                    "В очереди на оценку ИИ",
+                    crate::t("В очереди на оценку ИИ"),
                     w::f(w::T_HINT),
                     fade(p.muted),
                 );
@@ -550,7 +550,7 @@ impl App {
             let tx = x + 22.0 + gw + 12.0;
             let text = fit_text(
                 &text_clip,
-                &format!("ИИ · {}", review.evidence()),
+                &crate::tf!("ИИ · {}", review.evidence()),
                 w::f(w::T_HINT),
                 (r.right() - tx - 14.).max(0.),
                 false,
@@ -576,11 +576,11 @@ impl App {
                 )
             } else if c.score < 55 && !weak.is_empty() {
                 (
-                    format!("не хватило: {}", weak.join(", ")),
-                    format!("  ·  разбор: {}", c.why.trim()),
+                    crate::tf!("не хватило: {}", weak.join(", ")),
+                    crate::tf!("  ·  разбор: {}", c.why.trim()),
                 )
             } else {
-                (String::new(), format!("за что: {}", c.why.trim()))
+                (String::new(), crate::tf!("за что: {}", c.why.trim()))
             };
             let mut tx = x + 22.0 + gw + 12.0;
             let right = r.right() - 14.0;
@@ -668,14 +668,14 @@ impl App {
             self.want_thumb(c);
             let name = c.library_title();
             let title = match (name.trim(), c.source.trim()) {
-                ("", "") => "Без названия",
-                ("", source) => source,
+                ("", "") => crate::t("Без названия"),
+                ("", source) => crate::t(source),
                 (title, _) => title,
             };
             let source = if li == VIDEO_LIST {
                 video::Filter::display(c)
             } else {
-                c.source.as_str()
+                crate::t(&c.source)
             };
             let meta = decoration.episode(c).map(str::to_owned).unwrap_or_else(|| {
                 [crate::kick::show(&c.login), source.to_owned()]
@@ -688,12 +688,12 @@ impl App {
             let pending = self.eng.reviews.pending(&c.id);
             let rated = c.displayed_rating().is_some();
             let score = if !rated {
-                pending.then(|| ("ИИ…".to_string(), p.muted))
+                pending.then(|| (crate::t("ИИ…").to_string(), p.muted))
             } else {
                 let score = if pending {
-                    format!("ИИ… {}", c.rating())
+                    crate::tf!("ИИ… {}", c.rating())
                 } else if c.neural_review.is_some() {
-                    format!("ИИ · {}", c.rating())
+                    crate::tf!("ИИ · {}", c.rating())
                 } else if crate::score::sound_only_details(&c.why).is_some() {
                     format!("♪ {}", c.rating())
                 } else {
@@ -737,9 +737,9 @@ impl App {
             if resp.hovered() {
                 if ui.rect_contains_pointer(corner) {
                     resp.on_hover_text(if is_selected {
-                        "Снять выделение"
+                        crate::t("Снять выделение")
                     } else {
-                        "Добавить к выделению"
+                        crate::t("Добавить к выделению")
                     });
                 } else {
                     resp.on_hover_ui(|ui| {
@@ -748,8 +748,8 @@ impl App {
                         if !when.is_empty() { w::label(ui, p, when, w::T_HINT, true); }
                         if rated { w::wrap(ui, p, c.rating_hint(), w::T_HINT, false); }
                         let tip = if c.project_id().is_some_and(|id| self.editor.has_draft(id)) {
-                            "Двойной клик открывает готовый файл. Для работы с дорожками нажми правой кнопкой и выбери «Продолжить проект»."
-                        } else { "Двойной клик — монтаж. Ctrl или Shift — выделить несколько." };
+                            crate::t("Двойной клик открывает готовый файл. Для работы с дорожками нажми правой кнопкой и выбери «Продолжить проект».")
+                        } else { crate::t("Двойной клик — монтаж. Ctrl или Shift — выделить несколько.") };
                         w::wrap(ui, p, tip, w::T_HINT, true);
                     });
                 }
@@ -764,28 +764,28 @@ impl App {
         let project = self.editor.linked_project(c);
         let mut open = None;
         let label = if project.is_some() {
-            "Монтаж файла"
+            crate::t("Монтаж файла")
         } else {
-            "Открыть в редакторе"
+            crate::t("Открыть в редакторе")
         };
         if let Some(source) = project
-            && ui.fc_button("Продолжить проект")
-                .on_hover_text("Последняя правка из «В работе» со всеми фрагментами и дорожками. Готовое видео не изменится.")
+            && ui.fc_button(crate::t("Продолжить проект"))
+                .on_hover_text(crate::t("Последняя правка из «В работе» со всеми фрагментами и дорожками. Готовое видео не изменится."))
                 .clicked() {
             open = Some(source);
         }
         if ui
             .fc_button(label)
             .on_hover_text(if c.edited() {
-                "Открыть готовое видео как один ролик"
+                crate::t("Открыть готовое видео как один ролик")
             } else {
-                "Открыть клип в редакторе"
+                crate::t("Открыть клип в редакторе")
             })
             .clicked()
         {
             open = Some(c.clone());
         }
-        if ui.fc_button("На рабочий стол…").clicked() {
+        if ui.fc_button(crate::t("На рабочий стол…")).clicked() {
             self.pin_videos(std::slice::from_ref(c));
             ui.close();
         }

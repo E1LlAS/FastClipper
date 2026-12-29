@@ -121,7 +121,7 @@ fn header(pen: &Painter, site: Platform, area: Rect, s: f32) {
                 pen,
                 slot(left.x + size, x - gap),
                 Align2::RIGHT_CENTER,
-                "Подписки",
+                crate::t("Подписки"),
                 font.clone(),
                 Color32::from_white_alpha(215),
             )
@@ -131,7 +131,7 @@ fn header(pen: &Painter, site: Platform, area: Rect, s: f32) {
             } else {
                 (slot(left.x + size, right.x - size), Align2::CENTER_CENTER)
             };
-            if let Some(active) = label(pen, bounds, align, "Для вас", font, WHITE) {
+            if let Some(active) = label(pen, bounds, align, crate::t("Для вас"), font, WHITE) {
                 let underline = active.center_bottom() + vec2(0., (0.014 * s).max(2.));
                 let width = active.width() * 0.44;
                 pen.rect_filled(
@@ -247,11 +247,11 @@ fn actions(pen: &Painter, site: Platform, area: Rect, s: f32) {
             (SHARE, "86"),
         ],
         Platform::Shorts => [
-            ("\u{e48e}", "12 тыс."),
-            ("\u{e48c}", "Дизлайк"),
+            ("\u{e48e}", crate::t("12 тыс.")),
+            ("\u{e48c}", crate::t("Дизлайк")),
             (COMMENT, "218"),
-            (SHARE, "Поделиться"),
-            ("\u{e094}", "Ремикс"),
+            (SHARE, crate::t("Поделиться")),
+            ("\u{e094}", crate::t("Ремикс")),
         ],
         Platform::Reels => [
             (HEART, "12,4K"),
@@ -324,9 +324,9 @@ fn caption(pen: &Painter, site: Platform, area: Rect, s: f32) {
         name += size + s * 0.022;
     }
     let author = if site == Platform::Reels {
-        "автор"
+        crate::t("автор")
     } else {
-        "@автор"
+        crate::t("@автор")
     };
     if let Some(r) = label(
         pen,
@@ -337,7 +337,7 @@ fn caption(pen: &Painter, site: Platform, area: Rect, s: f32) {
         WHITE,
     ) && site != Platform::TikTok
     {
-        let pill = line(pen, "Подписаться", w::fb((body * 0.84).max(9.5)), WHITE);
+        let pill = line(pen, crate::t("Подписаться"), w::fb((body * 0.84).max(9.5)), WHITE);
         let size = vec2(pill.size().x + body * 1.45, leading);
         let at = pos2(r.right() + body * 0.7 + size.x / 2., title);
         let rect = Rect::from_center_size(at, size);
@@ -368,7 +368,7 @@ fn caption(pen: &Painter, site: Platform, area: Rect, s: f32) {
         pen,
         row(x, y),
         Align2::LEFT_CENTER,
-        "Описание ролика…",
+        crate::t("Описание ролика…"),
         w::f(body),
         WHITE,
     )
@@ -378,7 +378,7 @@ fn caption(pen: &Painter, site: Platform, area: Rect, s: f32) {
             pen,
             row(x, y),
             Align2::LEFT_CENTER,
-            "Описание…",
+            crate::t("Описание…"),
             w::f(body),
             WHITE,
         );
@@ -391,13 +391,13 @@ fn caption(pen: &Painter, site: Platform, area: Rect, s: f32) {
             pen,
             area,
             Align2::LEFT_CENTER,
-            "Оригинальный звук",
+            crate::t("Оригинальный звук"),
             font.clone(),
             WHITE,
         )
         .is_none()
         {
-            label(pen, area, Align2::LEFT_CENTER, "Звук", font, WHITE);
+            label(pen, area, Align2::LEFT_CENTER, crate::t("Звук"), font, WHITE);
         }
     }
 }

@@ -7,7 +7,7 @@ use std::io::{Read, Seek};
 
 pub(super) fn check(stop: &AtomicBool) -> R<()> {
     if stop.load(Relaxed) {
-        Err("Операция остановлена.".into())
+        Err(crate::t("Операция остановлена.").into())
     } else {
         Ok(())
     }
@@ -169,7 +169,7 @@ pub(super) fn directory(path: &Path) -> io::Result<Identity> {
 pub(super) fn locked_directory(path: &Path, expected: Identity) -> R<fs::File> {
     let file = open(path, true, false).map_err(|e| store::disk_hint(&e))?;
     if identity(&file, true).ok() != Some(expected) {
-        return Err("Папка или диск изменились. Проверь подключение.".into());
+        return Err(crate::t("Папка или диск изменились. Проверь подключение.").into());
     }
     Ok(file)
 }
@@ -177,7 +177,7 @@ pub(super) fn locked_directory(path: &Path, expected: Identity) -> R<fs::File> {
 pub(super) fn bytes(path: &Path, max: u64) -> R<(Vec<u8>, Stamp)> {
     let (mut file, mark) = read(path).map_err(|e| store::disk_hint(&e))?;
     if mark.size > max {
-        return Err("Размер служебного файла не соответствует формату.".into());
+        return Err(crate::t("Размер служебного файла не соответствует формату.").into());
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
@@ -185,7 +185,7 @@ pub(super) fn bytes(path: &Path, max: u64) -> R<(Vec<u8>, Stamp)> {
         .read_to_end(&mut bytes)
         .map_err(|e| store::disk_hint(&e))?;
     if mark.size != bytes.len() as u64 || stamp(&file).ok() != Some(mark) {
-        return Err("Служебный файл изменился.".into());
+        return Err(crate::t("Служебный файл изменился.").into());
     }
     Ok((bytes, mark))
 }
@@ -233,7 +233,7 @@ pub(super) fn remove(path: &Path, expected: Stamp, sum: &str, stop: &AtomicBool)
         || stamp(&file).ok() != Some(expected)
         || !plain(path)
     {
-        return Err("Файл изменился после проверки. Он оставлен на диске.".into());
+        return Err(crate::t("Файл изменился после проверки. Он оставлен на диске.").into());
     }
     check(stop)?;
     #[cfg(windows)]
@@ -243,7 +243,7 @@ pub(super) fn remove(path: &Path, expected: Stamp, sum: &str, stop: &AtomicBool)
     #[cfg(not(windows))]
     {
         if read(path).map(|p| p.1).ok() != Some(expected) {
-            return Err("Файл подменён.".into());
+            return Err(crate::t("Файл подменён.").into());
         }
         fs::remove_file(path).map_err(|e| store::disk_hint(&e))
     }
@@ -272,7 +272,7 @@ pub(super) struct Output {
 impl Output {
     pub fn create(path: &Path) -> R<Self> {
         if !path.parent().is_some_and(plain) {
-            return Err("Недоступна папка назначения.".into());
+            return Err(crate::t("Недоступна папка назначения.").into());
         }
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -329,7 +329,7 @@ pub(super) fn scan(root: &Path, strict: bool, stop: &AtomicBool) -> R<Snapshot> 
     let mut found = Snapshot::default();
     let mut dirs = vec![root.to_path_buf()];
     let failure = |path: &Path| {
-        format!(
+        crate::tf!(
             "Не удалось прочитать {}. Проверь доступ и отсутствие ссылок.",
             path.display()
         )

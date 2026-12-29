@@ -221,11 +221,11 @@ impl EditorUi {
 
     pub(super) fn first_frame_status(&self, painter: &egui::Painter, rect: Rect) {
         let text = if self.player.pending_frame() || self.player.playing {
-            "Читаю кадр…"
+            crate::t("Читаю кадр…")
         } else if rect.width() > 300.0 {
-            "Нет кадра. Выбери момент на шкале."
+            crate::t("Нет кадра. Выбери момент на шкале.")
         } else {
-            "Нет кадра"
+            crate::t("Нет кадра")
         };
         painter.text(
             rect.center(),

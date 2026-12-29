@@ -68,7 +68,7 @@ impl Stored {
                     if let Some(key)=key && !editor_digests.contains_key(&key) {
                         let file=fragments::read_locked(Path::new(&path)).map_err(|e|store::disk_hint(&e))?;
                         if !media.still_owned().unwrap_or(false) {
-                            return Err("Данные обработки изменились при добавлении. Повтори добавление.".into());
+                            return Err(crate::t("Данные обработки изменились при добавлении. Повтори добавление.").into());
                         }
                         editor_digests.insert(key,fragments::signature(&file,&Progress::default())?.0);
                     }
@@ -86,7 +86,7 @@ impl Stored {
     }
 
     fn save(self,folder:&Path) -> Result<([u8;32],Vec<String>),String> {
-        let bytes=serde_json::to_vec_pretty(&self).map_err(|_|"Не удалось сохранить параметры проекта.")?;
+        let bytes=serde_json::to_vec_pretty(&self).map_err(|_|crate::t("Не удалось сохранить параметры проекта."))?;
         let path=folder.join("request.json");
         let (pending,mut file)=store::PendingFile::create(&path,"tmp").map_err(|e|store::disk_hint(&e))?;
         file.write_all(&bytes).map_err(|e|store::disk_hint(&e))?;
@@ -97,15 +97,15 @@ impl Stored {
 
     pub fn load(folder:&Path,record:&Record) -> Result<(Self,[u8;32]),String> {
         if !folder.symlink_metadata().is_ok_and(|m|m.file_type().is_dir()) {
-            return Err("Папка задачи недоступна. Верни её или открой сохранённый черновик.".into());
+            return Err(crate::t("Папка задачи недоступна. Верни её или открой сохранённый черновик.").into());
         }
         let path=folder.join("request.json");
-        let unreadable="Не удалось прочитать сохранённый проект. Проверь доступ к папке профиля или открой черновик.";
+        let unreadable=crate::t("Не удалось прочитать сохранённый проект. Проверь доступ к папке профиля или открой черновик.");
         if !path.symlink_metadata().is_ok_and(|m|m.file_type().is_file()){return Err(unreadable.into());}
         let bytes=std::fs::read(path).map_err(|_|unreadable)?;
         let digest:[u8;32]=Sha256::digest(&bytes).into();
         if record.project.is_some_and(|expected|digest!=expected) {
-            return Err("Сохранённый проект изменился. Открой черновик и создай задачу заново.".into());
+            return Err(crate::t("Сохранённый проект изменился. Открой черновик и создай задачу заново.").into());
         }
         let mut stored:Self=serde_json::from_slice(&bytes).map_err(|_|unreadable)?;
         if record.project.is_none() {stored.editor_digests.clear();}
@@ -113,11 +113,11 @@ impl Stored {
         // Reject it if the reference set cannot be accounted for.
         if stored.assets.len()+stored.missing.len()+1!=stored.request.media().len() ||
             stored.missing!=record.missing {
-            return Err("Не все файлы проекта были проверены. Открой черновик и добавь клип заново.".into());
+            return Err(crate::t("Не все файлы проекта были проверены. Открой черновик и добавь клип заново.").into());
         }
         if !stored.missing.is_empty() {
             if record.approved.len()!=stored.missing.len() {
-                return Err("При добавлении часть медиа была недоступна. Верни файлы и подтверди их перед экспортом.".into());
+                return Err(crate::t("При добавлении часть медиа была недоступна. Верни файлы и подтверди их перед экспортом.").into());
             }
             stored.assets.extend(record.approved.iter().cloned());
         }
@@ -139,13 +139,13 @@ impl Stored {
                 self.missing_slots.binary_search(&i).is_ok()
             };
             let asset=if missing {approved.next()} else {originals.next()}
-                .ok_or("Состав медиа изменился. Проверь проект перед экспортом.")?;
+                .ok_or(crate::t("Состав медиа изменился. Проверь проект перед экспортом."))?;
             let path=Path::new(&path);
-            let file=fragments::read_locked(path).map_err(|_|"Добавленный файл недоступен. Проверь папку с медиа и повтори.".to_string())?;
+            let file=fragments::read_locked(path).map_err(|_|crate::t("Добавленный файл недоступен. Проверь папку с медиа и повтори.").to_string())?;
             let original=Path::new(&asset.path);
             let unchanged=||path.canonicalize().is_ok_and(|actual|actual==original) && asset.still_owned().unwrap_or(false);
             if let Some(key)=key {
-                let invalid="Данные обработки изменились. Повтори обработку в редакторе и добавь клип заново.";
+                let invalid=crate::t("Данные обработки изменились. Повтори обработку в редакторе и добавь клип заново.");
                 if cache_filename(path)!=Some(key.as_str()) || !path.symlink_metadata().is_ok_and(|m|m.file_type().is_file()) {
                     return Err(invalid.into());
                 }
@@ -167,12 +167,12 @@ impl Stored {
                     }
                 }
             } else if !unchanged() {
-                return Err("Добавленный файл изменился. Открой проект и проверь медиа перед повторным экспортом.".into());
+                return Err(crate::t("Добавленный файл изменился. Открой проект и проверь медиа перед повторным экспортом.").into());
             }
             guard.push(file);
         }
         if originals.next().is_some() || approved.next().is_some() {
-            return Err("Состав медиа изменился. Проверь проект перед экспортом.".into());
+            return Err(crate::t("Состав медиа изменился. Проверь проект перед экспортом.").into());
         }
         Ok(guard)
     }
@@ -212,7 +212,7 @@ fn publication(clip:&Clip, e:&Edit, desc:&str, dur:f64, out:&Path, publication_i
     let stock_credits = e.stock.as_ref().filter(|_| e.has_sdvg())
         .and_then(|path| std::fs::read_to_string(Path::new(path).with_extension("credits.txt")).ok());
     let description = match stock_credits {
-        Some(credits) => format!("{desc}\n\nФоновое видео\n{}", credits.trim()),
+        Some(credits) => crate::tf!("{desc}\n\nФоновое видео\n{}", credits.trim()),
         None => desc.to_owned(),
     };
     let mut description = description;
@@ -260,7 +260,7 @@ fn publication(clip:&Clip, e:&Edit, desc:&str, dur:f64, out:&Path, publication_i
         desc: description,
         login: clip.login.clone(),
         source: "Редактор".into(),
-        title: format!("{} · правка", clip.title),
+        title: crate::tf!("{} · правка", clip.title),
         duration: dur,
         score: clip.score,
         why: clip.why.clone(),
@@ -279,7 +279,7 @@ fn publish(mut finished:Clip, pending:store::PendingFile, out:&Path)->Result<Ren
     let mut has_recovery_record=bound && finished.remember_publication().is_ok();
     if let Err(e)=pending.publish_new(out) {
         if has_recovery_record {finished.abandon_publication();}
-        return Err(format!("Не удалось записать готовое видео. {}",store::disk_hint(&e)));
+        return Err(crate::tf!("Не удалось записать готовое видео. {}",store::disk_hint(&e)));
     }
     let verified = bound || finished.claim_created_file(out).is_ok();
     let description_path = out.with_extension("txt");

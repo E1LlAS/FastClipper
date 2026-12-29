@@ -27,9 +27,9 @@ fn diamond(painter: &egui::Painter, c: Pos2, r: f32, ink: Color32, filled: bool,
 fn mark(ui: &mut Ui, p: &Pal, name: &str, on: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(25., 26.), Sense::click());
     let action = if on {
-        "Удалить ключ"
+        crate::t("Удалить ключ")
     } else {
-        "Поставить ключ"
+        crate::t("Поставить ключ")
     };
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -92,19 +92,19 @@ fn key_position(e: &Edit, target: Target, at: f64) -> (f64, f64) {
 }
 fn lane_name(target: Target, param: Param) -> String {
     let object = match target {
-        Target::Frame(i) => format!("Р{}", i.saturating_add(1)),
-        Target::Blur(i) => format!("Б{}", i.saturating_add(1)),
-        Target::Banner(i) => format!("М{}", i.saturating_add(1)),
-        Target::Label(i) => format!("Т{}", i.saturating_add(1)),
-        Target::Sound => "Звук".to_owned(),
+        Target::Frame(i) => crate::tf!("Р{}", i.saturating_add(1)),
+        Target::Blur(i) => crate::tf!("Б{}", i.saturating_add(1)),
+        Target::Banner(i) => crate::tf!("М{}", i.saturating_add(1)),
+        Target::Label(i) => crate::tf!("Т{}", i.saturating_add(1)),
+        Target::Sound => crate::t("Звук").to_owned(),
     };
     let label = match param {
         Param::X => "X",
         Param::Y => "Y",
-        Param::Opacity => "Видимость",
-        Param::Volume => "Уровень",
-        Param::Strength => "Размытие",
-        Param::Zoom => "Зум",
+        Param::Opacity => crate::t("Видимость"),
+        Param::Volume => crate::t("Уровень"),
+        Param::Strength => crate::t("Размытие"),
+        Param::Zoom => crate::t("Зум"),
         _ => param.info().0,
     };
     format!("{object} · {label}")
@@ -148,9 +148,9 @@ impl EditorUi {
             .sum::<usize>();
         let open = self.studio.key.open == Some(target);
         let title = if size == 0 {
-            "Ключевые кадры".to_string()
+            crate::t("Ключевые кадры").to_string()
         } else {
-            format!("Ключевые кадры · {size}")
+            crate::tf!("Ключевые кадры · {size}")
         };
         let toggle = ui
             .horizontal(|ui| {
@@ -181,7 +181,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Перейди на участок с этим объектом.",
+                crate::t("Перейди на участок с этим объектом."),
                 w::T_HINT,
                 true,
             );
@@ -223,7 +223,7 @@ impl EditorUi {
                     selected=name.clicked();
                     let unit=if param==Param::Rotate{"°"}else{" %"};
                     let control=w::number(ui,egui::DragValue::new(&mut next).range(min..=max).speed(0.5).max_decimals(1).suffix(unit));
-                    control.labelled_by(name.id).on_hover_text("Потяни, чтобы изменить значение и поставить ключ. Нажми для точного ввода.");
+                    control.labelled_by(name.id).on_hover_text(crate::t("Потяни, чтобы изменить значение и поставить ключ. Нажми для точного ввода."));
                 });
                 if tapped||selected||next!=value{self.studio.key.active=Some((target,param));}
                 if tapped&&index.is_some(){
@@ -238,7 +238,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Нажми ромб у параметра. Перемести курсор и задай следующее значение.",
+                crate::t("Нажми ромб у параметра. Перемести курсор и задай следующее значение."),
                 w::T_HINT,
                 true,
             );
@@ -251,7 +251,7 @@ impl EditorUi {
         w::label(
             ui,
             p,
-            format!("{} · {} с", focus.info().0, w::time_label(at, 2)),
+            crate::tf!("{} · {} с", focus.info().0, w::time_label(at, 2)),
             w::T_HINT,
             false,
         );
@@ -264,21 +264,21 @@ impl EditorUi {
             Curve::Hold,
         ]
         .map(|v| (v, v.label()));
-        if combo(ui, p, "Переход", &mut curve, &curves) {
+        if combo(ui, p, crate::t("Переход"), &mut curve, &curves) {
             self.studio.key.curve = curve;
             if let Some(key) = exact {
                 self.e.studio.put_key(target, focus, Key { curve, ..key });
             }
         }
         ui.horizontal_wrapped(|ui| {
-            for (title, key) in [("Назад", previous), ("Вперёд", next)] {
+            for (title, key) in [(crate::t("Назад"), previous), (crate::t("Вперёд"), next)] {
                 if btn_if(ui, p, title, Kind::Soft, key.is_some()).clicked()
                     && let Some(k) = key
                 {
                     self.jump_key(target, k.at);
                 }
             }
-            if btn_if(ui, p, "Копировать", Kind::Soft, exact.is_some()).clicked() {
+            if btn_if(ui, p, crate::t("Копировать"), Kind::Soft, exact.is_some()).clicked() {
                 self.studio.key.copied = exact.map(|k| (focus, k));
             }
             let paste = self
@@ -286,12 +286,12 @@ impl EditorUi {
                 .key
                 .copied
                 .filter(|(p, _)| *p == focus && editable);
-            if btn_if(ui, p, "Вставить", Kind::Soft, paste.is_some()).clicked()
+            if btn_if(ui, p, crate::t("Вставить"), Kind::Soft, paste.is_some()).clicked()
                 && let Some((_, key)) = paste
             {
                 self.e.studio.put_key(target, focus, Key { at, ..key });
             }
-            if btn_if(ui, p, "Удалить ключ", Kind::Ghost, exact.is_some()).clicked() {
+            if btn_if(ui, p, crate::t("Удалить ключ"), Kind::Ghost, exact.is_some()).clicked() {
                 self.remove_key(target, focus, at);
             }
             if w::button(ui, p, "Сбросить параметр", Kind::Ghost).clicked() {
@@ -328,7 +328,7 @@ impl EditorUi {
             .tracks
             .iter()
             .map(|t| lane_name(t.target, t.param))
-            .chain((!self.e.studio.privacy.areas.is_empty()).then(|| "Личные данные".to_owned()));
+            .chain((!self.e.studio.privacy.areas.is_empty()).then(|| crate::t("Личные данные").to_owned()));
         for (i, title) in titles.enumerate() {
             let r = Rect::from_min_size(
                 pos2(area.left() + 3., y + 28. * i as f32),
@@ -410,7 +410,7 @@ impl EditorUi {
                 }
             }
             if pointer.is_some_and(|p| line.contains(p) && ui.clip_rect().contains(p)) {
-                self.lane_hint = Some(format!("{name} · перетащи ромб, чтобы передвинуть ключ"));
+                self.lane_hint = Some(crate::tf!("{name} · перетащи ромб, чтобы передвинуть ключ"));
             }
             if click.is_some_and(|p| line.contains(p)) {
                 hit = true;
@@ -447,7 +447,7 @@ impl EditorUi {
                 }
             }
             if pointer.is_some_and(|p| line.contains(p)) {
-                self.lane_hint = Some("Личные данные · перейти к маске".into());
+                self.lane_hint = Some(crate::t("Личные данные · перейти к маске").into());
             }
             hit |= click.is_some_and(|p| line.contains(p));
         }

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize, Ordering}};
 
 pub(crate) use ui::{Panel,request_shutdown,option_fields};
-pub(crate) use ui::Preflight;
+pub(crate) use ui::{Preflight, SharePhase};
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Resolution {
@@ -121,11 +121,11 @@ impl Status {
     fn removable(self) -> bool { matches!(self, Self::Cancelled|Self::Done|Self::FileOnly|Self::Failed|Self::Interrupted) }
     fn title(self) -> &'static str {
         match self {
-            Self::Waiting => "В очереди", Self::Running => "В работе",
-            Self::Pausing => "Ставлю на паузу", Self::Paused => "На паузе",
-            Self::Cancelling => "Останавливаю", Self::Cancelled => "Отменено",
-            Self::Interrupted => "Прервано", Self::Failed => "Ошибка", Self::Done => "Готово",
-            Self::FileOnly => "Файл сохранён без записи в библиотеке",
+            Self::Waiting => crate::t("В очереди"), Self::Running => crate::t("В работе"),
+            Self::Pausing => crate::t("Ставлю на паузу"), Self::Paused => crate::t("На паузе"),
+            Self::Cancelling => crate::t("Останавливаю"), Self::Cancelled => crate::t("Отменено"),
+            Self::Interrupted => crate::t("Прервано"), Self::Failed => crate::t("Ошибка"), Self::Done => crate::t("Готово"),
+            Self::FileOnly => crate::t("Файл сохранён без записи в библиотеке"),
         }
     }
 }
@@ -253,12 +253,12 @@ impl Dashboard {
     fn first_running(&self) -> Option<&Row> { self.rows.iter().find(|r|r.progress.is_some()) }
 
     fn summary(&self) -> String {
-        if self.unread {return "Не удалось прочитать очередь. Проверь доступ к журналу.".into();}
+        if self.unread {return crate::t("Не удалось прочитать очередь. Проверь доступ к журналу.").into();}
         let active = self.active();
         if active == 0 {
             let done = self.rows.iter().filter(|r|r.record.status==Status::Done).count();
             let failed = self.rows.iter().filter(|r|matches!(r.record.status, Status::Failed | Status::FileOnly)).count().saturating_add(self.rejected);
-            return format!("Очередь пуста. Готово {done}, ошибок {failed}.");
+            return crate::tf!("Очередь пуста. Готово {done}, ошибок {failed}.");
         }
         let (mut length,mut encoded) = (0.,0.);
         let mut lanes = vec![0f64;self.limit.clamp(1,8)];
@@ -281,16 +281,16 @@ impl Dashboard {
         let remaining = lanes.into_iter().fold(0.,f64::max);
         let current = self.first_running().and_then(Row::snapshot);
         let paused=self.paused || self.rows.iter().all(|r|!r.record.status.live() || r.record.status==Status::Paused);
-        let stage = if self.recovery { "Выбери способ восстановления" }
-            else if paused { "Пауза" }
-            else if self.limit==0 { "Пауза по настройкам производительности" }
-            else { current.as_ref().map(|p|p.stage.title()).unwrap_or("Готовлю запуск") };
+        let stage = if self.recovery { crate::t("Выбери способ восстановления") }
+            else if paused { crate::t("Пауза") }
+            else if self.limit==0 { crate::t("Пауза по настройкам производительности") }
+            else { current.as_ref().map(|p|p.stage.title()).unwrap_or(crate::t("Готовлю запуск")) };
         let preparing = current.as_ref().is_some_and(|s| matches!(s.stage,Stage::Prepare|Stage::Analyze|Stage::Captions|Stage::Extract|Stage::Enhance));
         let show_estimate = !preparing && current.as_ref().is_none_or(|s|s.stalled.is_none());
         let eta = if show_estimate && remaining>0. && self.limit>0 && !paused && !self.recovery && self.warning.is_empty() {
             format!(" · ≈ {}", forecast::clock(remaining))
         } else { String::new() };
-        let failed=if self.rejected>0 {format!(" · не добавлено {}",self.rejected)} else {String::new()};
+        let failed=if self.rejected>0 {crate::tf!(" · не добавлено {}",self.rejected)} else {String::new()};
         // A completed neighbour contributes to the batch's encoded duration,
         // but says nothing about the active clip's subtitle preparation.
         let stage_progress = if preparing && !paused && !self.recovery && self.limit>0
@@ -302,9 +302,9 @@ impl Dashboard {
         let encoded = if self.recovery || preparing || (current.is_none() && encoded == 0.) {
             String::new()
         } else {
-            format!(" · закодировано {:.0}%", (100.*encoded/length.max(0.001)).floor().min(100.))
+            crate::tf!(" · закодировано {:.0}%", (100.*encoded/length.max(0.001)).floor().min(100.))
         };
-        format!("{stage}{stage_progress} · задач {active}{encoded}{eta}{failed}")
+        crate::tf!("{stage}{stage_progress} · задач {active}{encoded}{eta}{failed}")
     }
 }
 
@@ -333,7 +333,7 @@ impl Ticket {
             Ok(status)=>Some(status),
             Err(crossbeam_channel::TryRecvError::Empty)=>None,
             Err(crossbeam_channel::TryRecvError::Disconnected)=>Some(Err(
-                "Нет подтверждения записи. Перезапусти FastClipper и проверь очередь перед повтором.".into())),
+                crate::t("Нет подтверждения записи. Перезапусти FastClipper и проверь очередь перед повтором.").into())),
         }
     }
 }
@@ -400,17 +400,28 @@ impl Queue {
     pub fn accepted_job_active(&self,id:u64) ->bool {
         self.dashboard().rows.iter().any(|r|r.record.id==id && !r.record.superseded && r.record.status.live())
     }
+    /// Snapshot one export owned by the share panel, never an unrelated queue item.
+    pub(crate) fn share_progress(&self, id: u64) -> Option<(&'static str, f32, String)> {
+        let board = self.dashboard();
+        let row = board.rows.iter().find(|r| r.record.id == id)?;
+        let paused = row.record.status == Status::Waiting && (board.paused || board.recovery);
+        let status = if paused {Status::Paused} else {row.record.status};
+        Some((status.title(), row.encoded(row.snapshot().as_ref()) as f32, row.record.error.clone()))
+    }
+    pub(crate) fn cancel_share(&self, id: u64) {
+        self.act(Action::Cancel(id));
+    }
     fn protection_error_for(&self,current:&Dashboard)->Option<&'static str> {
         if self.view.loading.load(Ordering::Acquire) {
-            Some("Читаю очередь экспорта. Дождись загрузки и повтори действие.")
+            Some(crate::t("Читаю очередь экспорта. Дождись загрузки и повтори действие."))
         } else if !self.view.published.load(Ordering::Acquire) {
-            Some("Список исходников очереди недоступен. Проверь запуск очереди и повтори действие.")
+            Some(crate::t("Список исходников очереди недоступен. Проверь запуск очереди и повтори действие."))
         } else if current.unread {
-            Some("Журнал экспорта недоступен. Верни доступ к профилю и нажми «Повторить чтение» в очереди.")
+            Some(crate::t("Журнал экспорта недоступен. Верни доступ к профилю и нажми «Повторить чтение» в очереди."))
         } else if !current.warning.is_empty() {
-            Some("Изменения очереди не сохранены. Проверь диск и нажми «Повторить сохранение» в очереди.")
+            Some(crate::t("Изменения очереди не сохранены. Проверь диск и нажми «Повторить сохранение» в очереди."))
         } else if !current.complete_media {
-            Some("Не все исходники очереди известны. Проверь незавершённые задания перед удалением.")
+            Some(crate::t("Не все исходники очереди известны. Проверь незавершённые задания перед удалением."))
         } else {None}
     }
 
@@ -440,7 +451,7 @@ impl Queue {
     }
     pub fn submit(&self, requests:Vec<Request>) -> Result<Vec<Ticket>,String> {
         self.view.disarm();
-        if requests.is_empty() { return Err("Не выбраны клипы для экспорта.".into()); }
+        if requests.is_empty() { return Err(crate::t("Не выбраны клипы для экспорта.").into()); }
         let (jobs,tickets):(Vec<_>,Vec<_>)=requests.into_iter().map(|request|{
             let id=rand::random();
             let (tx,rx)=crossbeam_channel::bounded(1);
@@ -452,7 +463,7 @@ impl Queue {
             let mut incoming=self.view.incoming.lock().unwrap();
             for ticket in &tickets {incoming.remove(&ticket.id);}
             self.view.pending.fetch_sub(1,Ordering::AcqRel);
-            return Err("Очередь недоступна. Сохрани черновик и перезапусти FastClipper.".into());
+            return Err(crate::t("Очередь недоступна. Сохрани черновик и перезапусти FastClipper.").into());
         }
         Ok(tickets)
     }

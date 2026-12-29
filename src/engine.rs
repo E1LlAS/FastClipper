@@ -61,7 +61,7 @@ pub enum Event {
     Stock(Result<PathBuf, String>,u64,Option<String>),
     Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
     SubsStep(String, Arc<AtomicBool>),
-    Edited { superseded: bool, source_id: String, stamp: String, result: Result<RenderedClip, String>, catalog_error: Option<std::io::Error> },
+    Edited { job_id: u64, superseded: bool, source_id: String, stamp: String, result: Result<RenderedClip, String>, catalog_error: Option<std::io::Error> },
     ExportsDone { succeeded: usize, failed: usize },
     EditorOpened(Clip),
     OpenEditor(Clip),
@@ -161,11 +161,11 @@ fn verify_vod_audio(
     let Some(check) = check else { return Ok(()); };
     let from = relative_event.saturating_sub(4);
     let to = relative_event.saturating_add(5).min(duration);
-    if to <= from { return Err("звуковой момент не вошёл в границы клипа".into()); }
+    if to <= from { return Err(crate::t("звуковой момент не вошёл в границы клипа").into()); }
     let levels = ff::vod_levels(file, from as f64, (to - from) as f64, Some(stop), |_| {});
     if stop.load(Ordering::Relaxed) { return Err("остановлено".into()); }
-    if levels.is_empty() { return Err("не удалось проверить звук вырезанного момента".into()); }
-    if !check.matches(&levels) { return Err("в вырезанном фрагменте звуковой момент не подтвердился".into()); }
+    if levels.is_empty() { return Err(crate::t("не удалось проверить звук вырезанного момента").into()); }
+    if !check.matches(&levels) { return Err(crate::t("в вырезанном фрагменте звуковой момент не подтвердился").into()); }
     Ok(())
 }
 
@@ -177,7 +177,7 @@ fn same_key(why: &str) -> String {
 /// Если ошибка скачивания сетевая (до сервера не достучались), возвращает её коротко, иначе None.
 fn net_fail(err: &str) -> Option<String> {
     let low = err.to_lowercase();
-    let net = ["нет связи", "не отвечает", "не соедин", "timeout", "timed out", "time out", "connect", "resolve", "dns", "network", "io:"];
+    let net = ["нет связи", "не отвечает", "не соедин", "can't reach", "isn't responding", "timeout", "timed out", "time out", "connect", "resolve", "dns", "network", "io:"];
     if !net.iter().any(|w| low.contains(w)) {
         return None;
     }
@@ -188,7 +188,7 @@ fn net_fail(err: &str) -> Option<String> {
 
 /// Сетевые сбои одного рода: адрес сервера у клипов бывает разный, а причина одна.
 fn net_key(short: &str) -> String {
-    if short.starts_with("нет связи") { "нет связи".into() } else { same_key(short) }
+    if short.starts_with("нет связи") || short.starts_with("Can't reach ") || short.starts_with("No connection") { "нет связи".into() } else { same_key(short) }
 }
 
 /// Последняя содержательная строка из ошибок ffmpeg: без служебной метки в начале и без ссылок с ключами доступа.
@@ -203,7 +203,7 @@ fn ff_reason(lines: &[String]) -> Option<String> {
     // самый частый случай говорим по-человечески: до сервера видео не достучались
     if let Some(host) = pick.strip_prefix("Connection to ").filter(|l| l.contains("failed")).and_then(|l| l.split("://").nth(1)) {
         let host = host.split([':', '/', ' ', '?']).next().unwrap_or("");
-        return Some(format!("нет соединения с сервером {host}"));
+        return Some(crate::tf!("нет соединения с сервером {host}"));
     }
     Some(pick.chars().take(160).collect())
 }
@@ -230,7 +230,7 @@ impl Engine {
         };
         // чтобы по журналу было видно, каким путём программа ходит в сеть
         if ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().any(|n| std::env::var_os(n).is_some_and(|s| !s.is_empty())) {
-            me.log("Сеть через системный прокси");
+            me.log(crate::t("Сеть через системный прокси"));
         }
         me
     }
@@ -262,14 +262,14 @@ impl Engine {
     /// Запускает задачу в фоне. Пока идёт хоть одна задача, в окне видна кнопка «Стоп».
     pub fn start(&self, job: impl FnOnce(Engine) + Send + 'static) {
         let Some(files)=self.files.processing() else {
-            self.emit(Event::Notice(Notice::Warning("Хранилище занято. Запусти задачу после окончания операции.".into())));
+            self.emit(Event::Notice(Notice::Warning(crate::t("Хранилище занято. Запусти задачу после окончания операции.").into())));
             return;
         };
         self.launch(files,job);
     }
     pub(crate) fn edit_model(&self,job:impl FnOnce(Engine)+Send+'static)->bool {
         let Some(files)=self.files.exclusive() else {
-            self.emit(Event::Notice(Notice::Warning("Модель сейчас используется. Повтори после завершения обработки или записи.".into())));
+            self.emit(Event::Notice(Notice::Warning(crate::t("Модель сейчас используется. Повтори после завершения обработки или записи.").into())));
             return false;
         };
         self.launch(files,job);
@@ -286,13 +286,13 @@ impl Engine {
             let e2 = e.clone();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job(e2)));
             if r.is_err() {
-                let problem = "Работа прервалась из-за внутренней ошибки. Проверь журнал и повтори попытку.";
+                let problem = crate::t("Работа прервалась из-за внутренней ошибки. Проверь журнал и повтори попытку.");
                 e.log(problem);
                 e.emit(Event::Notice(Notice::Error(problem.into())));
             }
             if e.busy.fetch_sub(1, Ordering::SeqCst) == 1 {
                 if e.stopped() {
-                    e.progress("Остановлено", 0.0);
+                    e.progress(crate::t("Остановлено"), 0.0);
                 }
                 e.emit(Event::Busy(false));
             }
@@ -303,7 +303,7 @@ impl Engine {
     pub fn cancel(&self) {
         if self.is_busy() {
             self.stop.store(true, Ordering::SeqCst);
-            self.log("Останавливаю текущую задачу…");
+            self.log(crate::t("Останавливаю текущую задачу…"));
         }
     }
 
@@ -316,7 +316,7 @@ impl Engine {
         for path in descriptions {
             match store::write_description(&path, &clip.desc) {
                 Ok(()) => {let _ = clip.claim_created_file(&path);}
-                Err(e) => self.log(format!("Описание осталось в библиотеке. Файл TXT не записан. {}",store::disk_hint(&e))),
+                Err(e) => self.log(crate::tf!("Описание осталось в библиотеке. Файл TXT не записан. {}",store::disk_hint(&e))),
             }
         }
         self.add_clip(clip)
@@ -334,9 +334,9 @@ impl Engine {
         let recoverable=c.generated() && c.intact_outputs() && c.remember_publication().is_ok();
         let file=c.files.first().cloned().unwrap_or_else(||c.src.clone());
         let published=store::publish_render(&self.store,c).map_err(|e| {
-            let remedy=if recoverable {"При следующем запуске попробую добавить его снова."}
-                else {"Добавь файл вручную, когда папка станет доступна."};
-            format!("Клип не добавлен в библиотеку. {} {remedy} Видео сохранено в «{file}».",store::disk_hint(&e))
+            let remedy=if recoverable {crate::t("При следующем запуске попробую добавить его снова.")}
+                else {crate::t("Добавь файл вручную, когда папка станет доступна.")};
+            crate::tf!("Клип не добавлен в библиотеку. {} {remedy} Видео сохранено в «{file}».",store::disk_hint(&e))
         })?;
         self.notify_clip_added(published.clone());
         Ok(published)
@@ -577,26 +577,26 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
                     st.rec = false;
                 });
                 if fails == 0 {
-                    e.log(format!("{login}: в эфире, подключаюсь к видео"));
+                    e.log(crate::tf!("{login}: в эфире, подключаюсь к видео"));
                 }
                 let end = session(&e, &info, &flag, fails > 0);
                 // (причина, полный текст для первого раза)
                 let bad: Option<(String, String)> = match end {
                     Ok(End::Stopped) | Ok(End::Offline) => None,
                     Ok(End::Dead(why, lived)) if lived >= SETTLED => {
-                        e.log(format!("{login}: видео эфира оборвалось ({why}). Подключаюсь снова…"));
+                        e.log(crate::tf!("{login}: видео эфира оборвалось ({why}). Подключаюсь снова…"));
                         None
                     }
                     Ok(End::Dead(why, lived)) if lived > 0.0 => {
-                        let text = format!("{login}: видео эфира обрывается через {lived:.0} с ({why}). Пробую снова…");
+                        let text = crate::tf!("{login}: видео эфира обрывается через {lived:.0} с ({why}). Пробую снова…");
                         Some((why, text))
                     }
                     Ok(End::Dead(why, _)) => {
-                        let text = format!("{login}: видео эфира не идёт ({why}). Похоже, сервер эфира не пускает провайдер или антивирус — попробуй VPN. Пробую снова…");
+                        let text = crate::tf!("{login}: видео эфира не идёт ({why}). Похоже, сервер эфира не пускает провайдер или антивирус — попробуй VPN. Пробую снова…");
                         Some((why, text))
                     }
                     Err(err) => {
-                        let text = format!("{login}: не получилось подключиться к эфиру ({err}). Пробую снова…");
+                        let text = crate::tf!("{login}: не получилось подключиться к эфиру ({err}). Пробую снова…");
                         Some((err, text))
                     }
                 };
@@ -610,7 +610,7 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
                         fails += 1;
                         match rare.due(&why) {
                             Some(true) => e.log(text),
-                            Some(false) => e.log(format!("{login}: видео эфира всё ещё не идёт ({why}), попыток: {fails}. Пробую дальше…")),
+                            Some(false) => e.log(crate::tf!("{login}: видео эфира всё ещё не идёт ({why}), попыток: {fails}. Пробую дальше…")),
                             None => {}
                         }
                         // 10 с → 20 → 40 → 80 → 2 минуты: незачем стучаться в закрытый сервер каждые десять секунд
@@ -632,8 +632,8 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
             }
             Err(err) => {
                 match ask.due(&err) {
-                    Some(true) => e.log(format!("{login}: не получилось узнать, идёт ли эфир ({err}). Проверяю снова каждые 45 секунд")),
-                    Some(false) => e.log(format!("{login}: всё ещё не получается узнать, идёт ли эфир ({err})")),
+                    Some(true) => e.log(crate::tf!("{login}: не получилось узнать, идёт ли эфир ({err}). Проверяю снова каждые 45 секунд")),
+                    Some(false) => e.log(crate::tf!("{login}: всё ещё не получается узнать, идёт ли эфир ({err})")),
                     None => {}
                 }
                 sleep_or_stop(&flag, 45.0);
@@ -647,9 +647,9 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
 
 fn chat_label(enabled:bool, yt:bool, blocked:bool, online:bool)->Option<&'static str> {
     if !enabled || yt {None}
-    else if blocked {Some("чат отключён из-за прокси")}
-    else if online {Some("чат подключён")}
-    else {Some("чат не подключён")}
+    else if blocked {Some(crate::t("чат отключён из-за прокси"))}
+    else if online {Some(crate::t("чат подключён"))}
+    else {Some(crate::t("чат не подключён"))}
 }
 
 #[test]
@@ -668,7 +668,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
     let yt = crate::youtube_live::is(&login);
     let stream = if yt && !info.id.is_empty() { format!("yt:{}",info.id) } else { login.clone() };
     let (video,audio) = twitch::live_urls(&stream, cfg.quality)?;
-    let video = video.ok_or("нет видеопотока")?;
+    let video = video.ok_or(crate::t("нет видеопотока"))?;
     let broadcast_start = info.started_at.or_else(|| if yt { crate::youtube_live::stream_start(&stream).ok().flatten() } else {None});
     if flag.load(Ordering::Acquire) { return Ok(End::Stopped); }
     let dir = live::SessionDir::new(&login)?;
@@ -680,7 +680,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
     if let Some(au)=audio.as_deref().filter(|_|separate) { input(au); }
     args.extend(["-map","0:v:0","-map",if separate { "1:a:0" } else { "0:a:0?" }].map(String::from));
     args.extend(segment_args(buf));
-    let mut rec=ff::spawn_logged(&args).map_err(|x|format!("ffmpeg не запустился ({x})"))?;
+    let mut rec=ff::spawn_logged(&args).map_err(|x|crate::tf!("ffmpeg не запустился ({x})"))?;
     {
         let mut active=e.recs.lock().unwrap();
         if flag.load(Ordering::Acquire) || e.shutdown.load(Ordering::Acquire) {
@@ -775,7 +775,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
             }
             if end.is_none() && (exited || t-last_seg>STALL) {
                 let lines:Vec<String>=errs.lock().unwrap().iter().cloned().collect();
-                let why=ff_reason(&lines).unwrap_or_else(|| if exited {"видеопоток закрыт".into()} else {format!("нет новых кадров {STALL:.0} с")});
+                let why=ff_reason(&lines).unwrap_or_else(|| if exited {crate::t("видеопоток закрыт").into()} else {crate::tf!("нет новых кадров {STALL:.0} с")});
                 end=Some(End::Dead(why,first_seg.map_or(0.0,|f|last_seg-f)));
             }
         }
@@ -798,7 +798,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
         }
         if !said && first_seg.is_some_and(|f|!quiet || t-f>=SETTLED) {
             said=true;
-            e.log(format!("{login}: видео эфира пошло, слежу"));
+            e.log(crate::tf!("{login}: видео эфира пошло, слежу"));
         }
         let (log_engine,log_login)=(e.clone(),login.clone());
         let heard=voice.tick(&segs,&dir,opts.command,opts.accurate,end.is_some(),flag,
@@ -807,7 +807,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
         for (at,word) in heard {
             if live::enqueue_command(&mut pending,&mut last_command,at,word,&opts) {
                 last_moment=at.max(last_moment);
-                e.log(format!("{login}: услышал «{}» в эфире, сохраняю момент",pending.last().and_then(|p|p.word.as_deref()).unwrap_or("клип")));
+                e.log(crate::tf!("{login}: услышал «{}» в эфире, сохраняю момент",pending.last().and_then(|p|p.word.as_deref()).unwrap_or("клип")));
             }
         }
         if opts.use_audio {
@@ -841,9 +841,9 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                 start:broadcast_start,youtube_id:yt.then(||info.id.clone()),viewers,
                 before:opts.viewer.before,after:opts.viewer.after,marker_only:opts.viewer.marker_only};
             match mark.save(){
-                Ok(()) if first=>e.log(format!("{login}: метка зрителей · {viewers} голосов")),
+                Ok(()) if first=>e.log(crate::tf!("{login}: метка зрителей · {viewers} голосов")),
                 Ok(())=>{},
-                Err(err)=>e.log(format!("{login}: не удалось записать метку зрителей ({err})")),
+                Err(err)=>e.log(crate::tf!("{login}: не удалось записать метку зрителей ({err})")),
             }
             live::marks::enqueue(&mut pending,&opts,vote);
             if !opts.viewer.marker_only {
@@ -862,10 +862,10 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
         for mut m in ready {
             m.events=reactions.near(m.event);
             let Some(window)=segs.window(&m) else {
-                e.log(format!("{login}: к моменту не успело поступить видео"));
+                e.log(crate::tf!("{login}: к моменту не успело поступить видео"));
                 continue;
             };
-            let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log(format!("{login}: не удалось подготовить запись ({err})"));continue;} };
+            let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log(crate::tf!("{login}: не удалось подготовить запись ({err})"));continue;} };
             let (e2,info2,snap2,audio2,keep)=(e.clone(),info.clone(),snap.clone(),audio.iter().copied().collect::<Vec<_>>(),dir.clone());
             let ended=end.is_some();
             let stop_session = Arc::clone(flag);
@@ -877,7 +877,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                 let _files=files;
                 let _session=keep;
                 if let Err(why)=finish(&e2,m,&snap2,&audio2,&info2,&work,window,broadcast_start,ended,&stop_session) {
-                    e2.log(format!("{}: не удалось сохранить момент ({why})",info2.login));
+                    e2.log(crate::tf!("{}: не удалось сохранить момент ({why})",info2.login));
                 }
                 drop(work);
             }));
@@ -1094,11 +1094,11 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     let db=if opts.use_audio { audio_over(audio,m.event) } else {0.};
     let (sc,mut why)=crate::moments::realtime::evaluate(&m,opts,snap,audio,db,(best.0,best.1,users));
     let signal=if let Some(word)=&m.word {
-        why=format!("Голосовая команда «{word}». {why}");
+        why=crate::tf!("Голосовая команда «{word}». {why}");
         format!("голос «{word}»")
     } else {
         if m.by!=live::marks::BY && sc < opts.min_score as i32 {
-            e.log(format!("{login}: момент по сигналу «{}» получил {sc}, ниже порога, пропускаю",m.by));
+            e.log(crate::tf!("{login}: момент по сигналу «{}» получил {sc}, ниже порога, пропускаю",m.by));
             return Ok(());
         }
         m.by.to_owned()
@@ -1119,13 +1119,13 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     let want_tw = if no_twitch || !cfg.twitch_clips || crate::kick::is(login) || yt {
         false
     } else if ended {
-        e.log(format!("{login}: отслеживание эфира завершено, запрос на Twitch не отправлен"));
+        e.log(crate::tf!("{login}: отслеживание эфира завершено, запрос на Twitch не отправлен"));
         false
     } else if cfg.token.is_empty() || cfg.token_client.is_empty() {
-        e.log(format!("{login}: для создания клипов подключи аккаунт Twitch в настройках эфира"));
+        e.log(crate::tf!("{login}: для создания клипов подключи аккаунт Twitch в настройках эфира"));
         false
     } else if m.word.is_some() && age >= 57.0 {
-        e.log(format!("{login}: голосовая команда обработана слишком поздно ({age:.0} с), клип только на ПК"));
+        e.log(crate::tf!("{login}: голосовая команда обработана слишком поздно ({age:.0} с), клип только на ПК"));
         false
     } else { true };
     // Prepare the local video concurrently; slow disk/FFmpeg and recognition cannot
@@ -1141,7 +1141,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     };
     let publish = |speech: Option<&str>| {
         if !allowed() {
-            e.log(format!("{login}: отслеживание остановлено или изменились настройки Twitch, запрос отменён"));
+            e.log(crate::tf!("{login}: отслеживание остановлено или изменились настройки Twitch, запрос отменён"));
             return None;
         }
         let duration=(m.pre+m.post).min(60);
@@ -1149,7 +1149,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
         let api=test_client.unwrap_or_else(twitch::ClipClient::new);
         match api.create(&cfg.token,&cfg.token_client,&info.id,Some(duration),speech,extra,allowed) {
             Ok(c)=>{
-                e.log(format!("{login}: Twitch принял запрос, ожидаю подтверждения"));
+                e.log(crate::tf!("{login}: Twitch принял запрос, ожидаю подтверждения"));
                 // Start GET polling immediately, not after transcription or encoding.
                 let (engine,token,client,login)=(e.clone(),cfg.token.clone(),cfg.token_client.clone(),login.clone());
                 Some(std::thread::spawn(move || {
@@ -1158,13 +1158,13 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
                         let current=engine.cfg();
                         current.token==token && current.token_client==client
                     }) {
-                        Ok(true)=>{engine.log(format!("{login}: клип подтверждён Twitch: {}",c.url));Some(c)}
-                        Ok(false)=>{engine.log(format!("{login}: Twitch не подтвердил клип за 60 с; ссылка не добавлена."));None}
-                        Err(reason)=>{engine.log(format!("{login}: не удалось подтвердить клип Twitch ({reason}); ссылка не добавлена."));None}
+                        Ok(true)=>{engine.log(crate::tf!("{login}: клип подтверждён Twitch: {}",c.url));Some(c)}
+                        Ok(false)=>{engine.log(crate::tf!("{login}: Twitch не подтвердил клип за 60 с; ссылка не добавлена."));None}
+                        Err(reason)=>{engine.log(crate::tf!("{login}: не удалось подтвердить клип Twitch ({reason}); ссылка не добавлена."));None}
                     }
                 }))
             }
-            Err(x)=>{e.log(format!("{login}: ошибка запроса клипа Twitch ({x}). Сохраняю на компьютере."));None}
+            Err(x)=>{e.log(crate::tf!("{login}: ошибка запроса клипа Twitch ({x}). Сохраняю на компьютере."));None}
         }
     };
     let prepare=|| {
@@ -1181,7 +1181,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     // Always retain the confirmation job even if the local encoder fails; the
     // remote clip may legitimately succeed independently of the local copy.
     let local=(|| -> Result<String,String> {
-    let tmp=materialized.into_inner().ok_or_else(||"подготовка видео не завершилась".to_string())??;
+    let tmp=materialized.into_inner().ok_or_else(||crate::t("подготовка видео не завершилась").to_string())??;
     let when=chrono::DateTime::from_timestamp(m.event as i64,0).map(|d|d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
     let tag=format!("{}_{sc}_{:08x}",when.format("%Y%m%d_%H%M%S"),rand::random::<u32>());
     let base=e.out_base("Записи",login,&tag);
@@ -1201,7 +1201,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     if dur<=0.0 || (vertical && ff::video_duration(&vert.to_string_lossy())<=0.0) {
         let _=std::fs::remove_file(horiz);
         let _=std::fs::remove_file(vert);
-        return Err("нет кадров в сохранённом фрагменте".into());
+        return Err(crate::t("нет кадров в сохранённом фрагменте").into());
     }
     let mut files=Vec::new();
     if vertical {files.push(vert.to_string_lossy().into_owned());}
@@ -1235,7 +1235,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     if m.viewers>0 && let Some(mark)=live::marks::Mark::latest(login,m.event as u64){
         live::marks::update_clip(e,&mark);
     }
-    e.log(format!("{login}: момент сохранён, {dur:.1} с · {sc} баллов"));
+    e.log(crate::tf!("{login}: момент сохранён, {dur:.1} с · {sc} баллов"));
     Ok(id)
     })();
     // A provisional slug is not a published clip; only expose a link after
@@ -1248,7 +1248,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
                     let result = s.save_catalog();
                     drop(s);
                     if let Err(err)=result {
-                        e.log(format!("Клип на Twitch создан. Ссылку не удалось записать на диск. {}",store::disk_hint(&err)));
+                        e.log(crate::tf!("Клип на Twitch создан. Ссылку не удалось записать на диск. {}",store::disk_hint(&err)));
                     }
                     e.emit(Event::Clips);
                 }

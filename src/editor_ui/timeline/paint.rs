@@ -72,11 +72,11 @@ impl EditorUi {
                 Stroke::new(0.9, p.bg),
             ));
             if near {
-                self.lane_hint = Some(format!(
+                self.lane_hint = Some(crate::tf!(
                     "Маркер {} · {}   {}",
                     i + 1,
                     t_fmt(time),
-                    self.keys.hint(KeyAction::Marker, "Снять")
+                    self.keys.hint(KeyAction::Marker, crate::t("Снять"))
                 ));
                 if ui.input(|inp| inp.pointer.primary_clicked()) {
                     marker_jump = Some(time)
@@ -122,9 +122,9 @@ impl EditorUi {
                 ruler_painter.rect_filled(area, CornerRadius::same(2), Color32::from_rgb(255, 184, 80));
                 if area.width() > 22.0 && !(on || hot) {
                     let label = if area.width() > 58.0 {
-                        "Сигнал"
+                        crate::t("Сигнал")
                     } else {
-                        "Пик"
+                        crate::t("Пик")
                     };
                     ruler_painter.with_clip_rect(area.intersect(frame.header)).text(
                         area.center(),
@@ -185,7 +185,7 @@ impl EditorUi {
             // пока тянут край, над куском видно, откуда докуда он и сколько длится; иначе длина внутри куска
             let dragging_edge = matches!(self.line_drag, Some(LineDrag::Range(j, m, _)) if j == i && m != 0);
             if dragging_edge {
-                let txt = format!("{:.1}–{:.1} · {:.1} с", rg.t0, rg.t1, rg.t1 - rg.t0);
+                let txt = crate::tf!("{:.1}–{:.1} · {:.1} с", rg.t0, rg.t1, rg.t1 - rg.t0);
                 let g = ruler_painter.layout_no_wrap(txt, w::fb(10.5), p.text);
                 let pr = Rect::from_center_size(
                     pos2(
@@ -204,7 +204,7 @@ impl EditorUi {
                     ruler_painter.text(
                         gr.center(),
                         Align2::CENTER_CENTER,
-                        format!("{:.1} с", rg.t1 - rg.t0),
+                        crate::tf!("{:.1} с", rg.t1 - rg.t0),
                         w::fb(10.5),
                         p.text,
                     );
@@ -261,19 +261,19 @@ impl EditorUi {
             let (cursor, help) = if mode == Some(0) {
                 (
                     egui::CursorIcon::Grab,
-                    "Тяни за середину, чтобы сдвинуть фрагмент",
+                    crate::t("Тяни за середину, чтобы сдвинуть фрагмент"),
                 )
             } else if mode.is_some() {
                 (
                     egui::CursorIcon::ResizeHorizontal,
-                    "Тяни край, чтобы изменить длину",
+                    crate::t("Тяни край, чтобы изменить длину"),
                 )
             } else if trim {
-                (egui::CursorIcon::ResizeHorizontal, "Тяни за ручку обрезки клипа")
+                (egui::CursorIcon::ResizeHorizontal, crate::t("Тяни за ручку обрезки клипа"))
             } else {
                 (
                     egui::CursorIcon::ResizeHorizontal,
-                    "Нажми или тяни для перемотки. Ctrl+колесо меняет масштаб.",
+                    crate::t("Нажми или тяни для перемотки. Ctrl+колесо меняет масштаб."),
                 )
             };
             if self.line_drag.is_none() {
@@ -288,7 +288,7 @@ impl EditorUi {
                     let path = match kind {
                         Lane::Text => return Some(self.e.texts.get(i)?.text.clone()),
                         Lane::Sub => return Some(self.e.caption_text(self.e.subs.get(i)?).into_owned()),
-                        Lane::Blur => return Some(format!("Размытие · область {}", i + 1)),
+                        Lane::Blur => return Some(crate::tf!("Размытие · область {}", i + 1)),
                         Lane::Banner => &self.e.banners.get(i)?.path,
                         Lane::Music => &self.e.music.as_ref()?.path,
                     };
@@ -297,22 +297,22 @@ impl EditorUi {
                 if over_x {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     if frame.sticky {
-                        self.lane_hint = Some("Убрать отметку и вернуть фрагмент".into());
+                        self.lane_hint = Some(crate::t("Убрать отметку и вернуть фрагмент").into());
                     } else {
                         frame
                             .body_response
                             .clone()
-                            .on_hover_text("Убрать отметку и вернуть фрагмент");
+                            .on_hover_text(crate::t("Убрать отметку и вернуть фрагмент"));
                     }
                 } else {
                     ui.ctx().set_cursor_icon(cursor);
                     if frame.sticky {
                         let action = if mode == Some(0) {
-                            "Перетащи · Alt: без привязки"
+                            crate::t("Перетащи · Alt: без привязки")
                         } else if mode.is_some() || trim {
-                            "Потяни край · Alt: без привязки"
+                            crate::t("Потяни край · Alt: без привязки")
                         } else {
-                            "Щелчок: перемотка · Ctrl+колесо: масштаб"
+                            crate::t("Щелчок: перемотка · Ctrl+колесо: масштаб")
                         };
                         self.lane_hint = Some(label.map_or_else(
                             || action.into(),
@@ -322,7 +322,7 @@ impl EditorUi {
                         let mut hint =
                             label.map_or_else(|| help.to_owned(), |name| format!("{name}\n{help}"));
                         if mode.is_some() || trim {
-                            hint.push_str("\nКрая притягиваются к другим дорожкам. Для движения без привязки держи Alt до отпускания мыши.");
+                            hint.push_str(crate::t("\nКрая притягиваются к другим дорожкам. Для движения без привязки держи Alt до отпускания мыши."));
                         }
                         frame.body_response.clone().on_hover_text(hint);
                     }
@@ -422,8 +422,8 @@ impl EditorUi {
             drew_auto |= auto;
             let Some(i) = row.index else {
                 let name = match row.kind {
-                    Lane::Text => "надписи",
-                    Lane::Banner => "медиа",
+                    Lane::Text => crate::t("надписи"),
+                    Lane::Banner => crate::t("медиа"),
                     _ => continue,
                 };
                 track_painter.text(
@@ -456,7 +456,7 @@ impl EditorUi {
                     frame.bars.blurs[i],
                     frame.bars.selected_blur,
                     Color32::from_rgb(0xba, 0x88, 0xff),
-                    format!("Размытие {}", i + 1),
+                    crate::tf!("Размытие {}", i + 1),
                 ),
                 _ => continue,
             };

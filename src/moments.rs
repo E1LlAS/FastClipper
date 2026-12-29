@@ -45,17 +45,17 @@ impl Weights {
         }
     }
     pub fn controls(&mut self, ui: &mut egui::Ui, p: &Pal) {
-        egui::CollapsingHeader::new("Сигналы и оценка моментов").show(ui,|ui|{
+        egui::CollapsingHeader::new(crate::t("Сигналы и оценка моментов")).show(ui,|ui|{
             w::check(ui,p,&mut self.neural,"Анализировать аудиособытия с YAMNet");
             if self.neural {
-                w::wrap(ui,p,if !crate::store::neural(){"Включи нейросети в настройках."}
-                    else if !yamnet::installed() {"Установи YAMNet в настройках нейросетей."}
-                    else {"Звуки распознаются локально. Голос персонажа и голос стримера могут звучать похоже."},w::T_HINT,true);
+                w::wrap(ui,p,if !crate::store::neural(){crate::t("Включи нейросети в настройках.")}
+                    else if !yamnet::installed() {crate::t("Установи YAMNet в настройках нейросетей.")}
+                    else {crate::t("Звуки распознаются локально. Голос персонажа и голос стримера могут звучать похоже.")},w::T_HINT,true);
             }
             egui::Grid::new(ui.scope_id().with("weight_controls")).num_columns(2).show(ui,|ui|{
-                for (title,v) in [("Чат и реакции",&mut self.chat),("Громкость",&mut self.volume),
-                    ("Голос и смех",&mut self.vocal),("Метки и клипы зрителей",&mut self.audience),
-                    ("Подавление фона",&mut self.background)]{
+                for (title,v) in [(crate::t("Чат и реакции"),&mut self.chat),(crate::t("Громкость"),&mut self.volume),
+                    (crate::t("Голос и смех"),&mut self.vocal),(crate::t("Метки и клипы зрителей"),&mut self.audience),
+                    (crate::t("Подавление фона"),&mut self.background)]{
                     w::label(ui,p,title,w::T_TEXT,false);
                     w::slider_u32(ui,v,0,200," %");
                     ui.end_row();
@@ -72,7 +72,7 @@ pub fn model_controls(ui: &mut egui::Ui, p: &Pal, eng: &Engine, active:bool) {
     let installed = yamnet::installed();
     let running = RUNNING.load(Ordering::Acquire);
     ui.horizontal_wrapped(|ui| {
-        w::label(ui, p, "YAMNet · аудиособытия", w::T_TEXT, false);
+        w::label(ui, p, crate::t("YAMNet · аудиособытия"), w::T_TEXT, false);
         if running {
             if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
                 eng.cancel();
@@ -105,7 +105,7 @@ pub fn model_controls(ui: &mut egui::Ui, p: &Pal, eng: &Engine, active:bool) {
                     let result = yamnet::install(&e);
                     if !e.stopped() {
                         e.emit(Event::Say(match result {
-                            Ok(backend) => format!(
+                            Ok(backend) => crate::tf!(
                                 "YAMNet готова · {backend}. Включи анализ в настройках сигналов."
                             ),
                             Err(err) => format!("YAMNet · {err}"),
@@ -149,7 +149,7 @@ pub fn model_controls(ui: &mut egui::Ui, p: &Pal, eng: &Engine, active:bool) {
     w::wrap(
         ui,
         p,
-        "Смех, крики, речь, музыка и эффекты. Анализ выполняется на ПК. Испуг, удивление и другие конкретные эмоции не определяются.",
+        crate::t("Смех, крики, речь, музыка и эффекты. Анализ выполняется на ПК. Испуг, удивление и другие конкретные эмоции не определяются."),
         w::T_HINT,
         true,
     );

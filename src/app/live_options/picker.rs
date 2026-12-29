@@ -46,11 +46,11 @@ pub(super) fn buttons(
         }
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, !lock && ui.is_enabled(),active,site));
         let resp = resp.on_hover_text(if lock {
-            "Уже в карточке"
+            crate::t("Уже в карточке")
         } else if active {
-            "Снять выбор"
+            crate::t("Снять выбор")
         } else {
-            "Выбрать площадку"
+            crate::t("Выбрать площадку")
         });
         let brand = [
             Color32::from_rgb(125, 54, 224),
@@ -177,7 +177,7 @@ impl Picker {
                 false,
             );
             submit = ready && !busy && b.clicked();
-            b.on_hover_text("Выбери одну или несколько площадок для этого ника");
+            b.on_hover_text(crate::t("Выбери одну или несколько площадок для этого ника"));
         });
         crate::app::catalog_ui::winter_field_edge(ui, p, &r);
         if r.changed() {
@@ -233,12 +233,12 @@ impl Picker {
 }
 
 fn lookup(i: usize, login: Option<String>) -> Result<Streamer, &'static str> {
-    let login = login.ok_or("проверь ник")?;
+    let login = login.ok_or(crate::t("проверь ник"))?;
     let u = twitch::user_info(&login)
-        .map_err(|_| "не удалось проверить")?
-        .ok_or("канал не найден")?;
+        .map_err(|_| crate::t("не удалось проверить"))?
+        .ok_or(crate::t("канал не найден"))?;
     if crate::kick::site(&u.login) != SITES[i] || !same_login(&login, &u.login) {
-        return Err("проверь адрес канала");
+        return Err(crate::t("проверь адрес канала"));
     }
     Ok(Streamer {
         login: u.login,
@@ -259,7 +259,7 @@ fn grouped(results: Found, cfg: &store::Config, errors: &mut Errors) -> Option<D
                     .iter()
                     .any(|r| same_login(&r.login, &row.login)) =>
             {
-                errors[i] = Some("уже в списке")
+                errors[i] = Some(crate::t("уже в списке"))
             }
             Ok(row) => found.push(row),
             Err(reason) => errors[i] = Some(reason),
@@ -282,13 +282,13 @@ impl App {
             if explicit_site(&self.add_text) {
                 match twitch::parse_login(&self.add_text) {
                     Some(login) => self.add_streamer(login),
-                    None => self.say_hint("Проверь ссылку на канал или эфир."),
+                    None => self.say_hint(crate::t("Проверь ссылку на канал или эфир.")),
                 }
                 return;
             }
             let jobs = self.picker.requests(&self.add_text);
             if jobs.is_empty() {
-                self.say_hint("Выбери площадку под ником.");
+                self.say_hint(crate::t("Выбери площадку под ником."));
                 return;
             }
             let (tx, rx) = crossbeam_channel::bounded(1);
@@ -302,7 +302,7 @@ impl App {
                     .collect();
                 let rows = handles
                     .into_iter()
-                    .map(|(i, h)| (i, h.join().unwrap_or(Err("ошибка проверки"))))
+                    .map(|(i, h)| (i, h.join().unwrap_or(Err(crate::t("ошибка проверки")))))
                     .collect();
                 let _ = tx.send(rows);
                 ctx.request_repaint();
@@ -333,7 +333,7 @@ impl App {
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.picker.pending = None;
-                    self.say_hint("Повтори проверку каналов.");
+                    self.say_hint(crate::t("Повтори проверку каналов."));
                 }
                 Err(_) => ui
                     .ctx()
@@ -344,24 +344,24 @@ impl App {
 
     pub(in crate::app) fn streamer_header(&self, ui: &mut Ui, p: &Pal) {
         let names = [
-            "По добавлению",
-            "Сначала новые",
-            "Имя А–Я",
-            "Имя Я–А",
-            "Больше зрителей",
-            "Сначала слежу",
-            "Меньше зрителей",
-            "Сначала Twitch",
-            "Сначала Kick",
-            "Сначала YouTube",
+            crate::t("По добавлению"),
+            crate::t("Сначала новые"),
+            crate::t("Имя А–Я"),
+            crate::t("Имя Я–А"),
+            crate::t("Больше зрителей"),
+            crate::t("Сначала слежу"),
+            crate::t("Меньше зрителей"),
+            crate::t("Сначала Twitch"),
+            crate::t("Сначала Kick"),
+            crate::t("Сначала YouTube"),
         ];
         let (old, first) = self.cfg(|c| (c.streamer_sort, c.live_first));
         let (mut mode, mut live) = (old.min(9), first);
         ui.horizontal(|ui|{
             if self.compact_streamers_open {
-                w::label(ui, p, "Сортировка", w::T_TEXT, true);
+                w::label(ui, p, crate::t("Сортировка"), w::T_TEXT, true);
             } else {
-                w::title(ui, p, "Стримеры", w::T_TITLE);
+                w::title(ui, p, crate::t("Стримеры"), w::T_TITLE);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                 let width = ui.available_width().clamp(118., 166.);
@@ -374,7 +374,7 @@ impl App {
                     }
                     ui.separator();
                     w::check(ui,p,&mut live,"В эфире первыми");
-                }).response.on_hover_text("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир.");
+                }).response.on_hover_text(crate::t("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир."));
             });
         });
         if (mode, live) != (old, first) {

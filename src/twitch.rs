@@ -18,7 +18,7 @@ const GQL_UNAUTHORIZED: &str = "Twitch требует авторизацию (HT
 fn playback_error(reason: String) -> String {
     match reason.as_str() {
         GQL_FORBIDDEN | GQL_UNAUTHORIZED | NO_PLAYBACK => reason,
-        _ => "Не удалось получить ответ от Twitch. Проверь соединение.".into(),
+        _ => crate::t("Не удалось получить ответ от Twitch. Проверь соединение.").into(),
     }
 }
 
@@ -89,7 +89,7 @@ fn gql_limited(query: &str, vars: Value, attempts: u64, seconds: u64) -> R<Value
                 Ok(mut d) => {
                     if d.get("data").is_none_or(|x| x.is_null())
                         && let Some(e) = d.get("errors").and_then(|e| e.get(0)) {
-                        return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or("ошибка Twitch").to_string());
+                        return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or(crate::t("ошибка Twitch")).to_string());
                         }
                     return Ok(d.get_mut("data").map(Value::take).unwrap_or(Value::Null));
                 }
@@ -99,7 +99,7 @@ fn gql_limited(query: &str, vars: Value, attempts: u64, seconds: u64) -> R<Value
         }
         if attempt + 1 < attempts { std::thread::sleep(Duration::from_secs(1 + attempt)); }
     }
-    Err(format!("Twitch не отвечает: {last}"))
+    Err(crate::tf!("Twitch не отвечает: {last}"))
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -196,20 +196,20 @@ fn twitch_playlist(
 ) -> R<Vec<Variant>> {
     for attempt in 0..=1 {
         let url = master().map_err(playback_error)?;
-        let (code, body) = read(&url).map_err(|_| "Не удалось получить плейлист Twitch. Проверь соединение.")?;
+        let (code, body) = read(&url).map_err(|_| crate::t("Не удалось получить плейлист Twitch. Проверь соединение."))?;
         match code {
             200 => {
                 let choices = parse_variants(&url, &body)?;
                 if choices.is_empty() {
-                    return Err("Twitch вернул пустой плейлист.".into());
+                    return Err(crate::t("Twitch вернул пустой плейлист.").into());
                 }
                 return Ok(choices);
             }
             403 if attempt == 0 => {
                 crate::diagnostics::record(format_args!("Twitch · плейлист HTTP 403, повторный запрос доступа"));
             }
-            403 => return Err("Twitch повторно отказал в доступе к плейлисту (HTTP 403). Проверь, открывается ли видео на Twitch.".into()),
-            _ => return Err(format!("Плейлист Twitch недоступен (HTTP {code}).")),
+            403 => return Err(crate::t("Twitch повторно отказал в доступе к плейлисту (HTTP 403). Проверь, открывается ли видео на Twitch.").into()),
+            _ => return Err(crate::tf!("Плейлист Twitch недоступен (HTTP {code}).")),
         }
     }
     unreachable!()
@@ -226,12 +226,12 @@ fn playback(login: Option<&str>, vod: Option<&str>, path: &str) -> R<Vec<Variant
 }
 
 pub(crate) fn read_playlist(http: &ureq::Agent, url: &str) -> R<(u16, String)> {
-    let mut response = http.get(url).call().map_err(|_| "нет связи")?;
+    let mut response = http.get(url).call().map_err(|_| crate::t("нет связи"))?;
     let code = response.status().as_u16();
     // A refusal is valid even when it has no readable body.
     let body = if code == 200 {
         response.body_mut().with_config().limit(8 * 1024 * 1024)
-            .read_to_string().map_err(|_| "плейлист не прочитан")?
+            .read_to_string().map_err(|_| crate::t("плейлист не прочитан"))?
     } else { String::new() };
     Ok((code, body))
 }
@@ -264,13 +264,13 @@ fn recording_playlist_renews_once_and_redacts_failures() {
 fn variants(master: &str) -> R<Vec<Variant>> {
     let (code, text) = get_text(master)?;
     if code != 200 {
-        return Err(format!("плейлист недоступен ({code})"));
+        return Err(crate::tf!("плейлист недоступен ({code})"));
     }
     parse_variants(master, &text)
 }
 
 fn parse_variants(master: &str, text: &str) -> R<Vec<Variant>> {
-    let base = url::Url::parse(master).map_err(|_| "Некорректный адрес плейлиста.")?;
+    let base = url::Url::parse(master).map_err(|_| crate::t("Некорректный адрес плейлиста."))?;
     let mut pending = false;
     let re_name = regex::Regex::new(r#"NAME="([^"]+)""#).unwrap();
     let re_res = regex::Regex::new(r"RESOLUTION=\d+x(\d+)").unwrap();
@@ -423,7 +423,7 @@ pub fn vod_info(id: &str) -> R<Option<Vod>> {
 pub(crate) fn viewer_offsets(login:&str,id:&str)->R<Vec<u64>>{
     let query="query($login:String!){user(login:$login){clips(first:100,criteria:{period:LAST_MONTH,sort:VIEWS_DESC}){edges{node{video{id} videoOffsetSeconds}}}}}";
     let d=gql_limited(query,json!({"login":login}),1,10)?;
-    let edges=d["user"]["clips"]["edges"].as_array().ok_or("Клипы зрителей недоступны")?;
+    let edges=d["user"]["clips"]["edges"].as_array().ok_or(crate::t("Клипы зрителей недоступны"))?;
     Ok(edges.iter().filter_map(|edge|{
         let clip=&edge["node"];
         if clip["video"]["id"].as_str()!=Some(id){return None;}
@@ -553,7 +553,7 @@ pub fn clip_download_url_q(slug: &str, max_h: u32) -> R<String> {
     let c = &d["clip"];
     let mut q: Vec<Value> = c["videoQualities"].as_array().cloned().unwrap_or_default();
     if q.is_empty() {
-        return Err("клип недоступен".into());
+        return Err(crate::t("клип недоступен").into());
     }
     let num = |v: &Value| s(v, "quality").chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0);
     q.sort_by(|a, b| num(b).cmp(&num(a)));
@@ -568,9 +568,9 @@ pub(crate) mod download_space;
 /// dispatch and no alternate transport with a different size limit).
 pub(crate) fn download_bounded(url: &str, path: &std::path::Path, limit: u64, mut progress: impl FnMut(f64)) -> R<()> {
     download_space::budget(path, Some(limit), limit)?;
-    let response = agent_long().get(url).call().map_err(|_| "не удалось получить артефакт релиза")?;
+    let response = agent_long().get(url).call().map_err(|_| crate::t("не удалось получить артефакт релиза"))?;
     if !response.status().is_success() {
-        return Err(format!("сервер релиза ответил {}", response.status().as_u16()));
+        return Err(crate::tf!("сервер релиза ответил {}", response.status().as_u16()));
     }
     let mut reader = response.into_body().into_reader().take(limit.saturating_add(1));
     let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(path).map_err(|e|e.to_string())?;
@@ -578,15 +578,15 @@ pub(crate) fn download_bounded(url: &str, path: &std::path::Path, limit: u64, mu
     let mut bytes = [0; 65536];
     let start = Instant::now();
     loop {
-        if start.elapsed() > Duration::from_secs(30 * 60) { return Err("скачивание прервано по времени".into()); }
-        let n = reader.read(&mut bytes).map_err(|_| "ошибка чтения артефакта релиза")?;
+        if start.elapsed() > Duration::from_secs(30 * 60) { return Err(crate::t("скачивание прервано по времени").into()); }
+        let n = reader.read(&mut bytes).map_err(|_| crate::t("ошибка чтения артефакта релиза"))?;
         if n == 0 { break; }
         count += n as u64;
-        if count > limit { return Err("артефакт релиза превысил опубликованный размер".into()); }
+        if count > limit { return Err(crate::t("артефакт релиза превысил опубликованный размер").into()); }
         file.write_all(&bytes[..n]).map_err(|e|e.to_string())?;
         progress(count as f64 / limit as f64);
     }
-    if count != limit { return Err("файл скачался не целиком".into()); }
+    if count != limit { return Err(crate::t("файл скачался не целиком").into()); }
     file.sync_all().map_err(|e|crate::store::disk_hint(&e))
 }
 
@@ -663,7 +663,7 @@ fn download_file(url:&str,path:&std::path::Path,stop:Option<&AtomicBool>,model:b
         Err(e) => return download_curl(url, path, stop, model, &mut report).map_err(|c| no_link(url, &e.to_string(), &c)),
     };
     if !r.status().is_success() {
-        return Err(format!("сервер ответил {}", r.status().as_u16()));
+        return Err(crate::tf!("сервер ответил {}", r.status().as_u16()));
     }
     let total: u64 = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
     let budget = download_space::budget(path, (total > 0).then_some(total), MEDIA_LIMIT)?;
@@ -678,7 +678,7 @@ fn download_file(url:&str,path:&std::path::Path,stop:Option<&AtomicBool>,model:b
         let mut last = Instant::now();
         let start = last;
         loop {
-            if start.elapsed() > Duration::from_secs(12 * 60 * 60) { return Err("скачивание превысило лимит по времени".into()); }
+            if start.elapsed() > Duration::from_secs(12 * 60 * 60) { return Err(crate::t("скачивание превысило лимит по времени").into()); }
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return Err("остановлено".into());
             }
@@ -687,7 +687,7 @@ fn download_file(url:&str,path:&std::path::Path,stop:Option<&AtomicBool>,model:b
                 break;
             }
             got += k as u64;
-            if got > budget || (total > 0 && got > total) { return Err("Скачивание остановлено: файл больше доступного лимита.".into()); }
+            if got > budget || (total > 0 && got > total) { return Err(crate::t("Скачивание остановлено: файл больше доступного лимита.").into()); }
             f.write_all(&buf[..k]).map_err(|e| crate::store::disk_hint(&e))?;
             // The first chunk can already be buffered by the time the
             // destination opens. Never lose cancellation on a fast download.
@@ -700,11 +700,11 @@ fn download_file(url:&str,path:&std::path::Path,stop:Option<&AtomicBool>,model:b
         if model && got>reported {report(got,total);}
         if stop.is_some_and(|s|s.load(Ordering::Relaxed)) {return Err("остановлено".into())}
         if total > 0 && got != total {
-            return Err("файл скачался не целиком".into());
+            return Err(crate::t("файл скачался не целиком").into());
         }
         f.sync_all().map_err(|e| crate::store::disk_hint(&e))
     })()?;
-    std::fs::rename(pending.path(), path).map_err(|e| format!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))?;
+    std::fs::rename(pending.path(), path).map_err(|e| crate::tf!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))?;
     if !model { report(1,1); }
     Ok(())
 }
@@ -722,17 +722,17 @@ fn no_link(url: &str, own: &str, curl: &str) -> String {
     // включён прокси: чаще всего VPN-программу закрыли, а прокси в настройках Windows остался
     let via = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
     let hint = match via {
-        Some(p) => format!("Программа идёт через прокси {}: проверь, что VPN-программа запущена, или выключи прокси в настройках Windows", p.rsplit('@').next().unwrap_or("")),
-        None => "Похоже, его не пускает провайдер, антивирус или фаервол — попробуй VPN".to_string(),
+        Some(p) => crate::tf!("Программа идёт через прокси {}: проверь, что VPN-программа запущена, или выключи прокси в настройках Windows", p.rsplit('@').next().unwrap_or("")),
+        None => crate::t("Похоже, его не пускает провайдер, антивирус или фаервол — попробуй VPN").to_string(),
     };
-    format!("нет связи с сервером {}: {own}; через curl тоже нет: {curl}. {hint}", host_of(url))
+    crate::tf!("нет связи с сервером {}: {own}; через curl тоже нет: {curl}. {hint}", host_of(url))
 }
 
 /// Что посоветовать человеку, когда сервер недоступен: зависит от того, идёт ли программа через прокси.
 pub fn net_hint() -> String {
     match ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty())) {
-        Some(p) => format!("Программа идёт через прокси {}: проверь, что VPN-программа запущена, или выключи прокси в настройках Windows", p.rsplit('@').next().unwrap_or("")),
-        None => "Похоже, его не пускает провайдер, антивирус или фаервол — попробуй VPN".to_string(),
+        Some(p) => crate::tf!("Программа идёт через прокси {}: проверь, что VPN-программа запущена, или выключи прокси в настройках Windows", p.rsplit('@').next().unwrap_or("")),
+        None => crate::t("Похоже, его не пускает провайдер, антивирус или фаервол — попробуй VPN").to_string(),
     }
 }
 
@@ -749,7 +749,7 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>,mo
         .arg(budget.to_string()).args(["--speed-limit", "1", "--speed-time", if model {"30"} else {"60"}, "-A", UA, "-o"])
         .arg(pending.path()).arg(url);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    let mut child = crate::ff::spawn_owned(crate::ff::hide(&mut cmd)).map_err(|e| format!("curl не запустился ({e})"))?;
+    let mut child = crate::ff::spawn_owned(crate::ff::hide(&mut cmd)).map_err(|e| crate::tf!("curl не запустился ({e})"))?;
     let status = loop {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             let _ = child.kill();
@@ -761,7 +761,7 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>,mo
         if bytes > budget {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Скачивание остановлено: файл больше доступного лимита.".into());
+            return Err(crate::t("Скачивание остановлено: файл больше доступного лимита.").into());
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -779,12 +779,12 @@ fn download_curl(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>,mo
             let _ = e.read_to_string(&mut err);
         }
         let err = err.trim().trim_start_matches("curl: ").to_string();
-        return Err(if err.is_empty() { format!("код {}", status.code().unwrap_or(-1)) } else { err });
+        return Err(if err.is_empty() { crate::tf!("код {}", status.code().unwrap_or(-1)) } else { err });
     }
     if pending.path().metadata().map_err(|e| crate::store::disk_hint(&e))?.len() > budget {
-        return Err("Скачивание остановлено: файл больше доступного лимита.".into());
+        return Err(crate::t("Скачивание остановлено: файл больше доступного лимита.").into());
     }
-    std::fs::rename(pending.path(), path).map_err(|e| format!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))
+    std::fs::rename(pending.path(), path).map_err(|e| crate::tf!("Не удалось сохранить загрузку. {}", crate::store::disk_hint(&e)))
 }
 
 // ---------- чат записи ----------
@@ -814,8 +814,8 @@ fn chat_page(id: &str, offset: u64, cursor: Option<&str>) -> R<Option<ChatPage>>
     if comments.is_null() {
         return Ok(None);
     }
-    let edges = comments["edges"].as_array().ok_or("Не удалось прочитать страницу чата")?;
-    let done = !comments["pageInfo"]["hasNextPage"].as_bool().ok_or("Статус истории чата неизвестен")?;
+    let edges = comments["edges"].as_array().ok_or(crate::t("Не удалось прочитать страницу чата"))?;
+    let done = !comments["pageInfo"]["hasNextPage"].as_bool().ok_or(crate::t("Статус истории чата неизвестен"))?;
     let mut messages = Vec::with_capacity(edges.len());
     for e in edges {
         let x = &e["node"];
@@ -823,7 +823,7 @@ fn chat_page(id: &str, offset: u64, cursor: Option<&str>) -> R<Option<ChatPage>>
             .filter_map(|p| p["text"].as_str()).collect();
         let user = &x["commenter"];
         let author = user["id"].as_str().filter(|v| !v.is_empty()).or_else(|| user["login"].as_str()).unwrap_or_default();
-        let at=x["contentOffsetSeconds"].as_u64().ok_or("Нет времени сообщения чата")?;
+        let at=x["contentOffsetSeconds"].as_u64().ok_or(crate::t("Нет времени сообщения чата"))?;
         messages.push((at, author.to_owned(), text));
     }
     let cursor = edges.last().and_then(|e| e["cursor"].as_str())
@@ -969,10 +969,10 @@ pub fn live_chat_events(login:String, stop:Arc<AtomicBool>, online:Arc<AtomicBoo
 
 fn chat_loop(login: &str, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str,&str,bool)) -> std::io::Result<()> {
     if login.is_empty() || login.len() > 25 || !login.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'_') {
-        return Err(std::io::Error::other("Некорректное имя канала Twitch"));
+        return Err(std::io::Error::other(crate::t("Некорректное имя канала Twitch")));
     }
     if crate::proxy::configured() {
-        return Err(std::io::Error::other("IRC Twitch не поддерживает прокси; прямое соединение отключено"));
+        return Err(std::io::Error::other(crate::t("IRC Twitch не поддерживает прокси; прямое соединение отключено")));
     }
     let tcp = TcpStream::connect(("irc.chat.twitch.tv", 6697))?;
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -985,11 +985,11 @@ fn chat_loop(login: &str, stop: &AtomicBool, online:&AtomicBool, on_message: &im
     let mut line = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let remaining=(64 * 1024usize).saturating_sub(line.len());
-        if remaining == 0 {return Err(std::io::Error::other("Слишком длинная строка чата Twitch"));}
+        if remaining == 0 {return Err(std::io::Error::other(crate::t("Слишком длинная строка чата Twitch")));}
         match std::io::Read::by_ref(&mut rd).take(remaining as u64).read_until(b'\n', &mut line) {
             Ok(0) => return Ok(()),
             Ok(_) => {
-                if !line.ends_with(b"\n"){return Err(std::io::Error::other("Неполная строка чата Twitch"));}
+                if !line.ends_with(b"\n"){return Err(std::io::Error::other(crate::t("Неполная строка чата Twitch")));}
                 last = Instant::now();
                 let l = String::from_utf8_lossy(&line).trim_end().to_string();
                 line.clear();
@@ -1051,7 +1051,7 @@ pub struct TokenInfo {
 
 fn twitch_auth_header(prefix: &str, token: &str) -> R<ureq::http::HeaderValue> {
     let mut value = ureq::http::HeaderValue::from_str(&format!("{prefix} {token}"))
-        .map_err(|_| "Неверный формат токена Twitch.".to_string())?;
+        .map_err(|_| crate::t("Неверный формат токена Twitch.").to_string())?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -1068,13 +1068,13 @@ pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
     // Send the authorization header only to the official validation origin.
     let mut r = agent().get("https://id.twitch.tv/oauth2/validate").config().max_redirects(0).build()
         .header("Authorization", twitch_auth_header("OAuth", &t)?).call()
-        .map_err(|_| "Не удалось связаться с Twitch. Проверь подключение и повтори.".to_string())?;
+        .map_err(|_| crate::t("Не удалось связаться с Twitch. Проверь подключение и повтори.").to_string())?;
     match r.status().as_u16() {
         200 => {}
         400 | 401 | 403 => return Ok(None),
-        _ => return Err("Twitch не ответил на проверку токена. Попробуй позже.".into()),
+        _ => return Err(crate::t("Twitch не ответил на проверку токена. Попробуй позже.").into()),
     }
-    let d: Value = r.body_mut().read_json().map_err(|_| "Twitch вернул неожиданный ответ. Попробуй позже.".to_string())?;
+    let d: Value = r.body_mut().read_json().map_err(|_| crate::t("Twitch вернул неожиданный ответ. Попробуй позже.").to_string())?;
     Ok(Some(TokenInfo {
         token: t,
         login: s(&d, "login"),
@@ -1135,10 +1135,10 @@ fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str,
     // без этой добавки у клипа на Twitch срезалось начало момента
     const LATE: f64 = 6.0;
     let asked = duration.map(|d| (d as f64 + LATE + short + extra.max(0.0)).clamp(5.0, 60.0));
-    if broadcaster.is_empty() || client.is_empty() { return Err("нет идентификатора канала или приложения Twitch".into()); }
+    if broadcaster.is_empty() || client.is_empty() { return Err(crate::t("нет идентификатора канала или приложения Twitch").into()); }
     let authorization = twitch_auth_header("Bearer", token)?;
     let call = |with_dur: bool, with_title: bool| -> R<_> {
-        if !allowed() { return Err("публикация отменена: изменились настройки или остановлено слежение".into()); }
+        if !allowed() { return Err(crate::t("публикация отменена: изменились настройки или остановлено слежение").into()); }
         let mut url = format!("{endpoint}?{}", query(&[("broadcaster_id",broadcaster)]));
         if let (true, Some(d)) = (with_dur, asked) {
             url += &format!("&duration={d:.1}");
@@ -1148,7 +1148,7 @@ fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str,
         }
         http.post(&url).config().max_redirects(0).timeout_global(Some(Duration::from_secs(10))).build()
             .header("Authorization", authorization.clone()).header("Client-Id", client).send_empty()
-            .map_err(|_| "Не удалось получить ответ Twitch; повторная публикация не выполняется во избежание дубля.".to_string())
+            .map_err(|_| crate::t("Не удалось получить ответ Twitch; повторная публикация не выполняется во избежание дубля.").to_string())
     };
     let mut r = call(true, true)?;
     // Twitch не принял название (например, запрещённые слова): клип важнее, создаём без него
@@ -1164,18 +1164,18 @@ fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str,
     let code = r.status().as_u16();
     let d: Value = r.body_mut().read_json().unwrap_or(Value::Null);
     match code {
-        400 => return Err("Twitch отклонил параметры или клипы недоступны для этой категории".into()),
-        401 => return Err("токен истёк, не подходит клиент или нет права clips:edit; подключи аккаунт заново".into()),
-        403 => return Err("нет доступа, проверь ограничения клипов на канале".into()),
-        404 => return Err("стример не в эфире".into()),
-        429 => return Err("превышен лимит запросов Twitch".into()),
+        400 => return Err(crate::t("Twitch отклонил параметры или клипы недоступны для этой категории").into()),
+        401 => return Err(crate::t("токен истёк, не подходит клиент или нет права clips:edit; подключи аккаунт заново").into()),
+        403 => return Err(crate::t("нет доступа, проверь ограничения клипов на канале").into()),
+        404 => return Err(crate::t("стример не в эфире").into()),
+        429 => return Err(crate::t("превышен лимит запросов Twitch").into()),
         200 | 202 => {}
-        c => return Err(format!("Twitch отказал ({c}).")),
+        c => return Err(crate::tf!("Twitch отказал ({c}).")),
     }
     let x = &d["data"][0];
     let id = s(x, "id");
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'-' || c==b'_') {
-        return Err("Twitch не вернул клип".into());
+        return Err(crate::t("Twitch не вернул клип").into());
     }
     Ok(TwClip { accepted: Instant::now(), asked, edit_url: s(x, "edit_url"), url: format!("https://clips.twitch.tv/{id}"), id })
 }
@@ -1190,9 +1190,9 @@ enum Check {
 
 fn clip_response(code: u16, body: &Value, id: &str) -> Check {
     match code {
-        401 => Check::Stop("подключи аккаунт Twitch заново"),
-        403 => Check::Stop("нет доступа к проверке"),
-        429 => Check::Stop("превышен лимит запросов Twitch"),
+        401 => Check::Stop(crate::t("подключи аккаунт Twitch заново")),
+        403 => Check::Stop(crate::t("нет доступа к проверке")),
+        429 => Check::Stop(crate::t("превышен лимит запросов Twitch")),
         200 => match body["data"].as_array() {
             Some(rows) if rows.is_empty() => Check::Pending,
             Some(rows) => rows.iter().find(|row| row["id"].as_str()==Some(id))
@@ -1220,25 +1220,25 @@ fn poll_clip(mut elapsed: impl FnMut()->Duration, mut check: impl FnMut(Duration
             Check::Pending | Check::Retry=>{}
         }
     }
-    Err("ошибка сети или ответа Twitch")
+    Err(crate::t("ошибка сети или ответа Twitch"))
 }
 
 
 fn confirm_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str, clip: &TwClip,
     allowed: impl Fn()->bool, elapsed: impl FnMut()->Duration, mut sleep: impl FnMut(Duration))
     -> Result<bool, &'static str> {
-    let header=twitch_auth_header("Bearer",token).map_err(|_|"подключи Twitch заново")?;
+    let header=twitch_auth_header("Bearer",token).map_err(|_|crate::t("подключи Twitch заново"))?;
     let url=format!("{endpoint}?{}",query(&[("id",&clip.id)]));
     let found=poll_clip(elapsed, |wait| {
         // Check cancellation even while waiting to avoid a long blocked shutdown.
         let mut remaining=wait;
         while !remaining.is_zero() {
-            if !allowed() { return Check::Stop("проверка отменена"); }
+            if !allowed() { return Check::Stop(crate::t("проверка отменена")); }
             let step=remaining.min(Duration::from_millis(250));
             sleep(step);
             remaining=remaining.saturating_sub(step);
         }
-        if !allowed() { return Check::Stop("проверка отменена"); }
+        if !allowed() { return Check::Stop(crate::t("проверка отменена")); }
         let Ok(mut r)=http.get(&url).config().max_redirects(0)
             .timeout_global(Some(Duration::from_secs(4))).build()
             .header("Authorization",header.clone()).header("Client-Id",client).call()

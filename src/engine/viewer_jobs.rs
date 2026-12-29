@@ -20,11 +20,11 @@ impl Engine {
             if self.stopped() {
                 return Ok(());
             }
-            self.progress(format!("{login}: ищу самые просматриваемые клипы"), 0.0);
+            self.progress(crate::tf!("{login}: ищу самые просматриваемые клипы"), 0.0);
             let clips = match twitch::top_clips(&login, &cfg.ready_period, cfg.ready_top) {
                 Ok(c) => c,
                 Err(err) => {
-                    let problem = format!("{login}: не получилось собрать клипы зрителей ({err})");
+                    let problem = crate::tf!("{login}: не получилось собрать клипы зрителей ({err})");
                     self.log(&problem);
                     report.problem(problem);
                     continue;
@@ -40,7 +40,7 @@ impl Engine {
                 .collect();
             let clips: Vec<_> = clips.into_iter().filter(|c| !known.contains(&c.slug)).collect();
             if clips.is_empty() {
-                self.log(format!("{login}: новых клипов зрителей нет"));
+                self.log(crate::tf!("{login}: новых клипов зрителей нет"));
                 continue;
             }
             let work = crate::live::SessionDir::new("viewers")?;
@@ -56,7 +56,7 @@ impl Engine {
                     return Ok(());
                 }
                 self.progress(
-                    format!("{login}: смотрю клип {} из {total}", i + 1),
+                    crate::tf!("{login}: смотрю клип {} из {total}", i + 1),
                     0.95 * i as f64 / total as f64,
                 );
                 // Two slugs may have the same first 40 characters. The
@@ -66,20 +66,20 @@ impl Engine {
                     .and_then(|u| twitch::download(&u, &path, Some(&self.stop), |_| {}));
                 if let Err(err) = dl {
                     if !self.stopped() {
-                        report.problem(format!("{login}: не удалось скачать клип ({err})"));
+                        report.problem(crate::tf!("{login}: не удалось скачать клип ({err})"));
                     }
                     if self.stopped() {
                         continue;
                     }
                     let title: String = c.title.chars().take(30).collect();
                     let Some(short) = net_fail(&err) else {
-                        self.log(format!("{login}: клип «{title}» не скачался ({err})"));
+                        self.log(crate::tf!("{login}: клип «{title}» не скачался ({err})"));
                         continue;
                     };
                     let key = net_key(&short);
                     if streak_key != key {
                         for (t, why) in held.drain(..) {
-                            self.log(format!("{login}: клип «{t}» не скачался ({why})"));
+                            self.log(crate::tf!("{login}: клип «{t}» не скачался ({why})"));
                         }
                         streak_key = key;
                     }
@@ -88,17 +88,17 @@ impl Engine {
                         // второй стример подряд с той же бедой: дальше ждать нечего
                         let left = all - li - 1;
                         let tail = if left > 0 {
-                            format!(" Остальных стримеров ({left}) пропускаю.")
+                            crate::tf!(" Остальных стримеров ({left}) пропускаю.")
                         } else {
                             String::new()
                         };
-                        self.log(format!(
+                        self.log(crate::tf!(
                             "{login}: клипы зрителей по-прежнему не скачиваются ({short}). Остановил.{tail}"
                         ));
-                        return Err("Клипы зрителей не скачались. Сервер клипов недоступен.".into());
+                        return Err(crate::t("Клипы зрителей не скачались. Сервер клипов недоступен.").into());
                     }
                     if held.len() >= 3 {
-                        self.log(format!("{login}: клипы зрителей не скачиваются, сервер клипов недоступен ({short}). Остановил, чтобы не ждать впустую. {}.", crate::twitch::net_hint()));
+                        self.log(crate::tf!("{login}: клипы зрителей не скачиваются, сервер клипов недоступен ({short}). Остановил, чтобы не ждать впустую. {}.", crate::twitch::net_hint()));
                         down = Some(short);
                         gave_up = true;
                         break;
@@ -108,7 +108,7 @@ impl Engine {
                 // скачалось: сервер жив, прежние сбои были случайными
                 down = None;
                 for (t, why) in held.drain(..) {
-                    self.log(format!("{login}: клип «{t}» не скачался ({why})"));
+                    self.log(crate::tf!("{login}: клип «{t}» не скачался ({why})"));
                 }
                 let lv = ff::levels(&path.to_string_lossy(), None, None, Some(&self.stop), |_| {});
                 let age = chrono::DateTime::parse_from_rfc3339(&c.created)
@@ -122,7 +122,7 @@ impl Engine {
             }
             if !gave_up {
                 for (t, why) in held.drain(..) {
-                    self.log(format!("{login}: клип «{t}» не скачался ({why})"));
+                    self.log(crate::tf!("{login}: клип «{t}» не скачался ({why})"));
                 }
             }
             if self.stopped() {
@@ -149,7 +149,7 @@ impl Engine {
                     break;
                 }
                 self.progress(
-                    format!("{login}: сохраняю клип {} из {want}", kept + 1),
+                    crate::tf!("{login}: сохраняю клип {} из {want}", kept + 1),
                     0.95 + 0.05 * kept as f64 / want.max(1) as f64,
                 );
                 let tag = format!("{}_{sc}", crate::kick::file_tag(&c.created, &c.slug));
@@ -186,20 +186,20 @@ impl Engine {
                         kept += 1;
                     }
                     Err(err) => {
-                        let message = format!("{login}: клип не сохранился ({err})");
+                        let message = crate::tf!("{login}: клип не сохранился ({err})");
                         self.log(&message);
                         report.problem(message);
                     }
                 }
             }
             if self.stopped() {
-                self.log(format!("{login}: остановлено, клипов зрителей сохранено {kept}"));
+                self.log(crate::tf!("{login}: остановлено, клипов зрителей сохранено {kept}"));
                 return Ok(());
             }
-            self.log(format!("{login}: из {n} клипов зрителей оставил {kept} лучших"));
+            self.log(crate::tf!("{login}: из {n} клипов зрителей оставил {kept} лучших"));
         }
         if down.is_some() {
-            return Err("Клипы зрителей не скачались. Сервер клипов недоступен.".into());
+            return Err(crate::t("Клипы зрителей не скачались. Сервер клипов недоступен.").into());
         }
         Ok(())
     }
@@ -219,10 +219,10 @@ impl Engine {
 
     fn clip_link_job(&self, slug: String, report: &mut ClipReport) -> Result<(), String> {
         let site = crate::kick::clip_site(&slug);
-        self.progress(format!("Клип {site}: узнаю, что это за клип"), 0.05);
+        self.progress(crate::tf!("Клип {site}: узнаю, что это за клип"), 0.05);
         let (c, login) = twitch::clip_info(&slug)
-            .map_err(|why| format!("Клип {site} не открылся. {why}"))?
-            .ok_or_else(|| format!("Клип {site} не найден. Проверь ссылку."))?;
+            .map_err(|why| crate::tf!("Клип {site} не открылся. {why}"))?
+            .ok_or_else(|| crate::tf!("Клип {site} не найден. Проверь ссылку."))?;
         if self
             .store
             .lock()
@@ -231,7 +231,7 @@ impl Engine {
             .iter()
             .any(|clip| clip.slug == c.slug)
         {
-            self.log(format!(
+            self.log(crate::tf!(
                 "Клип «{}» уже есть в списке.",
                 c.title.chars().take(40).collect::<String>()
             ));
@@ -243,17 +243,17 @@ impl Engine {
         }
         let work = crate::live::SessionDir::new("cliplink")?;
         let path = work.0.join("clip.mp4");
-        self.progress(format!("Клип {site}: скачиваю"), 0.1);
+        self.progress(crate::tf!("Клип {site}: скачиваю"), 0.1);
         let url =
-            twitch::clip_download_url(&c.slug).map_err(|why| format!("Клип {site} не скачался. {why}"))?;
+            twitch::clip_download_url(&c.slug).map_err(|why| crate::tf!("Клип {site} не скачался. {why}"))?;
         twitch::download(&url, &path, Some(&self.stop), |p| {
-            self.progress(format!("Клип {site}: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)
+            self.progress(crate::tf!("Клип {site}: скачиваю {:.0}%", p * 100.0), 0.1 + 0.7 * p)
         })
-        .map_err(|why| format!("Клип {site} не скачался. {why}"))?;
+        .map_err(|why| crate::tf!("Клип {site} не скачался. {why}"))?;
         if self.stopped() {
             return Ok(());
         }
-        self.progress(format!("Клип {site}: сохраняю"), 0.85);
+        self.progress(crate::tf!("Клип {site}: сохраняю"), 0.85);
         let tag = crate::kick::file_tag(&c.created, &c.slug);
         let (files, src) = Self::save_clip_with_config(
             &self.cfg(),
@@ -262,7 +262,7 @@ impl Engine {
             (None, None),
             Some(&self.stop),
         )
-        .map_err(|why| format!("Клип {site} не сохранился. {why}"))?;
+        .map_err(|why| crate::tf!("Клип {site} не сохранился. {why}"))?;
         let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
         // клип по ссылке оценивается так же, как собранные клипы зрителей: раньше у него стоял ноль
         let lv = ff::levels(&src, None, None, Some(&self.stop), |_| {});
@@ -298,7 +298,7 @@ impl Engine {
         }
         self.add_owned_clip(clip)?;
         report.saved = 1;
-        self.log(format!(
+        self.log(crate::tf!(
             "{login}: клип «{}» добавлен по ссылке",
             c.title.chars().take(40).collect::<String>()
         ));

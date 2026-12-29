@@ -204,10 +204,10 @@ pub const SOUNDS: &[Sound] = &[Sound::Classic, Sound::Low, Sound::Double, Sound:
 impl Sound {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Классический",
-            Self::Low => "Низкий",
-            Self::Double => "Двойной",
-            Self::Robot => "Робот",
+            Self::Classic => crate::t("Классический"),
+            Self::Low => crate::t("Низкий"),
+            Self::Double => crate::t("Двойной"),
+            Self::Robot => crate::t("Робот"),
         }
     }
 

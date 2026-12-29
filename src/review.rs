@@ -34,7 +34,7 @@ impl Shortlist {
     pub(crate) fn open(stop: &std::sync::atomic::AtomicBool) -> Result<Self, String> {
         crate::store::require_neural()?;
         if stop.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("Остановлено.".into());
+            return Err(crate::t("Остановлено.").into());
         }
         let session = portable::Session::open(ollama::Local::default(), stop)?;
         session.model.ready()?;
@@ -60,11 +60,11 @@ impl Shortlist {
         }
         let (sample, file) = media::take_with_transcript(&clip, transcript, stop)?;
         if stop.load(Ordering::Acquire) {
-            return Err("Остановлено.".into());
+            return Err(crate::t("Остановлено.").into());
         }
         let review = self.0.model.review(&sample, gpu, stop)?;
         if stop.load(Ordering::Acquire) || !file.still_owned().unwrap_or(false) {
-            return Err("Исходный фрагмент изменился.".into());
+            return Err(crate::t("Исходный фрагмент изменился.").into());
         }
         crate::store::require_neural()?;
         Ok(review)
@@ -126,7 +126,7 @@ fn observation(raw: &str) -> Result<String, String> {
         || words.iter().any(|w| w.chars().count() > 45)
         || words.windows(4).any(|w| w.iter().all(|word| word == &w[0]))
     {
-        return Err("Модель не смогла кратко описать событие.".into());
+        return Err(crate::t("Модель не смогла кратко описать событие.").into());
     }
     let mut action = words.join(" ");
     if raw.chars().count() == ACTION_LIMIT
@@ -166,10 +166,10 @@ impl Review {
             && !self.evidence.chars().any(|c| c.is_control())
     }
     fn parse(raw: &str, speech: bool, frames: u8) -> Result<Self, String> {
-        let v: Reply = serde_json::from_str(raw).map_err(|_| "Модель вернула неполный разбор.")?;
+        let v: Reply = serde_json::from_str(raw).map_err(|_| crate::t("Модель вернула неполный разбор."))?;
         let mut marks = [v.event, v.payoff, v.context, v.ending, v.pace];
         if marks.iter().any(|&v| v > rubric::SCALE) {
-            return Err("Модель вернула балл за пределами шкалы.".into());
+            return Err(crate::t("Модель вернула балл за пределами шкалы.").into());
         }
         // A changing test pattern is not an event. Constrain inconsistent marks
         // using the observed scene type, before comparing the two channels.
@@ -184,7 +184,7 @@ impl Review {
                 marks[1] = marks[1].min(2);
             }
             (false, Some(VisualKind::Event)) | (true, None) => {}
-            _ => return Err("Модель вернула разбор не того типа.".into()),
+            _ => return Err(crate::t("Модель вернула разбор не того типа.").into()),
         }
         let review = Self {
             marks,
@@ -196,7 +196,7 @@ impl Review {
             frames,
         };
         if !review.valid() {
-            return Err("Не удалось подтвердить оценку модели.".into());
+            return Err(crate::t("Не удалось подтвердить оценку модели.").into());
         }
         Ok(review)
     }
@@ -211,17 +211,17 @@ impl Review {
         let [a, b, c, d, e] = self.marks;
         let scale = self.scale;
         let main = if self.from_speech {
-            "Речь"
+            crate::t("Речь")
         } else {
-            "Кадры"
+            crate::t("Кадры")
         };
         let inputs = if self.legacy() {
-            "Прежняя оценка по старой шкале.".to_owned()
+            crate::t("Прежняя оценка по старой шкале.").to_owned()
         } else if let Some(other) = self.other_marks {
             let second = if self.from_speech {
-                "Кадры"
+                crate::t("Кадры")
             } else {
-                "Речь"
+                crate::t("Речь")
             };
             let strong = rubric::points(self.marks, scale).unwrap_or_default();
             let weak = rubric::points(other, scale).unwrap_or_default();
@@ -230,14 +230,14 @@ impl Review {
                 self.points()
             )
         } else {
-            format!("Только {} · {} из 100", main.to_lowercase(), self.points())
+            crate::tf!("Только {} · {} из 100", main.to_lowercase(), self.points())
         };
-        format!(
+        crate::tf!(
             "{inputs}\n\n{main} · Событие {a}/{scale} · Развязка {b}/{scale}\nКонтекст {c}/{scale} · Завершённость {d}/{scale} · Темп {e}/{scale}"
         )
     }
     pub(crate) fn detail(&self, first: i32) -> String {
-        format!(
+        crate::tf!(
             "{NAME}\n{}\n{}\n\n{RULES}\nПервичная оценка — {first} из 100.",
             self.evidence, self.breakdown()
         )
@@ -279,9 +279,9 @@ impl Clip {
             return format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION);
         }
         if self.why.is_empty() {
-            "Нейросеть ещё не оценивала этот клип.".into()
+            crate::t("Нейросеть ещё не оценивала этот клип.").into()
         } else {
-            format!("Первичная оценка\n{}", self.why)
+            crate::tf!("Первичная оценка\n{}", self.why)
         }
     }
 }

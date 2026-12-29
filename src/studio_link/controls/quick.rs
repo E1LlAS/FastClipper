@@ -87,7 +87,7 @@ impl Quick {
                 let result = panel
                     .runtime
                     .as_ref()
-                    .ok_or("Нет связи с OBS.")
+                    .ok_or(crate::t("Нет связи с OBS."))
                     .and_then(|runtime| runtime.enqueue(request));
                 match result {
                     Ok(()) => {
@@ -130,6 +130,14 @@ impl Quick {
         eng: &Engine,
         slack: f32,
     ) -> Option<QuickAction> {
+        // Only a saved opt-in owns a slot. In particular, a new profile and an
+        // unfinished vault read must not briefly show a connect prompt.
+        if !panel.saved.obs.enabled || panel.locked {
+            self.close();
+            self.once = None;
+            self.custom = false;
+            return None;
+        }
         let state = panel
             .runtime
             .as_ref()
@@ -170,13 +178,11 @@ impl Quick {
                 + 64.
         };
         // Reserve by the largest label in this size class, never by live state.
-        let wide = width("OBS · Сохранить 120 с")
-            .max(width("OBS · Запустить буфер"))
-            .max(width("OBS · Включить буфер"))
-            .max(width("Подключить OBS"));
-        let small = width("Сохранить 120 с")
-            .max(width("Подключить OBS"))
-            .max(width("Запустить буфер"));
+        let wide = width(crate::t("OBS · Сохранить 120 с"))
+            .max(width(crate::t("OBS · Запустить буфер")))
+            .max(width(crate::t("OBS · Включить буфер")));
+        let small = width(crate::t("Сохранить 120 с"))
+            .max(width(crate::t("Запустить буфер")));
         let (slot, class) = if slack >= wide {
             (wide, 2)
         } else if slack >= small {
@@ -225,67 +231,63 @@ impl Quick {
         let failed = panel.imports.waiting() || panel.locked || !panel.error.is_empty();
         let (title, brief, tip): (String, String, String) = if panel.imports.waiting() {
             (
-                "Импорт OBS".into(),
-                "Импорт".into(),
-                "Повторить импорт из OBS".into(),
+                crate::t("Импорт OBS").into(),
+                crate::t("Импорт").into(),
+                crate::t("Повторить импорт из OBS").into(),
             )
         } else if failed {
             (
-                "Проверить OBS".into(),
+                crate::t("Проверить OBS").into(),
                 "OBS".into(),
-                "Проверить подключение и настройки OBS".into(),
+                crate::t("Проверить подключение и настройки OBS").into(),
             )
         } else {
             match step {
-                Step::Connect => (
-                    "Подключить OBS".into(),
-                    "OBS".into(),
-                    "Подключить OBS Studio и сохранять последние секунды игры".into(),
-                ),
+                Step::Connect => return None,
                 Step::Retry if state.obs.status.is_empty() => (
-                    "Подключаю OBS…".into(),
+                    crate::t("Подключаю OBS…").into(),
                     "OBS…".into(),
-                    "Жду ответа от OBS".into(),
+                    crate::t("Жду ответа от OBS").into(),
                 ),
                 Step::Retry => (
-                    "OBS · Нет связи".into(),
+                    crate::t("OBS · Нет связи").into(),
                     "OBS".into(),
-                    "Проверить подключение к OBS".into(),
+                    crate::t("Проверить подключение к OBS").into(),
                 ),
                 Step::SaveSettings => (
-                    "Параметры OBS".into(),
+                    crate::t("Параметры OBS").into(),
                     "OBS".into(),
-                    "Проверить изменения перед сохранением".into(),
+                    crate::t("Проверить изменения перед сохранением").into(),
                 ),
                 Step::Buffer => (
-                    "OBS · Включить буфер".into(),
-                    "Включить буфер".into(),
-                    "Как включить буфер повтора в OBS".into(),
+                    crate::t("OBS · Включить буфер").into(),
+                    crate::t("Включить буфер").into(),
+                    crate::t("Как включить буфер повтора в OBS").into(),
                 ),
                 Step::Paused => (
-                    "OBS · Пауза".into(),
-                    "Пауза".into(),
-                    "Запись OBS на паузе".into(),
+                    crate::t("OBS · Пауза").into(),
+                    crate::t("Пауза").into(),
+                    crate::t("Запись OBS на паузе").into(),
                 ),
                 Step::Start => (
-                    "OBS · Запустить буфер".into(),
-                    "Запустить буфер".into(),
-                    "Запустить буфер повтора OBS".into(),
+                    crate::t("OBS · Запустить буфер").into(),
+                    crate::t("Запустить буфер").into(),
+                    crate::t("Запустить буфер повтора OBS").into(),
                 ),
                 Step::Ready => (
-                    format!("OBS · Сохранить {seconds} с"),
-                    format!("Сохранить {seconds} с"),
-                    format!("Сохранить последние {seconds} с из OBS в «Клипы»"),
+                    crate::tf!("OBS · Сохранить {seconds} с"),
+                    crate::tf!("Сохранить {seconds} с"),
+                    crate::tf!("Сохранить последние {seconds} с из OBS в «Клипы»"),
                 ),
                 Step::Saving if panel.imports.busy() => (
-                    "Идёт импорт OBS".into(),
+                    crate::t("Идёт импорт OBS").into(),
                     "OBS…".into(),
-                    "Обрабатываю запрос повтора OBS".into(),
+                    crate::t("Обрабатываю запрос повтора OBS").into(),
                 ),
                 _ => (
-                    "OBS · Ожидание".into(),
+                    crate::t("OBS · Ожидание").into(),
                     "OBS…".into(),
-                    "Жду подтверждения OBS".into(),
+                    crate::t("Жду подтверждения OBS").into(),
                 ),
             }
         };
@@ -295,7 +297,7 @@ impl Quick {
             _ => title.as_str(),
         };
         let tip = if class == 0 {
-            format!("Открыть управление OBS. {tip}")
+            crate::tf!("Открыть управление OBS. {tip}")
         } else {
             tip
         };
@@ -359,7 +361,7 @@ impl Quick {
         ui.painter()
             .add(egui::Shape::line(line.to_vec(), Stroke::new(1.65, ink)));
         arrow.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, "Управление повторами OBS")
+            egui::WidgetInfo::labeled(egui::Role::Button, true, crate::t("Управление повторами OBS"))
         });
         if !self.open {
             let mut hide = false;
@@ -376,7 +378,7 @@ impl Quick {
                 return Some(QuickAction::Hide);
             }
             action.on_hover_text(tip);
-            arrow.on_hover_text("Длина повтора, горячая клавиша и подключение OBS");
+            arrow.on_hover_text(crate::t("Длина повтора, горячая клавиша и подключение OBS"));
         }
         if panel.runtime.is_some() || panel.vault_job.is_some() {
             ui.ctx()
@@ -394,25 +396,25 @@ impl Quick {
 
     fn status(panel: &Panel, s: &obs::State, p: &Pal) -> (&'static str, Color32) {
         if panel.locked || panel.imports.waiting() || !panel.error.is_empty() {
-            return ("Нужна проверка", p.danger);
+            return (crate::t("Нужна проверка"), p.danger);
         }
         match panel.step(s) {
-            Step::Connect => ("Без подключения", p.muted),
-            Step::Writing | Step::Switching => ("Обновление…", p.muted),
-            Step::Saving if panel.imports.busy() => ("Идёт импорт", p.muted),
-            Step::Saving => ("Ожидание OBS…", p.muted),
-            Step::Retry if s.status.is_empty() => ("Подключение…", p.muted),
-            Step::Retry => ("Нет связи", p.danger),
-            Step::SaveSettings => ("Есть изменения", p.muted),
-            Step::Start | Step::Buffer => ("Буфер выключен", p.muted),
-            Step::Paused => ("Запись на паузе", p.muted),
-            Step::Ready => ("Буфер включён", p.ok),
+            Step::Connect => (crate::t("Без подключения"), p.muted),
+            Step::Writing | Step::Switching => (crate::t("Обновление…"), p.muted),
+            Step::Saving if panel.imports.busy() => (crate::t("Идёт импорт"), p.muted),
+            Step::Saving => (crate::t("Ожидание OBS…"), p.muted),
+            Step::Retry if s.status.is_empty() => (crate::t("Подключение…"), p.muted),
+            Step::Retry => (crate::t("Нет связи"), p.danger),
+            Step::SaveSettings => (crate::t("Есть изменения"), p.muted),
+            Step::Start | Step::Buffer => (crate::t("Буфер выключен"), p.muted),
+            Step::Paused => (crate::t("Запись на паузе"), p.muted),
+            Step::Ready => (crate::t("Буфер включён"), p.ok),
         }
     }
 
     fn hide_button(ui: &mut Ui, p: &Pal) -> egui::Response {
         w::button(ui, p, "Скрыть кнопку OBS", Kind::Soft)
-            .on_hover_text("Вернуть кнопку можно в «Настройки → OBS Studio». Подключение и горячая клавиша сохранятся.")
+            .on_hover_text(crate::t("Вернуть кнопку можно в «Настройки → OBS Studio». Подключение и горячая клавиша сохранятся."))
     }
 
     fn flyout(
@@ -465,7 +467,7 @@ impl Quick {
                     w::label(ui, p, status.0, w::T_HINT, true);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         dismiss = w::button_exact(ui, p, "×", Kind::Ghost, w::CTL_H)
-                            .on_hover_text("Закрыть панель OBS")
+                            .on_hover_text(crate::t("Закрыть панель OBS"))
                             .clicked();
                     });
                 });
@@ -488,13 +490,13 @@ impl Quick {
                         }
                         if connected {
                             let stats = if s.paused {
-                                "Запись на паузе"
+                                crate::t("Запись на паузе")
                             } else if s.recording {
-                                "Идёт запись"
+                                crate::t("Идёт запись")
                             } else if s.streaming {
-                                "Идёт эфир"
+                                crate::t("Идёт эфир")
                             } else {
-                                "Без записи"
+                                crate::t("Без записи")
                             };
                             let label: String = if s.scene.is_empty() {
                                 stats.into()
@@ -525,7 +527,7 @@ impl Quick {
                         ui.push_id(("obs-head-content", tab), |ui| {
                             let dirty = panel.saved.obs != panel.form.obs;
                             if s.buffer_changing || s.changing || panel.vault_job.is_some() {
-                                w::wrap(ui, p, "Обновляю состояние OBS…", w::T_TEXT, true);
+                                w::wrap(ui, p, crate::t("Обновляю состояние OBS…"), w::T_TEXT, true);
                             } else {
                                 ui.add_enabled_ui(!busy, |ui| match tab {
                                     0 => self.replay(ui, p, panel, state, dirty, &mut task),
@@ -600,12 +602,12 @@ impl Quick {
         let mut clicked = false;
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Открыть клип", Kind::Soft)
-                .on_hover_text("Открыть последний повтор OBS в редакторе")
+                .on_hover_text(crate::t("Открыть последний повтор OBS в редакторе"))
                 .clicked()
             {
                 clicked = true;
             }
-            w::label(ui, p, format!("{seconds:.1} с  ·  {at}"), w::T_HINT, true);
+            w::label(ui, p, crate::tf!("{seconds:.1} с  ·  {at}"), w::T_HINT, true);
         });
         clicked.then_some(id)
     }
@@ -626,7 +628,7 @@ impl Quick {
             w::wrap(
                 ui,
                 p,
-                "В OBS открой «Сервис → Настройки сервера WebSocket». Включи сервер и скопируй пароль из «Показать данные подключения».",
+                crate::t("В OBS открой «Сервис → Настройки сервера WebSocket». Включи сервер и скопируй пароль из «Показать данные подключения»."),
                 w::T_TEXT,
                 false,
             );
@@ -634,12 +636,7 @@ impl Quick {
         panel.credentials(ui, p, false);
         ui.horizontal_wrapped(|ui| {
             if !s.connected || panel.saved.obs == panel.form.obs {
-                let label = if !panel.saved.obs.enabled {
-                    "Подключить OBS"
-                } else {
-                    "Переподключить"
-                };
-                if w::button(ui, p, label, Kind::Accent).clicked() {
+                if w::button(ui, p, "Переподключить", Kind::Accent).clicked() {
                     *task = Some(Task::Reconnect);
                 }
             }
@@ -659,7 +656,7 @@ impl Quick {
         w::wrap(
             ui,
             p,
-            "Только на этом компьютере. Для повторов можно не запускать эфир.",
+            crate::t("Только на этом компьютере. Для повторов можно не запускать эфир."),
             w::T_HINT,
             true,
         );
@@ -677,12 +674,12 @@ impl Quick {
         let s = &state.obs;
         let busy = panel.saving_replay();
         if busy {
-            w::wrap(ui, p, "Жду подтверждения OBS…", w::T_TEXT, false);
+            w::wrap(ui, p, crate::t("Жду подтверждения OBS…"), w::T_TEXT, false);
         } else if !s.replay && !s.buffer_available {
             w::wrap(
                 ui,
                 p,
-                "В OBS открой «Настройки → Вывод», включи буфер повтора и нажми «Применить». Затем здесь появится кнопка запуска.",
+                crate::t("В OBS открой «Настройки → Вывод», включи буфер повтора и нажми «Применить». Затем здесь появится кнопка запуска."),
                 w::T_TEXT,
                 false,
             );
@@ -690,7 +687,7 @@ impl Quick {
             w::wrap(
                 ui,
                 p,
-                "Запусти буфер повтора. OBS будет запоминать последние секунды, даже без эфира.",
+                crate::t("Запусти буфер повтора. OBS будет запоминать последние секунды, даже без эфира."),
                 w::T_TEXT,
                 false,
             );
@@ -702,13 +699,13 @@ impl Quick {
             w::wrap(
                 ui,
                 p,
-                "Возобнови запись в OBS, чтобы сохранить повтор.",
+                crate::t("Возобнови запись в OBS, чтобы сохранить повтор."),
                 w::T_TEXT,
                 false,
             );
         }
         if s.replay && !s.paused && !busy {
-            w::title(ui, p, "Длина следующего повтора", w::T_TEXT);
+            w::title(ui, p, crate::t("Длина следующего повтора"), w::T_TEXT);
             let options = [30, 60, 90, 120];
             let mut seconds = self.seconds(panel);
             let mut choice = if self.custom {
@@ -729,14 +726,14 @@ impl Quick {
                     self.once = Some(v);
                 }
             }
-            if choice == 4 && w::slider_u32(ui, &mut seconds, 1, 120, " с") {
+            if choice == 4 && w::slider_u32(ui, &mut seconds, 1, 120, crate::t(" с")) {
                 self.once = Some(seconds);
             }
             ui.horizontal_wrapped(|ui| {
                 if w::button_dim(
                     ui,
                     p,
-                    &format!("Сохранить {seconds} с"),
+                    &crate::tf!("Сохранить {seconds} с"),
                     Kind::Accent,
                     !dirty,
                     false,
@@ -747,16 +744,16 @@ impl Quick {
                 }
                 if seconds != panel.saved.obs.seconds
                     && w::button_dim(ui, p, "Сделать основной", Kind::Soft, !dirty, false)
-                        .on_hover_text("Запомнить эту длину для кнопки, горячей клавиши и событий")
+                        .on_hover_text(crate::t("Запомнить эту длину для кнопки, горячей клавиши и событий"))
                         .clicked()
                 {
                     *task = Some(Task::UseDefault(seconds));
                 }
             });
             let note: String = if seconds == panel.saved.obs.seconds {
-                "Повтор появится в «Клипах». Если в буфере меньше видео, сохранится доступная часть.".into()
+                crate::t("Повтор появится в «Клипах». Если в буфере меньше видео, сохранится доступная часть.").into()
             } else {
-                format!(
+                crate::tf!(
                     "По кнопке — {seconds} с. Горячая клавиша и события — {} с.",
                     panel.saved.obs.seconds
                 )
@@ -770,7 +767,7 @@ impl Quick {
                 w::wrap(
                     ui,
                     p,
-                    "Несохранённые секунды буфера пропадут. Запись и эфир продолжатся.",
+                    crate::t("Несохранённые секунды буфера пропадут. Запись и эфир продолжатся."),
                     w::T_HINT,
                     false,
                 );
@@ -963,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn header_visibility_survives_restart_and_old_profiles_are_visible() {
+    fn header_preference_survives_restart_for_connected_profiles() {
         let mut cfg: store::Config = serde_json::from_str("{}").unwrap();
         assert!(cfg.show_obs_button && store::Config::default().show_obs_button);
         cfg.show_obs_button = false;
@@ -976,6 +973,28 @@ mod tests {
                 .unwrap()
                 .show_obs_button
         );
+    }
+
+    #[test]
+    fn unconfigured_obs_never_reserves_a_header_slot_or_reopens_an_old_menu() {
+        let (mut panel, eng, rx) = fixture();
+        let mut quick = Quick { open: true, once: Some(20), ..Default::default() };
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        for enabled in [false, true, false] {
+            panel.saved.obs.enabled = enabled;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.horizontal(|ui| {
+                    let start = ui.next_widget_position();
+                    assert!(quick.nav(ui, &p, &mut panel, &eng, 400.).is_none());
+                    assert_eq!(ui.next_widget_position().x > start.x, enabled);
+                });
+            });
+            out.textures_delta.clear();
+            assert!(!quick.open && quick.once.is_none());
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

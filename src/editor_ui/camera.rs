@@ -26,12 +26,12 @@ impl EditorUi {
     pub(super) fn start_cam(&mut self, path: &str, manual: bool) {
         if !crate::store::neural() {
             if manual {
-                self.report_layout("Для поиска вебки включи нейросети в «Настройки → Нейросети».");
+                self.report_layout(crate::t("Для поиска вебки включи нейросети в «Настройки → Нейросети»."));
             }
             return;
         }
         if manual {
-            self.say("Ищу вебку и игру…");
+            self.say(crate::t("Ищу вебку и игру…"));
         }
         let file = cam_file(path);
         if let Some((_, l)) = self
@@ -84,7 +84,7 @@ impl EditorUi {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.cam_job = None;
-                self.say("Поиск рамок прервался.");
+                self.say(crate::t("Поиск рамок прервался."));
                 return;
             }
         };
@@ -100,7 +100,7 @@ impl EditorUi {
             CamAnswer::Shots(result) => {
                 self.e.save_scene();
                 if self.e.path != path || manual.as_ref().map(|(key, _)| key) != Some(&stamp(&self.e)) {
-                    self.say("Монтаж изменился. Оставил текущие сцены.");
+                    self.say(crate::t("Монтаж изменился. Оставил текущие сцены."));
                     return;
                 }
                 match result {
@@ -112,7 +112,7 @@ impl EditorUi {
                         self.sync_scene(self.player.now_pos());
                         self.make_blur();
                         self.commit_step();
-                        self.say(format!(
+                        self.say(crate::tf!(
                             "Сцен с вебкой: {}. Проверь рамки перед экспортом.",
                             shots.len()
                         ));
@@ -136,7 +136,7 @@ impl EditorUi {
         }
         if matches!(l, crate::camfind::Layout::Unknown) {
             if manual.is_some() {
-                self.report_layout("Не удалось уверенно определить вебку. Оставил текущие рамки.");
+                self.report_layout(crate::t("Не удалось уверенно определить вебку. Оставил текущие рамки."));
             }
             return;
         }
@@ -152,11 +152,11 @@ impl EditorUi {
         }
         let status = match l {
             crate::camfind::Layout::Split { .. } => {
-                "Нашёл вебку. Рамки камеры и игры можно передвинуть в превью."
+                crate::t("Нашёл вебку. Рамки камеры и игры можно передвинуть в превью.")
             }
-            crate::camfind::Layout::Full => "Вебка занимает весь кадр. Выбран вид «Вписать целиком».",
+            crate::camfind::Layout::Full => crate::t("Вебка занимает весь кадр. Выбран вид «Вписать целиком»."),
             crate::camfind::Layout::NoCam if manual.is_some() => {
-                "Вебка не найдена. Выбран вид «На весь экран»."
+                crate::t("Вебка не найдена. Выбран вид «На весь экран».")
             }
             _ => return,
         };

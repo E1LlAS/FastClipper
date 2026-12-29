@@ -14,23 +14,23 @@ impl Columns {
         let mut cols: Vec<Column> = {
             let small = full < 760.;
             let mut fields = vec![
-                (Col::Title, "Название", 0.),
+                (Col::Title, crate::t("Название"), 0.),
                 (
                     Col::Login,
                     if li == VIDEO_LIST {
-                        "Автор"
+                        crate::t("Автор")
                     } else {
-                        "Стример"
+                        crate::t("Стример")
                     },
                     if small { 93. } else { 132. },
                 ),
             ];
             if !live {
-                fields.push((Col::Source, "Источник", if small { 84. } else { 118. }));
+                fields.push((Col::Source, crate::t("Источник"), if small { 84. } else { 118. }));
             }
-            fields.push((Col::Score, "Оценка", if full < 900. { 96. } else { 140. }));
-            fields.push((Col::Dur, "Длина", 70.));
-            fields.push((Col::Created, "Когда", 99.));
+            fields.push((Col::Score, crate::t("Оценка"), if full < 900. { 96. } else { 140. }));
+            fields.push((Col::Dur, crate::t("Длина"), 70.));
+            fields.push((Col::Created, crate::t("Когда"), 99.));
             fields
         };
         let fixed: f32 = cols.iter().map(|c| c.2).sum();
@@ -99,8 +99,9 @@ impl Columns {
                     resp.id,
                     resp.hovered(),
                 );
-                resp.on_hover_text(format!(
-                    "Оценка клипа от 0 до 100.\n{SCALE_TEXT}\n\nНажми на заголовок для сортировки."
+                resp.on_hover_text(crate::tf!(
+                    "Оценка клипа от 0 до 100.\n{SCALE_TEXT}\n\nНажми на заголовок для сортировки.",
+                    SCALE_TEXT = crate::t(SCALE_TEXT)
                 ))
             } else {
                 resp
@@ -310,9 +311,9 @@ impl TableRow<'_> {
         let cy = cell.center().y;
         if c.displayed_rating().is_none() {
             let status = if pending {
-                "В очереди ИИ"
+                crate::t("В очереди ИИ")
             } else if viewer_mark {
-                "Метка чата"
+                crate::t("Метка чата")
             } else {
                 "—"
             };
@@ -325,13 +326,13 @@ impl TableRow<'_> {
             );
         } else {
             let label = if viewer_mark {
-                "Метка чата"
+                crate::t("Метка чата")
             } else if pending {
-                "В очереди ИИ"
+                crate::t("В очереди ИИ")
             } else if c.neural_review.is_some() {
-                "Оценка ИИ"
+                crate::t("Оценка ИИ")
             } else if c.score > 0 && crate::score::sound_only_details(&c.why).is_some() {
-                "Только звук"
+                crate::t("Только звук")
             } else {
                 ""
             };
@@ -407,10 +408,10 @@ impl TableRow<'_> {
             Col::Source => {
                 let name = match c.source.as_str() {
                     _ if li == VIDEO_LIST => video::Filter::display(c),
-                    "Полная запись" if c.url.is_empty() => "Файл",
-                    "Полная запись" | "Запись стрима" => "Запись",
-                    "Клип зрителей" if cell.width() < 102.0 => "Зрители",
-                    _ => c.source.as_str(),
+                    "Полная запись" if c.url.is_empty() => crate::t("Файл"),
+                    "Полная запись" | "Запись стрима" => crate::t("Запись"),
+                    "Клип зрителей" if cell.width() < 102.0 => crate::t("Зрители"),
+                    _ => crate::t(&c.source),
                 };
                 (
                     fit_text(ui.painter(), name, w::f(w::T_TEXT), cell.width() - 6., false),

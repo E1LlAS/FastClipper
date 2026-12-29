@@ -47,7 +47,7 @@ impl Music {
     pub(super) fn validate_start(&self) -> Result<(), String> {
         if self.vol > 0.005 && self.dur > 0. && self.from >= self.dur {
             Err(
-                "Начало добавленной дорожки за концом файла. Уменьши «Начать трек с» в настройках звука."
+                crate::t("Начало добавленной дорожки за концом файла. Уменьши «Начать трек с» в настройках звука.")
                     .into(),
             )
         } else {
@@ -96,7 +96,7 @@ pub(super) fn require(path: &str, until: f64, source: &str, stop: &AtomicBool) -
     );
     studio::check(stop)?;
     if !ff::ok(&out) {
-        return Err(format!(
+        return Err(crate::tf!(
             "Не удалось прочитать звук {source} до {until:.2} с. Проверь файл, замени его или отключи этот звук."
         ));
     }

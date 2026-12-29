@@ -102,12 +102,12 @@ fn get_text(url: &str) -> R<(u16, String)> {
 %{http_code}", url])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|_| "Kick не отвечает".to_string())?;
+        .map_err(|_| crate::t("Kick не отвечает").to_string())?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let (body, code) = text.rsplit_once(char::from(10)).unwrap_or(("", "0"));
     let code: u16 = code.trim().parse().unwrap_or(0);
     if code == 0 {
-        return Err("Kick не отвечает".into());
+        return Err(crate::t("Kick не отвечает").into());
     }
     if code != 403 {
         VIA_CURL.store(true, Ordering::Relaxed);
@@ -124,7 +124,7 @@ pub(crate) fn curl_exe() -> std::path::PathBuf {
 /// POST с JSON к служебному адресу Kick (подключение к чату). Тем же двойным путём, что и get_text.
 fn post_json(url: &str, body: &Value) -> R<Value> {
     let text = body.to_string();
-    let parse = |t: &str| serde_json::from_str::<Value>(t).map_err(|_| "Kick ответил не тем, что ожидалось".to_string());
+    let parse = |t: &str| serde_json::from_str::<Value>(t).map_err(|_| crate::t("Kick ответил не тем, что ожидалось").to_string());
     if !VIA_CURL.load(Ordering::Relaxed) {
         let r = crate::twitch::agent().post(url).header("Accept", "application/json").header("Content-Type", "application/json").header("Origin", "https://kick.com").send(text.as_str());
         if let Ok(mut r) = r
@@ -138,25 +138,25 @@ fn post_json(url: &str, body: &Value) -> R<Value> {
         .args(["-s", "--max-time", "30", "-A", crate::twitch::UA, "-H", "Accept: application/json", "-H", "Content-Type: application/json", "-H", "Origin: https://kick.com", "-X", "POST", "-d", &text, url])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|_| "Kick не отвечает".to_string())?;
+        .map_err(|_| crate::t("Kick не отвечает").to_string())?;
     parse(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn get_json(url: &str) -> R<Value> {
     let (code, text) = get_text(url)?;
     if code != 200 {
-        return Err(format!("Kick ответил {code}"));
+        return Err(crate::tf!("Kick ответил {code}"));
     }
-    serde_json::from_str(&text).map_err(|_| "Kick ответил не тем, что ожидалось".to_string())
+    serde_json::from_str(&text).map_err(|_| crate::t("Kick ответил не тем, что ожидалось").to_string())
 }
 
 fn channel(login: &str) -> R<Option<Value>> {
     let (code, text) = get_text(&format!("{API}/channels/{}", slug(login)))?;
     match code {
-        200 => serde_json::from_str(&text).map(Some).map_err(|_| "Kick ответил не тем, что ожидалось".to_string()),
+        200 => serde_json::from_str(&text).map(Some).map_err(|_| crate::t("Kick ответил не тем, что ожидалось").to_string()),
         404 => Ok(None),
-        403 | 429 => Err(format!("Kick временно не отвечает ({code}), попробуй позже")),
-        _ => Err(format!("Kick ответил {code}")),
+        403 | 429 => Err(crate::tf!("Kick временно не отвечает ({code}), попробуй позже")),
+        _ => Err(crate::tf!("Kick ответил {code}")),
     }
 }
 
@@ -181,13 +181,13 @@ pub fn user_info(login: &str) -> R<Option<UserInfo>> {
 
 /// Главный плейлист эфира. Пустая строка – эфира нет.
 pub fn live_master(login: &str) -> R<String> {
-    let c = channel(login)?.ok_or("канал на Kick не найден")?;
+    let c = channel(login)?.ok_or(crate::t("канал на Kick не найден"))?;
     if !c["livestream"].is_object() {
-        return Err("эфир на Kick не идёт".into());
+        return Err(crate::t("эфир на Kick не идёт").into());
     }
     let u = s(&c, "playback_url");
     if u.is_empty() {
-        return Err("Kick не отдал ссылку на эфир".into());
+        return Err(crate::t("Kick не отдал ссылку на эфир").into());
     }
     Ok(u)
 }
@@ -237,11 +237,11 @@ fn clip_raw(slug: &str) -> R<Option<Value>> {
     let (code, text) = get_text(&format!("{API}/clips/{id}"))?;
     match code {
         200 => {
-            let d: Value = serde_json::from_str(&text).map_err(|_| "Kick ответил не тем, что ожидалось".to_string())?;
+            let d: Value = serde_json::from_str(&text).map_err(|_| crate::t("Kick ответил не тем, что ожидалось").to_string())?;
             Ok(Some(d["clip"].clone()).filter(|c| c.is_object()))
         }
         404 => Ok(None),
-        _ => Err(format!("Kick ответил {code}")),
+        _ => Err(crate::tf!("Kick ответил {code}")),
     }
 }
 
@@ -255,9 +255,9 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
 
 /// Ссылка на плейлист клипа (HLS).
 pub fn clip_download_url(slug: &str) -> R<String> {
-    let x = clip_raw(slug)?.ok_or("клип недоступен")?;
+    let x = clip_raw(slug)?.ok_or(crate::t("клип недоступен"))?;
     let u = [s(&x, "clip_url"), s(&x, "video_url")].into_iter().find(|u| !u.is_empty());
-    u.ok_or("клип недоступен".into())
+    u.ok_or(crate::t("клип недоступен").into())
 }
 
 /// Скачивает HLS-плейлист одним файлом mp4, без пережатия.
@@ -289,7 +289,7 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
     if !out.status.success() || size < 10_000 {
         let _ = std::fs::remove_file(&tmp);
         let err = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").to_string();
-        return Err(if err.is_empty() { "клип не скачался".into() } else { format!("клип не скачался: {err}") });
+        return Err(if err.is_empty() { crate::t("клип не скачался").into() } else { crate::tf!("клип не скачался: {err}") });
     }
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     progress(1.0);
@@ -337,11 +337,11 @@ fn chat_access(channel_id: u64) -> R<(String, String, String)> {
         .and_then(|a| a.iter().find(|c| s(c, "provider") == "centrifugo"))
         .map(|c| s(&c["credentials"], "url"))
         .unwrap_or_default();
-    let rest = url.strip_prefix("wss://").ok_or("Kick не дал адрес чата")?;
+    let rest = url.strip_prefix("wss://").ok_or(crate::t("Kick не дал адрес чата"))?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let token = s(&post_json(&format!("{WEB}/auth/connection"), &serde_json::json!({"client_id": client}))?["data"], "token");
     if token.is_empty() {
-        return Err("Kick не дал пропуск в чат".into());
+        return Err(crate::t("Kick не дал пропуск в чат").into());
     }
     Ok((host.to_string(), format!("/{path}"), token))
 }
@@ -439,7 +439,7 @@ fn chat_message(line: &str, room: u64) -> Option<(String, String, bool)> {
 fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str, &str, bool)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
     if crate::proxy::configured() {
-        return Err(bad("чат Kick не поддерживает прокси; прямое соединение отключено"));
+        return Err(bad(crate::t("чат Kick не поддерживает прокси; прямое соединение отключено")));
     }
     let (host, path, token) = chat_access(channel_id).map_err(|e| bad(&e))?;
     let tcp = TcpStream::connect((host.as_str(), 443))?;
@@ -462,17 +462,17 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, 
             break p + 4;
         }
         if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(15) {
-            return Err(bad("чат Kick не ответил"));
+            return Err(bad(crate::t("чат Kick не ответил")));
         }
         match tls.read(&mut chunk) {
-            Ok(0) => return Err(bad("чат Kick закрыл соединение")),
+            Ok(0) => return Err(bad(crate::t("чат Kick закрыл соединение"))),
             Ok(k) => buf.extend_from_slice(&chunk[..k]),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(e) => return Err(e),
         }
     };
     if !String::from_utf8_lossy(&buf[..head_end]).starts_with("HTTP/1.1 101") {
-        return Err(bad("чат Kick отказал в подключении"));
+        return Err(bad(crate::t("чат Kick отказал в подключении")));
     }
     buf.drain(..head_end);
     ws_send(&mut tls, 1, serde_json::json!({"id": 1, "connect": {"token": token, "name": "js"}}).to_string().as_bytes())?;
@@ -485,7 +485,7 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, 
             match op {
                 0 | 1 => {
                     if part.len().saturating_add(data.len()) > (1 << 20) {
-                        return Err(bad("сообщение чата Kick больше поддерживаемого размера"));
+                        return Err(bad(crate::t("сообщение чата Kick больше поддерживаемого размера")));
                     }
                     part.extend_from_slice(&data);
                     if fin {
@@ -656,30 +656,30 @@ fn public_vod_get(url: &str, body: Option<&Value>, accept: &str) -> R<Option<Str
         command.args(["--header", "Content-Type: application/json", "--data-binary", &body.to_string()]);
     }
     let output = command.arg(url).stdin(std::process::Stdio::null()).output()
-        .map_err(|_| "Не удалось запустить сетевой запрос к Kick".to_string())?;
+        .map_err(|_| crate::t("Не удалось запустить сетевой запрос к Kick").to_string())?;
     if !output.status.success() {
-        return Err("Не удалось подключиться к записям Kick".into());
+        return Err(crate::t("Не удалось подключиться к записям Kick").into());
     }
     let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "Kick вернул неожиданный ответ о записи".to_string())?;
+        .map_err(|_| crate::t("Kick вернул неожиданный ответ о записи").to_string())?;
     let (body, code) = text.rsplit_once('\n')
-        .ok_or("Kick не вернул статус запроса о записи")?;
+        .ok_or(crate::t("Kick не вернул статус запроса о записи"))?;
     match code {
         "200" => Ok(Some(body.to_owned())),
         "404" | "410" => Ok(None),
-        "401" | "403" => Err("Доступ к записи Kick отклонён".into()),
-        code => Err(format!("Запрос к записям Kick завершился ошибкой ({code})")),
+        "401" | "403" => Err(crate::t("Доступ к записи Kick отклонён").into()),
+        code => Err(crate::tf!("Запрос к записям Kick завершился ошибкой ({code})")),
     }
 }
 fn public_vod_json(url: &str, body: Option<&Value>) -> R<Option<Value>> {
     public_vod_get(url,body,"Accept: application/json")?
-        .map(|s|serde_json::from_str(&s).map_err(|_|"Kick вернул неожиданный ответ о записи".to_string())).transpose()
+        .map(|s|serde_json::from_str(&s).map_err(|_|crate::t("Kick вернул неожиданный ответ о записи").to_string())).transpose()
 }
 
 pub fn playlist(url: &str) -> R<String> {
     let data=public_vod_get(url,None,"Accept: application/vnd.apple.mpegurl, application/x-mpegURL, */*")?
-        .ok_or("Плейлист Kick недоступен")?;
-    if !data.trim_start().starts_with("#EXTM3U") { return Err("Не удалось прочитать плейлист Kick".into()); }
+        .ok_or(crate::t("Плейлист Kick недоступен"))?;
+    if !data.trim_start().starts_with("#EXTM3U") { return Err(crate::t("Не удалось прочитать плейлист Kick").into()); }
     Ok(data)
 }
 
@@ -719,7 +719,7 @@ fn vod_rows(login: &str) -> R<Vec<Value>> {
     else { return Ok(Vec::new()); };
     match rows {
         Value::Array(rows) => Ok(rows),
-        _ => Err("Kick вернул неожиданный список записей".into()),
+        _ => Err(crate::t("Kick вернул неожиданный список записей").into()),
     }
 }
 
@@ -739,19 +739,19 @@ pub fn vod_info(id: &str) -> R<Option<Vod>> {
 }
 
 pub fn vod_master(id: &str) -> R<String> {
-    let (_, uuid) = vod_parts(id).ok_or("Некорректная ссылка на запись Kick")?;
+    let (_, uuid) = vod_parts(id).ok_or(crate::t("Некорректная ссылка на запись Kick"))?;
     let url = format!("https://web.kick.com/api/v1/stream/{uuid}/playback");
     let body = serde_json::json!({
         "video_player": {"player": {}},
         "video_session": {},
         "user_session": {"non_personalised_ads": true}
     });
-    let payload = public_vod_json(&url, Some(&body))?.ok_or("Запись Kick недоступна")?;
+    let payload = public_vod_json(&url, Some(&body))?.ok_or(crate::t("Запись Kick недоступна"))?;
     let link = payload.pointer("/playback_url/vod").and_then(Value::as_str)
-        .ok_or("Kick не вернул публичный плейлист записи")?;
+        .ok_or(crate::t("Kick не вернул публичный плейлист записи"))?;
     let uri = link.parse::<ureq::http::Uri>().ok()
         .filter(|uri| uri.scheme_str() == Some("https") && uri.host().is_some() && uri.path().ends_with(".m3u8"))
-        .ok_or("Kick вернул неверный адрес плейлиста записи")?;
+        .ok_or(crate::t("Kick вернул неверный адрес плейлиста записи"))?;
     Ok(uri.to_string())
 }
 

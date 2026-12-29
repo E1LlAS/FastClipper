@@ -77,7 +77,7 @@ struct Verified {
 fn regular_size(file:&Path)->Result<Option<u64>,String> {
     match file.symlink_metadata() {
         Ok(meta) if meta.file_type().is_file()=>Ok(Some(meta.len())),
-        Ok(_)=>Err("Вместо фрагмента обнаружен посторонний объект. Проверь папку очереди.".into()),
+        Ok(_)=>Err(crate::t("Вместо фрагмента обнаружен посторонний объект. Проверь папку очереди.").into()),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
         Err(e)=>Err(store::disk_hint(&e)),
     }
@@ -132,7 +132,7 @@ impl Workspace {
 }
 
 pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Result<f64,String> {
-    if !eligible(e) {return Err("С этим монтажом безопасно работать только за один проход. Выбери «С начала».".into());}
+    if !eligible(e) {return Err(crate::t("С этим монтажом безопасно работать только за один проход. Выбери «С начала».").into());}
     let folder=&work.folder;
     let mut manifest=String::from("ffconcat version 1.0\n");
     let mut encoder=None;
@@ -170,7 +170,7 @@ pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Re
             let receipt=Receipt {
                 binding:work.binding,
                 digest,bytes,first_frame:part.first_frame,frames:part.frames,
-                encoder:progress.snapshot().encoder.unwrap_or("Авто").to_owned(),
+                encoder:progress.snapshot().encoder.unwrap_or(crate::t("Авто")).to_owned(),
             };
             pending.publish_new(&file).map_err(|err|store::disk_hint(&err))?;
             guards.push(read_locked(&file).map_err(|err|store::disk_hint(&err))?);
@@ -178,7 +178,7 @@ pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Re
             receipt.encoder
         };
         if let Some(first)=encoder.as_ref() && first!=&codec {
-            return Err("Между фрагментами сменился кодировщик. Выбери «С начала», чтобы собрать видео за один проход.".into());
+            return Err(crate::t("Между фрагментами сменился кодировщик. Выбери «С начала», чтобы собрать видео за один проход.").into());
         }
         if codec=="CPU" {progress.allow_gpu(false);}
         encoder=Some(codec);
@@ -213,7 +213,7 @@ pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Re
     args.push(out.to_string_lossy().into_owned());
     let result=progress.ffmpeg(Stage::Assemble,seconds,&args);
     progress.check()?;
-    if !ff::ok(&result) {return Err("Не удалось собрать видео. Проверенные фрагменты сохранены. Проверь место на диске и выбранную дорожку.".into());}
+    if !ff::ok(&result) {return Err(crate::t("Не удалось собрать видео. Проверенные фрагменты сохранены. Проверь место на диске и выбранную дорожку.").into());}
     Ok(seconds)
 }
 

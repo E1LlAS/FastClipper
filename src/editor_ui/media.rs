@@ -19,23 +19,23 @@ impl EditorUi {
                         for (i, n) in self.banner_files.iter().enumerate() {
                             ui.fc_value(&mut self.banner_pick, i, media_label(Path::new(n),true)).on_hover_text(n);
                         }
-                    }).response.on_hover_text("Файлы из папки «баннеры»");
-                if w::button(ui, p, "Добавить в клип", Kind::Accent).on_hover_text("Поставить выбранный файл в клип").clicked() {
+                    }).response.on_hover_text(crate::t("Файлы из папки «баннеры»"));
+                if w::button(ui, p, "Добавить в клип", Kind::Accent).on_hover_text(crate::t("Поставить выбранный файл в клип")).clicked() {
                     self.add_banner();
                 }
             }
             if w::button_dim(ui, p, if self.library.busy() { "Добавляю…" } else { "Файл…" },
                 Kind::Accent, !self.library.busy(), false)
-                .on_hover_text("Выбрать картинку, GIF или видео на компьютере").clicked() && !self.library.busy()
+                .on_hover_text(crate::t("Выбрать картинку, GIF или видео на компьютере")).clicked() && !self.library.busy()
             {
                 self.pick_picture();
             }
-            if w::button(ui, p, "Библиотека…", Kind::Soft).on_hover_text("GIF, эмодзи Twitch и стикеры Telegram").clicked() {
+            if w::button(ui, p, "Библиотека…", Kind::Soft).on_hover_text(crate::t("GIF, эмодзи Twitch и стикеры Telegram")).clicked() {
                 self.library.open = true;
             }
             let folder_hint = if self.banner_files.is_empty() {
-                "Открыть папку «баннеры». В ней пока нет файлов. Медиа из библиотеки и с компьютера можно добавлять напрямую."
-            } else { "Открыть папку «баннеры»" };
+                crate::t("Открыть папку «баннеры». В ней пока нет файлов. Медиа из библиотеки и с компьютера можно добавлять напрямую.")
+            } else { crate::t("Открыть папку «баннеры»") };
             if w::button_compact(ui, p, "Открыть папку", Kind::Soft, true).on_hover_text(folder_hint).clicked() {
                 crate::app::open_path(&folder(&self.store, "баннеры").to_string_lossy());
             }
@@ -52,9 +52,9 @@ impl EditorUi {
             self.animate_controls(ui, p, edit::studio::keys::Target::Banner(i));
         }
         let whose = match idx {
-            Some(i) if self.e.banners.len() > 1 => format!("Настройки медиа «{}». Другое выбирается кликом по нему на клипе или на шкале.", media_label(Path::new(&self.e.banners[i].path),true)),
-            Some(i) => format!("В клипе · {}", media_label(Path::new(&self.e.banners[i].path),true)),
-            None => "Добавь фото, GIF или видео. Слой появится на шкале у красной линии. Выбери его, чтобы изменить размер, время или убрать фон.".to_string(),
+            Some(i) if self.e.banners.len() > 1 => crate::tf!("Настройки медиа «{}». Другое выбирается кликом по нему на клипе или на шкале.", media_label(Path::new(&self.e.banners[i].path),true)),
+            Some(i) => crate::tf!("В клипе · {}", media_label(Path::new(&self.e.banners[i].path),true)),
+            None => crate::t("Добавь фото, GIF или видео. Слой появится на шкале у красной линии. Выбери его, чтобы изменить размер, время или убрать фон.").to_string(),
         };
         w::wrap(ui, p, whose, w::T_HINT, true);
         if idx.is_none() {
@@ -90,7 +90,7 @@ impl EditorUi {
                 Kind::Soft
             };
             if w::button(ui, p, "Хромакей", kind)
-                .on_hover_text("Убрать однотонный фон. Нажми ещё раз, чтобы вернуть фон.")
+                .on_hover_text(crate::t("Убрать однотонный фон. Нажми ещё раз, чтобы вернуть фон."))
                 .clicked()
             {
                 self.picking_bg = None;
@@ -102,13 +102,13 @@ impl EditorUi {
             }
             if let Some(key) = &mut bn.chroma {
                 ui.color_edit_button_srgb(&mut key.color)
-                    .on_hover_text("Цвет фона, который нужно убрать");
+                    .on_hover_text(crate::t("Цвет фона, который нужно убрать"));
             }
         });
         if let Some(key) = &mut bn.chroma {
             for (label, value, min) in [
-                ("Допуск", &mut key.tolerance, 1),
-                ("Мягкость", &mut key.softness, 0),
+                (crate::t("Допуск"), &mut key.tolerance, 1),
+                (crate::t("Мягкость"), &mut key.softness, 0),
             ] {
                 ui.horizontal(|ui| {
                     w::form_label(ui, p, label, TOOL_LABEL, true);
@@ -123,18 +123,18 @@ impl EditorUi {
             ui.horizontal(|ui| {
                 ui.add_space(TOOL_LABEL);
                 let label = if picking {
-                    "Отмена · Esc"
+                    crate::t("Отмена · Esc")
                 } else {
-                    "Пипетка"
+                    crate::t("Пипетка")
                 };
                 if w::button(ui, p, label, Kind::Soft)
-                    .on_hover_text("Выбрать цвет на самом баннере и убрать его")
+                    .on_hover_text(crate::t("Выбрать цвет на самом баннере и убрать его"))
                     .clicked()
                 {
                     if picking {
                         self.picking_bg = None;
                     } else if bn.t >= self.e.span() || self.e.cut_inside(bn.t) {
-                        self.say("Перемести медиа на видимую часть клипа.");
+                        self.say(crate::t("Перемести медиа на видимую часть клипа."));
                     } else {
                         if self.watching() {
                             self.toggle_play();
@@ -156,7 +156,7 @@ impl EditorUi {
                 w::wrap(
                     ui,
                     p,
-                    "Нажми на цвет фона баннера в окне «Что получится».",
+                    crate::t("Нажми на цвет фона баннера в окне «Что получится»."),
                     w::T_HINT,
                     true,
                 );
@@ -169,12 +169,12 @@ impl EditorUi {
             } else {
                 w::form_label(ui, p, "Начало", 61., true);
             }
-            if w::stepper(ui, p, &mut bn.t, 0.1, 0.0, span, 2, " с") {
+            if w::stepper(ui, p, &mut bn.t, 0.1, 0.0, span, 2, crate::t(" с")) {
                 changed = true;
             }
             let compact = ui.available_width() < w::button_width(ui, "Здесь");
             if w::button_compact(ui, p, "Здесь", Kind::Soft, compact)
-                .on_hover_text("Медиа появится там, где сейчас стоит просмотр")
+                .on_hover_text(crate::t("Медиа появится там, где сейчас стоит просмотр"))
                 .clicked()
             {
                 bn.t = Timing::new(self.player.now_pos() - self.e.a, self.e.span()).at;
@@ -183,29 +183,29 @@ impl EditorUi {
         });
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Длина", 61., true);
-            if w::stepper(ui, p, &mut bn.d, 0.1, 0.1, bn.max.max(0.1), 2, " с") {
+            if w::stepper(ui, p, &mut bn.d, 0.1, 0.1, bn.max.max(0.1), 2, crate::t(" с")) {
                 changed = true;
             }
         });
         ui.horizontal(|ui| {
             ui.add_space(61.);
             let duration = if idx.is_none() {
-                "Видео добавится целиком.".into()
+                crate::t("Видео добавится целиком.").into()
             } else if bn.video {
-                format!("Длина видео {}", w::time_label(bn.max, 1))
+                crate::tf!("Длина видео {}", w::time_label(bn.max, 1))
             } else {
-                "Картинку можно показать до 60 с.".into()
+                crate::t("Картинку можно показать до 60 с.").into()
             };
             w::wrap(ui, p, duration, w::T_HINT, true);
         });
         ui.horizontal_wrapped(|ui| {
             w::form_label(ui, p, "Анимация", TOOL_LABEL, true);
             egui::ComboBox::from_id_salt("banim")
-                .selected_text(bn.anim.clone())
+                .selected_text(crate::t(&bn.anim))
                 .width(170.0)
                 .show_combo(ui, |ui| {
                     for a in edit::BANNER_ANIMS {
-                        if ui.fc_choice(bn.anim == *a, *a).clicked() && bn.anim != *a {
+                        if ui.fc_choice(bn.anim == *a, crate::t(a)).clicked() && bn.anim != *a {
                             bn.anim = a.to_string();
                             changed = true;
                         }
@@ -213,7 +213,7 @@ impl EditorUi {
                 });
             if let Some(i) = idx
                 && w::button(ui, p, "Показать", Kind::Soft)
-                .on_hover_text("Проиграть клип с момента появления медиа")
+                .on_hover_text(crate::t("Проиграть клип с момента появления медиа"))
                 .clicked()
                 {
                 let t = self.e.a + (self.e.banners[i].t - 0.3).max(0.0);
@@ -226,24 +226,24 @@ impl EditorUi {
         ui.horizontal(|ui| {
             w::form_label(ui, p, "Уход", TOOL_LABEL, true);
             egui::ComboBox::from_id_salt("bout")
-                .selected_text(bn.out.clone())
+                .selected_text(crate::t(&bn.out))
                 .width(170.0)
                 .show_combo(ui, |ui| {
                     for a in edit::BANNER_OUTS {
-                        if ui.fc_choice(bn.out == *a, *a).clicked() && bn.out != *a {
+                        if ui.fc_choice(bn.out == *a, crate::t(a)).clicked() && bn.out != *a {
                             bn.out = a.to_string();
                             changed = true;
                         }
                     }
                 })
                 .response
-                .on_hover_text("Как медиа уходит в конце");
+                .on_hover_text(crate::t("Как медиа уходит в конце"));
         });
         if idx.is_none() || bn.video {
             ui.horizontal(|ui| {
                 w::form_label(ui, p, "Звук", 61., true);
                 if idx.is_some() && !bn.sound {
-                    w::label(ui, p, "в этом ролике нет звука", w::T_HINT, true);
+                    w::label(ui, p, crate::t("в этом ролике нет звука"), w::T_HINT, true);
                 } else {
                     let mut v = (bn.vol * 100.0).round() as f64;
                     if w::stepper(ui, p, &mut v, 10.0, 0.0, 200.0, 0, " %") {
@@ -264,7 +264,7 @@ impl EditorUi {
         ui.horizontal_wrapped(|ui| {
             if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт медиа")
                 .on_hover_text(
-                    "Клип замирает на этом кадре, пока идёт медиа, и становится длиннее на его время",
+                    crate::t("Клип замирает на этом кадре, пока идёт медиа, и становится длиннее на его время"),
                 )
                 .changed()
             {
@@ -282,14 +282,14 @@ impl EditorUi {
         }
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "По центру", Kind::Soft)
-                .on_hover_text("Поставить медиа посередине по ширине")
+                .on_hover_text(crate::t("Поставить медиа посередине по ширине"))
                 .clicked()
             {
                 bn.x = 0.5;
                 changed = true;
             }
-            if btn_if(ui, p, "Удалить", Kind::Ghost, idx.is_some())
-                .on_hover_text("Убрать выбранное медиа из клипа: клавиша Delete")
+            if btn_if(ui, p, crate::t("Удалить"), Kind::Ghost, idx.is_some())
+                .on_hover_text(crate::t("Убрать выбранное медиа из клипа: клавиша Delete"))
                 .clicked()
             {
                 match idx {
@@ -299,7 +299,7 @@ impl EditorUi {
                         self.e.layer = None;
                         changed = false;
                     }
-                    None => self.say("Сначала кликни по медиа на клипе."),
+                    None => self.say(crate::t("Сначала кликни по медиа на клипе.")),
                 }
             }
         });
@@ -322,8 +322,8 @@ impl EditorUi {
         hint_help(
             ui,
             p,
-            "Медиа двигается мышью на окне «Что получится», за уголок меняется размер.",
-            "«Добавить файл…» ставит картинку или видео в клип. Полоску медиа на шкале можно тянуть, чтобы выбрать момент появления. У видео со звуком есть своя громкость.",
+            crate::t("Медиа двигается мышью на окне «Что получится», за уголок меняется размер."),
+            crate::t("«Добавить файл…» ставит картинку или видео в клип. Полоску медиа на шкале можно тянуть, чтобы выбрать момент появления. У видео со звуком есть своя громкость."),
         );
     }
 
@@ -331,7 +331,7 @@ impl EditorUi {
     fn pick_picture(&mut self) {
         let extensions = [edit::IMG_EXT, edit::VID_EXT, &["gif", "apng", "tgs"]].concat();
         let Some(f) = rfd::FileDialog::new()
-            .add_filter("Картинки, GIF и видео", &extensions)
+            .add_filter(crate::t("Картинки, GIF и видео"), &extensions)
             .pick_file()
         else {
             return;
@@ -349,7 +349,7 @@ impl EditorUi {
 
     pub(super) fn add_banner(&mut self) {
         let Some(name) = self.banner_files.get(self.banner_pick).cloned() else {
-            self.say("Файлов пока нет. Нажми «Добавить файл…» или положи картинки и видео в папку «баннеры» (кнопка с папкой).");
+            self.say(crate::t("Файлов пока нет. Нажми «Добавить файл…» или положи картинки и видео в папку «баннеры» (кнопка с папкой)."));
             return;
         };
         let file = folder(&self.store, "баннеры").join(&name);
@@ -545,8 +545,8 @@ impl EditorUi {
                 btn.clicked()
             };
             let prev = step(ui, '\u{e138}', "Предыдущий сигнал");
-            w::label(ui, p, format!("{} из {len}", at + 1), w::T_HINT, true)
-                .on_hover_text("Номер сигнала в клипе");
+            w::label(ui, p, crate::tf!("{} из {len}", at + 1), w::T_HINT, true)
+                .on_hover_text(crate::t("Номер сигнала в клипе"));
             let next = step(ui, '\u{e13a}', "Следующий сигнал");
             if prev || next {
                 let (id, t) = signals[if prev {
@@ -563,9 +563,9 @@ impl EditorUi {
                 .iter()
                 .any(|&(idx, _)| idx != i && self.e.ranges[idx].sound != r.sound);
             let hint = if changed {
-                "Заменить только звук всех сигналов клипа. Громкость и границы каждого сохранятся."
+                crate::t("Заменить только звук всех сигналов клипа. Громкость и границы каждого сохранятся.")
             } else {
-                "У всех сигналов клипа уже выбран этот звук."
+                crate::t("У всех сигналов клипа уже выбран этот звук.")
             };
             if w::button_dim(ui, p, "Применить ко всем", Kind::Soft, changed, false)
                 .on_hover_text(hint)
@@ -573,7 +573,7 @@ impl EditorUi {
                 && changed
             {
                 self.apply_beep_sound_to_all(r.sound);
-                self.say(format!(
+                self.say(crate::tf!(
                     "Сигнал «{}» применён ко всем участкам. Громкость и время сохранены.",
                     r.sound.label()
                 ));

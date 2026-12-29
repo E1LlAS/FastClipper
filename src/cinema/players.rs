@@ -52,7 +52,7 @@ fn safe(url: &Url) -> bool {
 }
 fn check(stop: &AtomicBool) -> R<()> {
     if stop.load(Ordering::Acquire) {
-        Err("Остановлено.".to_owned())
+        Err(crate::t("Остановлено.").to_owned())
     } else {
         Ok(())
     }
@@ -70,13 +70,13 @@ impl Embed {
     fn media(&self, base: &Url, value: &str) -> R<Url> {
         let uri = base
             .join(value)
-            .map_err(|_| "Адрес видеопотока неполный.")?;
+            .map_err(|_| crate::t("Адрес видеопотока неполный."))?;
         if !safe(&uri)
             || !uri
                 .domain()
                 .is_some_and(|host| self.provider.supports(host) || domain(host, "interkh.com"))
         {
-            return Err("Плеер вернул неизвестный адрес видео.".into());
+            return Err(crate::t("Плеер вернул неизвестный адрес видео.").into());
         }
         Ok(uri)
     }
@@ -98,19 +98,19 @@ fn get(url: &str, parent: Option<&Embed>, timeout: u64, max: u64, stop: &AtomicB
         .timeout_global(Some(Duration::from_secs(timeout)))
         .build()
         .call()
-        .map_err(|_| "Нет ответа от сервера.")?;
+        .map_err(|_| crate::t("Нет ответа от сервера."))?;
     check(stop)?;
     if !resp.status().is_success() {
-        return Err(format!("Сервер ответил HTTP {}.", resp.status().as_u16()));
+        return Err(crate::tf!("Сервер ответил HTTP {}.", resp.status().as_u16()));
     }
     let bytes = resp
         .body_mut()
         .with_config()
         .limit(max)
         .read_to_vec()
-        .map_err(|_| "Ответ плеера неполный.")?;
+        .map_err(|_| crate::t("Ответ плеера неполный."))?;
     check(stop)?;
-    String::from_utf8(bytes).map_err(|_| "Не удалось прочитать ответ плеера.".to_owned())
+    String::from_utf8(bytes).map_err(|_| crate::t("Не удалось прочитать ответ плеера.").to_owned())
 }
 fn candidates(data: &Value) -> Vec<Embed> {
     if data["success"] == false {
@@ -151,7 +151,7 @@ fn directory(id: &str, kp: &str, stop: &AtomicBool) -> R<Vec<Embed>> {
         .strip_prefix("tt")
         .is_some_and(|s| (5..=12).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit()))
     {
-        return Err("У этого названия нет IMDb ID.".into());
+        return Err(crate::t("У этого названия нет IMDb ID.").into());
     }
     providers::search(id, kp, stop)
 }
@@ -172,7 +172,7 @@ fn lookup(
                 .ok()
                 .filter(|v| v.is_array() || v["data"].is_array())
                 .filter(|v| v["success"] != false)
-                .ok_or_else(|| "Сервис не вернул список плееров.".to_owned())
+                .ok_or_else(|| crate::t("Сервис не вернул список плееров.").to_owned())
         }) {
             Ok(data) => data,
             Err(error) => {
@@ -187,10 +187,10 @@ fn lookup(
         }
     }
     if answered {
-        Err("Для этого названия нет записи в Collaps или Turbo.".into())
+        Err(crate::t("Для этого названия нет записи в Collaps или Turbo.").into())
     } else {
         let reason = failure.unwrap_or_default();
-        Err(format!(
+        Err(crate::tf!(
             "Не удалось получить плееры KinoBox. {reason} Повтори поиск или выбери файл."
         ))
     }
@@ -235,7 +235,7 @@ struct Entry {
 fn parse_entry(page: &str, wanted: Number) -> R<Entry> {
     let obj = serde_json::from_str::<Value>(page).ok();
     let data = obj.as_ref().and_then(|o| o.get("data").or(Some(o)));
-    let missing = "Для этой серии нет видео.";
+    let missing = crate::t("Для этой серии нет видео.");
     let mut numbers = Vec::new();
     if data.is_some_and(|d| d["blocked"] == true)
         || page.lines().any(|line| {
@@ -244,7 +244,7 @@ fn parse_entry(page: &str, wanted: Number) -> R<Entry> {
                 .is_some_and(|rest| rest.trim_start().starts_with("true"))
         })
     {
-        return Err("Видео недоступно у плеера.".into());
+        return Err(crate::t("Видео недоступно у плеера.").into());
     }
     let media = if wanted != Number::FILM {
         let seasons = data
@@ -279,7 +279,7 @@ fn parse_entry(page: &str, wanted: Number) -> R<Entry> {
         selected.ok_or(missing)?.clone()
     } else {
         if field(page, "seasons").is_some() || data.is_some_and(|d| d.get("seasons").is_some()) {
-            return Err("Плеер вернул сериал вместо фильма.".into());
+            return Err(crate::t("Плеер вернул сериал вместо фильма.").into());
         }
         if let Some(d) = data {
             d.get("source").unwrap_or(d).clone()
@@ -288,12 +288,12 @@ fn parse_entry(page: &str, wanted: Number) -> R<Entry> {
         }
     };
     if media["blocked"] == true {
-        return Err("Видео недоступно у плеера.".into());
+        return Err(crate::t("Видео недоступно у плеера.").into());
     }
     let hls = media["hls"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or("Плеер не вернул видеопоток.")?
+        .ok_or(crate::t("Плеер не вернул видеопоток."))?
         .to_owned();
     let voices = media["audio"]["names"]
         .as_array()
@@ -344,7 +344,7 @@ impl Offer {
     }
 
     pub fn switch(&self, n: Number, quality: u32, stop: &AtomicBool) -> R<Self> {
-        let next = self.alternative.as_ref().ok_or("Другой источник недоступен.")?;
+        let next = self.alternative.as_ref().ok_or(crate::t("Другой источник недоступен."))?;
         let mut offer = resolve(next, n, quality, stop)
             .map_err(|error| format!("{} — {error}", next.provider.label()))?;
         offer.alternative = Some(self.frame.clone());

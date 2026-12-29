@@ -47,7 +47,7 @@ impl Protected {
         if checked::absent(&root) {
             return Ok(());
         }
-        let invalid = "Не удалось проверить ссылки индекса речи. Очистка и перенос кэша отменены.";
+        let invalid = crate::t("Не удалось проверить ссылки индекса речи. Очистка и перенос кэша отменены.");
         checked::directory(&root).map_err(|_| invalid)?;
         for item in fs::read_dir(&root).map_err(|_| invalid)? {
             checked::check(stop)?;
@@ -164,7 +164,7 @@ pub(super) fn cache_candidate(state: &State, path: &Path) -> bool {
 
 pub(super) fn write_receipt(state: &State, path: &Path, stamp: Stamp, sum: String) -> R<Receipt> {
     if !cache_candidate(state, path) || !checked::plain(path) {
-        return Err("Путь кэша изменился.".into());
+        return Err(crate::t("Путь кэша изменился.").into());
     }
     let key = receipt_path(state, path);
     let mut folder = state.profile.clone();
@@ -182,14 +182,14 @@ pub(super) fn write_receipt(state: &State, path: &Path, stamp: Stamp, sum: Strin
     if !checked::absent(&key) {
         let (bytes, _) = checked::bytes(&key, 128 * 1024)?;
         if !serde_json::from_slice::<Proof>(&bytes).is_ok_and(|p| p.path == store::path_key(path)) {
-            return Err("Неизвестный файл подтверждения. Он оставлен без изменений.".into());
+            return Err(crate::t("Неизвестный файл подтверждения. Он оставлен без изменений.").into());
         }
     }
     let proof = Proof::new(path, stamp, sum);
     store::write_json(&key, &proof).map_err(|e| store::disk_hint(&e))?;
     receipt(state, path, stamp)
         .filter(|r| r.proof == proof)
-        .ok_or("Не удалось подтвердить запись кэша.".into())
+        .ok_or(crate::t("Не удалось подтвердить запись кэша.").into())
 }
 
 pub(crate) fn remember(path: &Path) {
@@ -334,11 +334,11 @@ pub(super) fn purge(state: &State, entries: &[Entry], protected: &Protected, sto
         }
     }
     let prefix = if stop.load(Relaxed) {
-        "Остановлено. "
+        crate::t("Остановлено. ")
     } else {
         ""
     };
-    Ok(format!(
+    Ok(crate::tf!(
         "{prefix}Удалено файлов: {removed} из {}. Освобождено {}.",
         entries.len(),
         human(cleaned)

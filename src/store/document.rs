@@ -25,7 +25,7 @@ static PROFILE: OnceLock<(PathBuf, (u64, u64))> = OnceLock::new();
 pub(super) fn changed() -> io::Error {
     io::Error::new(
         io::ErrorKind::ResourceBusy,
-        "Файл или папка изменены другой программой. Копия на диске сохранена без изменений.",
+        crate::t("Файл или папка изменены другой программой. Копия на диске сохранена без изменений."),
     )
 }
 

@@ -50,7 +50,7 @@ impl Drop for Stage {
 impl Stage {
     fn mkdir(&mut self, path: &Path) -> R<()> {
         if !path.parent().is_some_and(checked::plain) || !checked::local(path) {
-            return Err("Проверь путь переноса. Ссылки не поддерживаются.".into());
+            return Err(crate::t("Проверь путь переноса. Ссылки не поддерживаются.").into());
         }
         fs::create_dir(path).map_err(|e| store::disk_hint(&e))?;
         let id = checked::directory(path).map_err(|e| store::disk_hint(&e))?;
@@ -83,7 +83,7 @@ impl Stage {
     ) -> R<()> {
         let (mut input, initial) = checked::read(source).map_err(|e| store::disk_hint(&e))?;
         if initial != stamp {
-            return Err("Исходный файл изменился до копирования.".into());
+            return Err(crate::t("Исходный файл изменился до копирования.").into());
         }
         let mut out = checked::Output::create(&target)?;
         let mut hash = Sha256::new();
@@ -101,7 +101,7 @@ impl Stage {
             progress(written);
         }
         if written != stamp.size || checked::stamp(&input).ok() != Some(stamp) {
-            return Err("Исходный файл изменился во время копирования.".into());
+            return Err(crate::t("Исходный файл изменился во время копирования.").into());
         }
         let sum = format!("{:x}", hash.finalize());
         let original = receipt
@@ -119,14 +119,14 @@ impl Stage {
 
     fn verify(&self, stop: &AtomicBool) -> R<()> {
         let Some((root, _)) = self.dirs.first() else {
-            return Err("Папка назначения не создана.".into());
+            return Err(crate::t("Папка назначения не создана.").into());
         };
         let all = checked::scan(root, true, stop)?;
         if self.dirs.len() != all.dirs.len()
             || self.files.len() != all.files.len()
             || self.dirs.iter().any(|(path, id)| all.dirs.get(path) != Some(id))
         {
-            return Err("Содержимое папки назначения изменилось.".into());
+            return Err(crate::t("Содержимое папки назначения изменилось.").into());
         }
         for copy in &self.files {
             checked::check(stop)?;
@@ -135,7 +135,7 @@ impl Stage {
                 || all.files.get(&copy.path) != Some(&stamp)
                 || checked::digest(&mut file, stop)? != copy.sum
             {
-                return Err("Контрольная сумма копии не совпала. Исходная папка сохранена.".into());
+                return Err(crate::t("Контрольная сумма копии не совпала. Исходная папка сохранена.").into());
             }
         }
         Ok(())
@@ -162,7 +162,7 @@ fn source_trees(state: &State, models: bool, stop: &AtomicBool) -> R<Vec<Tree>> 
     if !models && !transcripts.starts_with(&root) {
         let second = snapshot(&transcripts, stop)?;
         if !second.dirs.is_empty() && !checked::absent(&root.join("transcripts")) {
-            return Err("Обнаружены две папки расшифровок. Проверь их перед переносом.".into());
+            return Err(crate::t("Обнаружены две папки расшифровок. Проверь их перед переносом.").into());
         }
         trees.push(Tree {
             root: transcripts,
@@ -175,7 +175,7 @@ fn source_trees(state: &State, models: bool, stop: &AtomicBool) -> R<Vec<Tree>> 
 
 fn destination(state: &State, base: &Path, models: bool) -> R<PathBuf> {
     if checked::directory(base).is_err() {
-        return Err("Выбери существующую локальную папку без ссылок.".into());
+        return Err(crate::t("Выбери существующую локальную папку без ссылок.").into());
     }
     let id = rand::random::<u64>();
     let path = base.join(format!(
@@ -187,7 +187,7 @@ fn destination(state: &State, base: &Path, models: bool) -> R<PathBuf> {
     for reserved in state.reserved() {
         let old = store::path_key(&reserved);
         if key.starts_with(&old) || old.starts_with(&target) {
-            return Err("Выбери папку вне профиля, кэша, расшифровок, временных файлов и моделей.".into());
+            return Err(crate::t("Выбери папку вне профиля, кэша, расшифровок, временных файлов и моделей.").into());
         }
     }
     Ok(path)
@@ -246,7 +246,7 @@ pub(super) fn relocate(
     if let Some(free) = crate::twitch::download_space::available_on(base).map_err(|e| store::disk_hint(&e))?
         && free < total.saturating_add(1024 * 1024)
     {
-        return Err(format!(
+        return Err(crate::tf!(
             "Для переноса требуется {}. Свободно {}.",
             human(total),
             human(free)
@@ -264,7 +264,7 @@ pub(super) fn relocate(
             checked::check(stop)?;
             let relative = directory
                 .strip_prefix(&tree.root)
-                .map_err(|_| "Папка источника изменилась.")?;
+                .map_err(|_| crate::t("Папка источника изменилась."))?;
             if relative.as_os_str().is_empty() && tree.prefix.as_os_str().is_empty() {
                 continue;
             }
@@ -275,26 +275,26 @@ pub(super) fn relocate(
             if source == &tree.root.join(".fc-data") && state.selected.path(models) == Some(tree.root.as_path()) {
                 continue;
             }
-            let relative = source.strip_prefix(&tree.root).map_err(|_| "Путь к файлу изменился.")?;
+            let relative = source.strip_prefix(&tree.root).map_err(|_| crate::t("Путь к файлу изменился."))?;
             let proof = if !models && inventory::cache_candidate(state, source) {
                 inventory::receipt(state, source, *stamp)
             } else {
                 None
             };
             stage.copy(source, *stamp, target.join(relative), proof, stop, |n| {
-                progress("Копирование", done + n, total)
+                progress(crate::t("Копирование"), done + n, total)
             })?;
             done += stamp.size;
         }
     }
-    progress("Проверка копии", done, total);
+    progress(crate::t("Проверка копии"), done, total);
     stage.verify(stop)?;
     for tree in &trees {
         if snapshot(&tree.root, stop)? != tree.snapshot {
-            return Err("Исходная папка изменилась во время переноса. Повтори после завершения обработки.".into());
+            return Err(crate::t("Исходная папка изменилась во время переноса. Повтори после завершения обработки.").into());
         }
     }
-    progress("Сохранение настроек", done, total);
+    progress(crate::t("Сохранение настроек"), done, total);
     checked::check(stop)?;
     let before = state.clone();
     if let Err(error) = state.save(models, dest.clone(), seal) {
@@ -302,7 +302,7 @@ pub(super) fn relocate(
         // already point at this tree. Never roll back an ambiguous commit.
         if before.check_manifest().is_err() {
             stage.committed = true;
-            return Err(format!(
+            return Err(crate::tf!(
                 "{error} Копия оставлена в {}. Проверь диск перед повтором.",
                 dest.display()
             ));
@@ -312,12 +312,12 @@ pub(super) fn relocate(
     stage.committed = true;
     publish(state);
     if models {
-        return Ok("Папка моделей изменена. Исходные модели оставлены как резервная копия.".into());
+        return Ok(crate::t("Папка моделей изменена. Исходные модели оставлены как резервная копия.").into());
     }
     // Cleanup is optional after commit. If either drive changes, retain the
     // old files. Cancel during this phase leaves the verified copy in use.
     let mut retired = 0;
-    progress("Копия сохранена. Проверяю старый кэш", done, total);
+    progress(crate::t("Копия сохранена. Проверяю старый кэш"), done, total);
     for copy in &stage.files {
         if stop.load(Relaxed) || before.check_root(false).is_err() {
             break;
@@ -327,11 +327,11 @@ pub(super) fn relocate(
         }
     }
     let stopped = if stop.load(Relaxed) {
-        " Очистка старого кэша остановлена."
+        crate::t(" Очистка старого кэша остановлена.")
     } else {
         ""
     };
-    Ok(format!(
+    Ok(crate::tf!(
         "Кэш перенесён.{stopped} Удалено проверенных исходных копий: {retired}. Защищённые и неизвестные файлы оставлены на месте."
     ))
 }

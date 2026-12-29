@@ -89,7 +89,7 @@ fn attempt(
             }
         }
     }
-    Err(error.unwrap_or_else(|| "Нет подходящего запроса для этого фильма.".into()))
+    Err(error.unwrap_or_else(|| crate::t("Нет подходящего запроса для этого фильма.").into()))
 }
 
 pub(super) fn search(id: &str, kp: &str, stop: &AtomicBool) -> R<Vec<Embed>> {

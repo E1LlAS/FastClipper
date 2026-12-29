@@ -18,14 +18,14 @@ impl EditorUi {
                             || old != self.e.stock
                             || self.stock_stop.load(Ordering::Relaxed)
                         {
-                            return Some(format!(
+                            return Some(crate::tf!(
                                 "Видео добавлено в библиотеку: {name}. Фон оставлен без изменений."
                             ));
                         }
                         self.pick_stock(&p.to_string_lossy());
-                        Some(format!("Видео готово: {name}. Включи «Фоновое видео»."))
+                        Some(crate::tf!("Видео готово: {name}. Включи «Фоновое видео»."))
                     }
-                    Err(e) => Some(format!("Видео не скачалось: {e}")),
+                    Err(e) => Some(crate::tf!("Видео не скачалось: {e}")),
                 }
             }
             Event::SubsStep(t, job) => {
@@ -41,19 +41,19 @@ impl EditorUi {
                 self.sub_busy = false;
                 let request = self.sub_request.take();
                 if job.load(Ordering::Relaxed) {
-                    self.sub_note = ("Распознавание остановлено.".into(), false);
+                    self.sub_note = (crate::t("Распознавание остановлено.").into(), false);
                     return None;
                 }
                 let Some(request) = request.filter(|r| r.current(&self.e)) else {
                     self.sub_note = (
-                        "Исходник, дорожка, отрезок или субтитры изменились. Результат не применён.".into(),
+                        crate::t("Исходник, дорожка, отрезок или субтитры изменились. Результат не применён.").into(),
                         true,
                     );
                     return None;
                 };
                 let origin = request.origin;
                 match r {
-                    Err(e) => self.sub_note = (format!("Не получилось: {e}"), true),
+                    Err(e) => self.sub_note = (crate::tf!("Не получилось: {e}"), true),
                     Ok(words) if find_only => {
                         self.censor_matches = None;
                         let empty = words.is_empty();
@@ -66,7 +66,7 @@ impl EditorUi {
                         }
                         self.sub_note = (
                             if empty {
-                                "В выбранном отрезке не удалось распознать речь.".into()
+                                crate::t("В выбранном отрезке не удалось распознать речь.").into()
                             } else {
                                 String::new()
                             },
@@ -80,13 +80,13 @@ impl EditorUi {
                         self.e.speech_origin = Some(origin);
                         if self.e.words.is_empty() {
                             self.sub_note = (
-                                "Речи в этом отрезке не нашлось. Прежние фразы сохранены.".into(),
+                                crate::t("Речи в этом отрезке не нашлось. Прежние фразы сохранены.").into(),
                                 false,
                             );
                         } else {
                             self.rechunk();
                             let time = subs::elapsed(request.started.elapsed());
-                            self.sub_note.0 = format!("{} · {time} · фраз {}", request.model, self.e.subs.len());
+                            self.sub_note.0 = crate::tf!("{} · {time} · фраз {}", request.model, self.e.subs.len());
                         }
                     }
                 }
@@ -127,7 +127,7 @@ impl EditorUi {
                 has_recovery_record,
                 description_warning,
             }) => {
-                let tab = crate::app::TABS[crate::app::library_tab(clip.home())];
+                let tab = crate::t(crate::app::TABS[crate::app::library_tab(clip.home())]);
                 let id = self.export_id.clone();
                 let mine = self.clip.as_ref().is_some_and(|clip| clip.id == id);
                 let file = clip.files.first().cloned();
@@ -139,11 +139,11 @@ impl EditorUi {
                             self.saved_ok = false;
                         }
                         let recovery = if has_recovery_record {
-                            "Запись восстановления есть; при следующем запуске FastClipper попробует добавить клип."
+                            crate::t("Запись восстановления есть; при следующем запуске FastClipper попробует добавить клип.")
                         } else {
-                            "Автоматическое восстановление не подтверждено. Нажми «В папке» рядом с экспортом."
+                            crate::t("Автоматическое восстановление не подтверждено. Нажми «В папке» рядом с экспортом.")
                         };
-                        let detail = format!(
+                        let detail = crate::tf!(
                             "Файл создан, но запись в библиотеку не подтверждена. Правки не удалены. {recovery} {}",
                             store::disk_hint(&err)
                         );
@@ -179,22 +179,22 @@ impl EditorUi {
                 }
                 self.eng.review_new(&c);
                 if self.draft_retry.contains(&id) {
-                    return Notice::Warning(format!(
+                    return Notice::Warning(crate::tf!(
                         "Видео в «{tab}» → «Готовые». Не удалось записать проект. {}",
-                        self.keys.hint(KeyAction::Save, "Сохрани правки перед выходом")
+                        self.keys.hint(KeyAction::Save, crate::t("Сохрани правки перед выходом"))
                     ));
                 }
                 if let Some(warning) = description_warning {
                     self.eng.exports.publication_issue();
-                    Notice::Warning(format!(
+                    Notice::Warning(crate::tf!(
                         "Клип в библиотеке, но отдельный файл описания не записан. {warning}"
                     ))
                 } else {
-                    Notice::Success(format!("Клип сохранён в «{tab}» → «Готовые»."))
+                    Notice::Success(crate::tf!("Клип сохранён в «{tab}» → «Готовые»."))
                 }
             }
             Err(e) if e == "остановлено" => {
-                Notice::Warning("Сохранение остановлено. Правки остались в редакторе.".into())
+                Notice::Warning(crate::t("Сохранение остановлено. Правки остались в редакторе.").into())
             }
             Err(e) => {
                 self.export_error = Some(ExportProblem {
@@ -203,7 +203,7 @@ impl EditorUi {
                     pending_output: None,
                     registration_failed: false,
                 });
-                Notice::Error(format!("Клип не сохранился: {e}"))
+                Notice::Error(crate::tf!("Клип не сохранился: {e}"))
             }
         }
     }
@@ -232,7 +232,7 @@ impl EditorUi {
             }
             self.sharp_row(ui, p);
         }
-        w::title(ui, p, "Название и хештеги", w::T_HEAD);
+        w::title(ui, p, crate::t("Название и хештеги"), w::T_HEAD);
         // поле постоянной высоты: длинное описание прокручивается внутри
         let desc_frame = egui::Frame::new()
             .fill(p.field)
@@ -265,21 +265,21 @@ impl EditorUi {
             let clip_id = self.clip.as_ref().map(|c| c.id.as_str()).unwrap_or_default();
             let (copy, queued) = ui
                 .push_id(("editor_copy_clip", clip_id), |ui| {
-                    w::clipboard_button(ui, p, "Скопировать", !desc.is_empty(), false, || {
+                    w::clipboard_button(ui, p, crate::t("Скопировать"), !desc.is_empty(), false, || {
                         Some(desc.to_owned())
                     })
                 })
                 .inner;
-            copy.on_hover_text("Скопировать описание");
+            copy.on_hover_text(crate::t("Скопировать описание"));
             if queued {
                 self.remember_draft(false);
-                self.say("Описание скопировано.");
+                self.say(crate::t("Описание скопировано."));
             }
         });
         self.presets_row(ui, p);
         if self.exporting.is_none() {
             let path = self.store.lock().unwrap().cfg.edited_root();
-            let text = format!("Папка экспорта: {}", path.display());
+            let text = crate::tf!("Папка экспорта: {}", path.display());
             ui.add(
                 egui::Label::new(egui::RichText::new(&text).font(w::f(w::T_HINT)).color(p.muted)).truncate(),
             )
@@ -300,7 +300,7 @@ impl EditorUi {
             }
         };
         let title = match state.frames {
-            Some((done, total)) => format!("{} · кадр {done} из {total}", state.stage.title()),
+            Some((done, total)) => crate::tf!("{} · кадр {done} из {total}", state.stage.title()),
             None => state.stage.title().to_string(),
         };
         let title = match state.encoder {
@@ -309,7 +309,7 @@ impl EditorUi {
         };
         let measured = state.frames.is_some() || state.fraction > 0.;
         let label = if state.fraction >= 0.99 {
-            format!("{title} · завершаю этап")
+            crate::tf!("{title} · завершаю этап")
         } else if measured {
             format!("{title} · {}%", (state.fraction * 100.).floor() as u32)
         } else {
@@ -325,21 +325,21 @@ impl EditorUi {
             );
         }
         let hint = if state.stopping {
-            "Останавливаю сохранение…".to_string()
+            crate::t("Останавливаю сохранение…").to_string()
         } else if let Some(idle) = state.stalled {
             if state.frames.is_some() {
-                format!("Нет новых кадров уже {}", clock(idle))
+                crate::tf!("Нет новых кадров уже {}", clock(idle))
             } else {
-                format!("Нет данных о прогрессе уже {}", clock(idle))
+                crate::tf!("Нет данных о прогрессе уже {}", clock(idle))
             }
         } else if let Some(left) = state.remaining {
-            format!("До конца этапа ≈ {}", clock(left))
+            crate::tf!("До конца этапа ≈ {}", clock(left))
         } else {
             match state.stage {
-                Stage::Verify => "Проверяю длительность видео",
-                Stage::Publish => "Завершаю сохранение…",
-                _ if state.fraction >= 1. => "Завершаю этап…",
-                _ => "Уточняю время по скорости обработки…",
+                Stage::Verify => crate::t("Проверяю длительность видео"),
+                Stage::Publish => crate::t("Завершаю сохранение…"),
+                _ if state.fraction >= 1. => crate::t("Завершаю этап…"),
+                _ => crate::t("Уточняю время по скорости обработки…"),
             }
             .to_string()
         };
@@ -368,7 +368,7 @@ impl EditorUi {
         if capability == Availability::Missing && !self.e.look.sharp {
             let mut off = false;
             let click = w::check(ui, p, &mut off, "Чётче нейросетью")
-                .on_hover_text("Установи модель Real-ESRGAN в настройках")
+                .on_hover_text(crate::t("Установи модель Real-ESRGAN в настройках"))
                 .clicked();
             let open = w::setup_link(ui, p, "Установить модель в настройках").clicked();
             if click || open {
@@ -380,8 +380,8 @@ impl EditorUi {
             Availability::Missing
             | Availability::NoDevice
             | Availability::Unsupported
-            | Availability::Checking => "Открыть настройки",
-            Availability::Unknown => "Проверить ещё раз",
+            | Availability::Checking => crate::t("Открыть настройки"),
+            Availability::Unknown => crate::t("Проверить ещё раз"),
             Availability::Ready => "",
         };
         let (response, help_clicked) = w::feature_control_help(
@@ -391,9 +391,9 @@ impl EditorUi {
             |ui| w::check(ui, p, &mut self.e.look.sharp, "Чётче нейросетью"),
         );
         if capability == Availability::Ready {
-            response.on_hover_text("Увеличивает каждый кадр вдвое при экспорте. Использует Vulkan, независимо от кодировщика FFmpeg.");
+            response.on_hover_text(crate::t("Увеличивает каждый кадр вдвое при экспорте. Использует Vulkan, независимо от кодировщика FFmpeg."));
             let details = if self.e.look.sharp {
-                format!("{h}p → {}p · около {} мин", h * 2, self.sharp_minutes())
+                crate::tf!("{h}p → {}p · около {} мин", h * 2, self.sharp_minutes())
             } else {
                 format!("{h}p → {}p · Vulkan", h * 2)
             };
@@ -405,12 +405,12 @@ impl EditorUi {
                 _ => crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Upscale),
             }
         }
-        if capability == Availability::NoDevice && ui.link("Проверить Vulkan снова").clicked() {
+        if capability == Availability::NoDevice && ui.link(crate::t("Проверить Vulkan снова")).clicked() {
             upscale::refresh_capability();
         }
         if capability.reason().is_some()
             && self.e.look.sharp
-            && ui.link("Отключить чёткость для этого клипа").clicked()
+            && ui.link(crate::t("Отключить чёткость для этого клипа")).clicked()
         {
             self.e.look.sharp = false;
         }
@@ -452,24 +452,26 @@ impl EditorUi {
             .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let saved;
                 let (text, col) = if ok {
-                    ("\u{e182}  Клип сохранён", p.ok)
+                    saved = format!("\u{e182}  {}", crate::t("Клип сохранён"));
+                    (saved.as_str(), p.ok)
                 } else if let Some(state) = problem_title {
                     state
                 } else if file.is_some() {
-                    ("Есть несохранённые правки", p.muted)
+                    (crate::t("Есть несохранённые правки"), p.muted)
                 } else {
-                    ("Клип ещё не сохранён", p.muted)
+                    (crate::t("Клип ещё не сохранён"), p.muted)
                 };
                 ui.label(egui::RichText::new(text).font(w::fb(w::T_TEXT)).color(col));
                 ui.horizontal_wrapped(|ui| {
-                    if btn_if(ui, p, "В папке", Kind::Soft, file.is_some())
-                        .on_hover_text("Открыть папку с сохранённым клипом")
+                    if btn_if(ui, p, crate::t("В папке"), Kind::Soft, file.is_some())
+                        .on_hover_text(crate::t("Открыть папку с сохранённым клипом"))
                         .clicked()
                     {
                         match &file {
                             Some(f) => crate::app::reveal(f),
-                            None => self.say("Сначала экспортируй клип."),
+                            None => self.say(crate::t("Сначала экспортируй клип.")),
                         }
                     }
                     if w::button(
@@ -482,7 +484,7 @@ impl EditorUi {
                         },
                         Kind::Soft,
                     )
-                    .on_hover_text("Вернуться к клипам и сохранить незавершённые правки")
+                    .on_hover_text(crate::t("Вернуться к клипам и сохранить незавершённые правки"))
                     .clicked()
                     {
                         self.want_clips = true;
@@ -498,7 +500,7 @@ impl EditorUi {
 
     pub(super) fn export_request(&mut self) -> Option<crate::export_queue::Request> {
         if self.board.is_some() {
-            self.say("Сначала примени монтаж основной дорожки или выйди из него.");
+            self.say(crate::t("Сначала примени монтаж основной дорожки или выйди из него."));
             return None;
         }
         if !self.asset_snapshot_ready() {
@@ -522,7 +524,7 @@ impl EditorUi {
             .map(|r| r.proof.clone())
             .or_else(|| self.active_source.clone())
         else {
-            self.say("Не удалось проверить исходник. Открой клип заново.");
+            self.say(crate::t("Не удалось проверить исходник. Открой клип заново."));
             return None;
         };
         self.e.save_scene();
@@ -560,31 +562,34 @@ impl EditorUi {
     }
 
     fn queue_request(&mut self, req: crate::export_queue::Request) {
-        if self
-            .pending_exports
-            .iter()
-            .any(|(id, stamp, _)| id == &req.clip.id && stamp == &req.stamp)
-        {
-            self.say("Передаю этот клип в очередь…");
-            return;
+        if let Err(message) = self.submit_export(req) {
+            self.say(message);
+        }
+    }
+
+    /// Keep a receipt for each export. A single MP4 has exactly one ticket.
+    pub(super) fn submit_export(&mut self, req: crate::export_queue::Request) -> Result<Option<u64>, String> {
+        if self.pending_exports.iter().any(|(id, stamp, _)| id == &req.clip.id && stamp == &req.stamp) {
+            return Err(crate::t("Передаю этот клип в очередь…").into());
         }
         self.remember_draft(true);
         self.eng.exports.start(self.eng.tx.clone(), &self.eng.store);
         let (id, stamp) = (req.clip.id.clone(), req.stamp.clone());
         let paired = req.paired;
-        match self.eng.exports.submit(req.jobs()) {
-            Ok(tickets) => {
-                for ticket in tickets {
-                    self.pending_exports.push((id.clone(), stamp.clone(), ticket));
-                }
-                self.say(if paired {
-                    "Передаю версии 9:16 и 16:9 в очередь…"
-                } else {
-                    "Передаю клип в очередь…"
-                });
-            }
-            Err(error) => self.say(error),
+        let tickets = self.eng.exports.submit(req.jobs())?;
+        let single = match tickets.as_slice() {
+            [ticket] => Some(ticket.id),
+            _ => None,
+        };
+        for ticket in tickets {
+            self.pending_exports.push((id.clone(), stamp.clone(), ticket));
         }
+        self.say(if paired {
+            crate::t("Передаю версии 9:16 и 16:9 в очередь…")
+        } else {
+            crate::t("Передаю клип в очередь…")
+        });
+        Ok(single)
     }
 
     pub(crate) fn export_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
@@ -611,10 +616,13 @@ impl EditorUi {
                         self.export_error = None;
                         self.saved_ok = false;
                     }
-                    self.say("Клип добавлен в очередь экспорта. Можно продолжать монтаж.");
+                    self.say(crate::t("Клип добавлен в очередь экспорта. Можно продолжать монтаж."));
                 }
                 Ok(()) => {} // A faster completion/error event takes precedence.
-                Err(error) => self.eng.emit(Event::Notice(Notice::Error(error))),
+                Err(error) => {
+                    self.share_failed(job, error.clone());
+                    self.eng.emit(Event::Notice(Notice::Error(error)));
+                }
             }
         }
         if !self.pending_exports.is_empty() {
@@ -634,7 +642,7 @@ impl EditorUi {
                 req.stamp = draft_stamp(&req.edit, &req.description);
                 self.queue_request(req);
             }
-            Some(false) => {}
+            Some(false) => {},
             None => self.export_check = Some(dialog),
         }
     }

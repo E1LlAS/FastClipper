@@ -125,7 +125,7 @@ fn sheet(path: &str, at: &[f64], vertical: bool, stop: &AtomicBool) -> Result<Ve
         stop,
         Duration::from_secs(60),
     );
-    let err = "Не удалось прочитать кадры клипа.";
+    let err = crate::t("Не удалось прочитать кадры клипа.");
     if !ff::ok(&r)
         || !out
             .metadata()
@@ -182,13 +182,13 @@ pub(super) fn take_with_transcript(
         .into_iter()
         .filter(|s| input(s))
         .find_map(|s| OwnedMedia::inspect(Path::new(s)).ok())
-        .ok_or("Локальный файл клипа недоступен.")?;
+        .ok_or(crate::t("Локальный файл клипа недоступен."))?;
     let (seconds, (w, h), audio) = ff::probe(&file.path);
     if !(0.3..=super::MAX_SECONDS + 0.5).contains(&seconds) {
-        return Err("Для оценки нужен клип длиной до трёх минут.".into());
+        return Err(crate::t("Для оценки нужен клип длиной до трёх минут.").into());
     }
     if stop.load(Ordering::Acquire) {
-        return Err("Остановлено.".into());
+        return Err(crate::t("Остановлено.").into());
     }
     let at = times(c, seconds);
     let jpeg = sheet(&file.path, &at, h > w, stop)?;

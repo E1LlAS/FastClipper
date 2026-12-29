@@ -107,12 +107,12 @@ impl Music {
 
 pub fn hint(mode: &str) -> &'static str {
     match mode {
-        "fill" => "Кадр 9:16 вырезается из ролика без полос. Кликни или тяни по ролику, чтобы сдвинуть рамку, или тяни картинку прямо на «Что получится».",
-        "crop" => "Выдели нужную область на исходнике. Рамка сохранит размер вертикального видео.",
-        "split" => "Области ролика встают друг под другом: вебка сверху, игра снизу. Выбери рамку и выдели её на ролике, углы тянутся мышью.",
-        "wide" => "Горизонтальный клип 1920 × 1080. По краям можно оставить чёрные поля или размыть фон.",
-        "fit" => "Ролик целиком по центру. По краям можно оставить чёрные поля или размыть фон. Можно выделить область мышью. На «Что получится» колесо мыши приближает ролик, мышью его можно двигать.",
-        _ => "Размер видео задаёт выделенная область. Справа можно двигать картинку и менять масштаб.",
+        "fill" => crate::t("Кадр 9:16 вырезается из ролика без полос. Кликни или тяни по ролику, чтобы сдвинуть рамку, или тяни картинку прямо на «Что получится»."),
+        "crop" => crate::t("Выдели нужную область на исходнике. Рамка сохранит размер вертикального видео."),
+        "split" => crate::t("Области ролика встают друг под другом: вебка сверху, игра снизу. Выбери рамку и выдели её на ролике, углы тянутся мышью."),
+        "wide" => crate::t("Горизонтальный клип 1920 × 1080. По краям можно оставить чёрные поля или размыть фон."),
+        "fit" => crate::t("Ролик целиком по центру. По краям можно оставить чёрные поля или размыть фон. Можно выделить область мышью. На «Что получится» колесо мыши приближает ролик, мышью его можно двигать."),
+        _ => crate::t("Размер видео задаёт выделенная область. Справа можно двигать картинку и менять масштаб."),
     }
 }
 
@@ -1465,7 +1465,7 @@ impl Edit {
             if Path::new(st).is_file() {
                 self.stock = Some(st.clone());
             } else {
-                miss.push(format!("фоновое видео {}",Path::new(st).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()));
+                miss.push(crate::tf!("фоновое видео {}",Path::new(st).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()));
             }
         }
         // без файла фоновое видео не включается: иначе размер клипа и цепочка для сохранения расходятся
@@ -1475,7 +1475,7 @@ impl Edit {
         if let Some(sub) = &p.sub {
             self.sub = sub.clone();
             if !fonts.contains(&self.sub.font) {
-                miss.push(format!("шрифт {}", self.sub.font));
+                miss.push(crate::tf!("шрифт {}", self.sub.font));
                 self.sub.font = fonts.first().cloned().unwrap_or_default();
             }
         }
@@ -1502,7 +1502,7 @@ impl Edit {
         self.look = p.look.clone();
         for t in &mut self.texts {
             if !fonts.contains(&t.font) {
-                miss.push(format!("шрифт {}", t.font));
+                miss.push(crate::tf!("шрифт {}", t.font));
                 t.font = fonts.first().cloned().unwrap_or_default();
             }
         }
@@ -1525,7 +1525,7 @@ impl Edit {
             other => Some(other),
         }).collect();
         if self.banners.len() < p.banners.len() {
-            miss.push("часть медиа".into());
+            miss.push(crate::t("часть медиа").into());
         }
         if audio {
             // Before 1.1 zero also represented a missing setting. New templates
@@ -1539,7 +1539,7 @@ impl Edit {
                 self.improve_audio = p.template_voice;
                 match p.template_music.as_ref() {
                     Some(track) if !Path::new(&track.path).is_file() => {
-                        miss.push("аудиодорожка шаблона".into());
+                        miss.push(crate::t("аудиодорожка шаблона").into());
                     }
                     track => self.music = track.cloned(),
                 }
@@ -1747,21 +1747,21 @@ fn graph_option_retry_does_not_demote_hardware_for_unrelated_errors() {
 fn export_error(stderr: &[u8]) -> String {
     let s = String::from_utf8_lossy(stderr).to_lowercase();
     if s.contains("no space left") || s.contains("disk full") || s.contains("нет места") {
-        "на диске нет места. Освободи место в папке экспорта и на системном диске."
+        crate::t("на диске нет места. Освободи место в папке экспорта и на системном диске.")
     } else if s.contains("permission denied") || s.contains("access is denied") {
-        "файл занят или закрыт для записи. Закрой его в другой программе и проверь права на папку."
+        crate::t("файл занят или закрыт для записи. Закрой его в другой программе и проверь права на папку.")
     } else if s.contains("file name too long") || s.contains("filename too long") || s.contains("os error 206") {
-        "путь слишком длинный. Выбери папку экспорта ближе к корню диска."
+        crate::t("путь слишком длинный. Выбери папку экспорта ближе к корню диска.")
     } else if s.contains("no such file") || s.contains("error opening input") {
-        "не удалось открыть исходник или добавленные медиа. Проверь их в папке проекта."
+        crate::t("не удалось открыть исходник или добавленные медиа. Проверь их в папке проекта.")
     } else if s.contains("ffmpeg не запустился") {
-        "не удалось запустить обработку видео. Проверь установку FFmpeg."
+        crate::t("не удалось запустить обработку видео. Проверь установку FFmpeg.")
     } else if s.contains("invalid data found") || s.contains("moov atom not found") {
-        "исходник или добавленное видео повреждено. Проверь воспроизведение файла."
+        crate::t("исходник или добавленное видео повреждено. Проверь воспроизведение файла.")
     } else if s.contains("filter") {
-        "не удалось применить эффекты. Проверь добавленные медиа и повтори экспорт."
+        crate::t("не удалось применить эффекты. Проверь добавленные медиа и повтори экспорт.")
     } else {
-        "видео не удалось обработать. Проверь исходник и свободное место на диске."
+        crate::t("видео не удалось обработать. Проверь исходник и свободное место на диске.")
     }.to_owned()
 }
 

@@ -58,16 +58,16 @@ impl EditorUi {
     pub(super) fn screen_selector(&mut self,ui:&mut Ui,p:&Pal){
         let wide=ui.ctx().content_rect().width()>=1060.;
         let on=self.full_window();
-        let text=wide.then(||ui.painter().layout_no_wrap("Вид".into(),w::fb(w::T_TEXT),p.text));
+        let text=wide.then(||ui.painter().layout_no_wrap(crate::t("Вид").into(),w::fb(w::T_TEXT),p.text));
         let width=text.as_ref().map_or(48.,|g|g.size().x.ceil()+58.);
         let (slot,response)=ui.allocate_exact_size(vec2(width,w::CTL_H),Sense::click());
         w::paint_named_button_frame(ui,p,slot,&response,"Вид редактора",if on{Kind::Accent}else{Kind::Soft},true);
-        let response=response.on_hover_text(self.keys.hint(KeyAction::Full,"Вид редактора и полноэкранный монтаж"));
-        let shortcut=self.keys.hint(KeyAction::Full,"Монтаж на весь экран");
+        let response=response.on_hover_text(self.keys.hint(KeyAction::Full,crate::t("Вид редактора и полноэкранный монтаж")));
+        let shortcut=self.keys.hint(KeyAction::Full,crate::t("Монтаж на весь экран"));
         let choices=[
-            (Mode::Normal,"Обычный",'\u{e5da}'),
+            (Mode::Normal,crate::t("Обычный"),'\u{e5da}'),
             (Mode::Editing,shortcut.as_str(),'\u{e792}'),
-            (Mode::Watching,"Просмотр результата",'\u{e58c}'),
+            (Mode::Watching,crate::t("Просмотр результата"),'\u{e58c}'),
         ];
         // Long, rebound shortcuts need their own space, including on narrow screens.
         let menu_width=choices.iter().map(|(_,label,_)|ui.painter()
@@ -92,7 +92,7 @@ impl EditorUi {
         ui.painter().add(egui::Shape::line(points.to_vec(),Stroke::new(1.5,ink)));
         popup.show(|ui|{
                 ui.set_min_width(menu_width);
-                w::title(ui,p,"Вид редактора",w::T_HEAD);
+                w::title(ui,p,crate::t("Вид редактора"),w::T_HEAD);
                 for (mode,label,glyph) in choices {
                     let selected=self.screen.mode==mode;
                     let (r,item)=ui.allocate_exact_size(vec2(ui.available_width(),w::CTL_H+3.),Sense::click());
@@ -110,7 +110,7 @@ impl EditorUi {
                 self.screen.guides.menu(ui,p);
                 if self.screen.mode==Mode::Editing && wide && !self.tracks_expanded && self.large_preview.is_none() {
                     ui.separator();
-                    w::label(ui,p,"Окна просмотра",w::T_HINT,true);
+                    w::label(ui,p,crate::t("Окна просмотра"),w::T_HINT,true);
                     let mut view=self.screen.show_single.map_or(0,|i|i+1);
                     if w::seg_fit(ui,p,"screen_monitors",&["Оба","Исходник","Итог"],&mut view) {
                         self.screen.show_single=view.checked_sub(1);
@@ -118,19 +118,19 @@ impl EditorUi {
                     if w::button(ui,p,"Вернуть размеры панелей",Kind::Soft).clicked(){
                         self.screen.inspector=None;self.screen.split=None;self.screen.preview=None;
                     }
-                    w::wrap(ui,p,"Тяни границу между панелями, чтобы изменить их размер.",w::T_HINT,true);
+                    w::wrap(ui,p,crate::t("Тяни границу между панелями, чтобы изменить их размер."),w::T_HINT,true);
                 }
                 if self.large_preview.is_none() {
                     ui.separator();
                     let (label,hint) = if self.tracks_expanded {
-                        ("Обычный вид","Вернуться к обычному редактору · Esc")
-                    } else { ("Развернуть дорожки","Дать шкале больше места для монтажа") };
+                        (crate::t("Обычный вид"),crate::t("Вернуться к обычному редактору · Esc"))
+                    } else { (crate::t("Развернуть дорожки"),crate::t("Дать шкале больше места для монтажа")) };
                     if w::button(ui,p,label,Kind::Soft).on_hover_text(hint).clicked(){
                         self.set_tracks_expanded(!self.tracks_expanded);ui.close();
                     }
                     if self.tracks_expanded && wide {
-                        let label = if self.tracks_sidebar { "Скрыть панель" } else { "Показать панель" };
-                        if w::button(ui,p,label,Kind::Soft).on_hover_text("Панель инструментов и настроек клипа").clicked(){
+                        let label = if self.tracks_sidebar { crate::t("Скрыть панель") } else { crate::t("Показать панель") };
+                        if w::button(ui,p,label,Kind::Soft).on_hover_text(crate::t("Панель инструментов и настроек клипа")).clicked(){
                             self.tracks_sidebar = !self.tracks_sidebar;ui.close();
                         }
                     }
@@ -179,7 +179,7 @@ impl EditorUi {
             let show_clock = track >= clock_w + gap + 136.;
             if show_clock { track -= clock_w + gap; }
             if w::button_exact(&mut ctl,p,if self.watching(){"Пауза"}else{"Смотреть"},Kind::Accent,play)
-                .on_hover_text(self.keys.hint(KeyAction::Play,"Пауза или воспроизведение")).clicked(){self.toggle_play()}
+                .on_hover_text(self.keys.hint(KeyAction::Play,crate::t("Пауза или воспроизведение"))).clicked(){self.toggle_play()}
             if track>=48. {
                 ctl.spacing_mut().slider_width=track;
                 let seek=w::number(&mut ctl,egui::Slider::new(&mut pos,0.0..=length).show_value(false).smart_aim(false));
@@ -194,7 +194,7 @@ impl EditorUi {
                 }
             }
             if offer_edit && w::button_exact(&mut ctl,p,"К монтажу",Kind::Soft,edit).clicked(){self.screen_switch(Mode::Editing);}
-            if w::button_exact(&mut ctl,p,"В окно",Kind::Soft,exit).on_hover_text("Вернуться в окно · Esc").clicked(){self.restore_window();}
+            if w::button_exact(&mut ctl,p,"В окно",Kind::Soft,exit).on_hover_text(crate::t("Вернуться в окно · Esc")).clicked(){self.restore_window();}
         }
     }
 

@@ -8,7 +8,7 @@ pub(crate) const ENHANCE: &str =
 
 pub(crate) fn silence_candidates(path: &str, from: f64, duration: f64, track: usize, stop: &AtomicBool) -> Result<Vec<(f64, f64)>, String> {
     if !from.is_finite() || from < 0. || !duration.is_finite() || !(0.8..=3600.).contains(&duration) {
-        return Err("Для поиска пауз выбери отрезок от 0,8 секунды до часа.".into());
+        return Err(crate::t("Для поиска пауз выбери отрезок от 0,8 секунды до часа.").into());
     }
     let out = crate::ff::run_for_audio_analysis(
         &["-loglevel", "info", "-nostats", "-ss", &format!("{from:.6}"), "-i", path, "-t", &format!("{duration:.6}"),
@@ -16,7 +16,7 @@ pub(crate) fn silence_candidates(path: &str, from: f64, duration: f64, track: us
         stop, Duration::from_secs(90),
     );
     if !crate::ff::ok(&out) {
-        return Err("Не удалось проверить звуковую дорожку. Проверь исходный файл и FFmpeg.".into());
+        return Err(crate::t("Не удалось проверить звуковую дорожку. Проверь исходный файл и FFmpeg.").into());
     }
     Ok(parse_silence(&String::from_utf8_lossy(&out.stderr), duration))
 }

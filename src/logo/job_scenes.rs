@@ -44,14 +44,14 @@ impl Scene {
     }
     fn title(self) -> &'static str {
         match self {
-            Self::Shield => "Закрывать глаза при 18+",
-            Self::Screening => "Показывать готовый ролик",
+            Self::Shield => crate::t("Закрывать глаза при 18+"),
+            Self::Screening => crate::t("Показывать готовый ролик"),
         }
     }
     fn explanation(self) -> &'static str {
         match self {
-            Self::Shield => "Сценка после того, как визуальная проверка нашла участок 18+. Не меняет настройки самой проверки.",
-            Self::Screening => "После сохранения Фастик показывает до двух секунд ролика без звука. Кнопка «Показать» использует только рисунок.",
+            Self::Shield => crate::t("Сценка после того, как визуальная проверка нашла участок 18+. Не меняет настройки самой проверки."),
+            Self::Screening => crate::t("После сохранения Фастик показывает до двух секунд ролика без звука. Кнопка «Показать» использует только рисунок."),
         }
     }
 }
@@ -79,9 +79,9 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePref
                         ui.allocate_ui_with_layout(vec2(239., w::CTL_H),egui::Layout::left_to_right(egui::Align::Center),
                             |ui| { ui.set_min_width(239.); check(ui); });
                     } else { check(ui); }
-                    let play=w::button(ui,p,"Показать",Kind::Soft).on_hover_text("Показать сценку без запуска обработки");
+                    let play=w::button(ui,p,"Показать",Kind::Soft).on_hover_text(crate::t("Показать сценку без запуска обработки"));
                     play.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, play.enabled(),
-                        format!("Показать: {}",scene.title())));
+                        crate::tf!("Показать: {}",scene.title())));
                     right = right.max(play.rect.right());
                     play.clicked()
                 }).inner

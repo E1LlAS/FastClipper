@@ -45,14 +45,14 @@ pub(super) fn apply(e:&mut Edit,settings:&Settings) -> Result<(),String> {
     if !flags.style {p.sub=None;}
     if !flags.background {p.stock=None;p.sdvg=false;}
     if !flags.masks {p.blurs.clear();}
-    if flags.background && p.sdvg && p.stock.is_none(){return Err("В шаблоне не выбрано фоновое видео.".into());}
+    if flags.background && p.sdvg && p.stock.is_none(){return Err(crate::t("В шаблоне не выбрано фоновое видео.").into());}
     if p.sdvg && let Some(path)=p.stock.as_ref() {
         let (dur,size,_)=ff::probe(path);
-        if dur<=0. {return Err("Не удалось открыть фоновое видео.".into());}
+        if dur<=0. {return Err(crate::t("Не удалось открыть фоновое видео.").into());}
         e.stock_size=size;
     }
     let missing=e.apply_preset_with_audio(&p,flags.audio);
-    if !missing.is_empty() {return Err(format!("Для шаблона не найдено · {}",missing.join(", ")));}
+    if !missing.is_empty() {return Err(crate::tf!("Для шаблона не найдено · {}",missing.join(", ")));}
     let template_edges = (!flags.layout && flags.backdrop).then(|| Edit {
         mode: e.mode.clone(), edges: e.edges, scenes: e.scenes.clone(), scene: e.scene, ..Default::default()
     });
@@ -90,7 +90,7 @@ pub(super) fn apply(e:&mut Edit,settings:&Settings) -> Result<(),String> {
     if !flags.color {e.look=before.look.clone();}
     if flags.audio {
         if let Some(track)=p.template_music.as_ref() && (!Path::new(&track.path).is_file() || !ff::probe(&track.path).2) {
-            return Err("Не найдена аудиодорожка шаблона.".into());
+            return Err(crate::t("Не найдена аудиодорожка шаблона.").into());
         }
         if settings.template.template_duration <= 0. {
             e.music=before.music.clone();
@@ -122,8 +122,8 @@ pub(super) fn apply(e:&mut Edit,settings:&Settings) -> Result<(),String> {
 }
 
 fn watermark(e:&mut Edit,settings:&Settings)->Result<(),String> {
-    let path=settings.logo.clone().ok_or("Выбери изображение для водяного знака.")?;
-    let (w,h)=image::image_dimensions(&path).map_err(|_|"Не удалось прочитать изображение водяного знака.")?;
+    let path=settings.logo.clone().ok_or(crate::t("Выбери изображение для водяного знака."))?;
+    let (w,h)=image::image_dimensions(&path).map_err(|_|crate::t("Не удалось прочитать изображение водяного знака."))?;
     let (ow,oh)=e.out_size();
     let aspect=w as f64/h.max(1) as f64;
     let width=0.17f64.min(0.14*aspect*oh as f64/ow.max(1) as f64);

@@ -112,7 +112,7 @@ fn accept_sample(
         let outcome = store
             .sync_video_with(snapshot, revision, seconds, save)
             .map_err(|error| {
-                format!(
+                crate::tf!(
                     "Не удалось обновить данные ролика. {}",
                     crate::store::disk_hint(&error)
                 )
@@ -155,7 +155,7 @@ impl Queue {
             s.stop.store(true, Ordering::Release);
             s.todo.clear();
             s.queued.clear();
-            s.progress.message = "Останавливаю оценку…".into();
+            s.progress.message = crate::t("Останавливаю оценку…").into();
         }
     }
     pub fn submit(&self, store: &Shared, ids: Vec<String>) -> usize {
@@ -191,18 +191,18 @@ impl Queue {
                 if result.is_err() {
                     queue
                         .lock()
-                        .finish(Some("Разбор прервался. Сохранённые оценки не потеряны.".into()));
+                        .finish(Some(crate::t("Разбор прервался. Сохранённые оценки не потеряны.").into()));
                 }
             })
             .is_err()
         {
-            state.finish(Some("Не удалось запустить оценку.".into()));
+            state.finish(Some(crate::t("Не удалось запустить оценку.").into()));
             return 0;
         }
         count
     }
     fn work(&self, shared: Shared, model: Local, stop: &AtomicBool) {
-        self.lock().progress.phase = "Проверяю модель";
+        self.lock().progress.phase = crate::t("Проверяю модель");
         let session = match super::portable::Session::open(model, stop) {
             Ok(session) => session,
             Err(e) => {
@@ -215,7 +215,7 @@ impl Queue {
             let id = {
                 let mut state = self.lock();
                 if stop.load(Ordering::Acquire) {
-                    state.finish(Some("Оценка остановлена.".into()));
+                    state.finish(Some(crate::t("Оценка остановлена.").into()));
                     return;
                 }
                 let Some(id) = state.pop() else {
@@ -228,7 +228,7 @@ impl Queue {
                 let s = shared.lock().unwrap();
                 if !enabled(&s.cfg) {
                     drop(s);
-                    self.lock().finish(Some("Оценка отключена.".into()));
+                    self.lock().finish(Some(crate::t("Оценка отключена.").into()));
                     return;
                 }
                 (
@@ -243,7 +243,7 @@ impl Queue {
             }
             let result = clip
                 .as_mut()
-                .ok_or_else(|| "Клип недоступен.".to_owned())
+                .ok_or_else(|| crate::t("Клип недоступен.").to_owned())
                 .and_then(|clip| self.run_one(&shared, model, stop, clip, gpu));
             // Lock in catalog → queue order only for this hand-off. A concurrent
             // replacement either joins this item or submits a new one after it.
@@ -260,7 +260,7 @@ impl Queue {
         clip: &mut Clip,
         gpu: bool,
     ) -> Result<(), String> {
-        self.lock().progress.phase = "Кадры и речь";
+        self.lock().progress.phase = crate::t("Кадры и речь");
         let (sample, file) = media::take(clip, stop)?;
         if stop.load(Ordering::Acquire) || !file.still_owned().unwrap_or(false) {
             return Err(MEDIA_CHANGED.into());
@@ -272,7 +272,7 @@ impl Queue {
             sample.seconds,
             Store::save_catalog,
         )?;
-        self.lock().progress.phase = "Оцениваю момент";
+        self.lock().progress.phase = crate::t("Оцениваю момент");
         let result = model.review(&sample, gpu, stop)?;
         if !file.still_owned().unwrap_or(false) {
             return Err(MEDIA_CHANGED.into());
@@ -285,7 +285,7 @@ impl Queue {
         }
         store
             .commit_review(pos, result)
-            .map_err(|e| format!("Не удалось сохранить оценку. {}", crate::store::disk_hint(&e)))
+            .map_err(|e| crate::tf!("Не удалось сохранить оценку. {}", crate::store::disk_hint(&e)))
     }
 }
 

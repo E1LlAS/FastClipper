@@ -41,11 +41,11 @@ pub(crate) enum Curve {
 impl Curve {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Linear => "Линейно",
-            Self::Smooth => "Плавно",
-            Self::EaseIn => "Ускорение",
-            Self::EaseOut => "Замедление",
-            Self::Hold => "Скачок",
+            Self::Linear => crate::t("Линейно"),
+            Self::Smooth => crate::t("Плавно"),
+            Self::EaseIn => crate::t("Ускорение"),
+            Self::EaseOut => crate::t("Замедление"),
+            Self::Hold => crate::t("Скачок"),
         }
     }
     fn map(self, x: f64) -> f64 {
@@ -70,18 +70,18 @@ impl Curve {
 impl Param {
     pub fn info(self) -> (&'static str, f64, f64, f64) {
         match self {
-            Self::X => ("По горизонтали", -100., 100., 0.),
-            Self::Y => ("По вертикали", -100., 100., 0.),
-            Self::Scale => ("Масштаб", 5., 400., 100.),
-            Self::Rotate => ("Поворот", -360., 360., 0.),
-            Self::Opacity => ("Непрозрачность", 0., 100., 100.),
-            Self::Width => ("Ширина", 5., 300., 100.),
-            Self::Height => ("Высота", 5., 300., 100.),
-            Self::PanX => ("Камера X", -100., 100., 0.),
-            Self::PanY => ("Камера Y", -100., 100., 0.),
-            Self::Zoom => ("Приближение", 25., 500., 100.),
-            Self::Strength => ("Размытие", 1., 100., 65.),
-            Self::Volume => ("Громкость", 0., 300., 100.),
+            Self::X => (crate::t("По горизонтали"), -100., 100., 0.),
+            Self::Y => (crate::t("По вертикали"), -100., 100., 0.),
+            Self::Scale => (crate::t("Масштаб"), 5., 400., 100.),
+            Self::Rotate => (crate::t("Поворот"), -360., 360., 0.),
+            Self::Opacity => (crate::t("Непрозрачность"), 0., 100., 100.),
+            Self::Width => (crate::t("Ширина"), 5., 300., 100.),
+            Self::Height => (crate::t("Высота"), 5., 300., 100.),
+            Self::PanX => (crate::t("Камера X"), -100., 100., 0.),
+            Self::PanY => (crate::t("Камера Y"), -100., 100., 0.),
+            Self::Zoom => (crate::t("Приближение"), 25., 500., 100.),
+            Self::Strength => (crate::t("Размытие"), 1., 100., 65.),
+            Self::Volume => (crate::t("Громкость"), 0., 300., 100.),
         }
     }
     pub fn limit(self, value: f64) -> f64 {
@@ -108,11 +108,11 @@ impl Target {
     }
     pub fn title(self) -> String {
         match self {
-            Self::Frame(i) => format!("Рамка {}", i.saturating_add(1)),
-            Self::Label(i) => format!("Текст {}", i.saturating_add(1)),
-            Self::Banner(i) => format!("Медиа {}", i.saturating_add(1)),
-            Self::Blur(i) => format!("Размытие {}", i.saturating_add(1)),
-            Self::Sound => "Звук".into(),
+            Self::Frame(i) => crate::tf!("Рамка {}", i.saturating_add(1)),
+            Self::Label(i) => crate::tf!("Текст {}", i.saturating_add(1)),
+            Self::Banner(i) => crate::tf!("Медиа {}", i.saturating_add(1)),
+            Self::Blur(i) => crate::tf!("Размытие {}", i.saturating_add(1)),
+            Self::Sound => crate::t("Звук").into(),
         }
     }
     pub fn layer(self) -> Option<Layer> {

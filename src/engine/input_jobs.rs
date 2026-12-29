@@ -39,7 +39,7 @@ impl Engine {
                 let continuing = resume.is_some();
                 let mut cp = checkpoint::Checkpoint::begin(&source, &cfg, track, resume)?;
                 if continuing {
-                    e.log("Продолжаю разбор записи с сохранённого этапа.");
+                    e.log(crate::t("Продолжаю разбор записи с сохранённого этапа."));
                 }
                 let before = cp.count();
                 let result = match &source {
@@ -61,16 +61,16 @@ impl Engine {
             let _ = std::fs::remove_dir_all(&work);
             match &outcome {
                 Ok(count) => {
-                    e.log(format!("Разбор завершён. Сохранено клипов: {count}."));
+                    e.log(crate::tf!("Разбор завершён. Сохранено клипов: {count}."));
                     crate::logo::milestones::analyzed(began.elapsed());
                 }
                 Err(_) if e.stopped() => {
                     if checkpoint::find(&source).is_some() {
-                        e.log("Разбор остановлен. Открой эту запись и нажми «Продолжить разбор».");
+                        e.log(crate::t("Разбор остановлен. Открой эту запись и нажми «Продолжить разбор»."));
                     }
                 }
                 Err(reason) => {
-                    e.log(format!("Не удалось завершить разбор. {reason}"));
+                    e.log(crate::tf!("Не удалось завершить разбор. {reason}"));
                 }
             }
             report.finish(&e, outcome.map(|_| ()));
@@ -85,7 +85,7 @@ impl Engine {
             .map_err(|err| err.to_string())
             .and_then(|_| self.slice_job(source, cfg, seconds.max(1), &batch, &work, &mut report))
             // A probe can fail before the number of parts is known.
-            .map_err(|why| format!("Нарезка: {why}"));
+            .map_err(|why| crate::tf!("Нарезка: {why}"));
         if let Err(err) = &result
             && !self.stopped()
         {
@@ -96,7 +96,7 @@ impl Engine {
     }
 
     fn report_slice_error(&self, report: &mut ClipReport, detail: String) {
-        let reason = format!("Нарезка: {detail}");
+        let reason = crate::tf!("Нарезка: {detail}");
         self.log(&reason);
         report.problem(reason);
     }
@@ -110,24 +110,24 @@ impl Engine {
         work: &Path,
         report: &mut ClipReport,
     ) -> Result<(), String> {
-        self.progress("Нарезка: открываю видео", 0.02);
+        self.progress(crate::t("Нарезка: открываю видео"), 0.02);
         let download = |url: &str| {
             extra::download_video(url, work, cfg.quality, &self.stop, |p| {
                 self.progress(
-                    format!("Нарезка: скачиваю видео {:.0}%", p * 100.0),
+                    crate::tf!("Нарезка: скачиваю видео {:.0}%", p * 100.0),
                     0.02 + p * 0.33,
                 );
             })
         };
         let (file, title, login, home, page) = match source {
             RecordingSource::Twitch(id) => {
-                let info = twitch::vod_info(&id)?.ok_or("запись не найдена")?;
+                let info = twitch::vod_info(&id)?.ok_or(crate::t("запись не найдена"))?;
                 let file = work.join("source.mkv");
                 self.progress(
                     if crate::kick::is_vod(&id) {
-                        "Нарезка: скачиваю запись Kick"
+                        crate::t("Нарезка: скачиваю запись Kick")
                     } else {
-                        "Нарезка: скачиваю запись Twitch"
+                        crate::t("Нарезка: скачиваю запись Twitch")
                     },
                     0.05,
                 );
@@ -151,7 +151,7 @@ impl Engine {
                 let title = file
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("Видео")
+                    .unwrap_or(crate::t("Видео"))
                     .to_string();
                 let login = title.chars().take(30).collect();
                 (file, title, login, "Фильмы", String::new())
@@ -164,7 +164,7 @@ impl Engine {
             .transpose()?;
         let duration = ff::video_duration_stoppable(&src, &self.stop);
         if duration <= 0.0 {
-            return Err("не удалось определить длительность видео".into());
+            return Err(crate::t("не удалось определить длительность видео").into());
         }
         let total = slice_count(duration, seconds);
         let digits = total.to_string().len().max(2);
@@ -213,12 +213,12 @@ impl Engine {
                 let elapsed = began.elapsed().as_secs_f64();
                 let eta = if elapsed >= 4.0 && done > 0.01 && done < 0.999 {
                     let left = (elapsed * (1.0 - done) / done).ceil() as u64;
-                    format!(" · осталось ≈ {}:{:02}", left / 60, left % 60)
+                    crate::tf!(" · осталось ≈ {}:{:02}", left / 60, left % 60)
                 } else {
                     String::new()
                 };
                 self.progress(
-                    format!("Нарезка: часть {number} из {total} · {:.0}%{eta}", last * 100.0),
+                    crate::tf!("Нарезка: часть {number} из {total} · {:.0}%{eta}", last * 100.0),
                     progress_start + (1.0 - progress_start) * done,
                 );
             };
@@ -234,7 +234,7 @@ impl Engine {
                 }
                 if copy.take().is_some() {
                     self.log(
-                        "Нарезка: не удалось подтвердить точность копирования, продолжаю с перекодированием.",
+                        crate::t("Нарезка: не удалось подтвердить точность копирования, продолжаю с перекодированием."),
                     );
                 }
                 ff::slice_exact(
@@ -248,7 +248,7 @@ impl Engine {
                 )
             };
             if was_gpu && !gpu {
-                self.log("Нарезка: аппаратный кодировщик не принял видео, продолжаю на процессоре.");
+                self.log(crate::t("Нарезка: аппаратный кодировщик не принял видео, продолжаю на процессоре."));
             }
             match result {
                 Ok(()) => {
@@ -261,7 +261,7 @@ impl Engine {
                         break;
                     }
                     if invalid {
-                        self.report_slice_error(report, format!("в части {number} нет кадров видео"));
+                        self.report_slice_error(report, crate::tf!("в части {number} нет кадров видео"));
                         continue;
                     }
                     let src = horiz.to_string_lossy().into_owned();
@@ -273,7 +273,7 @@ impl Engine {
                         files.push(src.clone());
                     }
                     show_progress(1.0);
-                    let part_title = format!("Часть {number:0digits$}/{total} · {short_title}");
+                    let part_title = crate::tf!("Часть {number:0digits$}/{total} · {short_title}");
                     let mut part = Clip {
                         files,
                         src,
@@ -318,12 +318,12 @@ impl Engine {
                     report.saved += 1;
                 }
                 Err(err) if !self.stopped() => {
-                    self.report_slice_error(report, format!("часть {number} не сохранилась ({err})"))
+                    self.report_slice_error(report, crate::tf!("часть {number} не сохранилась ({err})"))
                 }
                 Err(_) => break,
             }
         }
-        let msg = format!("Нарезка: сохранено {} из {total}", report.saved);
+        let msg = crate::tf!("Нарезка: сохранено {} из {total}", report.saved);
         self.log(&msg);
         Ok(())
     }

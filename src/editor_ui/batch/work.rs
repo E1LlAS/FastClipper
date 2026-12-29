@@ -2,22 +2,22 @@ use super::*;
 use crate::{censor, ff};
 
 fn check(stop:&AtomicBool)->Result<(),String> {
-    if stop.load(Ordering::Acquire) {Err("Обработка остановлена.".into())} else {Ok(())}
+    if stop.load(Ordering::Acquire) {Err(crate::t("Обработка остановлена.").into())} else {Ok(())}
 }
 
 pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camera:&AtomicBool,step:&dyn Fn(String)) -> Result<ResultItem,String> {
     step("Проверяю исходник…".into());
     let path=crate::history::editor_path(&input.clip,input.draft.as_ref().map(|d|sequence::original(&d.edit)))
-        .ok_or("Исходник не найден. Верни его в папку и повтори.")?.to_owned();
+        .ok_or(crate::t("Исходник не найден. Верни его в папку и повтори."))?.to_owned();
     let media=PreparedMedia::read(&path,false,stop)?;
     let source=media.source().clone();
     let mut notes=Vec::new();
     let (mut e,description)=if let Some(mut draft)=input.draft {
         if draft.source.as_ref()!=Some(&source) || !sequence::media(&draft.edit).compatible(media.opened.size,media.opened.dur) {
-            return Err("Исходник черновика не подтверждён. Открой клип в редакторе и проверь его.".into());
+            return Err(crate::t("Исходник черновика не подтверждён. Открой клип в редакторе и проверь его.").into());
         }
         if draft.edit.reel.is_none() {draft.edit.path=path.clone();}
-        if !Path::new(&draft.edit.path).is_file(){return Err("Промежуточный файл монтажа недоступен. Открой черновик в редакторе.".into());}
+        if !Path::new(&draft.edit.path).is_file(){return Err(crate::t("Промежуточный файл монтажа недоступен. Открой черновик в редакторе.").into());}
         (draft.edit,draft.desc)
     } else {(media.opened.clone(),input.clip.desc.clone())};
     let baseline=draft_stamp(&e,&description);
@@ -31,13 +31,13 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
         let shots=crate::camfind::scan_frames(&e.path,e.a,e.b,camera,&meter)?;
         check(stop)?;
         e.apply_cam_scenes(&shots);
-        notes.push(format!("Сцен · {}",shots.len()));
+        notes.push(crate::tf!("Сцен · {}",shots.len()));
     } else if fields.auto_camera {
         step("Ищу вебку…".into());
         let layout=crate::camfind::analyze_while(&e.path,e.dur,||camera.load(Ordering::Acquire));
         check(stop)?;
         if layout==crate::camfind::Layout::Unknown {
-            notes.push("Вебка не распознана, проверь рамки".into());
+            notes.push(crate::t("Вебка не распознана, проверь рамки").into());
         } else {
             e.scenes.clear();e.scene=0;
             e.apply_layout(&layout);
@@ -47,22 +47,22 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
     check(stop)?;
     if fields.censor || fields.transcribe {
         if !e.has_audio {
-            notes.push("Нет звуковой дорожки".into());
+            notes.push(crate::t("Нет звуковой дорожки").into());
         } else {
             if !e.speech_origin.as_ref().is_some_and(|origin|origin.covers(&e)) {
-                let origin=SpeechOrigin::capture(&e).ok_or("Не удалось проверить источник звука.")?;
+                let origin=SpeechOrigin::capture(&e).ok_or(crate::t("Не удалось проверить источник звука."))?;
                 let (model,_,mb,_)=subs::MODELS[settings.model];
                 if !subs::ready(model) {
-                    return Err(format!("Установи модель речи «{model}» ({mb} МБ) в настройках нейросетей."));
+                    return Err(crate::tf!("Установи модель речи «{model}» ({mb} МБ) в настройках нейросетей."));
                 }
                 step("Распознаю речь…".into());
                 let words=subs::transcribe_track(&e.path,e.a,e.b,model,subs::LANGS[settings.language].0,stop,&|msg,_|step(msg),e.audio_track)?;
                 check(stop)?;
-                if !origin.covers(&e) {return Err("Во время анализа изменилась звуковая дорожка.".into());}
+                if !origin.covers(&e) {return Err(crate::t("Во время анализа изменилась звуковая дорожка.").into());}
                 e.words=words;
                 e.speech_origin=Some(origin);
             }
-            if e.words.is_empty(){notes.push("Речь не распознана, проверь звук".into());}
+            if e.words.is_empty(){notes.push(crate::t("Речь не распознана, проверь звук").into());}
             if fields.transcribe && !e.words.is_empty() {e.subs=subs::chunk(&e.words,settings.per+1);}
             if fields.censor {
                 let mut found=censor::suggested(&e.words,e.a,e.b,&e.ranges);
@@ -70,7 +70,7 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
                     r.sound=settings.sound;
                     if let Some(origin)=&e.speech_origin {e.speech_signals.push(SpeechSignal::new(origin,&e,r));}
                 }
-                notes.push(format!("Сигналов цензуры · {}",found.len()));
+                notes.push(crate::tf!("Сигналов цензуры · {}",found.len()));
                 e.add_speech_beeps(found,None);
             }
         }
@@ -79,8 +79,8 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
         step(format!("Проверяю 18+ · {}",settings.depth.label()));
         let scan=auto_blur::analyze_for_director(e.clone(),settings.depth,stop.clone())?;
         check(stop)?;
-        if !scan.coverage.is_current(&e,settings.depth) {return Err("Не удалось проверить все кадры. Повтори анализ.".into());}
-        notes.push(format!("Областей 18+ · {}",scan.zones.len()));
+        if !scan.coverage.is_current(&e,settings.depth) {return Err(crate::t("Не удалось проверить все кадры. Повтори анализ.").into());}
+        notes.push(crate::tf!("Областей 18+ · {}",scan.zones.len()));
         // Never discard manually drawn masks while applying auto detection.
         let mut next=0;
         let mut indices=vec![None;e.blurs.len()];
@@ -99,14 +99,14 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
     check(stop)?;
     e.save_scene();
     e.check_export_length()?;
-    if e.out_dur()<0.5 || !e.out_dur().is_finite() {return Err("После обрезки осталось меньше половины секунды.".into());}
+    if e.out_dur()<0.5 || !e.out_dur().is_finite() {return Err(crate::t("После обрезки осталось меньше половины секунды.").into());}
     step("Готовлю кадр из монтажа…".into());
     let image=match preview(&e,stop,step) {
         Ok(image)=>Some(image),
-        Err(error)=>{notes.push(format!("Кадр недоступен · {error}"));None}
+        Err(error)=>{notes.push(crate::tf!("Кадр недоступен · {error}"));None}
     };
     check(stop)?;
-    if !media.is_current() {return Err("Исходник изменился во время работы. Проверь файл.".into());}
+    if !media.is_current() {return Err(crate::t("Исходник изменился во время работы. Проверь файл.").into());}
     let mut clip=input.clip;
     clip.clear_ownership();
     clip.rest.remove("project_id");
@@ -132,9 +132,9 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
 }
 
 pub(super) fn save(draft:&Draft)->Result<(),String> {
-    let identity=&draft.recording.as_ref().ok_or("Не найдена карточка проекта.")?.id;
+    let identity=&draft.recording.as_ref().ok_or(crate::t("Не найдена карточка проекта."))?.id;
     let path=draft_path(identity);
-    let folder=path.parent().ok_or("Папка черновика недоступна.")?;
+    let folder=path.parent().ok_or(crate::t("Папка черновика недоступна."))?;
     std::fs::create_dir_all(folder).map_err(|e|store::disk_hint(&e))?;
     store::create_draft_json(&path,draft).map_err(|e|store::disk_hint(&e))
 }
@@ -183,8 +183,8 @@ fn preview(e:&Edit,stop:&AtomicBool,step:&dyn Fn(String))->Result<egui::ColorIma
         if ff::ok(&output) && path.is_file() {success=true;break;}
         if !crate::edit::graph_option_unsupported(option,&output.stderr) {break;}
     }
-    if !success {return Err("Проверь монтаж в черновике.".into());}
-    let frame=image::open(path).map_err(|_|"Не удалось прочитать кадр.")?.into_rgb8();
+    if !success {return Err(crate::t("Проверь монтаж в черновике.").into());}
+    let frame=image::open(path).map_err(|_|crate::t("Не удалось прочитать кадр."))?.into_rgb8();
     Ok(egui::ColorImage::from_rgb([frame.width() as usize,frame.height() as usize],frame.as_raw()))
 }
 

@@ -16,7 +16,7 @@ use std::time::Duration;
 pub fn open(engine: &Engine, source: RecordingSource, cfg: Config) {
     engine.start(move |engine| match retrieve(&engine, source, cfg) {
         Ok(clip) => engine.emit(Event::OpenEditor(clip)),
-        Err(err) if !engine.stopped() => engine.emit(Event::Say(format!("Не удалось открыть запись. {err}"))),
+        Err(err) if !engine.stopped() => engine.emit(Event::Say(crate::tf!("Не удалось открыть запись. {err}"))),
         Err(_) => (),
     });
 }
@@ -28,20 +28,20 @@ pub fn retrieve(engine: &Engine, source: RecordingSource, cfg: Config) -> Result
 pub(crate) fn retrieve_at(engine: &Engine, source: RecordingSource, cfg: Config, start:f64) -> Result<Clip, String> {
     let source = normalize(source);
     check_stop(&engine.stop)?;
-    engine.progress("Открываю видео…", start);
+    engine.progress(crate::t("Открываю видео…"), start);
     let say = |label| engine.progress(label, start);
     let (path, info, id) = if let RecordingSource::FileOrUrl(file) = &source
         && !is_url(file)
     {
         let path = std::path::absolute(file).map_err(|err| err.to_string())?;
         if !path.is_file() {
-            return Err("Исходный файл записи не найден.".into());
+            return Err(crate::t("Исходный файл записи не найден.").into());
         }
         let canonical = path.canonicalize().map_err(|err| err.to_string())?;
         let id = digest(&format!("local\0{}", canonical.display()));
         ff::ensure_ffmpeg(&say)?;
         let duration = duration(&path, &engine.stop)?;
-        let title = path.file_stem().and_then(|part| part.to_str()).unwrap_or("Видео").to_owned();
+        let title = path.file_stem().and_then(|part| part.to_str()).unwrap_or(crate::t("Видео")).to_owned();
         (path, Media { title, login: String::new(), duration, ..Default::default() }, id)
     } else {
         let id = remote_id(&source, cfg.quality);
@@ -84,7 +84,7 @@ pub(crate) fn retrieve_at(engine: &Engine, source: RecordingSource, cfg: Config,
         ]),
         ..Default::default()
     };
-    engine.progress("Видео готово к монтажу", 1.0);
+    engine.progress(crate::t("Видео готово к монтажу"), 1.0);
     Ok(clip)
 }
 
@@ -164,7 +164,7 @@ fn remote_id(source: &RecordingSource, quality: u32) -> String {
 
 fn check_stop(stop: &AtomicBool) -> Result<(), String> {
     if stop.load(Ordering::Relaxed) {
-        return Err("Открытие записи остановлено.".into());
+        return Err(crate::t("Открытие записи остановлено.").into());
     }
     Ok(())
 }
@@ -182,7 +182,7 @@ fn duration(path: &Path, stop: &AtomicBool) -> Result<f64, String> {
     let duration = ff::video_duration_stoppable(&path.to_string_lossy(), stop);
     check_stop(stop)?;
     if !duration.is_finite() || duration <= 0.0 {
-        return Err("Не удалось определить длительность видео.".into());
+        return Err(crate::t("Не удалось определить длительность видео.").into());
     }
     Ok(duration)
 }
@@ -239,7 +239,7 @@ fn download(engine: &Engine, source: &RecordingSource, quality: u32, directory: 
     let work = &mut DownloadDir::new(directory)?;
     let (path, title, login, expected) = match source {
         RecordingSource::Twitch(id) => {
-            let info = twitch::vod_info(id)?.ok_or("Запись недоступна или эфир ещё идёт.")?;
+            let info = twitch::vod_info(id)?.ok_or(crate::t("Запись недоступна или эфир ещё идёт."))?;
             check_stop(&engine.stop)?;
             let path = work.path.join("source.mkv");
             let expected = crate::engine::download_for_editor(engine, id, quality, &path)?;
@@ -251,26 +251,26 @@ fn download(engine: &Engine, source: &RecordingSource, quality: u32, directory: 
             check_stop(&engine.stop)?;
             let info = extra::yt_info_with_stop(url, &engine.stop)?;
             let mut sent = 0.0_f64;
-            engine.progress("Скачиваю полную запись…", 0.05);
+            engine.progress(crate::t("Скачиваю полную запись…"), 0.05);
             let path = extra::download_video(url, &work.path, quality, &engine.stop, |progress| {
                 sent = sent.max(progress);
-                engine.progress("Скачиваю полную запись…", 0.05 + 0.88 * sent);
+                engine.progress(crate::t("Скачиваю полную запись…"), 0.05 + 0.88 * sent);
             })?;
             (path, info.title, info.channel, info.length as f64)
         }
     };
     check_stop(&engine.stop)?;
-    engine.progress("Проверяю скачанную запись…", 0.95);
+    engine.progress(crate::t("Проверяю скачанную запись…"), 0.95);
     let duration = duration(&path, &engine.stop)?;
     let tolerance = 3.0_f64.max(expected * 0.005);
     if expected > 0.0 && duration < expected - tolerance {
-        return Err("Запись скачалась не полностью. Попробуй ещё раз.".into());
+        return Err(crate::t("Запись скачалась не полностью. Попробуй ещё раз.").into());
     }
     if let Some(cached) = read_cache(directory) {
         return Ok(cached);
     }
     let bytes = fs::metadata(&path).map_err(|err| err.to_string())?.len();
-    let file = path.file_name().and_then(|name| name.to_str()).ok_or("Не удалось сохранить имя файла записи.")?.to_owned();
+    let file = path.file_name().and_then(|name| name.to_str()).ok_or(crate::t("Не удалось сохранить имя файла записи."))?.to_owned();
     let info = Media { file, title, login, duration, bytes };
     check_stop(&engine.stop)?;
     work.commit(&info)?;
@@ -279,19 +279,19 @@ fn download(engine: &Engine, source: &RecordingSource, quality: u32, directory: 
 
 pub(crate) fn closed_hls_duration(text: &str) -> Result<f64, String> {
     if !text.trim_start().starts_with("#EXTM3U") {
-        return Err("Сервис не вернул плейлист записи.".into());
+        return Err(crate::t("Сервис не вернул плейлист записи.").into());
     }
     if text.lines().any(|line| line.starts_with("#EXT-X-STREAM-INF:")) {
-        return Err("Сервис не вернул видеопоток для выбранного качества записи.".into());
+        return Err(crate::t("Сервис не вернул видеопоток для выбранного качества записи.").into());
     }
     if !text.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") {
-        return Err("Эфир ещё идёт или полная запись пока обрабатывается.".into());
+        return Err(crate::t("Эфир ещё идёт или полная запись пока обрабатывается.").into());
     }
     let duration: f64 = text.lines().filter_map(|line| {
         line.strip_prefix("#EXTINF:")?.split(',').next()?.parse::<f64>().ok()
     }).filter(|length| length.is_finite() && *length > 0.0).sum();
     if duration <= 0.0 {
-        return Err("В плейлисте записи нет сегментов видео.".into());
+        return Err(crate::t("В плейлисте записи нет сегментов видео.").into());
     }
     Ok(duration)
 }

@@ -52,18 +52,18 @@ impl EditorUi {
                 Redo=>self.redo_step(),
                 Save=>{
                     if !self.asset_snapshot_ready() {continue;}
-                    if self.clip.as_ref().is_none_or(|c|c.id.is_empty()) {self.say("Дождись открытия проекта.");continue}
+                    if self.clip.as_ref().is_none_or(|c|c.id.is_empty()) {self.say(crate::t("Дождись открытия проекта."));continue}
                     self.commit_step();
                     self.remember_draft(true);
-                    if self.draft_retry.is_empty(){self.say(if self.current_draft(){"Черновик сохранён."}else{"Изменений нет."});}
+                    if self.draft_retry.is_empty(){self.say(if self.current_draft(){crate::t("Черновик сохранён.")}else{crate::t("Изменений нет.")});}
                     else if let Some(id) = self.clip.as_ref().map(|c|&c.id)
                         && let Some(problem) = self.draft_backoff.get(id) {
                         let intro=if self.drafts.contains_key(id) {
-                            "Черновик не записан. При выходе можно сохранить копию."
-                        } else { "Старый черновик остался на диске." };
+                            crate::t("Черновик не записан. При выходе можно сохранить копию.")
+                        } else { crate::t("Старый черновик остался на диске.") };
                         self.say(format!("{intro} {}", problem.reason));
                     } else {
-                        self.say("Есть несохранённые изменения в другом проекте. При выходе можно сохранить копию.");
+                        self.say(crate::t("Есть несохранённые изменения в другом проекте. При выходе можно сохранить копию."));
                     }
                 }
                 Export if self.exporting.is_none()=>{self.export();break}
@@ -92,16 +92,16 @@ impl EditorUi {
         self.commit_step();
         if let Some(i)=self.e.markers.iter().position(|v|(*v-t).abs()<=0.5/crate::player::FPS){
             self.e.markers.remove(i);
-            self.say("Маркер убран.");
+            self.say(crate::t("Маркер убран."));
         }else{
             self.e.markers.push(t);
             self.e.markers.sort_by(f64::total_cmp);
-            self.say(format!("Маркер · {}",t_fmt(t)));
+            self.say(crate::tf!("Маркер · {}",t_fmt(t)));
         }
     }
     pub(super) fn duplicate_layer(&mut self){
         use crate::edit::studio::keys::Target;
-        if self.track_selection.many {self.say("Выбери один элемент для копирования.");return}
+        if self.track_selection.many {self.say(crate::t("Выбери один элемент для копирования."));return}
         self.commit_step();
         let shift=|v:f64| if v>0.90{v-0.045}else{v+0.045};
         let (source,dest,track)=match self.e.layer{
@@ -139,11 +139,11 @@ impl EditorUi {
                     let end=self.e.subs.get(i+1).map_or(self.e.span(),|n|n.t0);
                     let dur=ph.t1-ph.t0;
                     ph.t0=ph.t1;ph.t1=(ph.t0+dur).min(end);
-                    if ph.t1-ph.t0<0.10{self.say("После фразы нет места для копии.");return}
+                    if ph.t1-ph.t0<0.10{self.say(crate::t("После фразы нет места для копии."));return}
                     self.e.subs.insert(i+1,ph);
                     self.sub_sel=Some(i+1);
-                    self.say("Фраза продублирована.");
-                }else{self.say("Выбери надпись, баннер, фразу или размытие. Фрагменты видео копируются в «Монтаже».");}
+                    self.say(crate::t("Фраза продублирована."));
+                }else{self.say(crate::t("Выбери надпись, баннер, фразу или размытие. Фрагменты видео копируются в «Монтаже»."));}
                 return
             }
         };
@@ -153,6 +153,6 @@ impl EditorUi {
         if !self.e.track_order.is_empty(){self.e.track_order.insert(0,track);}
         self.track_selection.clear();
         self.time_sel=None;
-        self.say("Копия добавлена.");
+        self.say(crate::t("Копия добавлена."));
     }
 }

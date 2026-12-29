@@ -87,7 +87,7 @@ impl Thumbnail {
         check(stop)?;
         let bytes = std::fs::read(output.path()).unwrap_or_default();
         if !ff::ok(&o) || bytes.len() != W * H * 3 {
-            return Err("Не удалось показать кадр.".into());
+            return Err(crate::t("Не удалось показать кадр.").into());
         }
         Ok((self, egui::ColorImage::from_rgb([W, H], &bytes)))
     }

@@ -6,7 +6,7 @@ impl EditorUi {
         if !disclosure(
             ui,
             p,
-            "Разделить аудио",
+            crate::t("Разделить аудио"),
             &mut self.studio.open_sound,
             self.e.studio.mix.is_some(),
         ) {
@@ -15,7 +15,7 @@ impl EditorUi {
         w::wrap(
             ui,
             p,
-            "Модель отделяет голос от остального звука. Вместе с музыкой могут пропасть игровые звуки. Возможны искажения речи.",
+            crate::t("Модель отделяет голос от остального звука. Вместе с музыкой могут пропасть игровые звуки. Возможны искажения речи."),
             w::T_HINT,
             true,
         );
@@ -38,11 +38,11 @@ impl EditorUi {
             if btn_if(
                 ui,
                 p,
-                "Проба до 5 с",
+                crate::t("Проба до 5 с"),
                 Kind::Soft,
                 ready && sample_to - sample_from >= 0.1,
             )
-            .on_hover_text("Обработать несколько секунд от курсора без изменения проекта")
+            .on_hover_text(crate::t("Обработать несколько секунд от курсора без изменения проекта"))
             .clicked()
             {
                 self.studio_start(Task::Voice, true, move |e, work| {
@@ -50,7 +50,7 @@ impl EditorUi {
                         .map(|m| Outcome::Voice(m, true))
                 });
             }
-            if btn_if(ui, p, "Разделить", Kind::Accent, ready && to > from).clicked() {
+            if btn_if(ui, p, crate::t("Разделить"), Kind::Accent, ready && to > from).clicked() {
                 let gains = self
                     .studio
                     .sample
@@ -77,9 +77,9 @@ impl EditorUi {
         let at = self.player.now_pos();
         let mut mix = mix.clone();
         let title = if sample {
-            "Проба"
+            crate::t("Проба")
         } else {
-            "В клипе"
+            crate::t("В клипе")
         };
         w::label(
             ui,
@@ -93,7 +93,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Голос выделен на другой озвучке. Выбери её или повтори разделение.",
+                crate::t("Голос выделен на другой озвучке. Выбери её или повтори разделение."),
                 w::T_HINT,
                 true,
             );
@@ -101,7 +101,7 @@ impl EditorUi {
             w::wrap(
                 ui,
                 p,
-                "Файл голоса недоступен. Повтори разделение.",
+                crate::t("Файл голоса недоступен. Повтори разделение."),
                 w::T_HINT,
                 true,
             );
@@ -111,7 +111,7 @@ impl EditorUi {
             }
             ui.horizontal_wrapped(|ui| {
                 if w::button(ui, p, "Оставить голос", Kind::Soft)
-                    .on_hover_text("Убрать музыку и остальной фон")
+                    .on_hover_text(crate::t("Убрать музыку и остальной фон"))
                     .clicked()
                 {
                     mix.voice = 1.;
@@ -127,7 +127,7 @@ impl EditorUi {
                     mix.bed = 0.7;
                 }
             });
-            for (name, gain) in [("Голос", &mut mix.voice), ("Музыка и фон", &mut mix.bed)]
+            for (name, gain) in [(crate::t("Голос"), &mut mix.voice), (crate::t("Музыка и фон"), &mut mix.bed)]
             {
                 let mut percent = *gain * 100.;
                 if number(ui, p, name, &mut percent, 0., 200., 1., " %") {
@@ -140,7 +140,7 @@ impl EditorUi {
                 mix.from
             };
             ui.horizontal_wrapped(|ui| {
-                for (title, wet) in [("Оригинал", false), ("Результат", true)] {
+                for (title, wet) in [(crate::t("Оригинал"), false), (crate::t("Результат"), true)] {
                     if btn_if(ui, p, title, Kind::Soft, reason.is_none()).clicked() {
                         self.listen_mix(mix.clone(), start, wet);
                     }
@@ -151,9 +151,9 @@ impl EditorUi {
             });
         }
         let clear = if sample {
-            "Закрыть пробу"
+            crate::t("Закрыть пробу")
         } else {
-            "Вернуть исходный звук"
+            crate::t("Вернуть исходный звук")
         };
         if w::button(ui, p, clear, Kind::Ghost).clicked() {
             remove = true;
@@ -174,7 +174,7 @@ impl EditorUi {
         self.audio_ab = None;
         let duration = (mix.to - from).min(5.);
         if duration < 0.1 {
-            self.say("Выбери участок длиннее 0,1 с.");
+            self.say(crate::t("Выбери участок длиннее 0,1 с."));
             return;
         }
         mix.enabled = true;

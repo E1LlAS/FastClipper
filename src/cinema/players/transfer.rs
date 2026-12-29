@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn segment(frame: &Embed, part: &hls::Part, stop: &AtomicBool) -> R<Vec<u8>> {
     let origin = frame.origin();
-    let mut why = "Не удалось загрузить часть видео.".to_string();
+    let mut why = crate::t("Не удалось загрузить часть видео.").to_string();
     for attempt in 0..3 {
         check(stop)?;
         if attempt > 0 {
@@ -29,7 +29,7 @@ pub(super) fn segment(frame: &Embed, part: &hls::Part, stop: &AtomicBool) -> R<V
         };
         let status = res.status();
         if !status.is_success() {
-            why = format!("Фрагмент недоступен (HTTP {}).", status.as_u16());
+            why = crate::tf!("Фрагмент недоступен (HTTP {}).", status.as_u16());
             if !status.is_server_error() {
                 break;
             }
@@ -42,7 +42,7 @@ pub(super) fn segment(frame: &Embed, part: &hls::Part, stop: &AtomicBool) -> R<V
             .and_then(|s| s.parse::<usize>().ok());
         const LIMIT: usize = 32 * 1024 * 1024;
         if length.is_some_and(|len| len > LIMIT) {
-            return Err("Размер фрагмента превышает лимит.".into());
+            return Err(crate::t("Размер фрагмента превышает лимит.").into());
         }
         let mut data = Vec::with_capacity(length.unwrap_or(4096));
         let mut buf = [0; 32 * 1024];
@@ -57,7 +57,7 @@ pub(super) fn segment(frame: &Embed, part: &hls::Part, stop: &AtomicBool) -> R<V
                 break;
             }
             if data.len() + n > LIMIT {
-                return Err("Слишком большой фрагмент видео.".to_owned());
+                return Err(crate::t("Слишком большой фрагмент видео.").to_owned());
             }
             data.extend_from_slice(&buf[..n]);
         }
@@ -65,7 +65,7 @@ pub(super) fn segment(frame: &Embed, part: &hls::Part, stop: &AtomicBool) -> R<V
             continue;
         }
         if data.len() < 188 || !(data.starts_with(&[0x47]) || data.starts_with(b"ID3")) {
-            return Err("Вместо видео пришли другие данные.".into());
+            return Err(crate::t("Вместо видео пришли другие данные.").into());
         }
         return Ok(data);
     }
@@ -198,10 +198,10 @@ fn download(
 ) -> R<()> {
     let workers = 4.min(parts.len());
     if workers == 0 {
-        return Err("Нет данных выбранного отрывка.".into());
+        return Err(crate::t("Нет данных выбранного отрывка.").into());
     }
     let interrupted = AtomicBool::new(false);
-    let status = format!("{} · Загружаю видео…", frame.provider.label());
+    let status = crate::tf!("{} · Загружаю видео…", frame.provider.label());
     std::thread::scope(|scope| {
         let mut channels = Vec::new();
         for k in 0..workers {
@@ -227,7 +227,7 @@ fn download(
                 check(&engine.stop)?;
                 let packet = channels[i % workers]
                     .recv()
-                    .map_err(|_| "Загрузка прервалась.")??;
+                    .map_err(|_| crate::t("Загрузка прервалась."))??;
                 file.write_all(&packet).map_err(|e| store::disk_hint(&e))?;
                 if report.elapsed().as_millis() > 200 || i + 1 == parts.len() {
                     engine.progress(
@@ -278,7 +278,7 @@ fn check_voice(video: f64, audio: f64, whole: bool) -> R<()> {
     if delta.abs() > 4.0_f64.max(video * 0.005)
         || (whole && delta > duration_tolerance(video))
     {
-        return Err(format!("Длительность озвучки отличается от видео на {:.1} с. Выбери другую озвучку.", delta.abs()));
+        return Err(crate::tf!("Длительность озвучки отличается от видео на {:.1} с. Выбери другую озвучку.", delta.abs()));
     }
     Ok(())
 }
@@ -301,7 +301,7 @@ pub fn sample(engine:&Engine,offer:&Offer,voice:usize,start:f64)->R<std::sync::A
 
 fn sample_range(start:f64,duration:f64)->R<(f64,f64)>{
     if !duration.is_finite() || duration < 0.5 || !start.is_finite() || start<0. || start>=duration {
-        return Err("Выбери момент внутри записи.".into());
+        return Err(crate::t("Выбери момент внутри записи.").into());
     }
     let from=start.min(duration-0.5);
     Ok((from,(from+15.).min(duration)))
@@ -325,7 +325,7 @@ fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection, previ
         let url = offer
             .audio
             .get(selection.voice)
-            .ok_or("Выбери другую озвучку.")?;
+            .ok_or(crate::t("Выбери другую озвучку."))?;
         url.as_ref().map(|url| hls::media(&offer.frame, url, stop)).transpose()?
     };
     let (begin, end) = selection.range.unwrap_or((0., offer.duration));
@@ -335,7 +335,7 @@ fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection, previ
         || end > offer.duration + 0.01
         || end - begin < 0.5
     {
-        return Err("Проверь начало и конец отрывка.".into());
+        return Err(crate::t("Проверь начало и конец отрывка.").into());
     }
     let duration = end - begin;
     if let Some(a) = &audio {
@@ -350,7 +350,7 @@ fn load(engine: &Engine, path: &Path, offer: &Offer, selection: Selection, previ
     if preview && [pictures,sound].iter().any(|parts| {
         parts.len()>80 || parts.first().zip(parts.last()).is_some_and(|(a,b)|b.end-a.start>60.)
     }) {
-        return Err("Слишком длинные сегменты для короткого предпросмотра.".into());
+        return Err(crate::t("Слишком длинные сегменты для короткого предпросмотра.").into());
     }
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| store::disk_hint(&e))?;
     let temp = |ext| store::PendingFile::create(path, ext).map_err(|e| store::disk_hint(&e));
@@ -462,7 +462,7 @@ fn assemble(engine: &Engine, path: &Path, inputs: Inputs<'_>) -> R<()> {
         args.extend(["-metadata:s:a:0".into(), format!("title={label}")]);
     }
     args.push(out.path().to_string_lossy().into_owned());
-    let mut report = |k: f64| engine.progress("Собираю видео и звук…", 0.85 + 0.11 * k);
+    let mut report = |k: f64| engine.progress(crate::t("Собираю видео и звук…"), 0.85 + 0.11 * k);
     report(0.);
     let result = ff::run_monitored(
         &args,
@@ -476,9 +476,9 @@ fn assemble(engine: &Engine, path: &Path, inputs: Inputs<'_>) -> R<()> {
             .to_lowercase()
             .contains("no space left")
         {
-            return Err("Не хватает места на диске.".into());
+            return Err(crate::t("Не хватает места на диске.").into());
         }
-        return Err("Не удалось собрать видео и звук.".into());
+        return Err(crate::t("Не удалось собрать видео и звук.").into());
     }
     let (length, size, sound) = ff::export_probe(&out.path().to_string_lossy(), stop);
     check(stop)?;
@@ -488,7 +488,7 @@ fn assemble(engine: &Engine, path: &Path, inputs: Inputs<'_>) -> R<()> {
         duration_tolerance(duration)
     };
     if !sound || size.0 == 0 || size.1 == 0 || (length - duration).abs() > tolerance {
-        return Err("Запись пришла не полностью. Файл не сохранён.".into());
+        return Err(crate::t("Запись пришла не полностью. Файл не сохранён.").into());
     }
     let decode = ff::run_stoppable(
         &[
@@ -514,7 +514,7 @@ fn assemble(engine: &Engine, path: &Path, inputs: Inputs<'_>) -> R<()> {
     );
     check(stop)?;
     if !ff::ok(&decode) {
-        return Err("Проверка видео и звука не прошла. Файл не сохранён.".into());
+        return Err(crate::t("Проверка видео и звука не прошла. Файл не сохранён.").into());
     }
     out.publish_new(path).map_err(|e| store::disk_hint(&e))
 }
@@ -584,7 +584,7 @@ pub fn retrieve(
                 .voices
                 .iter()
                 .position(|v| v == name)
-                .ok_or("Выбранная озвучка больше недоступна. Обнови список.")?;
+                .ok_or(crate::t("Выбранная озвучка больше недоступна. Обнови список."))?;
         }
     }
     let problem = match open(engine, title, n, &offer, selection, &cfg) {
@@ -605,7 +605,7 @@ pub fn retrieve(
     {
         return Err(problem);
     }
-    engine.progress("Collaps недоступен. Проверяю Turbo…", 0.02);
+    engine.progress(crate::t("Collaps недоступен. Проверяю Turbo…"), 0.02);
     let alt = resolve(&alt, n, cfg.quality, stop)
         .map_err(|e| format!("Collaps — {problem} Turbo — {e}"))?;
     if let Some(label) = name {
@@ -613,7 +613,7 @@ pub fn retrieve(
             .voices
             .iter()
             .position(|v| *v == label)
-            .ok_or("На Turbo нет выбранной озвучки. Выбери другую запись.")?;
+            .ok_or(crate::t("На Turbo нет выбранной озвучки. Выбери другую запись."))?;
     }
     open(engine, title, n, &alt, selection, &cfg)
 }

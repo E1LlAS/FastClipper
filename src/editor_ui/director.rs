@@ -116,16 +116,16 @@ impl EditorUi {
     pub(super) fn director_controls(&mut self,ui:&mut Ui,p:&Pal,timeline_header:bool) {
         let busy = self.director.job.is_some();
         let unavailable = if busy { None }
-            else if self.clip.is_none() { Some(("Открой клип, который хочешь смонтировать.","Открыть видео")) }
-            else if self.is_exporting() { Some(("Идёт экспорт. Режиссёр не меняет клип во время записи файла.","К дорожкам")) }
-            else if self.sub_busy { Some(("Распознавание речи уже запущено. Дождись его завершения или останови в «Субтитрах».","К субтитрам")) }
-            else if self.auto_blur.is_running() { Some(("Сначала дождись уже запущенного авторазмытия или останови его.","К размытию")) }
-            else if !(1.0..=900.).contains(&self.e.span()) { Some(("Режиссёр работает с отрывками от 1 секунды до 15 минут.","К дорожкам")) }
+            else if self.clip.is_none() { Some((crate::t("Открой клип, который хочешь смонтировать."),crate::t("Открыть видео"))) }
+            else if self.is_exporting() { Some((crate::t("Идёт экспорт. Режиссёр не меняет клип во время записи файла."),crate::t("К дорожкам"))) }
+            else if self.sub_busy { Some((crate::t("Распознавание речи уже запущено. Дождись его завершения или останови в «Субтитрах»."),crate::t("К субтитрам"))) }
+            else if self.auto_blur.is_running() { Some((crate::t("Сначала дождись уже запущенного авторазмытия или останови его."),crate::t("К размытию"))) }
+            else if !(1.0..=900.).contains(&self.e.span()) { Some((crate::t("Режиссёр работает с отрывками от 1 секунды до 15 минут."),crate::t("К дорожкам"))) }
             else {None};
-        let label = if busy && timeline_header {"Остановить анализ"}
-            else if busy {"Остановить"} else {"Режиссёр"};
-        let tip = if busy {"Остановить анализ. Он ещё не менял монтаж.".into()}
-            else {format!("Выбери автоправки перед запуском. Их можно отменить одним шагом. 18+ режим: «{}». Не заменяет просмотр перед экспортом. До 15 минут; недостающие модели загрузятся один раз.",self.auto_blur.requested_mode().label())};
+        let label = if busy && timeline_header {crate::t("Остановить анализ")}
+            else if busy {crate::t("Остановить")} else {crate::t("Режиссёр")};
+        let tip = if busy {crate::t("Остановить анализ. Он ещё не менял монтаж.").into()}
+            else {crate::tf!("Выбери автоправки перед запуском. Их можно отменить одним шагом. 18+ режим: «{}». Не заменяет просмотр перед экспортом. До 15 минут; недостающие модели загрузятся один раз.",self.auto_blur.requested_mode().label())};
         let (action,help)=w::feature_button_help(ui,p,label,Kind::Soft,unavailable);
         if help {
             match unavailable.map(|(_,label)|label) {
@@ -148,7 +148,7 @@ impl EditorUi {
         if action.on_hover_text(tip).clicked() {
             if busy {
                 self.director.job.take();
-                self.director.note = "Анализ остановлен. Монтаж не изменился.".into();
+                self.director.note = crate::t("Анализ остановлен. Монтаж не изменился.").into();
             } else {
                 self.director.choosing=true;
             }
@@ -179,7 +179,7 @@ impl EditorUi {
             .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(18)).show(ui.ctx(),|ui|{
             let bounds=ui.ctx().content_rect();
             ui.set_width((bounds.width()-64.).clamp(200.,380.));
-            w::title(ui,p,if choosing {"Режиссёр"} else {"Отчёт режиссёра"},w::T_HEAD);
+            w::title(ui,p,if choosing {crate::t("Режиссёр")} else {crate::t("Отчёт режиссёра")},w::T_HEAD);
             ui.add_space(8.);
             w::modal_scroll((bounds.height()-160.).max(90.)).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=7.;
@@ -188,25 +188,25 @@ impl EditorUi {
                     if can_frame {
                         w::check(ui,p,&mut opts.layout,"Найти вебку и игру");
                         if motion && opts.layout {w::check(ui,p,&mut opts.motion,"Добавить движение камеры");}
-                    } else {ui.label("Текущие рамки и формат сохранятся.");}
+                    } else {ui.label(crate::t("Текущие рамки и формат сохранятся."));}
                     if audio {
                         if gain {w::check(ui,p,&mut opts.volume,"Выровнять громкость");}
-                        else {ui.label("Сохранится ручная громкость.");}
+                        else {ui.label(crate::t("Сохранится ручная громкость."));}
                         w::check(ui,p,&mut opts.pauses,"Вырезать паузы между фразами");
                         if captions {w::check(ui,p,&mut opts.captions,"Создать субтитры");}
-                        else {ui.label("Готовые субтитры сохранятся.");}
+                        else {ui.label(crate::t("Готовые субтитры сохранятся."));}
                         w::check(ui,p,&mut opts.beeps,"Запикать слова из списка");
-                    } else {ui.label("В клипе нет звука.");}
-                    w::check(ui,p,&mut opts.visual,&format!("Размыть 18+ · {}",mode.label()));
+                    } else {ui.label(crate::t("В клипе нет звука."));}
+                    w::check(ui,p,&mut opts.visual,&crate::tf!("Размыть 18+ · {}",mode.label()));
                     ui.separator();
-                    ui.label("Правки применятся сразу. Их можно отменить одним шагом.");
+                    ui.label(crate::t("Правки применятся сразу. Их можно отменить одним шагом."));
                     if opts.visual || (audio && (opts.beeps || opts.pauses || (captions && opts.captions))) {
-                        ui.label("Если моделей нет, они загрузятся при запуске.");
+                        ui.label(crate::t("Если моделей нет, они загрузятся при запуске."));
                     }
                 } else {
                     for line in &self.director.report {ui.label(line);}
                     ui.separator();
-                    ui.label("Проверь монтаж перед экспортом.");
+                    ui.label(crate::t("Проверь монтаж перед экспортом."));
                 }
             });
             ui.add_space(10.);
@@ -215,7 +215,7 @@ impl EditorUi {
                     let opts=self.director.choices;
                     let enabled=available && (opts.visual || (can_frame && opts.layout) || (gain && opts.volume)
                         || (captions && opts.captions) || (audio && (opts.beeps || opts.pauses)));
-                    start=btn_if(ui,p,"Запустить",Kind::Accent,enabled).clicked();
+                    start=btn_if(ui,p,crate::t("Запустить"),Kind::Accent,enabled).clicked();
                 }
                 if w::button(ui,p,if choosing {"Отмена"} else {"Закрыть"},Kind::Soft).clicked(){ui.close();}
             });
@@ -229,7 +229,7 @@ impl EditorUi {
 
     pub(super) fn director_status(&self,ui:&mut Ui,p:&Pal) {
         let mode=self.auto_blur.requested_mode();
-        let note=if self.director.running() {format!("Режиссёр · {}",self.director.note)}
+        let note=if self.director.running() {crate::tf!("Режиссёр · {}",self.director.note)}
             else if let Some(warning)=self.visual_review_note(mode) {
                 if self.director.note.is_empty() {warning.into()} else {format!("{} {warning}",self.director.note)}
             } else {self.director.note.clone()};
@@ -273,7 +273,7 @@ impl EditorUi {
                 step("Ищу вебку…".into());
                 let layout = crate::camfind::analyze_while(&e.path, e.dur, || !running.load(Ordering::Relaxed));
                 if layout != crate::camfind::Layout::Unknown { answer.layout = Some(layout); }
-                else { answer.warnings.push("рамки оставлены без изменений"); }
+                else { answer.warnings.push(crate::t("рамки оставлены без изменений")); }
             }
             if running.load(Ordering::Relaxed) { return; }
             if choices.volume || choices.pauses {
@@ -288,7 +288,7 @@ impl EditorUi {
                 if ff::ok(&out) {
                     (answer.cuts,answer.volume) = audio_suggestions(&String::from_utf8_lossy(&out.stderr), e.span());
                 } else {
-                    answer.warnings.push("не удалось проверить звук");
+                    answer.warnings.push(crate::t("не удалось проверить звук"));
                 }
                 if running.load(Ordering::Relaxed) { return; }
             }
@@ -301,12 +301,12 @@ impl EditorUi {
                         match subs::transcribe_track(&e.path,e.a,e.b,q,lang,&running,&report,e.audio_track) {
                             Ok(words) => {
                                 answer.speech_checked = !words.is_empty();
-                                if words.is_empty() { answer.warnings.push("модель не распознала речь"); }
+                                if words.is_empty() { answer.warnings.push(crate::t("модель не распознала речь")); }
                                 answer.words = Some((origin, words));
                             }
-                            Err(_) => answer.warnings.push("речь для текущей дорожки не проверена"),
+                            Err(_) => answer.warnings.push(crate::t("речь для текущей дорожки не проверена")),
                         }
-                    } else { answer.warnings.push("не удалось подтвердить источник звука"); }
+                    } else { answer.warnings.push(crate::t("не удалось подтвердить источник звука")); }
                 }
             }
             if running.load(Ordering::Relaxed) { return; }
@@ -354,7 +354,7 @@ impl EditorUi {
             }
             if !running.load(Ordering::Relaxed) { let _ = tx.send(Stage::Done(Box::new(answer))); ctx.request_repaint(); }
         });
-        self.director.note = "Готовлю анализ…".into();
+        self.director.note = crate::t("Готовлю анализ…").into();
         self.director.job = Some(Job {rx,stop,path,id,baseline,words,speech_origin,mode,source_stamp});
     }
 
@@ -366,7 +366,7 @@ impl EditorUi {
                 || self.e.speech_origin!=job.speech_origin || self.auto_blur.requested_mode()!=job.mode
                 || stamp(&self.e)!=job.baseline || cam_file(&self.e.path)!=job.source_stamp {
                 self.director.job.take();
-                self.director.note = "Монтаж изменился. Автоправки не применены.".into();
+                self.director.note = crate::t("Монтаж изменился. Автоправки не применены.").into();
                 return;
             }
             match job.rx.try_recv() {
@@ -375,7 +375,7 @@ impl EditorUi {
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.director.job.take();
-                    self.director.note = "Анализ прервался. Монтаж не изменился.".into();
+                    self.director.note = crate::t("Анализ прервался. Монтаж не изменился.").into();
                     return;
                 }
             }
@@ -388,12 +388,12 @@ impl EditorUi {
         self.commit_step();
         let mut details: Vec<String> = Vec::new();
         let opts=result.choices;
-        if opts.layout && result.layout.is_none() {details.push("Рамки оставлены без изменений".into());}
+        if opts.layout && result.layout.is_none() {details.push(crate::t("Рамки оставлены без изменений").into());}
         let mut moved=false;
         if let Some(layout) = result.layout {
             self.e.apply_layout(&layout);
             self.make_blur();
-            details.push("вертикальные рамки".into());
+            details.push(crate::t("вертикальные рамки").into());
         }
         if let Some((camera, keys)) = result.motion
             && self.e.install_camera_motion(camera, keys)
@@ -401,9 +401,9 @@ impl EditorUi {
             self.sync_scene(self.player.now_pos());
             self.make_blur();
             moved=true;
-            details.push("Добавлено движение камеры".into());
+            details.push(crate::t("Добавлено движение камеры").into());
         }
-        if opts.motion && !moved {details.push("Движение камеры не добавлено".into());}
+        if opts.motion && !moved {details.push(crate::t("Движение камеры не добавлено").into());}
         if let Some((origin,words)) = result.words {
             self.e.words=words;
             self.e.speech_origin=Some(origin);
@@ -411,7 +411,7 @@ impl EditorUi {
         }
         if opts.captions && self.e.subs.is_empty() && !self.verified_words().is_empty() {
             self.rechunk();
-            details.push(format!("субтитры: {}",self.e.subs.len()));
+            details.push(crate::tf!("субтитры: {}",self.e.subs.len()));
         }
         let before = self.e.ranges.len();
         for (t0,t1) in result.cuts.into_iter().filter(|_|opts.pauses && result.speech_checked) {
@@ -424,20 +424,20 @@ impl EditorUi {
             self.e.ranges.push(edit::Range{t0,t1,cut:true,beep:0.,sound:Default::default()});
         }
         let n = self.e.ranges.len()-before;
-        if opts.pauses && result.speech_checked { details.push(format!("Вырезано пауз: {n}")); }
+        if opts.pauses && result.speech_checked { details.push(crate::tf!("Вырезано пауз: {n}")); }
         if let Some(gain) = result.volume.filter(|_|opts.volume && (self.e.volume-1.).abs()<0.01) {
             self.e.volume = gain;
             self.player.set_volume(gain);
-            details.push(format!("Громкость: {:+.1} дБ",20.0*gain.log10()));
+            details.push(crate::tf!("Громкость: {:+.1} дБ",20.0*gain.log10()));
         }
-        else if opts.volume { details.push("Громкость без изменений".into()); }
+        else if opts.volume { details.push(crate::t("Громкость без изменений").into()); }
         if opts.beeps && !self.verified_words().is_empty() {
             let mut found = censor::suggested(self.verified_words(),self.e.a,self.e.b,&self.e.ranges);
             let n = found.len();
             for r in &mut found { r.sound=self.beep_sound; }
             if let Some(origin)=self.e.speech_origin.clone() { self.tag_speech_signals(&origin,&found); }
             self.e.add_speech_beeps(found,None);
-            details.push(format!("Запикано слов: {n}"));
+            details.push(crate::tf!("Запикано слов: {n}"));
         }
         if let Some(visual) = result.visual {
             let mode=self.auto_blur.requested_mode();
@@ -450,23 +450,23 @@ impl EditorUi {
                     if detected>0 { crate::logo::job_scenes::shield(); }
                     self.e.blurs.extend(pending);
                     details.push(if detected==0 {
-                        format!("18+ «{}»: модель ничего не отметила",mode.label())
+                        crate::tf!("18+ «{}»: модель ничего не отметила",mode.label())
                     } else {
-                        format!("18+ «{}»: предложено областей {detected}, добавлено {added}; прежние сохранены",mode.label())
+                        crate::tf!("18+ «{}»: предложено областей {detected}, добавлено {added}; прежние сохранены",mode.label())
                     });
                 }
-                Ok(_) | Err(_) => details.push(format!("18+ «{}»: проверка не завершена, прежние области сохранены",mode.label())),
+                Ok(_) | Err(_) => details.push(crate::tf!("18+ «{}»: проверка не завершена, прежние области сохранены",mode.label())),
             }
         }
         self.censor_matches = None;
         self.commit_step();
         self.remember_draft(true);
         if opts.speech() && !result.speech_checked {
-            details.push("Речь не подтверждена. Правки по речи пропущены.".into());
+            details.push(crate::t("Речь не подтверждена. Правки по речи пропущены.").into());
         }
-        if opts.visual {details.push("18+ · Возможны пропуски и ложные срабатывания.".into());}
-        details.extend(result.warnings.into_iter().map(|s|format!("Пропущено · {s}")));
-        self.director.note="Режиссёр завершил анализ.".into();
+        if opts.visual {details.push(crate::t("18+ · Возможны пропуски и ложные срабатывания.").into());}
+        details.extend(result.warnings.into_iter().map(|s|crate::tf!("Пропущено · {s}")));
+        self.director.note=crate::t("Режиссёр завершил анализ.").into();
         self.director.report=details;
         self.director.reporting=true;
     }

@@ -186,7 +186,7 @@ impl Library {
 
     pub fn pick_local(&mut self, ctx: &egui::Context) {
         let extensions = &["gif", "webp", "png", "apng", "jpg", "jpeg", "webm", "tgs"];
-        if let Some(path) = rfd::FileDialog::new().add_filter("GIF, изображения и стикеры", extensions).pick_file() {
+        if let Some(path) = rfd::FileDialog::new().add_filter(crate::t("GIF, изображения и стикеры"), extensions).pick_file() {
             self.import_file(ctx, path);
         }
     }
@@ -228,7 +228,7 @@ impl Library {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.import = None;
-                self.error = Some("Импорт прервался. Попробуй ещё раз.".into());
+                self.error = Some(crate::t("Импорт прервался. Попробуй ещё раз.").into());
                 Some(Err(self.error.clone().unwrap_or_default()))
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -250,7 +250,7 @@ impl Library {
         let query=self.query.trim().to_owned();
         if query.is_empty() || tab==1 { self.clear_search(); return; }
         if tab==2 && catalog::pack_name(&query).is_none() {
-            self.error=Some("Подойдёт ссылка t.me/addstickers/… или t.me/addemoji/…".into());
+            self.error=Some(crate::t("Подойдёт ссылка t.me/addstickers/… или t.me/addemoji/…").into());
             return;
         }
         let (tx,rx)=mpsc::channel();
@@ -271,7 +271,7 @@ impl Library {
         if let Some(rx)=&self.search {
             let answer=match rx.try_recv(){
                 Ok(v)=>Some(v),
-                Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Запрос прерван. Повтори поиск.".to_owned())),
+                Err(mpsc::TryRecvError::Disconnected)=>Some(Err(crate::t("Запрос прерван. Повтори поиск.").to_owned())),
                 Err(mpsc::TryRecvError::Empty)=>None
             };
             if let Some(answer)=answer {
@@ -345,7 +345,7 @@ impl Library {
             .show(ctx,|ui|{
                 let area=ctx.content_rect().size();
                 ui.set_width((area.x-56.0).clamp(245.0,562.0));
-                w::title(ui,p,"Библиотека медиа",w::T_TITLE);
+                w::title(ui,p,crate::t("Библиотека медиа"),w::T_TITLE);
                 ui.add_space(w::GAP_S);
                 let tabs=if ui.available_width()<370.0 {&["GIF","Twitch","Telegram"][..]} else {TABS};
                 if w::seg(ui,p,"media_library_tabs",tabs,&mut self.tab){
@@ -354,22 +354,22 @@ impl Library {
                 }
                 ui.add_space(w::GAP_S);
                 let hint=match self.tab {
-                    1=>"Название, ID или CDN-ссылка Twitch",
-                    2=>"Ссылка на набор стикеров или эмодзи",
-                    _=>"Найти GIF в интернете",
+                    1=>crate::t("Название, ID или CDN-ссылка Twitch"),
+                    2=>crate::t("Ссылка на набор стикеров или эмодзи"),
+                    _=>crate::t("Найти GIF в интернете"),
                 };
                 let mut launch=None;
                 let busy=self.busy();
                 let mut reset=false;
                 ui.horizontal(|ui|{
                     ui.spacing_mut().item_spacing.x=5.;
-                    let button=if self.tab==2 {"Открыть"} else {"Найти"};
+                    let button=if self.tab==2 {crate::t("Открыть")} else {crate::t("Найти")};
                     let space=if self.tab==1 {0.0} else {w::button_width(ui,button)+6.0};
                     let width=(ui.available_width()-space-39.).max(60.);
                     let search=w::input(ui,p,&mut self.query,hint,width);
                     if search.changed() {self.clear_search();}
                     let enter=search.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter));
-                    if w::button_dim(ui,p,"×",Kind::Soft,!self.query.is_empty(),false).on_hover_text("Очистить запрос").clicked(){reset=true;}
+                    if w::button_dim(ui,p,"×",Kind::Soft,!self.query.is_empty(),false).on_hover_text(crate::t("Очистить запрос")).clicked(){reset=true;}
                     if self.tab!=1 {
                         let ready=!busy && !self.query.trim().is_empty() && self.search.is_none();
                         if (w::button_dim(ui,p,button,Kind::Accent,ready,false).clicked() || enter) && ready {launch=Some(1);}
@@ -379,15 +379,15 @@ impl Library {
                 if self.tab==2 {
                     ui.horizontal_wrapped(|ui|{
                         ui.spacing_mut().item_spacing.x=5.;
-                        w::label(ui,p,"Примеры",w::T_HINT,true);
-                        for (name,tip) in [("HotCherry","Набор стикеров"),("EmojiStatus","Набор эмодзи")] {
+                        w::label(ui,p,crate::t("Примеры"),w::T_HINT,true);
+                        for (name,tip) in [("HotCherry",crate::t("Набор стикеров")),("EmojiStatus",crate::t("Набор эмодзи"))] {
                             if w::button(ui,p,name,Kind::Soft).on_hover_text(tip).clicked() && !busy {
                                 self.query=name.into();launch=Some(1);
                             }
                         }
                         let mut free=ui.available_width()-12.;
                         if self.recent.iter().any(|n|!matches!(n.as_str(),"HotCherry"|"EmojiStatus")) && free>137. {
-                            w::label(ui,p,"Недавние",w::T_HINT,true);
+                            w::label(ui,p,crate::t("Недавние"),w::T_HINT,true);
                             free=ui.available_width()-12.;
                         } else {free=0.;}
                         for name in self.recent.iter().filter(|n|!matches!(n.as_str(),"HotCherry"|"EmojiStatus")) {
@@ -397,15 +397,15 @@ impl Library {
                             if w::button(ui,p,&label,Kind::Soft).on_hover_text(name).clicked() {self.query=name.clone();launch=Some(1);}
                         }
                     });
-                    w::wrap(ui,p,"Поиск по имени публичного набора через StickersAPI.",w::T_HINT,true);
+                    w::wrap(ui,p,crate::t("Поиск по имени публичного набора через StickersAPI."),w::T_HINT,true);
                 } else if self.tab==0 {
                     ui.horizontal_wrapped(|ui|{
-                        if w::button(ui,p,"Анимированные стикеры",Kind::Soft).on_hover_text("Открыть коллекцию Wikimedia в Openverse").clicked() && !busy {
+                        if w::button(ui,p,"Анимированные стикеры",Kind::Soft).on_hover_text(crate::t("Открыть коллекцию Wikimedia в Openverse")).clicked() && !busy {
                             self.query="Giphy stickers".into(); launch=Some(1);
                         }
-                        w::label(ui,p,"Поиск в Openverse",w::T_HINT,true);
-                        source_link(ui,"Искать на GIPHY",catalog::giphy(&self.query))
-                            .on_hover_text("Открыть запрос в браузере. Для своего файла нажми «Импорт файла…».");
+                        w::label(ui,p,crate::t("Поиск в Openverse"),w::T_HINT,true);
+                        source_link(ui,crate::t("Искать на GIPHY"),catalog::giphy(&self.query))
+                            .on_hover_text(crate::t("Открыть запрос в браузере. Для своего файла нажми «Импорт файла…»."));
                     });
                 }
                 if let Some(page)=launch {self.lookup(ctx,page);}
@@ -420,8 +420,8 @@ impl Library {
                 if let Some(page)=&self.results {
                     ui.horizontal(|ui|{
                         if self.tab==0 && (page.next || self.page>1) {
-                            if w::button_dim(ui,p,"‹",Kind::Soft,self.page>1,false).on_hover_text("Назад").clicked() && self.page>1 {next_page=Some(self.page-1);}
-                            if w::button_dim(ui,p,"›",Kind::Soft,page.next,false).on_hover_text("Дальше").clicked() && page.next {next_page=Some(self.page+1);}
+                            if w::button_dim(ui,p,"‹",Kind::Soft,self.page>1,false).on_hover_text(crate::t("Назад")).clicked() && self.page>1 {next_page=Some(self.page-1);}
+                            if w::button_dim(ui,p,"›",Kind::Soft,page.next,false).on_hover_text(crate::t("Дальше")).clicked() && page.next {next_page=Some(self.page+1);}
                         }
                         ui.add(egui::Label::new(RichText::new(&page.title).font(w::fb(w::T_TEXT)).color(p.text)).truncate())
                             .on_hover_text(&page.title);
@@ -433,13 +433,13 @@ impl Library {
                 if matches.is_empty(){
                     ui.allocate_ui(vec2(ui.available_width(),grid_height.min(140.)),|ui|{
                         if self.search.is_some(){
-                            ui.horizontal(|ui|{ui.spinner(); w::label(ui,p,"Загружаю…",w::T_TEXT,true);});
-                        } else if let Some(id)=&custom_id {w::label(ui,p,format!("Эмодзи Twitch · {id}"),w::T_TEXT,false);}
+                            ui.horizontal(|ui|{ui.spinner(); w::label(ui,p,crate::t("Загружаю…"),w::T_TEXT,true);});
+                        } else if let Some(id)=&custom_id {w::label(ui,p,crate::tf!("Эмодзи Twitch · {id}"),w::T_TEXT,false);}
                         else if self.error.is_none() {
-                            let message=if self.results.is_some() {"Ничего не найдено. Попробуй другое слово или запрос на английском."}
-                                else if self.tab==2 {"Нажми «Открыть», чтобы посмотреть набор."}
-                                else if self.tab==0 {"Нажми Enter или «Найти» для поиска GIF в интернете."}
-                                else {"Ничего не найдено."};
+                            let message=if self.results.is_some() {crate::t("Ничего не найдено. Попробуй другое слово или запрос на английском.")}
+                                else if self.tab==2 {crate::t("Нажми «Открыть», чтобы посмотреть набор.")}
+                                else if self.tab==0 {crate::t("Нажми Enter или «Найти» для поиска GIF в интернете.")}
+                                else {crate::t("Ничего не найдено.")};
                             w::wrap(ui,p,message,w::T_TEXT,true);
                         }
                     });
@@ -472,9 +472,9 @@ impl Library {
                                                 ui.painter().image(tex.id(),egui::Rect::from_center_size(center,scaled),
                                                     egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),egui::Color32::WHITE);
                                             }
-                                            Some(Thumbnail::Failed|Thumbnail::Gone)=>{ui.painter().text(center,egui::Align2::CENTER_CENTER,"Нет превью",w::f(w::T_HINT),p.muted);}
+                                            Some(Thumbnail::Failed|Thumbnail::Gone)=>{ui.painter().text(center,egui::Align2::CENTER_CENTER,crate::t("Нет превью"),w::f(w::T_HINT),p.muted);}
                                             None=>{
-                                                ui.painter().text(center,egui::Align2::CENTER_CENTER,"Загружаю…",w::f(w::T_HINT),p.muted);
+                                                ui.painter().text(center,egui::Align2::CENTER_CENTER,crate::t("Загружаю…"),w::f(w::T_HINT),p.muted);
                                                 if !self.preview_jobs.contains_key(&item.id) && self.preview_jobs.len()+next_thumb.len()<4 {next_thumb.push(item.clone());}
                                             }
                                         }
@@ -488,8 +488,8 @@ impl Library {
                 }
                 ui.add_space(w::GAP_S);
                 ui.horizontal_wrapped(|ui|{
-                    let source=if self.results.is_some() {if self.tab==2 {"Открыть набор"} else {"Оригинал"}}
-                        else {["Wikimedia Commons","Twitch","Примеры Telegram · MIT"][self.tab]};
+                    let source=if self.results.is_some() {if self.tab==2 {crate::t("Открыть набор")} else {crate::t("Оригинал")}}
+                        else {["Wikimedia Commons","Twitch",crate::t("Примеры Telegram · MIT")][self.tab]};
                     if let Some(item)=&self.selected {
                         if self.results.is_some() {
                             source_link(ui,source,&item.source);
@@ -513,7 +513,7 @@ impl Library {
                     let ready=!busy && (self.selected.is_some() || custom_id.is_some());
                     add_online|=w::button_dim(ui,p,if busy{"Добавляю…"}else{"Добавить в клип"},Kind::Accent,ready,false).clicked()&&ready;
                     pick_local=w::button_dim(ui,p,"Импорт файла…",Kind::Soft,!busy,false)
-                        .on_hover_text("GIF, PNG, APNG, JPEG, WebP, TGS и стикеры WebM").clicked()&&!busy;
+                        .on_hover_text(crate::t("GIF, PNG, APNG, JPEG, WebP, TGS и стикеры WebM")).clicked()&&!busy;
                     close=w::button(ui,p,"Закрыть",Kind::Ghost).clicked();
                 });
                 if let Some(page)=next_page{self.lookup(ctx,page);}
@@ -549,7 +549,7 @@ fn import_entry(root:&Path,item:&Entry)->Result<ReadyMedia,String>{
         else {prepare(root,&download(&item.url)?,&item.title,Some(&item.id))?};
     if !item.credit.is_empty() {
         fs::write(asset.path.with_extension("credits.txt"),&item.credit)
-            .map_err(|_|"Не удалось сохранить автора и ссылку на GIF.")?;
+            .map_err(|_|crate::t("Не удалось сохранить автора и ссылку на GIF."))?;
     }
     Ok(asset)
 }
@@ -571,7 +571,7 @@ fn read_bounded(input: impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     input.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("Размер файла превышает 20 МБ.".into());
+        return Err(crate::t("Размер файла превышает 20 МБ.").into());
     }
     Ok(bytes)
 }
@@ -587,12 +587,12 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .build().into());
     let mut response = net.get(url).call().map_err(|error| match error {
         ureq::Error::StatusCode(404|410) if url.starts_with("https://upload.wikimedia.org/") => REMOVED.to_owned(),
-        ureq::Error::StatusCode(code) => format!("Сайт вернул HTTP {code}."),
-        ureq::Error::Timeout(_) => "Сайт не ответил вовремя. Попробуй ещё раз.".into(),
-        _ => "Не удалось связаться с сайтом. Проверь подключение.".into(),
+        ureq::Error::StatusCode(code) => crate::tf!("Сайт вернул HTTP {code}."),
+        ureq::Error::Timeout(_) => crate::t("Сайт не ответил вовремя. Попробуй ещё раз.").into(),
+        _ => crate::t("Не удалось связаться с сайтом. Проверь подключение.").into(),
     })?;
     if response.status() != 200 {
-        return Err("Источник вернул ошибку.".into());
+        return Err(crate::t("Источник вернул ошибку.").into());
     }
     read_bounded(response.body_mut().as_reader())
 }
@@ -604,7 +604,7 @@ fn digest(bytes: &[u8]) -> String {
 fn image_format(bytes: &[u8]) -> Result<ImageFormat, String> {
     match image::guess_format(bytes) {
         Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)) => Ok(format),
-        _ => Err("Поддерживаются GIF, PNG, APNG, JPEG, WebP, TGS и WebM.".into()),
+        _ => Err(crate::t("Поддерживаются GIF, PNG, APNG, JPEG, WebP, TGS и WebM.").into()),
     }
 }
 
@@ -645,7 +645,7 @@ fn thumbnail(root: &Path, url: &str) -> Result<RgbaImage, String> {
                 buckets[bucket]+=1;
             }
             opaque*2-buckets.into_iter().max().unwrap_or(0)*2+opaque/10
-        }).ok_or("В GIF не найдено кадров.")?
+        }).ok_or(crate::t("В GIF не найдено кадров."))?
     } else { read_image(&data,fmt)? };
     let img = image::DynamicImage::ImageRgba8(img).thumbnail(112, 112).into_rgba8();
     if let Ok(work) = TempFolder::new(root) {
@@ -707,7 +707,7 @@ fn publish(src: &Path, dst: &Path) -> Result<(), String> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) if dst.is_file() => Ok(()),
-        Err(error) => Err(format!("Не удалось сохранить медиа. {error}")),
+        Err(error) => Err(crate::tf!("Не удалось сохранить медиа. {error}")),
     }
 }
 
@@ -725,7 +725,7 @@ fn describe(path: PathBuf, name: &str) -> Result<ReadyMedia, String> {
     let (size, duration) = if path.extension().is_some_and(|ext| ext == "mov") {
         let (duration, size, _) = crate::ff::probe(&path.to_string_lossy());
         if !(0.0..=MAX_MS as f64 / 1000.0 + 0.1).contains(&duration) || duration == 0.0 {
-            return Err("Не удалось прочитать длительность анимации.".into());
+            return Err(crate::t("Не удалось прочитать длительность анимации.").into());
         }
         (size, Some(duration))
     } else {
@@ -748,7 +748,7 @@ fn prepare(root: &Path, data: &[u8], name: &str, remote_id: Option<&str>) -> Res
         // Однокадровые эмодзи должны растягиваться на любую длительность на шкале.
         if fs::metadata(&raw).map_err(|e|e.to_string())?.len() == 512*512*4 {
             let pixels = fs::read(&raw).map_err(|e|e.to_string())?;
-            save_png(&work.0,RgbaImage::from_raw(512,512,pixels).ok_or("Нет кадра в TGS.")?)?
+            save_png(&work.0,RgbaImage::from_raw(512,512,pixels).ok_or(crate::t("Нет кадра в TGS."))?)?
         } else {
             let mut args = ["-f","rawvideo","-pix_fmt","rgba","-video_size","512x512","-framerate","30","-i"]
                 .into_iter().map(OsString::from).collect::<Vec<_>>();
@@ -803,7 +803,7 @@ fn save_png(dir: &Path, img: RgbaImage) -> Result<PathBuf, String> {
 }
 
 fn encode_frames(dir: &Path, mut frames: image::Frames<'_>) -> Result<PathBuf, String> {
-    let first = frames.next().ok_or("В файле нет кадров.")?.map_err(|e| e.to_string())?;
+    let first = frames.next().ok_or(crate::t("В файле нет кадров."))?.map_err(|e| e.to_string())?;
     let second = frames.next();
     if second.is_none() {
         return save_png(dir, first.into_buffer());
@@ -817,7 +817,7 @@ fn encode_frames(dir: &Path, mut frames: image::Frames<'_>) -> Result<PathBuf, S
         let delay = ((f64::from(num) / f64::from(den)).round() as u64).max(10);
         total += delay;
         if index >= MAX_FRAMES || total > MAX_MS {
-            return Err("Анимация должна быть до 20 секунд и 600 кадров.".into());
+            return Err(crate::t("Анимация должна быть до 20 секунд и 600 кадров.").into());
         }
         let img = image::DynamicImage::ImageRgba8(frame.into_buffer());
         let img = if img.width().max(img.height()) > ANIMATION_SIDE {
@@ -840,10 +840,10 @@ fn convert_webm(dir: &Path, data: &[u8]) -> Result<PathBuf, String> {
     let path = source.to_string_lossy();
     let (duration, (width, height), _) = crate::ff::probe(&path);
     if duration <= 0.0 || duration > MAX_MS as f64 / 1000.0 {
-        return Err("Видео стикера должно быть до 20 секунд.".into());
+        return Err(crate::t("Видео стикера должно быть до 20 секунд.").into());
     }
     if width > MAX_PIXELS || height > MAX_PIXELS {
-        return Err("Стороны видео стикера должны быть до 2048 пикселей.".into());
+        return Err(crate::t("Стороны видео стикера должны быть до 2048 пикселей.").into());
     }
     let mut args = vec!["-f".into(), "matroska".into()];
     if let Some(decoder) = crate::ff::webm_decoder(&path) {
@@ -869,7 +869,7 @@ fn encode_mov(dir: &Path, input: Vec<OsString>, image_frames: bool) -> Result<Pa
     if result.status.success() && target.is_file() {
         Ok(target)
     } else {
-        Err(format!("Не получилось подготовить анимацию. {}", crate::ff::err_text(&result)))
+        Err(crate::tf!("Не получилось подготовить анимацию. {}", crate::ff::err_text(&result)))
     }
 }
 

@@ -27,7 +27,7 @@ impl FileState {
     pub(super) fn of(file:&File)->io::Result<Self> {
         let m=file.metadata()?;
         if !m.is_file() || m.len()==0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,"непустой видеофайл не найден"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData,crate::t("непустой видеофайл не найден")));
         }
         #[cfg(unix)] use std::os::unix::fs::MetadataExt;
         #[cfg(unix)] let identity=(m.dev(),m.ino());
@@ -46,7 +46,7 @@ pub(crate) fn lock_source(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool
     lock_source_tracked(path,expected,stop,&|_|{})
 }
 pub(crate) fn lock_source_tracked(path:&Path,expected:Option<&SourceId>,stop:&AtomicBool,advance:&dyn Fn(f64))->Result<File,String>{
-    let message="Исходник изменился или недоступен. Верни прежний файл и повтори попытку.".to_owned();
+    let message=crate::t("Исходник изменился или недоступен. Верни прежний файл и повтори попытку.").to_owned();
     let mut options=std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)] {
@@ -63,7 +63,7 @@ impl Proof {
         Self::read_with(path,stop,&|_|{})
     }
     fn read_with(path:&Path,stop:&AtomicBool,advance:&dyn Fn(f64))->io::Result<Self> {
-        let cancelled=||io::Error::new(io::ErrorKind::Interrupted,"проверка отменена");
+        let cancelled=||io::Error::new(io::ErrorKind::Interrupted,crate::t("проверка отменена"));
         if stop.load(Ordering::Acquire) { return Err(cancelled()); }
         #[cfg(windows)]
         let mut file={
@@ -82,15 +82,15 @@ impl Proof {
             if stop.load(Ordering::Acquire) {return Err(cancelled());}
             let n=file.read(&mut buffer)?;
             if n==0 {break;}
-            seen=seen.checked_add(n as u64).ok_or_else(||io::Error::other("слишком большой исходник"))?;
-            if seen>before.bytes {return Err(io::Error::other("исходник изменился во время проверки"));}
+            seen=seen.checked_add(n as u64).ok_or_else(||io::Error::other(crate::t("слишком большой исходник")))?;
+            if seen>before.bytes {return Err(io::Error::other(crate::t("исходник изменился во время проверки")));}
             hasher.update(&buffer[..n]);
             advance(seen as f64 / before.bytes.max(1) as f64);
         }
         if stop.load(Ordering::Acquire) {return Err(cancelled());}
         let proof=Self{id:SourceId{sha256:hasher.finalize().into(),bytes:seen},state:before};
         if seen!=proof.state.bytes || FileState::of(&file)?!=proof.state || !proof.is_current(path) {
-            return Err(io::Error::other("исходник изменился во время проверки"));
+            return Err(io::Error::other(crate::t("исходник изменился во время проверки")));
         }
         Ok(proof)
     }
@@ -110,13 +110,13 @@ pub(crate) struct PreparedMedia {
 impl PreparedMedia {
     pub(crate) fn read(path:&str,chosen:bool,stop:&AtomicBool)->Result<Self,String> {
         let proof=Proof::read(Path::new(path),stop)
-            .map_err(|error|format!("Не удалось проверить исходник: {error}."))?;
+            .map_err(|error|crate::tf!("Не удалось проверить исходник: {error}."))?;
         let (opened,voices)=Edit::from_probe(path,crate::ff::editor_info_tracked(path,stop));
         if stop.load(Ordering::Acquire) || !proof.is_current(Path::new(path)) {
-            return Err("Проверка исходника отменена или файл изменился.".into());
+            return Err(crate::t("Проверка исходника отменена или файл изменился.").into());
         }
         if !opened.dur.is_finite() || opened.dur<=0. {
-            return Err("Не удалось открыть видео. Проверь файл и наличие FFmpeg.".into());
+            return Err(crate::t("Не удалось открыть видео. Проверь файл и наличие FFmpeg.").into());
         }
         Ok(Self{opened,voices,proof,chosen,clean:false})
     }

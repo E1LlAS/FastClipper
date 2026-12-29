@@ -59,7 +59,7 @@ fn specs() -> Vec<Spec> {
     out.push(models::tiny_spec());
     for &(name, hash) in subs::MODEL_SHA {
         out.push(Spec {
-            label: "Речь · Whisper",
+            label: crate::t("Речь · Whisper"),
             name,
             hash,
             url: "",
@@ -108,13 +108,13 @@ impl Spec {
         fs::create_dir_all(dir).map_err(err)?;
         if self.name == subs::tiny::FILE {
             check(stop)?;
-            step("Устанавливаю TinyASR с этого компьютера…".into());
+            step(crate::t("Устанавливаю TinyASR с этого компьютера…").into());
             let path = dir.join(self.name);
             let mut out = fs::File::create_new(&path).map_err(err)?;
             let digest = if subs::tiny::INSTALLER.is_empty() {
                 let source = subs::tiny::bundled();
                 if !source.is_file() {
-                    return Err("Для установки нужен speech-tools/tinyasr-cli.exe рядом с FastClipper.".into());
+                    return Err(crate::t("Для установки нужен speech-tools/tinyasr-cli.exe рядом с FastClipper.").into());
                 }
                 stream(&source, &mut out, false, stop)?
             } else {
@@ -122,7 +122,7 @@ impl Spec {
                 hash_copy(data.take(subs::tiny::BYTES + 1), &mut out, false, stop)?
             };
             if digest != self.hash {
-                return Err("Файл TinyASR не прошёл проверку SHA-256.".into());
+                return Err(crate::t("Файл TinyASR не прошёл проверку SHA-256.").into());
             }
             out.sync_all().map_err(err)?;
             return Ok(path);
@@ -140,7 +140,7 @@ impl Spec {
             let quality = subs::MODELS
                 .iter()
                 .find(|m| m.1 == self.name)
-                .ok_or("Неизвестная модель")?
+                .ok_or(crate::t("Неизвестная модель"))?
                 .0;
             subs::download_model(quality, dir.join(self.name), stop, step)
         }
@@ -164,14 +164,14 @@ fn local(p: &Path) -> bool {
 }
 fn check(stop: &AtomicBool) -> R<()> {
     if stop.load(Relaxed) {
-        Err("Остановлено".into())
+        Err(crate::t("Остановлено").into())
     } else {
         Ok(())
     }
 }
 fn stream(p: &Path, dst: impl Write, onnx: bool, stop: &AtomicBool) -> R<String> {
     if !local(p) || !p.is_file() {
-        return Err("Нет локального файла".into());
+        return Err(crate::t("Нет локального файла").into());
     }
     hash_copy(fs::File::open(p).map_err(err)?, dst, onnx, stop)
 }
@@ -193,7 +193,7 @@ fn hash_copy(mut file: impl Read, mut dst: impl Write, onnx: bool, stop: &Atomic
         dst.write_all(&buf[..n]).map_err(err)?;
     }
     if first {
-        return Err("Пустой файл".into());
+        return Err(crate::t("Пустой файл").into());
     }
     Ok(format!("{:x}", hash.finalize()))
 }
@@ -220,7 +220,7 @@ struct Candidate {
     files: Vec<(String, String)>,
 }
 fn inspect(spec: Spec, path: &Path, stop: &AtomicBool, installed: bool) -> R<Candidate> {
-    let base = path.parent().ok_or("Нет папки")?;
+    let base = path.parent().ok_or(crate::t("Нет папки"))?;
     let mut files = vec![];
     if spec.model() {
         let digest = stream(
@@ -230,17 +230,17 @@ fn inspect(spec: Spec, path: &Path, stop: &AtomicBool, installed: bool) -> R<Can
             stop,
         )?;
         if digest != spec.hash {
-            return Err("Не совпала SHA-256".into());
+            return Err(crate::t("Не совпала SHA-256").into());
         }
         files.push((spec.name.to_string(), digest));
     } else {
         if !local(path) || !pe64(path) {
-            return Err("Нужна сборка Windows x64".into());
+            return Err(crate::t("Нужна сборка Windows x64").into());
         }
         let mut names = vec![spec.name.to_owned()];
         if spec.name == REAL {
             if !local(&base.join("models")) {
-                return Err("Нет папки models".into());
+                return Err(crate::t("Нет папки models").into());
             }
             names.extend(REAL_FILES.map(str::to_string));
         }
@@ -281,7 +281,7 @@ fn inspect(spec: Spec, path: &Path, stop: &AtomicBool, installed: bool) -> R<Can
                     && !name.contains(['/', '\\', ':'])
                 {
                     if names.len() > 64 || !local(&entry.path()) || !pe64(&entry.path()) {
-                        return Err("Не удалось проверить DLL".into());
+                        return Err(crate::t("Не удалось проверить DLL").into());
                     }
                     names.push(name);
                 }
@@ -296,9 +296,9 @@ fn inspect(spec: Spec, path: &Path, stop: &AtomicBool, installed: bool) -> R<Can
         }
         if installed {
             let receipt: Vec<(String, String)> =
-                store::read_json(&base.join("files.json")).ok_or("Нет отчёта установки")?;
+                store::read_json(&base.join("files.json")).ok_or(crate::t("Нет отчёта установки"))?;
             if receipt != files {
-                return Err("Компонент изменился".into());
+                return Err(crate::t("Компонент изменился").into());
             }
         }
     }
@@ -378,11 +378,11 @@ impl Row {
         let installed = local(&target) && inspect(spec, &file, &progress.stop, true).is_ok();
         let repair = !installed && target.exists();
         let status = if installed {
-            "Установлено и проверено"
+            crate::t("Установлено и проверено")
         } else if repair {
-            "Нужно восстановление"
+            crate::t("Нужно восстановление")
         } else {
-            "Не найдено"
+            crate::t("Не найдено")
         };
         Self {
             spec,
@@ -465,15 +465,15 @@ fn scan(root: &Path, roots: Vec<(PathBuf, usize)>, progress: &Progress) -> Vec<R
                         }
                         row.chosen = row.spec.model();
                         row.status = if row.repair {
-                            "Для восстановления"
+                            crate::t("Для восстановления")
                         } else if row.spec.model() {
-                            "Проверена SHA-256"
+                            crate::t("Проверена SHA-256")
                         } else {
-                            "Windows x64 · проверь источник"
+                            crate::t("Windows x64 · проверь источник")
                         }
                         .into();
                     }
-                    Err(e) if row.found.is_empty() => row.status = format!("Пропущено · {e}"),
+                    Err(e) if row.found.is_empty() => row.status = crate::tf!("Пропущено · {e}"),
                     _ => {}
                 }
             }
@@ -571,9 +571,9 @@ fn prepare_bounded<T: Send + 'static>(
         if stop.load(Relaxed) || skip() {
             cancelled.store(true, Relaxed);
             return Err(if stop.load(Relaxed) {
-                "Остановлено"
+                crate::t("Остановлено")
             } else {
-                "Пропущено"
+                crate::t("Пропущено")
             }
             .into());
         }
@@ -586,10 +586,10 @@ fn prepare_bounded<T: Send + 'static>(
         }
         match result.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(value) => return value,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Проверка прервалась".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(crate::t("Проверка прервалась").into()),
             Err(_) if last.elapsed() >= idle => {
                 cancelled.store(true, Relaxed);
-                return Err("Нет прогресса. Повтори установку этого компонента".into());
+                return Err(crate::t("Нет прогресса. Повтори установку этого компонента").into());
             }
             Err(_) => {}
         }
@@ -606,7 +606,7 @@ fn install_tracked(
     check(stop)?;
     let spec = row.spec;
     let target = spec.target(root);
-    let parent = target.parent().ok_or("Нет папки")?;
+    let parent = target.parent().ok_or(crate::t("Нет папки"))?;
     fs::create_dir_all(parent).map_err(err)?;
     let base = if spec.model() {
         crate::storage::for_tools(root)
@@ -614,7 +614,7 @@ fn install_tracked(
         root.to_owned()
     };
     if !local(&base) || !local(parent) {
-        return Err("Папка компонентов недоступна".into());
+        return Err(crate::t("Папка компонентов недоступна").into());
     }
     let stage = parent.join(format!(".fc-{:016x}", rand::random::<u64>()));
     let candidate = row.found.get(row.idx).cloned();
@@ -629,7 +629,7 @@ fn install_tracked(
             let stage = &guard.0;
             if let Some(src) = candidate {
                 for (name, expected) in &src.files {
-                    step(format!("Копирую {name}"));
+                    step(crate::tf!("Копирую {name}"));
                     let input = if spec.model() {
                         src.path.clone()
                     } else {
@@ -640,7 +640,7 @@ fn install_tracked(
                     let mut dest = fs::File::create_new(&out).map_err(err)?;
                     let hash = stream(&input, &mut dest, spec.name.ends_with(".onnx"), stop)?;
                     if &hash != expected {
-                        return Err("Файлы изменились. Повтори поиск".into());
+                        return Err(crate::t("Файлы изменились. Повтори поиск").into());
                     }
                     dest.sync_all().map_err(err)?;
                 }
@@ -650,9 +650,9 @@ fn install_tracked(
             } else if spec.model() {
                 spec.download(stage, stop, step)?;
             } else {
-                return Err("Нужен проверенный источник".into());
+                return Err(crate::t("Нужен проверенный источник").into());
             }
-            step("Проверяю SHA-256".into());
+            step(crate::t("Проверяю SHA-256").into());
             inspect(spec, &stage.join(spec.name), stop, true)?;
             check(stop)?;
             Ok(guard)
@@ -660,7 +660,7 @@ fn install_tracked(
     )?;
     check(stop)?;
     if skip() {
-        return Err("Пропущено".into());
+        return Err(crate::t("Пропущено").into());
     }
     let stage = &prepared.0;
     let source = if spec.model() {
@@ -670,7 +670,7 @@ fn install_tracked(
     };
     let backup = if target.exists() {
         if !row.repair || !local(&target) || target.is_file() != spec.model() {
-            return Err("Путь занят. Повтори поиск".into());
+            return Err(crate::t("Путь занят. Повтори поиск").into());
         }
         let file = if spec.model() {
             target.clone()
@@ -678,13 +678,13 @@ fn install_tracked(
             target.join(spec.name)
         };
         if inspect(spec, &file, stop, true).is_ok() {
-            return Err("Компонент уже восстановлен".into());
+            return Err(crate::t("Компонент уже восстановлен").into());
         }
         check(stop)?;
         let backups = root.with_file_name("backups");
         fs::create_dir_all(&backups).map_err(err)?;
         if !local(&backups) {
-            return Err("Папка резервных копий недоступна".into());
+            return Err(crate::t("Папка резервных копий недоступна").into());
         }
         let old = backups.join(format!(
             ".fc-backup-{}-{:016x}",
@@ -707,7 +707,7 @@ fn install_tracked(
         if let Some(old) = &backup
             && fs::rename(old, &target).is_err()
         {
-            return Err(format!("Старая копия в {}", old.display()));
+            return Err(crate::tf!("Старая копия в {}", old.display()));
         }
         return Err(err(e));
     }
@@ -753,10 +753,10 @@ impl Panel {
                     let label = row.spec.label;
                     let step = |detail: String| {
                         if let Ok(mut current) = progress.current.lock() {
-                            *current = format!("{} из {total} · {label} · {detail}", index + 1);
+                            *current = crate::tf!("{} из {total} · {label} · {detail}", index + 1);
                         }
                     };
-                    step("Подготовка".into());
+                    step(crate::t("Подготовка").into());
                     crate::diagnostics::record(format_args!(
                         "Компоненты | {label} | начало | загрузка={}",
                         row.found.is_empty()
@@ -773,15 +773,15 @@ impl Panel {
                             row.found.clear();
                             ff::refresh_path();
                             old.map_or_else(
-                                || "Установлено и проверено".into(),
-                                |path| format!("Восстановлено · копия в {}", path.display()),
+                                || crate::t("Установлено и проверено").into(),
+                                |path| crate::tf!("Восстановлено · копия в {}", path.display()),
                             )
                         }
                         Err(e) => {
                             if !progress.stop.load(Relaxed) && !skipped() {
                                 progress.failed.fetch_add(1, Relaxed);
                             }
-                            format!("Не установлено · {e}")
+                            crate::tf!("Не установлено · {e}")
                         }
                     };
                     progress.active.store(0, Relaxed);
@@ -810,7 +810,7 @@ impl Panel {
             match rx.try_recv() {
                 Ok(rows) => {
                     if stopped && !*installing && !progress.copying.load(Relaxed) {
-                        self.summary = "Поиск остановлен. Файлы не изменены.".into();
+                        self.summary = crate::t("Поиск остановлен. Файлы не изменены.").into();
                         self.job = None;
                         return false;
                     }
@@ -818,12 +818,12 @@ impl Panel {
                     let found = rows.iter().filter(|r| !r.found.is_empty()).count();
                     let copied = progress.copied.load(Relaxed);
                     self.summary = if *installing {
-                        format!(
+                        crate::tf!(
                             "Установлено сейчас · {copied}. Всего в FastClipper · {ready} из {}.",
                             rows.len()
                         )
                     } else {
-                        format!(
+                        crate::tf!(
                             "Проверено папок · {count}. Недоступно · {}. Установлено автоматически · {copied}. Всего готово · {ready}. Требуют внимания · {found}.",
                             progress.skipped.load(Relaxed)
                         )
@@ -831,17 +831,17 @@ impl Panel {
                     let failed = progress.failed.load(Relaxed);
                     if failed > 0 {
                         self.summary
-                            .push_str(&format!(" Ошибок · {failed}. Подробности ниже."));
+                            .push_str(&crate::tf!(" Ошибок · {failed}. Подробности ниже."));
                     }
                     if stopped {
-                        self.summary.insert_str(0, "Остановлено. ")
+                        self.summary.insert_str(0, crate::t("Остановлено. "))
                     }
                     self.rows = rows;
                     self.job = None;
                     refresh = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.summary = "Проверка прервалась. Повтори поиск.".into();
+                    self.summary = crate::t("Проверка прервалась. Повтори поиск.").into();
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -858,7 +858,7 @@ impl Panel {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.label(if stopped {
-                    "Останавливаю…".to_string()
+                    crate::t("Останавливаю…").to_string()
                 } else if *installing || progress.copying.load(Relaxed) {
                     progress
                         .current
@@ -866,9 +866,9 @@ impl Panel {
                         .ok()
                         .filter(|v| !v.is_empty())
                         .map(|v| v.clone())
-                        .unwrap_or_else(|| "Подготовка…".to_string())
+                        .unwrap_or_else(|| crate::t("Подготовка…").to_string())
                 } else {
-                    format!("Проверяю папки · {count}")
+                    crate::tf!("Проверяю папки · {count}")
                 });
                 let active = progress.active.load(Relaxed);
                 if active > 0
@@ -905,7 +905,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Автоматически скопирую найденные модели и программы с известной SHA-256. Исходники останутся на месте. Остальные сборки и замену файлов можно выбрать в отчёте.",
+                crate::t("Автоматически скопирую найденные модели и программы с известной SHA-256. Исходники останутся на месте. Остальные сборки и замену файлов можно выбрать в отчёте."),
                 w::T_HINT,
                 true,
             );
@@ -918,7 +918,7 @@ impl Panel {
                 w::wrap(
                     ui,
                     p,
-                    "Отметь компоненты для восстановления. Старые копии сохранятся в папке backups.",
+                    crate::t("Отметь компоненты для восстановления. Старые копии сохранятся в папке backups."),
                     w::T_HINT,
                     true,
                 );
@@ -926,7 +926,7 @@ impl Panel {
             w::wrap(
                 ui,
                 p,
-                "Автоматически устанавливаются только проверенные по SHA-256 файлы. Вручную выбирай только знакомые EXE и библиотеки. Поиск ничего не запускает.",
+                crate::t("Автоматически устанавливаются только проверенные по SHA-256 файлы. Вручную выбирай только знакомые EXE и библиотеки. Поиск ничего не запускает."),
                 w::T_HINT,
                 true,
             );
@@ -945,10 +945,10 @@ impl Panel {
                         if !row.installed && row.found.is_empty() {
                             if spec.model() {
                                 ui.label(match spec.name {
-                                    "nudenet-320n-ir9.onnx" => "Скачать · 12 МБ",
-                                    "nudenet-640m-ir9.onnx" => "Скачать · 104 МБ",
-                                    subs::tiny::FILE => "Локально · 46,2 МБ",
-                                    _ => "Скачать · 574 МБ",
+                                    "nudenet-320n-ir9.onnx" => crate::t("Скачать · 12 МБ"),
+                                    "nudenet-640m-ir9.onnx" => crate::t("Скачать · 104 МБ"),
+                                    subs::tiny::FILE => crate::t("Локально · 46,2 МБ"),
+                                    _ => crate::t("Скачать · 574 МБ"),
                                 });
                             } else {
                                 w::setup_hyperlink(ui, p, "Где скачать", spec.url);
@@ -958,7 +958,7 @@ impl Panel {
                     if row.found.len() > 1 {
                         use crate::w::{GlassCombo as _, GlassUi as _};
                         egui::ComboBox::from_id_salt(spec.name)
-                            .selected_text(format!("Копия {} из {}", row.idx + 1, row.found.len()))
+                            .selected_text(crate::tf!("Копия {} из {}", row.idx + 1, row.found.len()))
                             .show_combo(ui, |ui| {
                                 for (i, c) in row.found.iter().enumerate() {
                                     if ui
@@ -976,12 +976,12 @@ impl Panel {
                     }
                     if let Some(c) = row.found.get(row.idx) {
                         if let Some(v) = &c.version {
-                            ui.label(format!("Версия {v}"));
+                            ui.label(crate::tf!("Версия {v}"));
                         }
                         w::wrap(ui, p, c.path.display().to_string(), w::T_HINT, true);
                         if !spec.model() {
                             ui.collapsing(
-                                format!("Состав и SHA-256 · {}", c.files.len()),
+                                crate::tf!("Состав и SHA-256 · {}", c.files.len()),
                                 |ui| {
                                     for (name, hash) in &c.files {
                                         ui.label(name);
@@ -1003,7 +1003,7 @@ impl Panel {
                 w::wrap(
                     ui,
                     p,
-                    format!(
+                    crate::tf!(
                         "Выбрано · {count}. Скачать · {downloads}. Инструменты · {} · Модели · {}",
                         store::tools_dir().display(),
                         store::models_dir().display()
@@ -1014,9 +1014,9 @@ impl Panel {
             }
             ui.horizontal_wrapped(|ui| {
                 let label = if self.rows.iter().any(|r| !r.installed && r.repair) {
-                    "Восстановить компоненты"
+                    crate::t("Восстановить компоненты")
                 } else {
-                    "Установить выбранное"
+                    crate::t("Установить выбранное")
                 };
                 if w::button_dim(ui, p, label, Kind::Accent, count > 0, false).clicked()
                     && count > 0

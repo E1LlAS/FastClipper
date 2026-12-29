@@ -25,7 +25,7 @@ impl Edit {
                     .iter()
                     .any(|src| src.canonicalize().is_ok_and(|p| p == existing))
             {
-                return Err("нельзя сохранить клип поверх исходника. Выбери другое имя.".into());
+                return Err(crate::t("нельзя сохранить клип поверх исходника. Выбери другое имя.").into());
             }
         }
         self.publish_export(out, step, true, &Progress::default(), None)
@@ -79,7 +79,7 @@ impl Edit {
             pending.publish_new(out)
         }
         .map_err(|e| {
-            format!(
+            crate::tf!(
                 "не удалось записать готовое видео. {}",
                 crate::store::disk_hint(&e)
             )
@@ -111,7 +111,7 @@ impl Edit {
             && !self.path.starts_with("http://")
             && !Path::new(&self.path).is_file()
         {
-            return Err("исходный файл недоступен. Проверь папку или восстанови его через историю.".into());
+            return Err(crate::t("исходный файл недоступен. Проверь папку или восстанови его через историю.").into());
         }
         self.validate_overlays(&progress.stop)?;
         if let Some(music) = &self.music {
@@ -121,23 +121,23 @@ impl Edit {
             .audible_music()
             .is_some_and(|(m, _, _)| !Path::new(&m.path).is_file())
         {
-            return Err("добавленное аудио недоступно. Верни или замени файл.".into());
+            return Err(crate::t("добавленное аудио недоступно. Верни или замени файл.").into());
         }
         if self.has_sdvg() && self.stock.as_ref().is_none_or(|s| !Path::new(s).is_file()) {
-            return Err("фоновое видео недоступно. Выбери его заново.".into());
+            return Err(crate::t("фоновое видео недоступно. Выбери его заново.").into());
         }
         let ext = out.extension().and_then(|v| v.to_str()).unwrap_or_default();
         if !crate::store::ExportFormat::ALL
             .iter()
             .any(|f| f.extension() == ext)
         {
-            return Err("Неизвестный формат экспорта".into());
+            return Err(crate::t("Неизвестный формат экспорта").into());
         }
         let (pending, handle) = PendingFile::create(out, ext)
-            .map_err(|e| format!("не удалось создать файл в папке экспорта. {}", disk_hint(&e)))?;
+            .map_err(|e| crate::tf!("не удалось создать файл в папке экспорта. {}", disk_hint(&e)))?;
         if let Some(job) = attempt {
             job.track(&pending, &handle)
-                .map_err(|error| format!("Не удалось записать журнал экспорта. {}", disk_hint(&error)))?;
+                .map_err(|error| crate::tf!("Не удалось записать журнал экспорта. {}", disk_hint(&error)))?;
         }
         drop(handle);
         let duration = if let Some(workspace) = fragments {
@@ -163,9 +163,9 @@ impl Edit {
             return Ok(());
         }
         Err(if self.dur < 0.5 {
-            "Исходник короче 0,5 с. Для экспорта добавь видео на основную дорожку или выбери более длинный ролик."
+            crate::t("Исходник короче 0,5 с. Для экспорта добавь видео на основную дорожку или выбери более длинный ролик.")
         } else {
-            "После обрезки осталось меньше 0,5 с. Расширь отрезок или сократи вырезанные участки."
+            crate::t("После обрезки осталось меньше 0,5 с. Расширь отрезок или сократи вырезанные участки.")
         })
     }
 
@@ -208,7 +208,7 @@ impl Edit {
                 if e == "остановлено" {
                     e
                 } else {
-                    format!("чёткость нейросетью не получилась: {e}")
+                    crate::tf!("чёткость нейросетью не получилась: {e}")
                 }
             });
         }
@@ -398,7 +398,7 @@ impl Edit {
                 break;
             }
             if ff::stalled(&r) {
-                last = "Экспорт остановлен. За 5 минут FFmpeg не продвинулся ни на кадр. Подробности в журнале работы.".into();
+                last = crate::t("Экспорт остановлен. За 5 минут FFmpeg не продвинулся ни на кадр. Подробности в журнале работы.").into();
                 break;
             }
             if ff::memory_error(r.status.code(), &r.stderr) {
@@ -406,7 +406,7 @@ impl Edit {
                     "FFmpeg | ошибка выделения памяти | {:.1}%",
                     progress.snapshot().fraction * 100.
                 ));
-                last = "FFmpeg не смог выделить память. Закрой тяжёлые программы и попробуй сохранить короткий отрезок. Подробности в журнале работы.".into();
+                last = crate::t("FFmpeg не смог выделить память. Закрой тяжёлые программы и попробуй сохранить короткий отрезок. Подробности в журнале работы.").into();
                 break;
             }
             last = export_error(&r.stderr);
@@ -420,7 +420,7 @@ impl Edit {
             Ok(dur)
         } else {
             Err(if last.is_empty() {
-                "видео не удалось обработать".into()
+                crate::t("видео не удалось обработать").into()
             } else {
                 last
             })

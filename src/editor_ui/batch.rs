@@ -125,16 +125,16 @@ impl EditorUi {
         self.remember_draft(true);
         let mut templates=self.presets.list.clone();
         if self.clip.is_some() && !self.e.path.is_empty() {
-            templates.insert(0,self.e.to_preset("Текущий монтаж"));
+            templates.insert(0,self.e.to_preset(crate::t("Текущий монтаж")));
         }
         if templates.is_empty() {
             let mut sample=Edit::default();
             sample.mode="fill".into();
-            templates.push(sample.to_preset("Вертикальный · во весь экран"));
+            templates.push(sample.to_preset(crate::t("Вертикальный · во весь экран")));
             sample.mode="split".into();
-            templates.push(sample.to_preset("Вебка и игра"));
+            templates.push(sample.to_preset(crate::t("Вебка и игра")));
             sample.mode="wide".into();
-            templates.push(sample.to_preset("Горизонтальный · 16:9"));
+            templates.push(sample.to_preset(crate::t("Горизонтальный · 16:9")));
         }
         let cfg=self.store.lock().unwrap();
         let settings=Settings {
@@ -196,7 +196,7 @@ impl Batch {
                 };
                 let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                     work::prepare(input,&settings,&stop,&camera,&report)))
-                    .unwrap_or_else(|_|Err("Сбой при обработке этого клипа. Проверь исходник и параметры шаблона.".into()));
+                    .unwrap_or_else(|_|Err(crate::t("Сбой при обработке этого клипа. Проверь исходник и параметры шаблона.").into()));
                 if stop.load(Ordering::Acquire) {break;}
                 if tx.send(Message::Ready(i,result.map(Box::new))).is_err(){return;}
                 ctx.request_repaint();
@@ -240,7 +240,7 @@ impl Batch {
     fn send_to(&mut self,queue:&crate::export_queue::Queue) {
         if self.busy(){return;}
         if self.pending_mask_review() {
-            self.report="Сохрани черновики для проверки масок или сними отметки с этих клипов.".into();
+            self.report=crate::t("Сохрани черновики для проверки масок или сними отметки с этих клипов.").into();
             return;
         }
         let rows=self.list.iter_mut().filter(|r|r.include)
@@ -253,7 +253,7 @@ impl Batch {
                     output.queue_error.clear();
                     output.ticket=Some(ticket);
                 }
-                self.report=format!("Передаю в очередь · {n}. Жду подтверждения записи…");
+                self.report=crate::tf!("Передаю в очередь · {n}. Жду подтверждения записи…");
             }
             Err(error)=>{
                 for output in rows {output.queue_error=error.clone();}
@@ -278,10 +278,10 @@ impl Batch {
             else if !output.queue_error.is_empty(){failed+=1;}
         }
         self.report=if pending>0 {
-            format!("Передаю · {pending}. В очереди · {sent}. Ошибок · {failed}.")
+            crate::tf!("Передаю · {pending}. В очереди · {sent}. Ошибок · {failed}.")
         } else if failed>0 {
-            format!("В очереди · {sent}. Не добавлено · {failed}. Повтор затронет только непринятые клипы.")
-        } else {format!("Передано в очередь · {sent}. Управление доступно в верхней панели.")};
+            crate::tf!("В очереди · {sent}. Не добавлено · {failed}. Повтор затронет только непринятые клипы.")
+        } else {crate::tf!("Передано в очередь · {sent}. Управление доступно в верхней панели.")};
     }
 
     fn receive(&mut self,editor:&mut EditorUi) {
@@ -292,7 +292,7 @@ impl Batch {
             let event=match job.rx.try_recv() {
                 Ok(msg)=>msg, Err(crossbeam_channel::TryRecvError::Empty)=>break,
                 Err(crossbeam_channel::TryRecvError::Disconnected)=>{
-                    self.report="Обработка прервалась. Готовые черновики сохранены.".into();
+                    self.report=crate::t("Обработка прервалась. Готовые черновики сохранены.").into();
                     finished=true;
                     break;
                 }
@@ -329,12 +329,12 @@ impl Batch {
                     let ready=self.list.iter().filter(|r|r.output.is_some()).count();
                     let errors=self.list.iter().filter(|r|!r.error.is_empty()).count();
                     self.report=if job.stop.load(Ordering::Acquire) {
-                        "Пакет остановлен. Уже записанные черновики сохранены.".into()
+                        crate::t("Пакет остановлен. Уже записанные черновики сохранены.").into()
                     } else if job.saving {
                         let n=self.list.iter().filter(|r|r.output.as_ref().is_some_and(|x|x.saved)).count();
-                        format!("Новых черновиков · {n}. Ошибок · {errors}.")
+                        crate::tf!("Новых черновиков · {n}. Ошибок · {errors}.")
                     } else {
-                        format!("Подготовлено · {ready}. Ошибок · {errors}. Выбери клип, чтобы проверить кадр.")
+                        crate::tf!("Подготовлено · {ready}. Ошибок · {errors}. Выбери клип, чтобы проверить кадр.")
                     };
                     finished=true;
                     break;

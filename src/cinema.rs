@@ -20,22 +20,22 @@ impl Voice {
     pub fn label(&self, index: usize) -> String {
         let lang = match self.language.as_str() {
             "ru" | "rus" => "Русский",
-            "en" | "eng" => "Английский",
-            "ja" | "jpn" => "Японский",
-            "es" | "spa" => "Испанский",
-            "fr" | "fra" | "fre" => "Французский",
-            "uk" | "ukr" => "Украинский",
-            "de" | "ger" | "deu" => "Немецкий",
-            "it" | "ita" => "Итальянский",
-            "zh" | "chi" | "zho" => "Китайский",
-            "ko" | "kor" => "Корейский",
-            "tr" | "tur" => "Турецкий",
-            "pt" | "por" => "Португальский",
+            "en" | "eng" => crate::t("Английский"),
+            "ja" | "jpn" => crate::t("Японский"),
+            "es" | "spa" => crate::t("Испанский"),
+            "fr" | "fra" | "fre" => crate::t("Французский"),
+            "uk" | "ukr" => crate::t("Украинский"),
+            "de" | "ger" | "deu" => crate::t("Немецкий"),
+            "it" | "ita" => crate::t("Итальянский"),
+            "zh" | "chi" | "zho" => crate::t("Китайский"),
+            "ko" | "kor" => crate::t("Корейский"),
+            "tr" | "tur" => crate::t("Турецкий"),
+            "pt" | "por" => crate::t("Португальский"),
             "und" => "",
             other => other,
         };
         match (lang, self.title.trim()) {
-            ("", "") => format!("Дорожка {}", index + 1),
+            ("", "") => crate::tf!("Дорожка {}", index + 1),
             ("", t) => t.into(),
             (l, t) if t.is_empty() || l.to_lowercase() == t.to_lowercase() => l.into(),
             (l, t) => format!("{l} · {t}"),
@@ -100,9 +100,9 @@ impl Number {
     };
     pub fn stamp(self) -> String {
         match (self.season, self.episode) {
-            (0, 0) => "Фильм".into(),
-            (0, e) => format!("Спецвыпуск {e}"),
-            (s, e) => format!("С{s} · Э{e}"),
+            (0, 0) => crate::t("Фильм").into(),
+            (0, e) => crate::tf!("Спецвыпуск {e}"),
+            (s, e) => crate::tf!("С{s} · Э{e}"),
         }
     }
 }
@@ -203,10 +203,10 @@ pub struct Title {
 impl Title {
     pub fn kind(&self) -> &'static str {
         match (self.anime, self.series) {
-            (true, true) => "Аниме",
-            (true, false) => "Аниме-фильм",
-            (false, true) => "Сериал",
-            _ => "Фильм",
+            (true, true) => crate::t("Аниме"),
+            (true, false) => crate::t("Аниме-фильм"),
+            (false, true) => crate::t("Сериал"),
+            _ => crate::t("Фильм"),
         }
     }
     pub fn first(&self) -> Number {
@@ -311,7 +311,7 @@ impl Shelf {
         let path = Self::path();
         let data = store::read_user_json::<Vec<Title>>(&path);
         let error = (path.exists() && data.is_none())
-            .then(|| "Не удалось прочитать кинотеку. Исходный файл сохранён.".into());
+            .then(|| crate::t("Не удалось прочитать кинотеку. Исходный файл сохранён.").into());
         Self {
             titles: data.unwrap_or_default(),
             error,
@@ -351,7 +351,7 @@ impl Shelf {
                 self.error = None;
             }
             Err(e) => {
-                self.error = Some(format!(
+                self.error = Some(crate::tf!(
                     "Не удалось сохранить кинотеку. {}",
                     store::disk_hint(&e)
                 ))

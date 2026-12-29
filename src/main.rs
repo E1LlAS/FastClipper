@@ -22,6 +22,9 @@ mod ff;
 mod frame_ui;
 mod full_recording;
 mod history;
+mod i18n;
+use fc_locale::tf;
+use i18n::t;
 mod kick;
 mod library;
 mod live;
@@ -110,6 +113,9 @@ impl eframe::App for Root {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if !closing {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if !self.app.editor.seal_publications() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.app.notice_post_before_exit();
             } else {
                 self.app.editor.seal_exit();
                 // Do not process another click, a periodic write or a new job
@@ -205,12 +211,12 @@ fn open_profile_or_report(interactive: bool) -> Option<store::ProfileWriter> {
         Ok(writer) => Some(writer),
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
             report(
-                "Этот профиль FastClipper уже открыт. Закрой другое окно или используй отдельный профиль.",
+                crate::t("Этот профиль FastClipper уже открыт. Закрой другое окно или используй отдельный профиль."),
             );
             None
         }
         Err(err) => {
-            report(&format!("Не удалось открыть профиль FastClipper: {err}"));
+            report(&crate::tf!("Не удалось открыть профиль FastClipper: {err}"));
             None
         }
     }
@@ -231,9 +237,9 @@ fn window_advice(error: &str) -> &'static str {
     .iter()
     .any(|key| lowercase.contains(key))
     {
-        "Не удалось запустить графику FastClipper. Проверь драйвер видеокарты и запусти приложение на основном экране компьютера."
+        crate::t("Не удалось запустить графику FastClipper. Проверь драйвер видеокарты и запусти приложение на основном экране компьютера.")
     } else {
-        "Не удалось открыть окно FastClipper. Проверь подключение дисплея и повтори запуск в локальном сеансе Windows."
+        crate::t("Не удалось открыть окно FastClipper. Проверь подключение дисплея и повтори запуск в локальном сеансе Windows.")
     }
 }
 
@@ -306,7 +312,7 @@ fn main() -> eframe::Result {
             let mut message = advice.to_owned();
             if recorded {
                 let log = store::app_dir().join("logs").join("diagnostics.log");
-                message.push_str(&format!("\n\nЖурнал запуска\n{}", log.display()));
+                message.push_str(&crate::tf!("\n\nЖурнал запуска\n{}", log.display()));
             }
             startup_error(&message);
         }

@@ -89,11 +89,11 @@ impl Links {
     }
     fn accept(&mut self, owner: &Streamer, all: &[Streamer], row: Streamer) {
         if !Self::available(&owner.login, &row.login, all) {
-            self.message = "Канал уже связан с другой карточкой. Сначала отвяжи его там.".into();
+            self.message = crate::t("Канал уже связан с другой карточкой. Сначала отвяжи его там.").into();
             return;
         }
         if Some(kick::site(&row.login)) != self.site {
-            self.message = "Проверь площадку и ссылку.".into();
+            self.message = crate::t("Проверь площадку и ссылку.").into();
             return;
         }
         if let Some(i) = SITES.iter().position(|&s| s == kick::site(&row.login)) { self.errors[i] = None; }
@@ -120,7 +120,7 @@ impl Links {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
-                    self.message = "Не удалось проверить канал.".into();
+                    self.message = crate::t("Не удалось проверить канал.").into();
                 }
                 Err(TryRecvError::Empty) => ui
                     .ctx()
@@ -132,14 +132,14 @@ impl Links {
             w::platform_icon(ui, &owner.login);
             let name = format!("{} · {}", kick::site(&owner.login), kick::slug(&owner.login));
             let existing = all.iter().any(|r| same_login(&r.login, &owner.login));
-            let action = if existing { "Отвязать" } else { "Убрать" };
+            let action = if existing { crate::t("Отвязать") } else { crate::t("Убрать") };
             let width = (ui.available_width() - w::button_width(ui, action) - 16.).max(60.);
             ui.allocate_ui_with_layout(vec2(width, w::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
             });
             if !self.rows.is_empty() {
                 drop_first = w::button(ui,p,action,Kind::Soft)
-                    .on_hover_text(if existing { "Канал останется отдельной карточкой" } else { "Не добавлять этот канал" }).clicked();
+                    .on_hover_text(if existing { crate::t("Канал останется отдельной карточкой") } else { crate::t("Не добавлять этот канал") }).clicked();
             }
         });
         if drop_first {
@@ -152,7 +152,7 @@ impl Links {
             w::wrap(
                 ui,
                 p,
-                "Это отдельный эфир YouTube. Чтобы связать площадки, добавь канал по ссылке на его страницу.",
+                crate::t("Это отдельный эфир YouTube. Чтобы связать площадки, добавь канал по ссылке на его страницу."),
                 w::T_HINT,
                 true,
             );
@@ -163,9 +163,9 @@ impl Links {
             ui.horizontal(|ui| {
                 let existing = all.iter().any(|v| same_login(&v.login, &s.login));
                 let action = if existing {
-                    "Отвязать"
+                    crate::t("Отвязать")
                 } else {
-                    "Убрать"
+                    crate::t("Убрать")
                 };
                 w::platform_icon(ui, &s.login);
                 let width = (ui.available_width() - w::button_width(ui, action) - 16.).max(60.);
@@ -174,7 +174,7 @@ impl Links {
                     ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
                 });
                 if w::button(ui, p, action, Kind::Soft)
-                    .on_hover_text(if existing { "Канал останется отдельной карточкой" } else { "Не добавлять этот канал" })
+                    .on_hover_text(if existing { crate::t("Канал останется отдельной карточкой") } else { crate::t("Не добавлять этот канал") })
                     .clicked()
                 {
                     remove = Some(i);
@@ -188,7 +188,7 @@ impl Links {
             w::wrap(
                 ui,
                 p,
-                "У площадок общие настройки эфира. Слежение можно включать отдельно.",
+                crate::t("У площадок общие настройки эфира. Слежение можно включать отдельно."),
                 w::T_HINT,
                 true,
             );
@@ -197,7 +197,7 @@ impl Links {
             let busy = self.pending.is_some();
             let mut check = false;
             let mut cancel = false;
-            let hint = format!("{selected} · ник или ссылка на канал");
+            let hint = crate::tf!("{selected} · ник или ссылка на канал");
             let r = w::input_row(ui, p, &mut self.input, &hint, |ui| {
                 cancel = w::button(ui, p, "Отмена", Kind::Ghost).clicked();
                 ui.add_enabled_ui(!busy, |ui| {
@@ -220,7 +220,7 @@ impl Links {
                     } else {
                         let (tx, rx) = crossbeam_channel::bounded(1);
                         self.pending = Some(rx);
-                        self.message = "Проверяю канал…".into();
+                        self.message = crate::t("Проверяю канал…").into();
                         let ctx = ui.ctx().clone();
                         std::thread::spawn(move || {
                             let result = match twitch::user_info(&login) {
@@ -231,8 +231,8 @@ impl Links {
                                     watch: true,
                                     ..Default::default()
                                 }),
-                                Ok(None) => Err(format!("Канал на {selected} не найден.")),
-                                Err(_) => Err(format!(
+                                Ok(None) => Err(crate::tf!("Канал на {selected} не найден.")),
+                                Err(_) => Err(crate::tf!(
                                     "Не удалось проверить канал на {selected}. Попробуй ещё раз."
                                 )),
                             };
@@ -242,9 +242,9 @@ impl Links {
                     }
                 } else {
                     self.message = if selected == "YouTube" {
-                        "Укажи @ник или ссылку на канал YouTube. Ссылку на отдельный эфир можно добавить в основном списке.".into()
+                        crate::t("Укажи @ник или ссылку на канал YouTube. Ссылку на отдельный эфир можно добавить в основном списке.").into()
                     } else {
-                        format!("Укажи ник или ссылку на канал {selected}.")
+                        crate::tf!("Укажи ник или ссылку на канал {selected}.")
                     };
                 }
             }

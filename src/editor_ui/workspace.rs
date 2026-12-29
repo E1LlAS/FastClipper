@@ -78,11 +78,11 @@ impl EditorUi {
                 w::title(
                     ui,
                     p,
-                    "Открой клип двойным нажатием в «Клипах» или «Видео»",
+                    crate::t("Открой клип двойным нажатием в «Клипах» или «Видео»"),
                     w::T_TITLE,
                 );
                 ui.add_space(6.0);
-                w::label(ui, p, "Или дважды кликни по клипу в списке.", w::T_TEXT, true);
+                w::label(ui, p, crate::t("Или дважды кликни по клипу в списке."), w::T_TEXT, true);
             });
             return;
         }
@@ -241,12 +241,14 @@ impl EditorUi {
             for (i, &label) in TOOLS.iter().enumerate() {
                 let (r, resp) = rail.allocate_exact_size(vec2(width - 6., h), egui::Sense::click());
                 let active = self.tool == i && !self.output_options;
+                let glyph = w::icon_for(label).unwrap_or('\u{e3b4}');
+                let tooltip = crate::t(label);
+                let caption = if i == 4 { crate::t("Фон") } else { tooltip };
                 resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), active, label)
+                    egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), active, tooltip)
                 });
                 if p.glass {
                     let (at, color) = w::glass_nav(&rail, p, r, &resp, active);
-                    let glyph = w::icon_for(label).unwrap_or('\u{e3b4}');
                     w::icon_hover_for(
                         &rail,
                         at - vec2(0., 8.5),
@@ -260,7 +262,7 @@ impl EditorUi {
                         rail.painter(),
                         at + vec2(0., 12.5),
                         egui::Align2::CENTER_CENTER,
-                        if i == 4 { "Фон" } else { label },
+                        caption,
                         w::fb(12.),
                         color,
                     );
@@ -277,7 +279,6 @@ impl EditorUi {
                         paint.rect_filled(r.shrink(down), 10, p.soft_hover.gamma_multiply(k * 0.67));
                     }
                     let color = if active || k > 0. { p.text } else { p.muted };
-                    let glyph = w::icon_for(label).unwrap_or('\u{e3b4}');
                     w::icon_hover_for(
                         &rail,
                         r.center() - vec2(0., 9.),
@@ -291,14 +292,14 @@ impl EditorUi {
                         paint,
                         r.center() + vec2(0., 13.),
                         egui::Align2::CENTER_CENTER,
-                        if i == 4 { "Фон" } else { label },
+                        caption,
                         w::fb(12.),
                         color,
                     );
                 }
                 if resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(label)
+                    .on_hover_text(tooltip)
                     .clicked()
                 {
                     self.set_tool(i, now);
@@ -353,8 +354,8 @@ impl EditorUi {
         let mut input = draw_child(&mut frame, "source", source);
         let mut output = draw_child(&mut frame, "result", result);
         for (ui, title, index) in [
-            (&mut input, "Исходник", 0usize),
-            (&mut output, "Что получится", 1usize),
+            (&mut input, crate::t("Исходник"), 0usize),
+            (&mut output, crate::t("Что получится"), 1usize),
         ] {
             if self.hidden(index) {
                 continue;
@@ -467,7 +468,7 @@ impl EditorUi {
             ui.painter_at(area).text(
                 pos2(area.left() + 4., area.top() + 4.),
                 Align2::LEFT_TOP,
-                "Дорожки",
+                crate::t("Дорожки"),
                 w::f(11.),
                 p.text,
             );
@@ -565,7 +566,7 @@ impl EditorUi {
             let other =
                 self.exporting.is_some() && self.clip.as_ref().is_none_or(|clip| clip.id != self.export_id);
             if other {
-                w::wrap(ui, p, "Идёт экспорт другого клипа", w::T_HINT, true);
+                w::wrap(ui, p, crate::t("Идёт экспорт другого клипа"), w::T_HINT, true);
             }
             Self::export_status(ui, p, job.snapshot());
         } else if let Some(problem) = &self.export_error
@@ -588,15 +589,15 @@ impl EditorUi {
                 let (copy, queued) = w::clipboard_button(
                     ui,
                     p,
-                    "Скопировать диагностику",
+                    crate::t("Скопировать диагностику"),
                     true,
                     false,
                     || crate::diagnostics::recent().ok(),
                 );
                 if queued {
-                    self.say("Диагностика скопирована.");
+                    self.say(crate::t("Диагностика скопирована."));
                 } else if copy.clicked() {
-                    self.say("Не удалось прочитать файл диагностики.");
+                    self.say(crate::t("Не удалось прочитать файл диагностики."));
                 }
                 if w::button(ui, p, "Скрыть ошибку", Kind::Soft).clicked() {
                     self.export_error = None;
@@ -609,8 +610,8 @@ impl EditorUi {
             ui.horizontal_wrapped(|ui| {
                 w::label(ui, p, notice, w::T_HINT, true);
                 if ui
-                    .link("Настройки ускорения")
-                    .on_hover_text("Показать настройки видеокарты и совместимого FFmpeg")
+                    .link(crate::t("Настройки ускорения"))
+                    .on_hover_text(crate::t("Показать настройки видеокарты и совместимого FFmpeg"))
                     .clicked()
                 {
                     crate::app::request_gpu_settings(ui.ctx());
@@ -642,29 +643,29 @@ impl EditorUi {
                     ui,
                     p,
                     if state.stopping {
-                        "Останавливаю…"
+                        crate::t("Останавливаю…")
                     } else {
-                        "Завершаю…"
+                        crate::t("Завершаю…")
                     },
                     w::T_HINT,
                     true,
                 );
             } else if w::button(ui, p, "Остановить экспорт", Kind::Danger)
-                .on_hover_text("Исходное видео и правки останутся.")
+                .on_hover_text(crate::t("Исходное видео и правки останутся."))
                 .clicked()
             {
                 job.cancel();
             }
         } else {
             let folder = self.store.lock().unwrap().cfg.edited_root();
-            let label = format!(
+            let label = crate::tf!(
                 "Экспорт {}",
                 self.e.output.format.extension().to_ascii_uppercase()
             );
             let picker = |ui: &mut Ui, current: &mut store::ExportFormat| {
                 let (slot, arrow) = ui.allocate_exact_size(vec2(w::CTL_H, w::CTL_H), egui::Sense::click());
                 w::paint_named_button_frame(ui, p, slot, &arrow, "Формат файла", Kind::Soft, true);
-                let arrow = arrow.on_hover_text("Формат файла");
+                let arrow = arrow.on_hover_text(crate::t("Формат файла"));
                 crate::selftest::track_format_picker(ui.ctx(), arrow.rect.center());
                 let popup = egui::Popup::menu(&arrow)
                     .id(egui::Id::unique("export_container_picker"))
@@ -745,10 +746,10 @@ impl EditorUi {
                 picker(ui, &mut self.e.output.format);
             }
             if w::button(ui, p, &label, Kind::Accent)
-                .on_hover_text(format!(
+                .on_hover_text(crate::tf!(
                     "{}\n{}\nПапка экспорта · {}",
-                    self.keys.hint(KeyAction::Export, "Настроить экспорт"),
-                    self.keys.hint(KeyAction::Queue, "В очередь"),
+                    self.keys.hint(KeyAction::Export, crate::t("Настроить экспорт")),
+                    self.keys.hint(KeyAction::Queue, crate::t("В очередь")),
                     folder.display()
                 ))
                 .clicked()
@@ -758,16 +759,17 @@ impl EditorUi {
             if narrow {
                 picker(ui, &mut self.e.output.format);
             }
+            self.editor_share_button(ui, p);
             if self.exporting.is_none()
                 && let Some(file) = self.exported_file()
                 && w::button(ui, p, "В папке", Kind::Soft)
-                    .on_hover_text(format!("Показать готовый клип в Проводнике\n{file}"))
+                    .on_hover_text(crate::tf!("Показать готовый клип в Проводнике\n{file}"))
                     .clicked()
             {
                 if Path::new(file).is_file() {
                     crate::app::reveal(file);
                 } else {
-                    self.say("Файл не найден. Возможно, его переместили или удалили.");
+                    self.say(crate::t("Файл не найден. Возможно, его переместили или удалили."));
                 }
             }
         }
@@ -797,9 +799,9 @@ impl EditorUi {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 let back = w::button_dim(ui, p, "Отменить", Kind::Soft, undo, true)
-                    .on_hover_text(keys.hint(KeyAction::Undo, "Отменить последнее действие"));
+                    .on_hover_text(keys.hint(KeyAction::Undo, crate::t("Отменить последнее действие")));
                 let forward = w::button_dim(ui, p, "Вернуть", Kind::Soft, redo, true)
-                    .on_hover_text(keys.hint(KeyAction::Redo, "Вернуть отменённое действие"));
+                    .on_hover_text(keys.hint(KeyAction::Redo, crate::t("Вернуть отменённое действие")));
                 if back.clicked() && undo {
                     Some(KeyAction::Undo)
                 } else if forward.clicked() && redo {
@@ -909,7 +911,7 @@ impl EditorUi {
                         self.tool_panel(ui, p, (width - 24.).max(0.), now);
                     }
                     _ => {
-                        w::title(ui, p, "Что получится", w::T_HEAD);
+                        w::title(ui, p, crate::t("Что получится"), w::T_HEAD);
                         self.result_cell(ui, p, width, (height * 0.56).clamp(140., 370.), true);
                         self.output_controls(ui, p);
                     }
@@ -926,15 +928,8 @@ impl EditorUi {
         w::editor_tools_hover(ui, |ui| {
             let padding = (12. + (ui.available_width() - w::seg_width(ui, TOOLS)) / (2 * TOOLS.len()) as f32)
                 .clamp(4., 12.);
-            let short = [
-                "Рамки",
-                "Надписи",
-                "Субтитры",
-                "Медиа",
-                "Фон",
-                "Картинка",
-                "Размытие",
-            ];
+            // The segmented control translates labels after selecting their icons.
+            let short = ["Рамки", "Надписи", "Субтитры", "Медиа", "Фон", "Картинка", "Размытие"];
             let labels = if ui.available_width() < w::seg_width(ui, TOOLS) - 16. * TOOLS.len() as f32 {
                 &short[..]
             } else {
@@ -998,7 +993,7 @@ impl EditorUi {
     fn enlarge_button(&mut self, ui: &mut Ui, p: &Pal, view: usize) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if w::button(ui, p, "Увеличить превью", Kind::Soft)
-                .on_hover_text("Открыть большой кадр с инструментами справа. Esc вернёт к дорожкам.")
+                .on_hover_text(crate::t("Открыть большой кадр с инструментами справа. Esc вернёт к дорожкам."))
                 .clicked()
             {
                 self.preview_mode(Some(view));
@@ -1013,11 +1008,11 @@ impl EditorUi {
                 ui.horizontal(|ui| {
                     w::form_label(ui, p, "Инструмент", TOOL_LABEL, true);
                     egui::ComboBox::from_id_salt("expanded_tool")
-                        .selected_text(TOOLS[self.tool])
+                        .selected_text(crate::t(TOOLS[self.tool]))
                         .width(165.0)
                         .show_combo(ui, |ui| {
                             for (index, label) in TOOLS.iter().enumerate() {
-                                if ui.fc_choice(self.tool == index, *label).clicked() {
+                                if ui.fc_choice(self.tool == index, crate::t(label)).clicked() {
                                     self.set_tool(index, now);
                                     if index == BLUR_TOOL {
                                         self.tracks_preview = 1;
@@ -1063,7 +1058,7 @@ impl EditorUi {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w::button(ui, p, "К дорожкам", Kind::Soft)
-                    .on_hover_text("Вернуться в редактор · Esc")
+                    .on_hover_text(crate::t("Вернуться в редактор · Esc"))
                     .clicked()
                 {
                     self.preview_mode(None);
@@ -1078,12 +1073,12 @@ impl EditorUi {
         }
         screen.horizontal(|ui| {
             let play = if self.watching() {
-                "Пауза"
+                crate::t("Пауза")
             } else {
-                "Смотреть"
+                crate::t("Смотреть")
             };
             if w::button_sized(ui, p, play, Kind::Accent, 110.)
-                .on_hover_text(self.keys.hint(KeyAction::Play, "Смотреть или приостановить"))
+                .on_hover_text(self.keys.hint(KeyAction::Play, crate::t("Смотреть или приостановить")))
                 .clicked()
             {
                 self.toggle_play();
@@ -1236,7 +1231,7 @@ impl EditorUi {
                 }
                 resize
                     .on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical)
-                    .on_hover_text("Изменить высоту просмотра");
+                    .on_hover_text(crate::t("Изменить высоту просмотра"));
                 let selection = self.time_sel;
                 self.timeline_panel(ui, p, width);
                 self.timeline_pan(ui, p, width, self.timeline_zoom > 1.001);

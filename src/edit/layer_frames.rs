@@ -82,7 +82,7 @@ impl Edit {
                     let path = work.join(format!("txt{group}_{}.png", files.len()));
                     self.text_layer(ow, oh, &texts, &states)
                         .save(&path)
-                        .map_err(|e| format!("Не удалось сохранить слой надписей: {e}"))?;
+                        .map_err(|e| crate::tf!("Не удалось сохранить слой надписей: {e}"))?;
                     let p = format!("txt{group}_{}.png", files.len());
                     files.insert(key, p.clone());
                     p
@@ -110,10 +110,10 @@ impl Edit {
         }
         text += &format!(
             "file '{}'\noption framerate 30\n",
-            seq.last().ok_or("Не удалось собрать кадры надписей")?.0
+            seq.last().ok_or(crate::t("Не удалось собрать кадры надписей"))?.0
         );
         std::fs::write(&list, text).map_err(|e| {
-            format!(
+            crate::tf!(
                 "Не удалось записать список кадров надписей. {}",
                 crate::store::disk_hint(&e)
             )
@@ -135,7 +135,7 @@ impl Edit {
         if items.is_empty() {
             return Ok(None);
         }
-        let font = paint::font(&self.sub.font).ok_or("Не найден шрифт для субтитров.")?;
+        let font = paint::font(&self.sub.font).ok_or(crate::t("Не найден шрифт для субтитров."))?;
         let (cuts, pauses) = (self.cuts(), self.mapped_pauses());
         let mut seq: Vec<(String, i64)> = vec![];
         // Each phrase has a small set of distinct animation states. Keep only
@@ -152,7 +152,7 @@ impl Edit {
         let empty = work.join("sub_empty.png");
         RgbaImage::new(ow, self.sub_strip_h(ow))
             .save(&empty)
-            .map_err(|e| format!("Не удалось подготовить слой субтитров: {e}"))?;
+            .map_err(|e| crate::tf!("Не удалось подготовить слой субтитров: {e}"))?;
         let put = |seq: &mut Vec<(String, i64)>, p: &str, n: i64| {
             if n > 0 {
                 match seq.last_mut() {
@@ -179,7 +179,7 @@ impl Edit {
                 continue;
             }
             let plan = self.caption_plan(&font, &text, ow).ok_or_else(|| {
-                format!(
+                crate::tf!(
                     "Фраза №{} не помещается в кадре. Раздели её на несколько реплик или уменьши отступы.",
                     pi + 1
                 )
@@ -200,7 +200,7 @@ impl Edit {
                         next_file += 1;
                         self.paint_caption(&font, &plan, ow, st)
                             .save(&path)
-                            .map_err(|e| format!("Не удалось сохранить кадр субтитров: {e}"))?;
+                            .map_err(|e| crate::tf!("Не удалось сохранить кадр субтитров: {e}"))?;
                         x.insert(path.to_string_lossy().into_owned())
                     }
                 };
@@ -219,7 +219,7 @@ impl Edit {
         for (p, n) in &seq {
             let name = Path::new(p)
                 .file_name()
-                .ok_or("Нет имени кадра субтитров")?
+                .ok_or(crate::t("Нет имени кадра субтитров"))?
                 .to_string_lossy()
                 .to_string();
             count += *n;
@@ -232,13 +232,13 @@ impl Edit {
         }
         text += &format!(
             "file '{}'\noption framerate 30\n",
-            Path::new(&seq.last().ok_or("Не удалось собрать кадры субтитров")?.0)
+            Path::new(&seq.last().ok_or(crate::t("Не удалось собрать кадры субтитров"))?.0)
                 .file_name()
-                .ok_or("Нет имени последнего кадра субтитров")?
+                .ok_or(crate::t("Нет имени последнего кадра субтитров"))?
                 .to_string_lossy()
         );
         std::fs::write(&list, text).map_err(|e| {
-            format!(
+            crate::tf!(
                 "Не удалось записать список кадров субтитров. {}",
                 crate::store::disk_hint(&e)
             )

@@ -172,7 +172,7 @@ fn guard(release: &Release, trust: Trust<'_>, path: &Path, record: bool) -> R<()
         return Err(INVALID.into());
     }
     store::write_json(path, signed)
-        .map_err(|_| "Не удалось сохранить подтверждение сборки. Обновление отложено.".into())
+        .map_err(|_| crate::t("Не удалось сохранить подтверждение сборки. Обновление отложено.").into())
 }
 fn history() -> std::path::PathBuf {
     store::app_dir().join(format!("update-highest-{VERSION}.json"))

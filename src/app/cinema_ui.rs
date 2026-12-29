@@ -323,7 +323,7 @@ impl State {
             "Название, ссылка на Кинопоиск или IMDb",
             |ui| {
                 folder = w::button(ui, p, "Из папки", Kind::Soft)
-                    .on_hover_text("Определить сезоны и серии по именам файлов")
+                    .on_hover_text(crate::t("Определить сезоны и серии по именам файлов"))
                     .clicked();
                 let busy = self.search_job.is_some();
                 go = w::button(ui, p, if busy { "Ищу…" } else { "Найти" }, Kind::Accent).clicked();
@@ -346,13 +346,13 @@ impl State {
         }
         if folder
             && let Some(root) = rfd::FileDialog::new()
-                .set_title("Папка с сериями")
+                .set_title(crate::t("Папка с сериями"))
                 .pick_folder()
         {
             let name = root
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("Сериал");
+                .unwrap_or(crate::t("Сериал"));
             let title = import::local(name, &root, true);
             let title = ed.shelf.get(&title.id).cloned().unwrap_or(title);
             let n = title.current();
@@ -371,9 +371,9 @@ impl State {
                     ui,
                     p,
                     if self.search_job.is_some() {
-                        "Ищу фильмы и сериалы…"
+                        crate::t("Ищу фильмы и сериалы…")
                     } else {
-                        "Открываю карточку…"
+                        crate::t("Открываю карточку…")
                     },
                     w::T_TEXT,
                     true,
@@ -404,9 +404,9 @@ impl State {
                     ui,
                     p,
                     if saved {
-                        "Моя кинотека"
+                        crate::t("Моя кинотека")
                     } else {
-                        "Результаты поиска"
+                        crate::t("Результаты поиска")
                     },
                     w::T_TITLE,
                 );
@@ -477,7 +477,7 @@ impl State {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if shelf.get(&t.id).is_some() {
                     if w::button(ui, p, "Из кинотеки", Kind::Soft)
-                        .on_hover_text("Убрать карточку, сохранив файлы и черновики")
+                        .on_hover_text(crate::t("Убрать карточку, сохранив файлы и черновики"))
                         .clicked()
                     {
                         self.confirm_remove = true;
@@ -503,7 +503,7 @@ impl State {
                 w::label(
                     ui,
                     p,
-                    "Убрать из кинотеки? Файлы и монтаж останутся.",
+                    crate::t("Убрать из кинотеки? Файлы и монтаж останутся."),
                     w::T_TEXT,
                     false,
                 );
@@ -535,7 +535,7 @@ impl State {
                 if self.details_job.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        w::label(ui, p, "Обновляю список серий…", w::T_TEXT, true);
+                        w::label(ui, p, crate::t("Обновляю список серий…"), w::T_TEXT, true);
                     });
                 } else {
                     self.source_panel(ui, p, shelf, &mut t, eng);
@@ -558,7 +558,7 @@ impl State {
         if self.scan.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                w::label(ui, p, "Сверяю номера серий…", w::T_TEXT, true);
+                w::label(ui, p, crate::t("Сверяю номера серий…"), w::T_TEXT, true);
             });
             return;
         }
@@ -572,7 +572,7 @@ impl State {
                     self.set_number(ui.ctx(), t, n);
                 }
                 if w::button(ui, p, "Другая серия", Kind::Soft)
-                    .on_hover_text("Указать номер, которого нет в списке")
+                    .on_hover_text(crate::t("Указать номер, которого нет в списке"))
                     .clicked()
                 {
                     self.new_number = Some(Number {
@@ -583,9 +583,9 @@ impl State {
             });
             if let Some(mut n) = self.new_number {
                 ui.horizontal_wrapped(|ui| {
-                    w::label(ui, p, "Сезон", w::T_TEXT, true);
+                    w::label(ui, p, crate::t("Сезон"), w::T_TEXT, true);
                     crate::w::number(ui,egui::DragValue::new(&mut n.season).range(0..=999));
-                    w::label(ui, p, "Серия", w::T_TEXT, true);
+                    w::label(ui, p, crate::t("Серия"), w::T_TEXT, true);
                     crate::w::number(ui,egui::DragValue::new(&mut n.episode).range(1..=9999));
                     self.new_number = Some(n);
                     if w::button(ui, p, "Выбрать", Kind::Soft).clicked() {
@@ -612,20 +612,20 @@ impl State {
                 crate::w::number(ui,
                     egui::DragValue::new(&mut self.minutes)
                         .range(0..=999)
-                        .suffix(" мин"),
+                        .suffix(crate::t(" мин")),
                 );
                 let min = if self.minutes == 0 { 1 } else { 0 };
                 crate::w::number(ui,
                     egui::DragValue::new(&mut self.seconds)
                         .range(min..=59)
-                        .suffix(" с"),
+                        .suffix(crate::t(" с")),
                 );
             }
             if busy {
                 w::label(
                     ui,
                     p,
-                    "Дождись завершения обработки или нажми «Стоп».",
+                    crate::t("Дождись завершения обработки или нажми «Стоп»."),
                     w::T_HINT,
                     true,
                 );
@@ -633,7 +633,7 @@ impl State {
                 w::label(
                     ui,
                     p,
-                    "Части появятся в «Видео → Исходные».",
+                    crate::t("Части появятся в «Видео → Исходные»."),
                     w::T_HINT,
                     true,
                 );
@@ -644,11 +644,11 @@ impl State {
         let connected = t.get(self.number).filter(|e| e.connected());
         if let Some(ep) = connected {
             let action = if seconds.is_some() {
-                "Нарезать".into()
+                crate::t("Нарезать").into()
             } else if ep.position >= 1. {
-                format!("В редактор с {}", fmt_len(ep.position))
+                crate::tf!("В редактор с {}", fmt_len(ep.position))
             } else {
-                "В редактор".to_owned()
+                crate::t("В редактор").to_owned()
             };
             ui.horizontal_wrapped(|ui| {
                 if w::button_dim(ui, p, &action, Kind::Accent, !busy, false).clicked() {
@@ -713,12 +713,12 @@ impl State {
                 !busy,
                 false,
             )
-            .on_hover_text("Открыть файл без копирования")
+            .on_hover_text(crate::t("Открыть файл без копирования"))
             .clicked()
                 && !busy
                 && let Some(file) = rfd::FileDialog::new()
                     .set_title(t.label(self.number))
-                    .add_filter("Видео", import::EXTENSIONS)
+                    .add_filter(crate::t("Видео"), import::EXTENSIONS)
                     .pick_file()
             {
                 open_source(
@@ -733,7 +733,7 @@ impl State {
                 && w::button_dim(ui, p, "Папка с сериями", Kind::Soft, !busy, false).clicked()
                 && !busy
                 && let Some(root) = rfd::FileDialog::new()
-                    .set_title("Папка с сериями")
+                    .set_title(crate::t("Папка с сериями"))
                     .pick_folder()
             {
                 self.scan_folder(ui.ctx(), root);
@@ -758,7 +758,7 @@ impl State {
                     Err(msg) => self.source_error = msg.to_owned(),
                 }
             }
-            w::wrap(ui, p, "По ссылке видео скачается целиком.", w::T_HINT, true);
+            w::wrap(ui, p, crate::t("По ссылке видео скачается целиком."), w::T_HINT, true);
         } else if self.offer_job.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -766,9 +766,9 @@ impl State {
                     ui,
                     p,
                     if t.series {
-                        "Ищу серию и озвучки…"
+                        crate::t("Ищу серию и озвучки…")
                     } else {
-                        "Ищу фильм и озвучки…"
+                        crate::t("Ищу фильм и озвучки…")
                     },
                     w::T_TEXT,
                     true,
@@ -779,9 +779,9 @@ impl State {
             if let Some(other) = offer.other_provider() {
                 ui.add_enabled_ui(!busy, |ui| {
                     egui::ComboBox::from_id_salt(("cinema_provider", &t.id, self.number))
-                        .selected_text(format!("Источник: {}", offer.provider.label()))
+                        .selected_text(crate::tf!("Источник: {}", offer.provider.label()))
                         .show_combo(ui, |ui| {
-                            ui.fc_choice(true, offer.provider.label()).on_hover_text("Текущий источник");
+                            ui.fc_choice(true, offer.provider.label()).on_hover_text(crate::t("Текущий источник"));
                             switch = ui.fc_choice(false, other.label()).clicked();
                         });
                 });
@@ -804,7 +804,7 @@ impl State {
             } else if alternative_help {
                 if let Some(file) = rfd::FileDialog::new()
                     .set_title(t.label(self.number))
-                    .add_filter("Видео", import::EXTENSIONS)
+                    .add_filter(crate::t("Видео"), import::EXTENSIONS)
                     .pick_file()
                 {
                     open_source(eng, t, self.number, file.to_string_lossy().into_owned(), seconds);
@@ -834,12 +834,12 @@ impl State {
             .iter()
             .find(|(n, _)| available(*n))
             .map(|(n, _)| *n);
-        w::title(ui, p, "Серии из папки", w::T_HEAD);
+        w::title(ui, p, crate::t("Серии из папки"), w::T_HEAD);
         let exists = batch.files.len() - count;
         w::wrap(
             ui,
             p,
-            format!(
+            crate::tf!(
                 "Новых серий — {count}. Уже добавлено — {exists}. Несколько вариантов — {}. Пропущено — {}.",
                 batch.ambiguous, batch.skipped
             ),
@@ -850,14 +850,14 @@ impl State {
             warning(
                 ui,
                 p,
-                "В папке больше 10 000 элементов. Проверь остальные папки отдельно.",
+                crate::t("В папке больше 10 000 элементов. Проверь остальные папки отдельно."),
             );
         }
         if count == 0 {
             w::wrap(
                 ui,
                 p,
-                "Обозначь сезон и серию в имени файла, например S02E03.mkv. Файлы с одинаковым номером можно добавить вручную.",
+                crate::t("Обозначь сезон и серию в имени файла, например S02E03.mkv. Файлы с одинаковым номером можно добавить вручную."),
                 w::T_TEXT,
                 true,
             );
@@ -870,7 +870,7 @@ impl State {
                     ui.horizontal(|ui| {
                         w::label(ui, p, n.stamp(), w::T_TEXT, false);
                         if !available(*n) {
-                            w::label(ui, p, "Уже есть", w::T_HINT, true);
+                            w::label(ui, p, crate::t("Уже есть"), w::T_HINT, true);
                         }
                         short(ui, p, &source_name(file), ui.available_width() - 3., false);
                     });
@@ -882,14 +882,14 @@ impl State {
             apply = w::button_dim(
                 ui,
                 p,
-                &format!("Добавить ({count})"),
+                &crate::tf!("Добавить ({count})"),
                 Kind::Accent,
                 count > 0,
                 false,
             )
             .clicked();
             cancel = w::button(ui, p, "Отмена", Kind::Soft).clicked();
-            w::label(ui, p, "Файлы останутся на месте.", w::T_HINT, true);
+            w::label(ui, p, crate::t("Файлы останутся на месте."), w::T_HINT, true);
         });
         if apply
             && let Some(first) = first
@@ -952,7 +952,7 @@ impl State {
                     .map(|r| r.label())
                     .unwrap_or_default();
                 if w::button(ui, p, "Источник", Kind::Soft)
-                    .on_hover_text("Выбрать озвучку, отрывок, файл или ссылку")
+                    .on_hover_text(crate::t("Выбрать озвучку, отрывок, файл или ссылку"))
                     .clicked()
                 {
                     sheet = true;
@@ -962,34 +962,34 @@ impl State {
                 }
             }
             if multi {
-                w::label(ui, p, "Озвучка", w::T_TEXT, true);
+                w::label(ui, p, crate::t("Озвучка"), w::T_TEXT, true);
                 voice_picker(ui, ed);
             } else if current.is_some() {
                 let reason = if ed.voices.is_empty() {
-                    "В открытом файле не найдено звуковых дорожек."
+                    crate::t("В открытом файле не найдено звуковых дорожек.")
                 } else {
-                    "В открытом файле только одна дорожка. Онлайн-загрузка сохраняет выбранную озвучку."
+                    crate::t("В открытом файле только одна дорожка. Онлайн-загрузка сохраняет выбранную озвучку.")
                 };
-                sheet |= w::feature_button_help(ui, p, "Озвучка", Kind::Soft,
-                    Some((reason, "Открыть выбор источника"))).1;
+                sheet |= w::feature_button_help(ui, p, crate::t("Озвучка"), Kind::Soft,
+                    Some((reason, crate::t("Открыть выбор источника")))).1;
             }
             if current.is_some() {
                 let missing = if !self.chapter_cues.is_empty() {
                     None
                 } else if self.chapter_job.is_some() {
-                    Some(("Проверяю главы в открытом видео.", "Открыть выбор источника"))
+                    Some((crate::t("Проверяю главы в открытом видео."), crate::t("Открыть выбор источника")))
                 } else if self.repeat_job.is_some() {
-                    Some(("Сравниваю локальные серии. Пропуск пока недоступен.", "Открыть выбор источника"))
+                    Some((crate::t("Сравниваю локальные серии. Пропуск пока недоступен."), crate::t("Открыть выбор источника")))
                 } else if !self.repeat_cues.is_empty() {
-                    Some(("Сначала проверь предложенные повторы и подтверди пропуск.", "Открыть выбор источника"))
+                    Some((crate::t("Сначала проверь предложенные повторы и подтверди пропуск."), crate::t("Открыть выбор источника")))
                 } else {
-                    Some(("Нет подписанных глав заставки или титров в открытом видео.", "Открыть выбор источника"))
+                    Some((crate::t("Нет подписанных глав заставки или титров в открытом видео."), crate::t("Открыть выбор источника")))
                 };
                 if missing.is_none() {
                     w::check(ui,p,&mut self.skip_chapters, "Пропуск заставок и титров")
-                        .on_hover_text("Только при просмотре. Границы отрывка и экспорт не меняются.");
+                        .on_hover_text(crate::t("Только при просмотре. Границы отрывка и экспорт не меняются."));
                 } else {
-                    sheet |= w::feature_button_help(ui, p, "Пропуск заставок и титров", Kind::Soft, missing).1;
+                    sheet |= w::feature_button_help(ui, p, crate::t("Пропуск заставок и титров"), Kind::Soft, missing).1;
                 }
                 if self.chapter_cues.is_empty() && self.chapter_job.is_none()
                     && let Some(key) = current.as_ref()
@@ -997,12 +997,12 @@ impl State {
                 {
                     if self.repeat_job.is_some() {
                         ui.spinner();
-                        sheet |= w::feature_button_help(ui, p, "Поиск повторов в сериях", Kind::Soft,
-                            Some(("Сравнение локальных серий уже запущено.", "Открыть выбор источника"))).1;
+                        sheet |= w::feature_button_help(ui, p, crate::t("Поиск повторов в сериях"), Kind::Soft,
+                            Some((crate::t("Сравнение локальных серий уже запущено."), crate::t("Открыть выбор источника")))).1;
                     } else if !self.repeat_cues.is_empty() {
                         for i in 0..self.repeat_cues.len() {
                             let cue = self.repeat_cues[i];
-                            ui.label(format!("Повтор: {}–{}", fmt_offset(cue.start), fmt_offset(cue.end)));
+                            ui.label(crate::tf!("Повтор: {}–{}", fmt_offset(cue.start), fmt_offset(cue.end)));
                             if w::button(ui, p, "Проверить", Kind::Soft).clicked() {
                                 ed.preview_cinema_cue(cue.start);
                             }
@@ -1026,10 +1026,10 @@ impl State {
                         let peers: Vec<_> = peers.into_iter().map(|(_, p)| p)
                             .filter(|p| seen.insert(p.clone())).take(16).collect();
                         let missing = (peers.len() < 2).then_some((
-                            "Подключи ещё две разные серии этого сезона как локальные файлы.",
-                            "Открыть выбор источника",
+                            crate::t("Подключи ещё две разные серии этого сезона как локальные файлы."),
+                            crate::t("Открыть выбор источника"),
                         ));
-                        let (search, help) = w::feature_button_help(ui, p, "Поиск повторов в сериях", Kind::Soft, missing);
+                        let (search, help) = w::feature_button_help(ui, p, crate::t("Поиск повторов в сериях"), Kind::Soft, missing);
                         sheet |= help;
                         if missing.is_none() && search.clicked() {
                             let source = PathBuf::from(&self.chapter_source);
@@ -1124,9 +1124,9 @@ fn part_seconds(index: usize, minutes: u32, seconds: u32) -> Option<u32> {
 
 fn action_label(parts: Option<u32>) -> &'static str {
     if parts.is_some() {
-        "Нарезать"
+        crate::t("Нарезать")
     } else {
-        "В редактор"
+        crate::t("В редактор")
     }
 }
 
@@ -1176,7 +1176,7 @@ fn online_controls(
                     );
                     if offer.voices.len() > 1 {
                         ui.add_space(w::GAP_S);
-                        w::label(ui, p, "Озвучка", w::T_TEXT, true);
+                        w::label(ui, p, crate::t("Озвучка"), w::T_TEXT, true);
                         egui::ComboBox::from_id_salt(("remote_voice", &t.id))
                             .width(200.)
                             .truncate()
@@ -1184,7 +1184,7 @@ fn online_controls(
                                 offer
                                     .voices
                                     .get(selection.voice)
-                                    .map_or("Выбрать", String::as_str),
+                                    .map_or(crate::t("Выбрать"), String::as_str),
                             )
                             .show_combo(ui, |ui| {
                                 for (i, v) in offer.voices.iter().enumerate() {
@@ -1198,12 +1198,12 @@ fn online_controls(
                             });
                     } else {
                         let reason = offer.voices.first().map_or_else(
-                            || "Поставщик не указал отдельных озвучек для этой серии или фильма.".into(),
-                            |voice| format!("Поставщик вернул только одну озвучку: {voice}."),
+                            || crate::t("Поставщик не указал отдельных озвучек для этой серии или фильма.").into(),
+                            |voice| crate::tf!("Поставщик вернул только одну озвучку: {voice}."),
                         );
-                        let action = if offer.other_provider().is_some() { "Проверить другой источник" }
-                            else { "Выбрать локальный файл" };
-                        help |= w::feature_button_help(ui, p, "Озвучка", Kind::Soft, Some((&reason, action))).1;
+                        let action = if offer.other_provider().is_some() { crate::t("Проверить другой источник") }
+                            else { crate::t("Выбрать локальный файл") };
+                        help |= w::feature_button_help(ui, p, crate::t("Озвучка"), Kind::Soft, Some((&reason, action))).1;
                     }
                 });
                 ui.add_space(w::GAP_S);
@@ -1226,7 +1226,7 @@ fn online_controls(
                         selection.range = (mode == 1).then_some((0., 60_f64.min(offer.duration)));
                     }
                     if let Some((a, b)) = &mut selection.range {
-                        w::label(ui, p, "С", w::T_TEXT, true);
+                        w::label(ui, p, crate::t("С"), w::T_TEXT, true);
                         let before = *b - *a;
                         let start = crate::w::number(ui,
                             w::time_field(a, 1)
@@ -1236,8 +1236,8 @@ fn online_controls(
                         if start.changed() && *a + 0.5 > *b {
                             *b = (*a + before.max(0.5)).min(offer.duration);
                         }
-                        start.on_hover_text("Введи время, например 1:15:30");
-                        w::label(ui, p, "до", w::T_TEXT, true);
+                        start.on_hover_text(crate::t("Введи время, например 1:15:30"));
+                        w::label(ui, p, crate::t("до"), w::T_TEXT, true);
                         crate::w::number(ui,
                             w::time_field(b, 1)
                                 .speed(0.25)
@@ -1262,20 +1262,20 @@ fn online_controls(
                         false,
                     )
                     .on_hover_text(if parts.is_some() {
-                        "Скачать и разделить выбранное видео на клипы"
+                        crate::t("Скачать и разделить выбранное видео на клипы")
                     } else {
-                        "Скачать выбранное видео с озвучкой и открыть в редакторе"
+                        crate::t("Скачать выбранное видео с озвучкой и открыть в редакторе")
                     })
                     .clicked()
                         && valid
                         && !busy;
                     let mut amount = if selection.range.is_some() {
-                        format!("Загрузится отрывок · {}", fmt_offset(seconds))
+                        crate::tf!("Загрузится отрывок · {}", fmt_offset(seconds))
                     } else {
-                        "Загрузится вся запись".into()
+                        crate::t("Загрузится вся запись").into()
                     };
                     if let Some(len) = parts {
-                        amount.push_str(&format!(
+                        amount.push_str(&crate::tf!(
                             " · Частей: {}",
                             crate::engine::slice_count(seconds, len)
                         ));
@@ -1283,9 +1283,9 @@ fn online_controls(
                     if offer.bandwidth > 0 {
                         let mb = seconds * offer.bandwidth as f64 / 8_000_000.;
                         let size = if mb > 1000. {
-                            format!("{:.1} ГБ", mb / 1000.)
+                            crate::tf!("{:.1} ГБ", mb / 1000.)
                         } else {
-                            format!("{:.0} МБ", mb.max(1.))
+                            crate::tf!("{:.0} МБ", mb.max(1.))
                         };
                         amount.push_str(&format!("  ·  ≈ {size}"));
                     }
@@ -1355,15 +1355,15 @@ fn finish_source(
 fn video_link(input: &str) -> Result<String, &'static str> {
     let s = input.trim();
     if catalog::title_link(s).is_some() {
-        return Err("Это карточка. Для редактора нужна ссылка на само видео.");
+        return Err(crate::t("Это карточка. Для редактора нужна ссылка на само видео."));
     }
-    let u = url::Url::parse(s).map_err(|_| "Вставь полную ссылку на видео.")?;
+    let u = url::Url::parse(s).map_err(|_| crate::t("Вставь полную ссылку на видео."))?;
     if !matches!(u.scheme(), "http" | "https")
         || !u.has_host()
         || !u.username().is_empty()
         || u.password().is_some()
     {
-        return Err("Нужна ссылка HTTP или HTTPS без логина и пароля.");
+        return Err(crate::t("Нужна ссылка HTTP или HTTPS без логина и пароля."));
     }
     Ok(u.to_string())
 }

@@ -424,7 +424,7 @@ pub(crate) fn candidates(
     let _ai = crate::performance::acquire_ai(work.stop)?;
     let mut engine = Engine::open(settings.focus, work)?;
     check(work.stop)?;
-    (work.step)("Ищу людей на выбранном кадре…".into());
+    (work.step)(crate::t("Ищу людей на выбранном кадре…").into());
     let (w, h) = dimensions(e);
     // The chosen scope can extend beyond the current export trim.
     let at = at.clamp(0., (e.dur - 1. / 30.).max(0.));
@@ -452,7 +452,7 @@ pub(crate) fn candidates(
         1,
     )?
     .next(work.stop)?
-    .ok_or("Не удалось прочитать кадр. Перемести курсор.")?;
+    .ok_or(crate::t("Не удалось прочитать кадр. Перемести курсор."))?;
     let frame = (w, h, frame);
     let boxes: Vec<_> = engine
         .detect(&frame, view(e, slot, at, settings), work.stop)?
@@ -461,7 +461,7 @@ pub(crate) fn candidates(
         .collect();
     if boxes.is_empty() {
         return Err(
-            "На этом кадре цель не найдена. Передвинь курсор или смени режим поиска.".into(),
+            crate::t("На этом кадре цель не найдена. Передвинь курсор или смени режим поиска.").into(),
         );
     }
     Ok(Candidates {
@@ -610,16 +610,16 @@ pub(crate) fn analyze(
     clip_bounds(e, from, to)?;
     let slot = selection.slot;
     if selection.at < from || selection.at >= to || selection.focus != s.focus {
-        return Err("Выбери человека в границах обработки.".into());
+        return Err(crate::t("Выбери человека в границах обработки.").into());
     }
     let seed = describe(
         &selection.frame,
-        *selection.boxes.get(index).ok_or("Выбери человека.")?,
+        *selection.boxes.get(index).ok_or(crate::t("Выбери человека."))?,
         s.focus != Focus::Face,
     );
     let base0 = base(e, slot, selection.at)
         .filter(|r| rect_valid(*r))
-        .ok_or("В сцене нет этой рамки.")?;
+        .ok_or(crate::t("В сцене нет этой рамки."))?;
     let initial = target_crop(base0, view(e, slot, selection.at, s), seed.bounds, s);
     let _ai = crate::performance::acquire_ai(work.stop)?;
     let mut engine = Engine::open(s.focus, work)?;
@@ -666,10 +666,10 @@ pub(crate) fn analyze(
             cut,
             base: base(e, slot, at),
         });
-        work.progress(&format!("Слежение · {}", engine.device()), i + 1, total)?;
+        work.progress(&crate::tf!("Слежение · {}", engine.device()), i + 1, total)?;
     }
     if frames.is_empty() || frames.len() + 1 < total {
-        return Err("Видео оборвалось во время слежения.".into());
+        return Err(crate::t("Видео оборвалось во время слежения.").into());
     }
     let split = frames.partition_point(|f| f.at < selection.at);
     let frame_height_over_width = h as f64 / w as f64;
@@ -693,7 +693,7 @@ pub(crate) fn analyze(
         false,
     );
     if before + after == 0 {
-        return Err("Цель не удалось удержать. Выбери другой кадр или область.".into());
+        return Err(crate::t("Цель не удалось удержать. Выбери другой кадр или область.").into());
     }
     points.extend(right);
     // Keep still/turn/cut boundaries, drop only redundant linear samples.

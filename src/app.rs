@@ -93,9 +93,9 @@ impl ToastAction {
     fn label(&self) -> &'static str {
         match self {
             Self::Tab(label, _) => label,
-            Self::Replay(_) => "Открыть клип",
-            Self::ShowExport(_) => "В папке",
-            Self::RestoreObsButton => "Вернуть",
+            Self::Replay(_) => crate::t("Открыть клип"),
+            Self::ShowExport(_) => crate::t("В папке"),
+            Self::RestoreObsButton => crate::t("Вернуть"),
         }
     }
 }
@@ -217,8 +217,8 @@ impl TransferEstimate {
 pub(crate) fn download_size(bytes: u64) -> String {
     match bytes {
         0..=999_999 => history::bytes(bytes),
-        1_000_000..=999_999_999 => format!("{:.0} МБ", bytes as f64 / 1e6),
-        _ => format!("{:.1} ГБ", bytes as f64 / 1e9).replace('.', ","),
+        1_000_000..=999_999_999 => crate::tf!("{:.0} МБ", bytes as f64 / 1e6),
+        _ => crate::tf!("{:.1} ГБ", bytes as f64 / 1e9).replace('.', ","),
     }
 }
 
@@ -226,7 +226,7 @@ pub(crate) fn download_size(bytes: u64) -> String {
 /// Это не измеренный битрейт конкретной записи.
 pub(crate) fn audio_size_example(seconds: f64) -> String {
     let bytes = (seconds * 80_000. / 8.).ceil() as u64;
-    format!("≈ {} при 80 кбит/с", download_size(bytes))
+    crate::tf!("≈ {} при 80 кбит/с", download_size(bytes))
 }
 
 impl RecordingDlg {
@@ -249,11 +249,11 @@ impl RecordingDlg {
     fn voice_picker(&mut self, ui: &mut Ui, p: &Pal) {
         let Some(current) = self.analysis_track() else { return; };
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Дорожка анализа", w::T_TEXT, false);
+            w::label(ui, p, crate::t("Дорожка анализа"), w::T_TEXT, false);
             let label = |i: usize| {
                 let name = self.voices[i].label(i);
                 let number = i + 1;
-                if name == format!("Дорожка {number}") { name } else { format!("{number} · {name}") }
+                if name == crate::tf!("Дорожка {number}") { name } else { format!("{number} · {name}") }
             };
             let caption = label(current);
             let combo = egui::ComboBox::from_id_salt("recording_analysis_voice")
@@ -268,7 +268,7 @@ impl RecordingDlg {
                 }
             })
             .response
-            .on_hover_text(format!("{caption}\nЗвук для карты, поиска моментов и клипов из них"));
+            .on_hover_text(crate::tf!("{caption}\nЗвук для карты, поиска моментов и клипов из них"));
         });
     }
 
@@ -295,26 +295,26 @@ impl RecordingDlg {
 
     fn transfer_message(&self, result: Transfer) -> String {
         if result == Transfer::Cached {
-            return "Запись уже на компьютере. Скачивать заново не нужно.".into();
+            return crate::t("Запись уже на компьютере. Скачивать заново не нужно.").into();
         }
         if self.mode != 0 {
             return match result {
-                Transfer::Video { bytes, .. } => format!("Скачается вся запись ≈ {}", download_size(bytes)),
-                _ => "Скачается вся запись. Узнать размер не удалось.".into(),
+                Transfer::Video { bytes, .. } => crate::tf!("Скачается вся запись ≈ {}", download_size(bytes)),
+                _ => crate::t("Скачается вся запись. Узнать размер не удалось.").into(),
             };
         }
         let analysis = match &self.source {
-            RecordingSource::Twitch(_) if !self.cfg.use_audio => "чат",
-            RecordingSource::Twitch(_) if self.cfg.use_chat => "звук и чат",
-            RecordingSource::YouTube(_) if self.cfg.yt_chat && self.cfg.yt_chat_rect.is_some() => "видео для чтения чата",
-            RecordingSource::FileOrUrl(_) => "видео в низком качестве",
-            _ => "звук",
+            RecordingSource::Twitch(_) if !self.cfg.use_audio => crate::t("чат"),
+            RecordingSource::Twitch(_) if self.cfg.use_chat => crate::t("звук и чат"),
+            RecordingSource::YouTube(_) if self.cfg.yt_chat && self.cfg.yt_chat_rect.is_some() => crate::t("видео для чтения чата"),
+            RecordingSource::FileOrUrl(_) => crate::t("видео в низком качестве"),
+            _ => crate::t("звук"),
         };
         let Transfer::Video { bytes, duration } = result else {
-            return format!("Размер клипов пока неизвестен. Для анализа понадобится {analysis}.");
+            return crate::tf!("Размер клипов пока неизвестен. Для анализа понадобится {analysis}.");
         };
         let Some(length) = self.duration.or(duration).filter(|s| *s > 0. && s.is_finite()) else {
-            return format!("Размер зависит от найденных моментов. Для анализа понадобится {analysis}.");
+            return crate::tf!("Размер зависит от найденных моментов. Для анализа понадобится {analysis}.");
         };
         let count = self.cfg.vod_top;
         let per_clip = self.cfg.pre.saturating_add(self.cfg.post).max(1);
@@ -322,21 +322,21 @@ impl RecordingDlg {
             let probes=count.saturating_mul(5);
             let downloaded=f64::from(probes)*f64::from(per_clip);
             let probe_size=download_size((bytes as f64 * downloaded / length).ceil() as u64);
-            return format!("{probes} проб по {per_clip} с ≈ {probe_size} + {analysis}. Возможна повторная загрузка победителей.");
+            return crate::tf!("{probes} проб по {per_clip} с ≈ {probe_size} + {analysis}. Возможна повторная загрузка победителей.");
         }
         let requested = f64::from(count) * f64::from(per_clip);
         let selected = requested.min(length);
         let size = download_size((bytes as f64 * selected / length).ceil() as u64);
         let clips = if requested > length {
-            format!("До {} видео", fmt_len(length))
+            crate::tf!("До {} видео", fmt_len(length))
         } else {
-            let noun = if count % 10 == 1 && count % 100 != 11 { "клипе" } else { "клипах" };
-            format!("При {count} {noun} по {per_clip} с")
+            let noun = if count % 10 == 1 && count % 100 != 11 { crate::t("клипе") } else { crate::t("клипах") };
+            crate::tf!("При {count} {noun} по {per_clip} с")
         };
         if matches!(self.source, RecordingSource::YouTube(_)) && !(self.cfg.yt_chat && self.cfg.yt_chat_rect.is_some()) {
-            format!("{clips} ≈ {size} + звук {}.", audio_size_example(length))
+            crate::tf!("{clips} ≈ {size} + звук {}.", audio_size_example(length))
         } else {
-            format!("{clips} ≈ {size} + {analysis} для анализа.")
+            crate::tf!("{clips} ≈ {size} + {analysis} для анализа.")
         }
     }
 
@@ -350,12 +350,12 @@ impl RecordingDlg {
             }
             w::wrap(ui, p, self.transfer_message(result), w::T_TEXT, false);
         } else {
-            let hint = if self.mode == 3 { "Уточняю объём загрузки…" } else { "Уточняю объём загрузки… Можно начать сразу." };
+            let hint = if self.mode == 3 { crate::t("Уточняю объём загрузки…") } else { crate::t("Уточняю объём загрузки… Можно начать сразу.") };
             w::wrap(ui, p, hint, w::T_HINT, true);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
         }
         if self.mode == 0 {
-            w::wrap(ui, p, "Объём зависит от числа и длины клипов и доступных дорожек.", w::T_HINT, true);
+            w::wrap(ui, p, crate::t("Объём зависит от числа и длины клипов и доступных дорожек."), w::T_HINT, true);
         }
         self.mode != 3 || result.is_some()
     }
@@ -393,22 +393,25 @@ fn friendly(t: String) -> String {
     }
     let pct = t.rsplit_once("… ").map(|x| x.1).filter(|s| s.ends_with('%')).map(|s| format!(" {s}")).unwrap_or_default();
     if t.starts_with("Скачиваю yt-dlp") {
-        return format!("Готовлю работу с YouTube, один раз…{pct}");
+        return crate::tf!("Готовлю работу с YouTube, один раз…{pct}");
     }
     if t.starts_with("yt-dlp скачан") {
-        return "YouTube готов к работе.".into();
+        return crate::t("YouTube готов к работе.").into();
     }
     if t.starts_with("Скачиваю ffmpeg") || t.starts_with("Распаковываю ffmpeg") {
-        return format!("Готовлю работу с видео, один раз…{pct}");
+        return crate::tf!("Готовлю работу с видео, один раз…{pct}");
     }
     if t.starts_with("ffmpeg установлен") {
-        return "Всё для работы с видео готово.".into();
+        return crate::t("Всё для работы с видео готово.").into();
     }
     t.replace("yt-dlp", "помощник для YouTube").replace("ffmpeg", "помощник для видео")
 }
 
 /// Падеж существительного после целого числа, включая 11–14 и 111–114.
 fn count_noun(n: usize, [one, few, many]: [&str; 3]) -> &str {
+    if crate::i18n::english() && [one, few, many].iter().all(|word| word.is_ascii()) {
+        return if n == 1 {one} else {many};
+    }
     match (n % 100, n % 10) {
         (11..=14, _) => many,
         (_, 1) => one,
@@ -435,8 +438,16 @@ fn tone(t: &str) -> Option<u8> {
     if l.ends_with('…') || l.contains('%') {
         return None;
     }
-    const BAD: &[&str] = &["не получил", "не найден", "не ответил", "не скачал", "не сохранил", "не загрузил", "не открыл", "не поставил", "не принял", "не удалось", "ошибк", "нет места"];
-    const GOOD: &[&str] = &["сохранён", "сохранен", "скачан", "установлен", "поставлена", "скопирован"];
+    const BAD: &[&str] = &[
+        "не получил", "не найден", "не ответил", "не скачал", "не сохранил", "не загрузил",
+        "не открыл", "не поставил", "не принял", "не удалось", "ошибк", "нет места",
+        "not found", "failed", "error", "couldn't", "couldn’t", "no space", "not enough space",
+        "not saved", "not installed", "not downloaded", "timed out",
+    ];
+    const GOOD: &[&str] = &[
+        "сохранён", "сохранен", "скачан", "установлен", "поставлена", "скопирован",
+        "saved", "downloaded", "installed", "copied",
+    ];
     if BAD.iter().any(|w| l.contains(w)) {
         Some(2)
     } else if GOOD.iter().any(|w| l.contains(w)) {
@@ -647,6 +658,7 @@ impl App {
         crate::storage::init();
         crate::storage::RenderWork::recover();
         let st = Store::load();
+        crate::i18n::set(st.cfg.ui_language);
         let storage_panel = crate::storage::Panel::new(st.cfg.storage_limits.clone());
         // новогодняя тема временная: после сезона программа сама возвращается к тёмной
         let mut st = st;
@@ -800,6 +812,7 @@ impl App {
         app.token_state.0 = app.token_text();
         // обновления проверяются один раз при запуске, в фоне; в режиме самопроверки сеть не трогаем
         if std::env::var("FC_TEST").is_err() {
+            app.editor.start_publications();
             if let Some(message)=crate::update::previous_attempt(){app.say_hint(message);}
             app.check_for_update(false);
         }
@@ -913,11 +926,11 @@ impl App {
             if let Some(notice) = cfg.twitch_storage_notice() {
                 notice.into()
             } else if !cfg.token.is_empty() {
-                format!("Подключён аккаунт {}. Токен защищён для этого пользователя Windows и этого профиля FastClipper.", cfg.token_login)
+                crate::tf!("Подключён аккаунт {}. Токен защищён для этого пользователя Windows и этого профиля FastClipper.", cfg.token_login)
             } else if cfg.twitch_connect_available() {
-                "Аккаунт не подключён. Windows защитит токен в этом профиле. Он нужен только для создания клипов на Twitch.".into()
+                crate::t("Аккаунт не подключён. Windows защитит токен в этом профиле. Он нужен только для создания клипов на Twitch.").into()
             } else {
-                "Для сохранения токена Twitch нужен защищённый профиль Windows. Локальные клипы работают без аккаунта.".into()
+                crate::t("Для сохранения токена Twitch нужен защищённый профиль Windows. Локальные клипы работают без аккаунта.").into()
             }
         })
     }
@@ -1041,14 +1054,14 @@ impl App {
                     if self.editor.e.path.is_empty() {
                         child.add_space(44.);
                         child.vertical_centered(|ui| {
-                            w::title(ui, &p, "Открой видео для монтажа", w::T_TITLE);
+                            w::title(ui, &p, crate::t("Открой видео для монтажа"), w::T_TITLE);
                             ui.add_space(w::GAP_S);
                             if w::button(ui, &p, "Выбрать видео…", Kind::Accent).clicked()
                                 && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Видео", crate::edit::VID_EXT).pick_file()
+                                .add_filter(crate::t("Видео"), crate::edit::VID_EXT).pick_file()
                                 {
                                 if let Some(file)=path.to_str() { self.open_local_video(file.to_owned()); }
-                                else { self.say_err("Имя выбранного файла не удалось прочитать."); }
+                                else { self.say_err(crate::t("Имя выбранного файла не удалось прочитать.")); }
                                 }
                             if w::button(ui, &p, "К списку клипов", Kind::Soft).clicked()
                                 && let Some(clips) = TABS.iter().position(|tab| *tab == "Клипы") { self.go_tab(clips, now); }
@@ -1095,6 +1108,9 @@ impl App {
         if self.compact_streamers_open { self.compact_streamers(ui,&p,now); }
         self.modals(ui, &p);
         self.editor.export_dialog(ui.ctx(),&p);
+        if let Some(clip) = self.editor.share_dialog(ui.ctx(), &p) {
+            self.open_editor(Some(clip), now);
+        }
         self.editor.batch_dialog(ui.ctx(),&p);
         self.desktop_dialog(ui,&p);
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
@@ -1102,11 +1118,11 @@ impl App {
         let blocked=self.export_panel.pending_shutdown() &&
             (self.export_shutdown_blocked() || (self.export_panel.starting_shutdown() && !self.editor.prepare_close()));
         if self.export_panel.guard_shutdown(&self.eng.exports,blocked) {
-            self.say_hint("Выключение отменено. Проверь активные задачи, записи и черновики.");
+            self.say_hint(crate::t("Выключение отменено. Проверь активные задачи, записи и черновики."));
         }
-        if self.export_panel.show(ui.ctx(),&p,&self.eng.exports) {
+        if self.export_panel.show_with_posts(ui.ctx(),&p,&self.eng.exports,Some(&mut self.editor)) {
             if self.export_shutdown_blocked() || !self.editor.prepare_close() || self.export_shutdown_blocked() {
-                self.say_hint("Выключение отменено. Проверь активные задачи, записи и черновики.");
+                self.say_hint(crate::t("Выключение отменено. Проверь активные задачи, записи и черновики."));
             } else if let Err(message)=crate::export_queue::request_shutdown() {
                 self.say_err(message);
             }
@@ -1137,7 +1153,7 @@ impl App {
         let recording=!self.eng.recs.lock().unwrap().is_empty();
         self.busy || self.eng.is_busy() || self.eng.exports.blocks_shutdown()
             || self.preferences.state()!=store::PreferenceState::Clean
-            || recording || self.editor.background_jobs_active()
+            || recording || self.editor.background_jobs_active() || self.editor.has_pending_posts()
             || self.update_state==UpdateState::Installing || self.external_jobs_active()
     }
 
@@ -1174,7 +1190,7 @@ impl App {
             if count > 1 {
                 self.streamer_header(ui, p);
             } else {
-                ui.horizontal(|ui| { w::title(ui, p, "Стримеры", w::T_TITLE); });
+                ui.horizontal(|ui| { w::title(ui, p, crate::t("Стримеры"), w::T_TITLE); });
             }
             self.streamer_controls(ui,p,now,count);
     }
@@ -1188,7 +1204,7 @@ impl App {
                 ui.set_width((viewport.x-42.0).clamp(200.0,398.0));
                 ui.set_height((viewport.y-54.0).clamp(210.0, if count == 0 { 350. } else { 524. }));
                 let close=ui.horizontal(|ui|{
-                    w::title(ui,p,"Стримеры",w::T_TITLE);
+                    w::title(ui,p,crate::t("Стримеры"),w::T_TITLE);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|
                         w::button(ui,p,"Закрыть",Kind::Soft).clicked()).inner
                 }).inner;
@@ -1216,13 +1232,13 @@ impl App {
             ui.add_space(4.0);
             if count>1 {ui.horizontal(|ui| {
                 // место делится по длине подписей: длинная кнопка шире, поля у обеих одинаковые
-                let (a, b) = ("Следить за всеми", "Не следить");
+                let (a, b) = (crate::t("Следить за всеми"), crate::t("Не следить"));
                 let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
                 let extra = (ui.available_width() - 8.0 - wa - wb) / 2.0;
-                if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text("Включить слежение за эфиром у всех стримеров из списка").clicked() {
+                if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text(crate::t("Включить слежение за эфиром у всех стримеров из списка")).clicked() {
                     self.watch_all(true);
                 }
-                if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text("Выключить слежение у всех. Стримеры остаются в списке").clicked() {
+                if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text(crate::t("Выключить слежение у всех. Стримеры остаются в списке")).clicked() {
                     self.watch_all(false);
                 }
             });}
@@ -1230,17 +1246,17 @@ impl App {
 
     fn add_streamer(&mut self, login: String) {
         if self.cfg(|c| c.streamers.iter().any(|s| live_options::same_login(&s.login, &login))) {
-            self.say_hint(format!("{login} уже в списке."));
+            self.say_hint(crate::tf!("{login} уже в списке."));
             return;
         }
         let site = crate::kick::site(&login);
-        self.say(format!("Ищу {} на {site}…", crate::kick::slug(&login)));
+        self.say(crate::tf!("Ищу {} на {site}…", crate::kick::slug(&login)));
         let tx = self.eng.tx.clone();
         std::thread::spawn(move || {
             let r = match twitch::user_info(&login) {
                 Ok(Some(u)) => Ok(u),
-                Ok(None) => Err(format!("Канал {} на {site} не найден.", crate::kick::slug(&login))),
-                Err(e) => Err(format!("{site} не ответил: {e}")),
+                Ok(None) => Err(crate::tf!("Канал {} на {site} не найден.", crate::kick::slug(&login))),
+                Err(e) => Err(crate::tf!("{site} не ответил: {e}")),
             };
             let _ = tx.send(Event::Added(r));
         });
@@ -1250,10 +1266,10 @@ impl App {
         self.set_cfg(|c| c.streamers.iter_mut().for_each(|s| s.watch = on));
         self.eng.sync_watchers();
         if self.cfg(|c| c.streamers.is_empty()) {
-            self.say_hint("В списке пока нет стримеров.");
+            self.say_hint(crate::t("В списке пока нет стримеров."));
             return;
         }
-        self.say_ok(if on { "Слежу за эфиром у всех стримеров." } else { "Слежение выключено у всех. Стримеры остались в списке." });
+        self.say_ok(if on { crate::t("Слежу за эфиром у всех стримеров.") } else { crate::t("Слежение выключено у всех. Стримеры остались в списке.") });
     }
 
     // ---------- клипы ----------
@@ -1264,7 +1280,7 @@ impl App {
         let ready = self.clip_slug.is_some();
         let r = w::input_row(ui, p, &mut self.clip_link, "Вставь ссылку на клип Twitch или Kick", |ui| {
             add = w::button_dim(ui, p, "Скачать клип", Kind::Accent, ready, false)
-                .on_hover_text("Скачать видео и добавить в «Исходные»").clicked() && ready;
+                .on_hover_text(crate::t("Скачать видео и добавить в «Исходные»")).clicked() && ready;
         });
         if r.changed() {
             self.clip_slug = crate::twitch::parse_clip_slug(self.clip_link.trim());
@@ -1272,7 +1288,7 @@ impl App {
         }
         let invalid = !self.clip_link.trim().is_empty() && self.clip_slug.is_none();
         if invalid {
-            ui.label(egui::RichText::new("Нужна ссылка на сам клип Twitch или Kick. Ссылка на канал или запись не подойдёт.")
+            ui.label(egui::RichText::new(crate::t("Нужна ссылка на сам клип Twitch или Kick. Ссылка на канал или запись не подойдёт."))
                 .font(w::f(w::T_HINT)).color(p.danger));
         }
         if std::mem::take(&mut self.focus_clip_link) {
@@ -1284,7 +1300,7 @@ impl App {
             match self.clip_slug.clone() {
                 _ if text.is_empty() => {
                     self.focus_clip_link = true;
-                    self.say_hint("Вставь ссылку на клип Twitch или Kick.");
+                    self.say_hint(crate::t("Вставь ссылку на клип Twitch или Kick."));
                 }
                 Some(slug) if !self.eng.is_busy() => {
                     self.eng.add_twitch_clip(slug);
@@ -1292,9 +1308,9 @@ impl App {
                     self.clip_slug = None;
                     if !library || self.lists[0].kind != ALL { self.lists[0].kind = ORIGINAL; }
                     self.lists[0].search.clear();
-                    self.say("Скачиваю клип в «Исходные»…");
+                    self.say(crate::t("Скачиваю клип в «Исходные»…"));
                 }
-                Some(_) => self.say_hint("Дождись завершения текущей задачи или останови её."),
+                Some(_) => self.say_hint(crate::t("Дождись завершения текущей задачи или останови её.")),
                 None => self.focus_clip_link = true,
             }
         }
@@ -1306,7 +1322,7 @@ impl App {
 
     fn ask_delete(&mut self, sel: &[Clip], drafts: bool) {
         if sel.is_empty() {
-            self.say_hint("Сначала выбери клипы в списке. Несколько сразу: Ctrl или Shift и клик, либо «Выбрать все».");
+            self.say_hint(crate::t("Сначала выбери клипы в списке. Несколько сразу: Ctrl или Shift и клик, либо «Выбрать все»."));
             return;
         }
         self.confirm_delete = Some((sel.iter().map(|c| c.id.clone()).collect(), drafts));
@@ -1314,21 +1330,30 @@ impl App {
 
     fn do_delete(&mut self, ids: Vec<String>) {
         if let Err(reason) = self.check_media_references() {
-            self.say_hint(format!("Удаление отменено. {reason}"));
+            self.say_hint(crate::tf!("Удаление отменено. {reason}"));
             return;
         }
         let protected=match self.eng.exports.try_protected_paths() {
             Ok(paths)=>paths,
             Err(reason)=>{
-                self.say_hint(format!("Удаление отменено. {reason}"));
+                self.say_hint(crate::tf!("Удаление отменено. {reason}"));
                 return;
             }
         };
         let requested: HashSet<String> = ids.into_iter().collect();
+        let publishing = self.editor.post_paths().iter()
+            .map(|path|store::path_key(Path::new(path))).collect::<HashSet<_>>();
+        if !publishing.is_empty() && self.store.lock().unwrap().clips.iter().any(|clip|
+            requested.contains(&clip.id) && clip.files.iter().any(|file|
+                publishing.contains(&store::path_key(Path::new(file))))) {
+            self.say_hint(crate::t("Клип нужен для публикации. Сначала отмени её или убери из раздела «Очередь → Публикации»."));
+            return;
+        }
         let mut keep = self.history.entries.iter().flat_map(|entry| entry.clip.media_references())
             .chain(self.editor.queue.iter().flat_map(Clip::media_references))
             .map(|path| store::path_key(Path::new(path))).collect::<HashSet<_>>();
         keep.extend(protected.iter().map(|p|store::path_key(Path::new(p))));
+        keep.extend(publishing);
         // A selected draft can survive if a different file cannot be deleted.
         // Leave its active assets alone as well as assets of unselected drafts.
         keep.extend(self.editor.retained_media_paths(&HashSet::new()).iter()
@@ -1347,14 +1372,14 @@ impl App {
         let (ready, removed, files) = match attempted {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.say_err(format!("Удаление не начато. Записи и файлы сохранены. {}", store::disk_hint(&error)));
+                self.say_err(crate::tf!("Удаление не начато. Записи и файлы сохранены. {}", store::disk_hint(&error)));
                 return;
             }
         };
         let (removed, saved_prefs) = match removed {
             Ok(saved) => saved,
             Err(error) => {
-                self.say_err(format!("Не удалось обновить библиотеку. Записи и черновики оставлены для повтора. Уже удалено файлов: {}. {}", files.deleted, store::disk_hint(&error)));
+                self.say_err(crate::tf!("Не удалось обновить библиотеку. Записи и черновики оставлены для повтора. Уже удалено файлов: {}. {}", files.deleted, store::disk_hint(&error)));
                 return;
             }
         };
@@ -1372,19 +1397,19 @@ impl App {
             let thumb = clip_thumb::cache_path(id, revision.as_deref());
             if !keep.contains(&store::path_key(&thumb)){let _=std::fs::remove_file(thumb);}
         }
-        let summary = format!("Удалено записей: {n}. Файлов с диска: {}.", files.deleted);
+        let summary = crate::tf!("Удалено записей: {n}. Файлов с диска: {}.", files.deleted);
         let mut notes = Vec::new();
         if files.kept > 0 {
-            notes.push(format!("Связанные файлы, исходники или файлы без подтверждённого происхождения оставлены на диске: {}.", files.kept));
+            notes.push(crate::tf!("Связанные файлы, исходники или файлы без подтверждённого происхождения оставлены на диске: {}.", files.kept));
         }
         if let Some(error) = files.first_error {
-            notes.push(format!("Не удалось удалить файлов: {}. Их записи и черновики оставлены для повтора. {}", files.failed, store::disk_hint(&error)));
+            notes.push(crate::tf!("Не удалось удалить файлов: {}. Их записи и черновики оставлены для повтора. {}", files.failed, store::disk_hint(&error)));
         }
         if !drafts_removed {
-            notes.push("Часть завершённых черновиков пока осталась на диске.".into());
+            notes.push(crate::t("Часть завершённых черновиков пока осталась на диске.").into());
         }
         if let Err(error) = saved_prefs {
-            notes.push(format!("Ярлыки рабочего стола не обновились на диске. {}", store::disk_hint(&error)));
+            notes.push(crate::tf!("Ярлыки рабочего стола не обновились на диске. {}", store::disk_hint(&error)));
         }
         if notes.is_empty() { self.say_ok(summary); }
         else { self.say_hint(format!("{summary} {}", notes.join(" "))); }
@@ -1393,21 +1418,25 @@ impl App {
     /// Удаляет отмеченное (настройки, инструменты, клипы) и закрывает программу. Вызывается только после подтверждения.
     fn uninstall(&mut self, pick: [bool; 3]) {
         if let Some(reason)=self.eng.exports.protection_error(){
-            self.say_hint(format!("Очистка отменена. {reason}"));
+            self.say_hint(crate::tf!("Очистка отменена. {reason}"));
+            return;
+        }
+        if self.editor.has_pending_posts() || self.editor.share_busy() {
+            self.say_hint(crate::t("Сначала заверши или отмени публикации в очереди."));
             return;
         }
         if self.editor.is_exporting() || self.eng.exports.active_count()>0 || self.eng.exports.is_busy() || self.eng.is_busy() {
-            self.say_hint("Дождись завершения экспорта или другой задачи либо останови её перед удалением.");
+            self.say_hint(crate::t("Дождись завершения экспорта или другой задачи либо останови её перед удалением."));
             return;
         }
         if self.update_blocks_shutdown() { return; }
         if !self.editor.prepare_close() { return; }
         if self.update_state == UpdateState::Prepared {
-            self.say_hint("Сначала перезапусти программу для обновления.");
+            self.say_hint(crate::t("Сначала перезапусти программу для обновления."));
             return;
         }
         if !self.studio_link.suspend(){
-            self.say_hint("OBS сохраняет повтор или настройки. Дождись завершения и повтори.");
+            self.say_hint(crate::t("OBS сохраняет повтор или настройки. Дождись завершения и повтори."));
             return;
         }
         self.cancel_editor_open();
@@ -1423,13 +1452,13 @@ impl App {
 
     fn cleanup_after_save(&mut self, [settings, tools, clips_too]: [bool;3]) {
         if (settings || tools || clips_too) && let Err(reason) = self.check_media_references() {
-            self.say_hint(format!("Файлы сохранены. {reason}"));
+            self.say_hint(crate::tf!("Файлы сохранены. {reason}"));
             return;
         }
         let protected=match self.eng.exports.try_protected_paths() {
             Ok(paths)=>paths,
             Err(reason)=>{
-                self.say_hint(format!("Очистка отменена. {reason}"));
+                self.say_hint(crate::tf!("Очистка отменена. {reason}"));
                 return;
             }
         };
@@ -1449,7 +1478,7 @@ impl App {
         if clips_too {
             let checked = self.store.lock().unwrap().ensure_catalog_removal();
             if let Err(error) = checked {
-                self.say_err(format!("Файлы клипов оставлены на диске. {}", store::disk_hint(&error)));
+                self.say_err(crate::tf!("Файлы клипов оставлены на диске. {}", store::disk_hint(&error)));
                 return;
             }
             // Keep the entire batch in the catalog if any media could not be
@@ -1457,7 +1486,7 @@ impl App {
             let removable = cleanup_candidates(&clips, |id| self.editor.keep_during_cleanup(id));
             let result = uninstall_clip_outputs(&out, &removable, &originals);
             if let Some(error) = result.first_error {
-                self.say_err(format!("Не удалось удалить файлов: {}. Записи, черновики, настройки и инструменты оставлены для повтора. Уже удалено файлов: {}. {}", result.failed, result.deleted, store::disk_hint(&error)));
+                self.say_err(crate::tf!("Не удалось удалить файлов: {}. Записи, черновики, настройки и инструменты оставлены для повтора. Уже удалено файлов: {}. {}", result.failed, result.deleted, store::disk_hint(&error)));
                 return;
             }
             let ids = removable.iter().map(|c| c.id.clone()).collect::<HashSet<_>>();
@@ -1469,7 +1498,7 @@ impl App {
                 })
             };
             if let Err(error) = result {
-                self.say_err(format!("Файлы клипов обработаны, но не удалось обновить библиотеку или ярлыки. Остальные настройки и инструменты оставлены. {}", store::disk_hint(&error)));
+                self.say_err(crate::tf!("Файлы клипов обработаны, но не удалось обновить библиотеку или ярлыки. Остальные настройки и инструменты оставлены. {}", store::disk_hint(&error)));
                 return;
             }
         }
@@ -1480,12 +1509,22 @@ impl App {
         if !edited.as_os_str().is_empty() { originals.protect_tree(&edited); }
         if settings && !originals.protects(&app.join("obs-connection.dat")) &&
             let Err(error)=crate::studio_link::remove_saved_connection(){
-            self.say_err(format!("Настройки OBS не удалены. {} Чтобы сбросить их вручную, открой «OBS Studio» в настройках.",store::disk_hint(&error)));
+            self.say_err(crate::tf!("Настройки OBS не удалены. {} Чтобы сбросить их вручную, открой «OBS Studio» в настройках.",store::disk_hint(&error)));
+            return;
+        }
+        if settings && !originals.protects(&crate::editor_ui::share::history_path()) &&
+            let Err(error)=crate::editor_ui::share::remove_post_history(){
+            self.say_err(crate::tf!("Очередь публикаций не удалена. {}",store::disk_hint(&error)));
+            return;
+        }
+        if settings && !originals.protects(&crate::editor_ui::share::account_path()) &&
+            let Err(error)=crate::editor_ui::share::remove_accounts(){
+            self.say_err(crate::tf!("Аккаунты для публикации не удалены. {}",store::disk_hint(&error)));
             return;
         }
         let cleanup = uninstall_profile_entries(&app, settings, tools, &originals, crate::subs::verified_cached_model);
         if let Some(error) = cleanup.first_error {
-            self.say_err(format!("Часть выбранных файлов не удалена: {}. Проверь доступ и повтори. {}", cleanup.failed, store::disk_hint(&error)));
+            self.say_err(crate::tf!("Часть выбранных файлов не удалена: {}. Проверь доступ и повтори. {}", cleanup.failed, store::disk_hint(&error)));
             return;
         }
         if settings {
@@ -1504,7 +1543,7 @@ impl App {
     fn start_vod(&mut self, id: String) {
         let (title, duration) = self.vods.iter().find(|v| v.id == id)
             .map(|v| (v.title.clone(), Some(v.length as f64)))
-            .unwrap_or_else(|| (if crate::kick::is_vod(&id) { "Запись Kick".into() } else { format!("Запись Twitch · {id}") }, None));
+            .unwrap_or_else(|| (if crate::kick::is_vod(&id) { crate::t("Запись Kick").into() } else { crate::tf!("Запись Twitch · {id}") }, None));
         self.ask_recording(RecordingSource::Twitch(id), title, duration);
     }
 
@@ -1525,7 +1564,7 @@ impl App {
     fn start_youtube(&mut self, url: String) {
         if self.youtube.selected().is_some_and(|v| v.url == url && v.live) {
             if let Some(login)=crate::youtube_live::parse_login(&url) { self.add_streamer(login); }
-            else { self.say_hint("Вставь ссылку на эфир в поле «Стримеры»."); }
+            else { self.say_hint(crate::t("Вставь ссылку на эфир в поле «Стримеры».")); }
             return;
         }
         let (title, duration) = self.youtube.selected().filter(|v| v.url == url && self.youtube.ready())
@@ -1545,14 +1584,14 @@ impl App {
         ui.horizontal(|ui| {
             if !self.youtube.direct && self.youtube.selected().is_some() {
                 let target = self.yt_target();
-                let label=if self.youtube.selected().is_some_and(|v|v.live) {"Следить за эфиром"} else {"Разобрать выбранный ролик…"};
+                let label=if self.youtube.selected().is_some_and(|v|v.live) {crate::t("Следить за эфиром")} else {crate::t("Разобрать выбранный ролик…")};
                 if w::button_dim(ui, p, label, Kind::Accent, target.is_some(), false).clicked() {
                     match target {
                         Some(url) => self.start_youtube(url),
-                        None => self.say_hint("Сначала выбери ролик в списке."),
+                        None => self.say_hint(crate::t("Сначала выбери ролик в списке.")),
                     }
                 }
-            } else if self.youtube.direct && w::button(ui, p, "На YouTube", Kind::Soft).on_hover_text("Открыть ролик в браузере").clicked()
+            } else if self.youtube.direct && w::button(ui, p, "На YouTube", Kind::Soft).on_hover_text(crate::t("Открыть ролик в браузере")).clicked()
                 && let Some(url) = self.yt_target() { ui.ctx().open_url(egui::OpenUrl::new_tab(url)); }
             if self.youtube.direct && (self.youtube.error.is_some() || self.youtube.selected().is_some_and(|v| v.live))
                 && w::button(ui, p, "Обновить данные", Kind::Soft).clicked() {
@@ -1560,7 +1599,7 @@ impl App {
                 }
             w::help(ui, p, "Моменты ищутся по громкости: крики, смех, резкие звуки.\n\nЕсли на видео виден чат с Twitch, раскрой «Чат на видео», включи переключатель и покажи, где чат. Тогда моменты ищутся ещё и по скорости чата.\n\nПри первом обращении к YouTube программа один раз готовит всё нужное, это занимает до минуты.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, if self.yt_more { "Свернуть" } else { "Чат на видео" }, Kind::Soft).on_hover_text("Настройка для роликов, где на видео виден чат с Twitch").clicked() {
+                if w::button(ui, p, if self.yt_more { "Свернуть" } else { "Чат на видео" }, Kind::Soft).on_hover_text(crate::t("Настройка для роликов, где на видео виден чат с Twitch")).clicked() {
                     self.yt_more = !self.yt_more;
                 }
             });
@@ -1570,26 +1609,26 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            w::label(ui, p, "На записи виден чат с Twitch", w::T_TEXT, false);
+            w::label(ui, p, crate::t("На записи виден чат с Twitch"), w::T_TEXT, false);
             let mut on = self.cfg(|c| c.yt_chat);
             if w::toggle(ui, p, &mut on).changed() {
                 self.set_cfg(|c| c.yt_chat = on);
             }
             let pending = self.youtube.loading_chat_frame();
-            let label = if pending { "Отменить загрузку" } else { "Выделить чат" };
+            let label = if pending { crate::t("Отменить загрузку") } else { crate::t("Выделить чат") };
             if w::button(ui, p, label, Kind::Soft).clicked() {
                 if pending {
                     self.youtube.cancel_chat_frame();
                 } else if !self.youtube.request_chat_frame(ui.ctx()) {
-                    self.say_hint("Сначала выбери ролик YouTube.");
+                    self.say_hint(crate::t("Сначала выбери ролик YouTube."));
                 }
             }
             let hint = if self.youtube.loading_chat_frame() {
-                "Беру кадр из ролика…"
+                crate::t("Беру кадр из ролика…")
             } else if self.cfg(|c| c.yt_chat_rect.is_some()) {
-                "область чата задана"
+                crate::t("область чата задана")
             } else {
-                "область чата не задана"
+                crate::t("область чата не задана")
             };
             w::label(ui, p, hint, w::T_HINT, true);
         });
@@ -1600,9 +1639,9 @@ impl App {
                     let tex = ui.ctx().load_texture("chatpick", image, egui::TextureOptions::LINEAR);
                     let rect = self.cfg(|c| c.yt_chat_rect).unwrap_or([0.72, 0.1, 1.0, 0.9]);
                     self.chat_pick = Some((tex, rect, None));
-                    self.say("Выдели чат на кадре.");
+                    self.say(crate::t("Выдели чат на кадре."));
                 }
-                Err(reason) => self.say(format!("Кадр не получился: {reason}")),
+                Err(reason) => self.say(crate::tf!("Кадр не получился: {reason}")),
             }
         }
     }
@@ -1749,23 +1788,23 @@ pub use crate::logo::logo;
 fn slice_summary(duration: Option<f64>, seconds: u32) -> String {
     let part = fmt_len(f64::from(seconds));
     let Some(duration) = duration else {
-        return format!("Части по {part} с начала до конца. Последняя может быть короче.");
+        return crate::tf!("Части по {part} с начала до конца. Последняя может быть короче.");
     };
     let count = crate::engine::slice_count(duration, seconds);
     let tail = duration - count.saturating_sub(1) as f64 * f64::from(seconds);
     let length = |n: f64| if n < 0.1 {
-        "меньше 0,1 с".to_string()
+        crate::t("меньше 0,1 с").to_string()
     } else if n < 1.0 {
-        format!("{:.2} с", n).replace('.', ",")
+        crate::tf!("{:.2} с", n).replace('.', ",")
     } else {
         fmt_len(n)
     };
     if count <= 1 {
-        format!("Одна часть · {}", length(tail))
+        crate::tf!("Одна часть · {}", length(tail))
     } else if (tail - f64::from(seconds)).abs() <= 1.0 / 30.0 {
         format!("{count} × {part}")
     } else {
-        format!("{} × {part} и последняя часть {}", count - 1, length(tail))
+        crate::tf!("{} × {part} и последняя часть {}", count - 1, length(tail))
     }
 }
 
@@ -1960,8 +1999,8 @@ pub fn fmt_offset(sec: f64) -> String {
 
 pub fn human(n: u64) -> String {
     match n {
-        n if n >= 1_000_000 => format!("{:.1} млн", n as f64 / 1e6),
-        n if n >= 1_000 => format!("{:.0} тыс", n as f64 / 1e3),
+        n if n >= 1_000_000 => crate::tf!("{:.1} млн", n as f64 / 1e6),
+        n if n >= 1_000 => crate::tf!("{:.0} тыс", n as f64 / 1e3),
         n => n.to_string(),
     }
 }

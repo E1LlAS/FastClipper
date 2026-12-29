@@ -9,14 +9,19 @@ pub(super) fn disclosure(label: &str) -> Option<(bool, &str)> {
     } else {
         (true, label.strip_prefix("−  ")?)
     };
-    let plain = title.strip_suffix(" · в клипе").unwrap_or(title);
-    matches!(plain, "Личные данные" | "Следить за человеком" | "Удалить фон" | "Разделить аудио")
+    let plain = title.strip_suffix(" · в клипе").or_else(|| title.strip_suffix(" · in clip")).unwrap_or(title);
+    ["Личные данные", "Следить за человеком", "Удалить фон", "Разделить аудио"]
+        .iter().any(|key| plain == *key || plain == crate::t(key))
         .then_some((open, title))
 }
 
 /// Keep the action's name on the button even when its visible content is
 /// a single symbol. A full label from the caller always takes precedence.
 pub(super) fn button_name(label: &str, kind: super::Kind) -> &str {
+    crate::t(original_name(label, kind))
+}
+
+fn original_name(label: &str, kind: super::Kind) -> &str {
     match label {
         "✕" | "×" | "\u{e4f6}" if kind == super::Kind::Ghost => "Удалить",
         "✕" | "×" | "\u{e4f6}" => "Убрать",

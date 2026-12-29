@@ -17,48 +17,48 @@ impl Drop for MotionJob {
 impl EditorUi {
     pub(super) fn camera_motion_controls(&mut self, ui: &mut Ui, p: &Pal) {
         if self.e.mode != "split" {
-            let (_,help)=w::feature_button_help(ui,p,"Движение камеры",Kind::Soft,
-                Some(("Для слежения нужен отдельный кадр камеры. Выбери «Вебка + игра».","К виду клипа")));
+            let (_,help)=w::feature_button_help(ui,p,crate::t("Движение камеры"),Kind::Soft,
+                Some((crate::t("Для слежения нужен отдельный кадр камеры. Выбери «Вебка + игра»."),crate::t("К виду клипа"))));
             if help { self.camera_mode_help(ui); }
             return;
         }
         if self.motion_job.is_some() {
             if w::button(ui,p,"Остановить анализ камеры",Kind::Soft).clicked() {
                 self.motion_job=None;
-                self.say("Анализ камеры остановлен. Рамки не изменились.");
+                self.say(crate::t("Анализ камеры остановлен. Рамки не изменились."));
             }
             return;
         }
         let has_auto_blur=self.e.blurs.iter().any(|r| r.auto);
         if self.e.scenes.get(self.e.scene).is_some_and(|scene|scene.camera_tween.is_some()) {
-            let unavailable=has_auto_blur.then_some(("Старые автоматические маски могут не совпасть с изменившимся кадром.","К дорожке «Размытие»"));
-            let (transition,help)=w::feature_button_help(ui,p,"Переход камеры: плавный",Kind::Soft,unavailable);
+            let unavailable=has_auto_blur.then_some((crate::t("Старые автоматические маски могут не совпасть с изменившимся кадром."),crate::t("К дорожке «Размытие»")));
+            let (transition,help)=w::feature_button_help(ui,p,crate::t("Переход камеры: плавный"),Kind::Soft,unavailable);
             if help {self.set_tool(BLUR_TOOL,ui.input(|i|i.time));}
-            if transition.on_hover_text("Сделать текущий переход резкой склейкой. Отмена: Ctrl+Z.").clicked() {
+            if transition.on_hover_text(crate::t("Сделать текущий переход резкой склейкой. Отмена: Ctrl+Z.")).clicked() {
                 self.commit_step();
                 if self.e.make_camera_transition_cut() {
                     self.make_blur();
                     self.commit_step();
-                    self.say("Этот переход теперь резкая склейка.");
+                    self.say(crate::t("Этот переход теперь резкая склейка."));
                 }
             }
             return;
         }
         let unavailable = if has_auto_blur {
-            Some(("Старые маски 18+ могут не совпасть с новым кадрированием. Ручные маски не удаляются.","К дорожке «Размытие»"))
+            Some((crate::t("Старые маски 18+ могут не совпасть с новым кадрированием. Ручные маски не удаляются."),crate::t("К дорожке «Размытие»")))
         } else if self.cam_job.is_some() {
-            Some(("Идёт поиск вебки. Новое слежение станет доступно после него.","К виду клипа"))
+            Some((crate::t("Идёт поиск вебки. Новое слежение станет доступно после него."),crate::t("К виду клипа")))
         } else if !self.e.scenes.is_empty() {
-            Some(("В проекте есть сцены. Автослежение не заменяет ручную раскладку.","К дорожкам"))
+            Some((crate::t("В проекте есть сцены. Автослежение не заменяет ручную раскладку."),crate::t("К дорожкам")))
         } else if !(1.0..=camera_motion::MAX_SPAN).contains(&self.e.span()) {
-            Some(("Для анализа нужен отрывок от 1 до 120 секунд.","К дорожкам"))
+            Some((crate::t("Для анализа нужен отрывок от 1 до 120 секунд."),crate::t("К дорожкам")))
         } else if !self.e.rects.iter().any(|r| r.name.starts_with("Камера")) {
-            Some(("В раскладке нет отдельной рамки камеры.","К виду клипа"))
+            Some((crate::t("В раскладке нет отдельной рамки камеры."),crate::t("К виду клипа")))
         } else {
             None
         };
         if let Some((reason,label))=unavailable {
-            let (_,help)=w::feature_button_help(ui,p,"Движение камеры",Kind::Soft,Some((reason,label)));
+            let (_,help)=w::feature_button_help(ui,p,crate::t("Движение камеры"),Kind::Soft,Some((reason,label)));
             if help {
                 match label {
                     "К дорожке «Размытие»" => self.set_tool(BLUR_TOOL,ui.input(|i|i.time)),
@@ -72,18 +72,18 @@ impl EditorUi {
             }
             return;
         }
-        ui.fc_menu("Движение камеры", |ui| {
-            if ui.fc_button("Следить за лицом").on_hover_text(
-                "Камера движется плавно между редактируемыми точками на дорожке сцен."
+        ui.fc_menu(crate::t("Движение камеры"), |ui| {
+            if ui.fc_button(crate::t("Следить за лицом")).on_hover_text(
+                crate::t("Камера движется плавно между редактируемыми точками на дорожке сцен.")
             ).clicked() {
                 ui.close();
                 self.start_camera_motion(true,false,false);
             }
-            let reason=(!self.e.has_audio).then_some(("У этого клипа нет аудиодорожки. Для зума нужен звук; слежение за лицом доступно.","Открыть другое видео"));
+            let reason=(!self.e.has_audio).then_some((crate::t("У этого клипа нет аудиодорожки. Для зума нужен звук; слежение за лицом доступно."),crate::t("Открыть другое видео")));
             for (label,track,needs_motion) in [
-                ("Акценты: звук + вебка",false,true),
-                ("Зум на пиках звука",false,false),
-                ("Слежение и зум по звуку",true,false),
+                (crate::t("Акценты: звук + вебка"),false,true),
+                (crate::t("Зум на пиках звука"),false,false),
+                (crate::t("Слежение и зум по звуку"),true,false),
             ] {
                 let (action,help)=w::feature_button_help(ui,p,label,Kind::Soft,reason);
                 if help {
@@ -91,9 +91,9 @@ impl EditorUi {
                     ui.close();
                 }
                 let hint=if needs_motion {
-                    "Предлагает зум, когда пик звука совпал с заметным движением лица. Это возможная реакция, а не распознавание эмоции."
+                    crate::t("Предлагает зум, когда пик звука совпал с заметным движением лица. Это возможная реакция, а не распознавание эмоции.")
                 } else {
-                    "Подбирает редактируемый зум по пику звука и видимому лицу. Пик может быть из игры, музыки или микрофона; реакция человека не подтверждена."
+                    crate::t("Подбирает редактируемый зум по пику звука и видимому лицу. Пик может быть из игры, музыки или микрофона; реакция человека не подтверждена.")
                 };
                 if action.on_hover_text(hint).clicked() {
                     ui.close();
@@ -155,7 +155,7 @@ impl EditorUi {
             ctx.request_repaint();
         });
         self.motion_job=Some(MotionJob { path,edit_stamp:stamp(&self.e),audio_words:self.verified_words().to_vec(),file,camera,stop,result });
-        self.say("Ищу лицо и моменты для движения камеры…");
+        self.say(crate::t("Ищу лицо и моменты для движения камеры…"));
     }
 
     pub(super) fn poll_camera_motion(&mut self) {
@@ -165,18 +165,18 @@ impl EditorUi {
             Err(std::sync::mpsc::TryRecvError::Empty)=>return,
             Err(_)=>{
                 self.motion_job=None;
-                self.say("Анализ камеры прервался. Рамки не изменились.");
+                self.say(crate::t("Анализ камеры прервался. Рамки не изменились."));
                 return;
             }
         };
         let job=self.motion_job.take().unwrap();
         if self.e.path != job.path || stamp(&self.e) != job.edit_stamp
             || self.verified_words() != job.audio_words || cam_file(&self.e.path) != job.file {
-            self.say("Монтаж изменился во время анализа. Рамки не заменены.");
+            self.say(crate::t("Монтаж изменился во время анализа. Рамки не заменены."));
             return;
         }
         if keys.len() < 2 {
-            self.say("Не нашёл уверенного движения лица или подходящего звукового акцента.");
+            self.say(crate::t("Не нашёл уверенного движения лица или подходящего звукового акцента."));
             return;
         }
         self.commit_step();
@@ -184,7 +184,7 @@ impl EditorUi {
             self.sync_scene(self.player.now_pos());
             self.make_blur();
             self.commit_step();
-            self.say("Готово. Точки движения можно поправить в дорожке сцен или отменить.");
+            self.say(crate::t("Готово. Точки движения можно поправить в дорожке сцен или отменить."));
         }
     }
 }

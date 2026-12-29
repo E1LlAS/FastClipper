@@ -3,7 +3,7 @@ use super::*;
 
 impl App {
     pub(super) fn settings_live_clips(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
-        section(ui, p, "Клипы во время эфира", |ui| {
+        section(ui, p, crate::t("Клипы во время эфира"), |ui| {
             w::check(
                 ui,
                 p,
@@ -14,9 +14,9 @@ impl App {
                 ui,
                 p,
                 if cfg.shared_live {
-                    "У всех стримеров одни настройки. Сними галочку, чтобы вернуть личные настройки."
+                    crate::t("У всех стримеров одни настройки. Сними галочку, чтобы вернуть личные настройки.")
                 } else {
-                    "Эти параметры действуют по умолчанию. Изменить их для одного стримера можно при добавлении или через шестерёнку на его карточке."
+                    crate::t("Эти параметры действуют по умолчанию. Изменить их для одного стримера можно при добавлении или через шестерёнку на его карточке.")
                 },
                 w::T_HINT,
                 true,
@@ -28,23 +28,23 @@ impl App {
 
     pub(super) fn settings_account(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) -> bool {
         let mut disconnect_twitch = false;
-        section(ui, p, "Аккаунт Twitch", |ui| {
+        section(ui, p, crate::t("Аккаунт Twitch"), |ui| {
             if cfg.token.is_empty() && cfg.twitch_connect_available() {
                 w::label(
                     ui,
                     p,
-                    "Для сохранения клипов на компьютере подключать Twitch не нужно.",
+                    crate::t("Для сохранения клипов на компьютере подключать Twitch не нужно."),
                     w::T_HINT,
                     true,
                 );
                 ui.scope(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         for line in [
-                            "Если подключить аккаунт, момент из эфира сразу становится клипом и на Twitch. Для этого нужен токен:",
-                            "1.  Нажми «Где взять токен»: откроется сайт, где его выдают.",
-                            "2.  Выбери там Custom Scope Token, включи только clips:edit и нажми Generate Token.",
-                            "3.  Войди в свой Twitch и скопируй строку Access Token.",
-                            "4.  Вернись сюда, нажми «Вставить», потом «Подключить».",
+                            crate::t("Если подключить аккаунт, момент из эфира сразу становится клипом и на Twitch. Для этого нужен токен:"),
+                            crate::t("1.  Нажми «Где взять токен»: откроется сайт, где его выдают."),
+                            crate::t("2.  Выбери там Custom Scope Token, включи только clips:edit и нажми Generate Token."),
+                            crate::t("3.  Войди в свой Twitch и скопируй строку Access Token."),
+                            crate::t("4.  Вернись сюда, нажми «Вставить», потом «Подключить»."),
                         ] {
                             w::wrap(ui, p, line, w::T_TEXT, false);
                         }
@@ -59,7 +59,7 @@ impl App {
                     w::wrap(
                         ui,
                         p,
-                        "Токен даёт право только создавать клипы. Пароль от аккаунта программе не нужен.",
+                        crate::t("Токен даёт право только создавать клипы. Пароль от аккаунта программе не нужен."),
                         w::T_HINT,
                         true,
                     );
@@ -79,23 +79,23 @@ impl App {
                                 .inner
                                 .clicked();
                             paste = w::button(ui, p, "Вставить", Kind::Soft)
-                                .on_hover_text("Вставить токен из буфера обмена")
+                                .on_hover_text(crate::t("Вставить токен из буфера обмена"))
                                 .clicked();
                         },
                     );
                     if paste {
                         match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                             Ok(t) => self.token_input = t.trim().to_string(),
-                            Err(_) => self.token_state = ("В буфере обмена нет текста.".into(), false),
+                            Err(_) => self.token_state = (crate::t("В буфере обмена нет текста.").into(), false),
                         }
                     }
                     if on {
                         let raw = self.token_input.trim().to_string();
                         if raw.is_empty() {
-                            self.token_state = ("Вставь токен в поле выше.".into(), false);
+                            self.token_state = (crate::t("Вставь токен в поле выше.").into(), false);
                         } else {
                             self.token_checking = true;
-                            self.token_state = ("Проверяю токен…".into(), false);
+                            self.token_state = (crate::t("Проверяю токен…").into(), false);
                             let tx = self.eng.tx.clone();
                             std::thread::spawn(move || {
                                 let _ = tx.send(Event::Token(twitch::validate_token(&raw)));
@@ -124,11 +124,16 @@ impl App {
 
     pub(super) fn settings_obs(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
         section(ui, p, "OBS Studio", |ui| {
+            w::wrap(
+                ui, p,
+                crate::t("Если играешь или стримишь с этого ПК, подключи OBS и включи буфер повтора. Кнопка сверху сохранит последние секунды игры в «Клипы», даже без эфира. Для нарезки чужих стримов OBS не нужен."),
+                w::T_TEXT, false,
+            );
             if w::check(
                 ui,
                 p,
                 &mut cfg.show_obs_button,
-                "Показывать кнопку OBS на верхней панели",
+                "Показывать кнопку повтора после подключения OBS",
             )
             .changed()
             {

@@ -294,7 +294,7 @@ impl Card<'_> {
             }
         }
         if viewer_mark {
-            let label = paint.layout_no_wrap("Метка чата".into(), w::fb(12.), Color32::WHITE);
+            let label = paint.layout_no_wrap(crate::t("Метка чата").into(), w::fb(12.), Color32::WHITE);
             let edge = media.right_top() + vec2(-7., 7.);
             let badge = Rect::from_min_size(
                 edge - vec2(label.size().x + 12., 0.),
@@ -399,7 +399,7 @@ impl Card<'_> {
         caption(rect.bottom() - 36., self.title, w::fb(14.5), p.text, &duration, ink.secondary);
         let marked;
         let meta = if self.viewer_mark {
-            marked = if self.meta.is_empty() { "Метка чата".to_owned() } else { format!("Метка чата  ·  {}", self.meta) };
+            marked = if self.meta.is_empty() { crate::t("Метка чата").to_owned() } else { crate::tf!("Метка чата  ·  {}", self.meta) };
             &marked
         } else {
             self.meta

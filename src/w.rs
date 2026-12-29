@@ -33,13 +33,15 @@ pub(crate) use ui_icons::label_top;
 mod icon_transition;
 mod symbols;
 mod icon_ink;
-pub(crate) use glass::{glass_motion_picker, glass_card_mark, glass_progress, glass_interval, glass_pan, glass_piece};
+pub(crate) use glass::{tinted_group, glass_motion_picker, glass_card_mark, glass_progress, glass_interval, glass_pan, glass_piece};
 pub(crate) use glass::{paint_glass_mascot, paint_overlay_surfaces, glass_nav, shutdown_glass, wall_picker, number, glass_group, input_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
 
 #[derive(Clone, Copy)]
 pub struct Pal {
     pub glass: bool,
     pub(crate) glass_wall: glass::Wall,
+    /// Optional pigment for a single group of refracting controls.
+    pub(crate) glass_tint: Option<Color32>,
     pub(crate) glass_motion: glass::GlassMotion,
     pub dark: bool,
     pub bg: Color32,
@@ -81,6 +83,7 @@ pub fn palette(theme: &str) -> Pal {
         "light" => Pal {
             glass: false,
             glass_wall: Default::default(),
+            glass_tint: None,
             glass_motion: Default::default(),
             dark: false,
             bg: hex(0xf3f3f6),
@@ -112,6 +115,7 @@ pub fn palette(theme: &str) -> Pal {
         "ny" => Pal {
             glass: false,
             glass_wall: Default::default(),
+            glass_tint: None,
             glass_motion: Default::default(),
             dark: false,
             bg: hex(0xd3e4e3),
@@ -142,6 +146,7 @@ pub fn palette(theme: &str) -> Pal {
         "ny_dark" => Pal {
             glass: false,
             glass_wall: Default::default(),
+            glass_tint: None,
             glass_motion: Default::default(),
             dark: true,
             bg: hex(0x0c1516),
@@ -172,6 +177,7 @@ pub fn palette(theme: &str) -> Pal {
         "oled" => Pal {
             glass: false,
             glass_wall: Default::default(),
+            glass_tint: None,
             glass_motion: Default::default(),
             dark: true,
             bg: hex(0x000000),
@@ -202,6 +208,7 @@ pub fn palette(theme: &str) -> Pal {
         _ => Pal {
             glass: false,
             glass_wall: Default::default(),
+            glass_tint: None,
             glass_motion: Default::default(),
             dark: true,
             bg: hex(0x18181b),
@@ -254,34 +261,46 @@ pub fn themes() -> Vec<(&'static str, &'static str)> {
     v
 }
 
-pub(crate) fn theme_picker_key(theme: &str) -> &str {
+fn theme_picker_key(theme: &str) -> &str {
     if theme == "glass_light" { "glass_dark" } else { theme }
 }
 
-pub(crate) fn pick_theme<'a>(key:&'a str, previous:&str) -> &'a str {
+fn pick_theme<'a>(key:&'a str, previous:&str) -> &'a str {
     if key=="glass_dark" && !palette(previous).dark { "glass_light" } else { key }
 }
 
-/// Miniature workspace previews use the same palettes as the editor.
-/// The selected style keeps its true accent and current light/dark variant.
-fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
-    let themes=themes();
-    let before=*selected;
-    let gap=10.;
-    let room=((ui.available_width()+gap)/119.).floor().max(1.) as usize;
-    let rows=names.len().div_ceil(room);
-    let columns=names.len().div_ceil(rows);
-    let width=((ui.available_width()+gap)/columns as f32-gap).floor().min(160.);
+/// The welcome dialog and Appearance share the same previews and hit targets.
+/// Measure the selected (bold) labels too so a click never changes the grid.
+pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, current: &str) -> Option<&'static str> {
+    let options = themes();
+    let selected = theme_picker_key(current);
+    let compact = ui.available_width() < 119. * options.len() as f32 - 10.;
+    let gap = if compact { 8. } else { 10. };
+    let font = if compact { 12. } else { T_TEXT };
+    let min_width = options.iter().map(|(_, label)| {
+        let label = crate::t(label);
+        [f(font), fb(font)].into_iter().map(|font| {
+            ui.painter().layout_no_wrap(label.into(), font, p.text).size().x.ceil() + 2.
+        }).fold(0., f32::max)
+    }).fold(if compact { 82. } else { 109. }, f32::max);
+    let room = ((ui.available_width() + gap) / (min_width + gap)).floor().max(1.) as usize;
+    let rows = options.len().div_ceil(room);
+    let columns = options.len().div_ceil(rows);
+    let width = ((ui.available_width() + gap) / columns as f32 - gap).floor().clamp(1., 160.);
+    let height = (width * 0.56).clamp(46., 73.);
+    let mut choice = None;
     for row in 0..rows {
       ui.horizontal(|ui|{
         ui.spacing_mut().item_spacing.x=gap;
-        for (i,(&name,&(key,_))) in names.iter().zip(&themes).enumerate().skip(row*columns).take(columns) {
-            let on=i==*selected;
-            let sample=palette(pick_theme(key,if p.dark {"dark"}else{"light"}));
+        for &(key, name) in options.iter().skip(row * columns).take(columns) {
+            let name = crate::t(name);
+            let on = key == selected;
+            let target = pick_theme(key, current);
+            let sample = palette(target);
             let skin=if on {p}else{&sample};
-            let (r,resp)=ui.allocate_exact_size(vec2(width,99.),Sense::click());
+            let (r,resp)=ui.allocate_exact_size(vec2(width,height+24.),Sense::click());
             resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),on,name));
-            let pane=Rect::from_min_size(r.min,r.size()-vec2(0.,26.));
+            let pane=Rect::from_min_size(r.min,vec2(width,height));
             let paint=ui.painter();
             let hover=if ui_icons::Skin::load(ui.ctx()).hover(ui,true) {ui.ctx().animate_bool_with_time(resp.id.with("tile"),resp.hovered(),0.12)}else{if resp.hovered(){1.}else{0.}};
             let edge=if p.glass {p.text}else{legible_ink(p.accent,p.card)};
@@ -290,7 +309,7 @@ fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
                 paint.rect_filled(pane,10,skin.bg);
                 inset(ui,p,pane,9,press_depth(ui,&resp));
             }
-            let canvas=pane.shrink(8.);
+            let canvas=pane.shrink(if width < 110. { 6. } else { 8. });
             let tile=|x:f32,y:f32,w:f32,h:f32,c:Color32|{
                 let pt=canvas.min+vec2(canvas.width()*x,canvas.height()*y);
                 paint.rect_filled(Rect::from_min_size(pt,vec2(w*canvas.width(),h*canvas.height())),3,c);
@@ -311,30 +330,77 @@ fn theme_gallery(ui:&mut Ui,p:&Pal,names:&[&str],selected:&mut usize)->bool {
             }
             paint.rect_stroke(pane,10,Stroke::new(if on {1.8}else{1.},if on {edge}else{p.text.gamma_multiply(0.16+0.38*hover)}),StrokeKind::Inside);
             if resp.has_focus(){paint.rect_stroke(pane.expand(3.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
-            paint.text(r.center_bottom()-vec2(0.,11.),Align2::CENTER_CENTER,name,if on{fb(T_TEXT)}else{f(T_TEXT)},ink);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){*selected=i;}
+            paint.text(r.center_bottom()-vec2(0.,11.),Align2::CENTER_CENTER,name,if on{fb(font)}else{f(font)},ink);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                choice = Some(target);
+            }
         }
       });
     }
-    before!=*selected
+    choice
 }
 
-/// Keeps theme choices readable at small window widths and with long theme names.
-pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str], selected: &mut usize) -> bool {
-    if id=="theme" && !names.is_empty() && ui.available_width()>=229. {
-        return theme_gallery(ui,p,names,selected);
+#[cfg(test)]
+#[test]
+fn theme_previews_are_clickable_in_both_languages() {
+    use crate::i18n::{self, Language};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Shape};
+    for (language, current, expected) in [
+        (Language::Ru, "oled", "glass_dark"),
+        (Language::En, "light", "glass_light"),
+    ] {
+        i18n::set(language);
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let p = palette(current);
+        apply_style(&ctx, &p);
+        let frame = |events| {
+            let input = RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))),
+                events,
+                ..Default::default()
+            };
+            let mut selected = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(568.);
+                selected = theme_picker(ui, &p, current);
+            });
+            output.textures_delta.clear();
+            let mut labels = Vec::new();
+            for entry in output.shapes {
+                if let Shape::Text(line) = entry.shape {
+                    labels.push((line.galley.text().to_owned(), line.galley.rect.translate(line.pos.to_vec2())));
+                }
+            }
+            (selected, labels)
+        };
+        let (choice, labels) = frame(vec![]);
+        assert!(choice.is_none());
+        for (_, name) in themes() {
+            assert!(labels.iter().any(|(label, _)| label == crate::t(name)), "missing {name}");
+        }
+        let (_, glass) = labels.iter().find(|(name, _)| name == "Liquid Glass").unwrap();
+        // Click inside the thumbnail, well above the label.
+        let pos = glass.center() - vec2(0., 34.);
+        let press = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), press(true)]);
+        assert_eq!(frame(vec![press(false)]).0, Some(expected));
     }
-    adaptive_picker(ui, p, id, names, selected)
+    i18n::set(Language::Ru);
 }
+
 
 fn adaptive_picker(ui: &mut Ui, p: &Pal, id: &'static str, names: &[&str], selected: &mut usize) -> bool {
     if seg_width(ui,names) <= ui.available_width() {
         return seg(ui,p,id,names,selected);
     }
     let old = *selected;
-    egui::ComboBox::from_id_salt(id).selected_text(names.get(old).copied().unwrap_or_default())
+    egui::ComboBox::from_id_salt(id).selected_text(crate::t(names.get(old).copied().unwrap_or_default()))
         .width(ui.available_width().clamp(90.,260.)).show_combo(ui, |ui| {
-            for (i,&name) in names.iter().enumerate() { ui.fc_value(selected,i,name); }
+            for (i,&name) in names.iter().enumerate() { ui.fc_value(selected,i,crate::t(name)); }
         });
     *selected != old
 }
@@ -559,30 +625,30 @@ pub fn theme_preview(ui: &mut Ui, p: &Pal) {
     }
     let add = Rect::from_min_size(pos2(side.left() + 12.0, side.bottom() - 34.0), vec2(72.0, 22.0));
     pnt.rect_filled(add, CornerRadius::same(7), p.accent);
-    pnt.text(add.center(), Align2::CENTER_CENTER, "Добавить", fb(10.5), p.on_accent);
+    pnt.text(add.center(), Align2::CENTER_CENTER, crate::t("Добавить"), fb(10.5), p.on_accent);
     // вкладки
     let seg = Rect::from_min_size(pos2(side.right() + 34.0, r.top() + 12.0), vec2(170.0, 24.0));
     pnt.rect_filled(seg,8,p.soft);
     let pill = Rect::from_min_size(seg.min + vec2(3.0, 3.0), vec2(58.0, 18.0));
     pnt.rect_filled(pill, CornerRadius::same(6), p.accent);
-    pnt.text(pill.center(), Align2::CENTER_CENTER, "Клипы", fb(10.5), p.on_accent);
-    pnt.text(pos2(pill.right() + 30.0, pill.center().y), Align2::CENTER_CENTER, "Редактор", fb(10.5), p.text);
-    pnt.text(pos2(pill.right() + 84.0, pill.center().y), Align2::CENTER_CENTER, "Записи", fb(10.5), p.text);
+    pnt.text(pill.center(), Align2::CENTER_CENTER, crate::t("Клипы"), fb(10.5), p.on_accent);
+    pnt.text(pos2(pill.right() + 30.0, pill.center().y), Align2::CENTER_CENTER, crate::t("Редактор"), fb(10.5), p.text);
+    pnt.text(pos2(pill.right() + 84.0, pill.center().y), Align2::CENTER_CENTER, crate::t("Записи"), fb(10.5), p.text);
     // карточка со списком
     let card = Rect::from_min_max(pos2(side.right() + 10.0, seg.bottom() + 10.0), r.max - vec2(10.0, 10.0));
     paint_main_surface(pnt, card, p, 10);
     for i in 0..3 {
         let row = Rect::from_min_size(card.min + vec2(8.0, 8.0 + 26.0 * i as f32), vec2(card.width() - 16.0, 22.0));
         pnt.rect_filled(row, CornerRadius::same(6), if i == 1 { p.sel } else if i == 2 { p.stripe } else { p.card });
-        pnt.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, ["Огонь", "Хороший", "Средний"][i], fb(10.5), grade_color(p, ["Огонь", "Хороший", "Средний"][i]));
+        pnt.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, [crate::t("Огонь"), crate::t("Хороший"), crate::t("Средний")][i], fb(10.5), grade_color(p, ["Огонь", "Хороший", "Средний"][i]));
         pnt.rect_filled(Rect::from_min_size(row.left_center() + vec2(70.0, -2.0), vec2(90.0 - 14.0 * i as f32, 4.0)), CornerRadius::same(2), p.muted.gamma_multiply(0.6));
     }
     let b1 = Rect::from_min_size(pos2(card.left() + 8.0, card.bottom() - 32.0), vec2(74.0, 22.0));
     pnt.rect_filled(b1,7,p.accent);
-    pnt.text(b1.center(), Align2::CENTER_CENTER, "Редактор", fb(10.5), p.on_accent);
+    pnt.text(b1.center(), Align2::CENTER_CENTER, crate::t("Редактор"), fb(10.5), p.on_accent);
     let b2 = Rect::from_min_size(pos2(b1.right() + 6.0, b1.top()), vec2(66.0, 22.0));
     pnt.rect_filled(b2,7,p.soft);
-    pnt.text(b2.center(), Align2::CENTER_CENTER, "Открыть", fb(10.5), p.text);
+    pnt.text(b2.center(), Align2::CENTER_CENTER, crate::t("Открыть"), fb(10.5), p.text);
 }
 
 /// Затемнение позади открытого окна. В новогодней теме оно синее: чёрное делало голубой фон серым.
@@ -592,6 +658,7 @@ pub fn backdrop(p: &Pal) -> Color32 {
 
 /// Кружок цвета: выбранный обведён кольцом.
 pub fn swatch(ui: &mut Ui, p: &Pal, col: Color32, on: bool, hint: &str) -> Response {
+    let hint = crate::t(hint);
     let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),on,hint));
     let k = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.15);
@@ -621,7 +688,7 @@ fn hue_dot(k: usize, phase: f32) -> Vec2 {
 }
 
 pub fn palette_swatch(ui: &mut Ui, p: &Pal, custom: Option<Color32>) -> Response {
-    let hint = "Свой цвет — открыть палитру";
+    let hint = crate::t("Свой цвет — открыть палитру");
     if let Some(col) = custom {
         swatch(ui, p, col, true, hint)
     } else {
@@ -733,6 +800,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Скопировать описание" => return Some('\u{e1ca}'),
         "Журнал работы" => return Some('\u{e34e}'),
         name if name.strip_prefix("Сохранить ").and_then(|v|v.strip_suffix(" с"))
+            .or_else(|| name.strip_prefix("Save ").and_then(|v| v.strip_suffix(" s")))
             .and_then(|v|v.parse::<u32>().ok()).is_some_and(|n|(1..=120).contains(&n)) => return Some('\u{eae0}'),
         "Показать клипы" => return Some('\u{eae0}'),
         "Скачать клип" => return Some('\u{e20c}'),
@@ -741,13 +809,13 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Свернуть" => return Some('\u{e13c}'),
         _ => {}
     }
-    if text.starts_with("Найти моменты") {
+    if text.starts_with("Найти моменты") || text.starts_with("Find highlights") {
         return Some('\u{ebe0}'); // ListMagnifyingGlass
     }
     if text.starts_with("Готовые клипы") {
         return Some('\u{eae0}');
     }
-    if text.starts_with("Обновить до") {
+    if text.starts_with("Обновить до") || text.starts_with("Update to ") {
         return Some('\u{e20c}');
     }
     let c = match text {
@@ -880,6 +948,11 @@ pub fn icon_for(text: &str) -> Option<char> {
 
 /// Иконка и подпись порознь: одиночные знаки (✕ ▸ − +) — это только иконка, у слов иконка встаёт слева.
 pub fn icon_parts(text: &str) -> (Option<char>, &str) {
+    let (glyph, label) = original_icon_parts(text);
+    (glyph, crate::t(label))
+}
+
+fn original_icon_parts(text: &str) -> (Option<char>, &str) {
     if let Some((expanded, title)) = ui_icons::disclosure(text) {
         return (Some(if expanded { '\u{e136}' } else { '\u{e13a}' }), title);
     }
@@ -902,12 +975,12 @@ pub fn icon_parts(text: &str) -> (Option<char>, &str) {
 fn content_width(ui: &Ui, text: &str, font: FontId) -> f32 {
     // These controls predate the vector arrows. Preserve their original advances
     // so the playhead readout and neighbouring actions never wrap earlier.
-    if matches!(text, "‹ Пик" | "Пик ›") {
+    if matches!(text, "‹ Пик" | "Пик ›") && !crate::i18n::english() {
         return ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x;
     }
     let (ic, label) = icon_parts(text);
     let tw = if label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE).size().x };
-    match (ic.is_some() || text == "Ещё", label.is_empty()) {
+    match (ic.is_some() || matches!(text, "Ещё" | "More"), label.is_empty()) {
         (true, true) => ICON,
         (true, false) => ICON + ICON_GAP + tw,
         _ => tw,
@@ -940,7 +1013,7 @@ fn paint_content_with_glyph(
     state: Option<(Id, bool)>, glyph: Option<char>,
 ) {
     let (ic, label) = icon_parts(text);
-    let icon = glyph.or(ic).or_else(|| (text == "Ещё").then_some('\u{e1fe}'));
+    let icon = glyph.or(ic).or_else(|| matches!(text, "Ещё" | "More").then_some('\u{e1fe}'));
     // Measure visible ink once. The allocated width still uses the advance,
     // so custom font bearings never move the neighbours or their hit targets.
     let line = (!label.is_empty())
@@ -1170,7 +1243,8 @@ pub(crate) fn icon_hover_for(
 /// Compact route pickers preserve the native selectable row and reserve a fixed
 /// icon slot. Drawing after the response makes the whole row a hover target.
 pub(crate) fn menu_icon_label(ui: &mut Ui, p: &Pal, current: bool, text: &str) -> Response {
-    let Some(base) = icon_for(text) else { return ui.fc_choice(current, text) };
+    let Some(base) = icon_for(text) else { return ui.fc_choice(current, crate::t(text)) };
+    let text = crate::t(text);
     let at = std::cell::Cell::new(None);
     let atom = egui::Atom::paint(vec2(ICON, 17.), |_, args| at.set(Some(args.rect.center())));
     let resp = ui.fc_add(true, egui::Button::selectable(current, (atom, text)), current);
@@ -1330,6 +1404,7 @@ fn link_ink(p: &Pal) -> Color32 {
 }
 
 pub fn setup_link(ui: &mut Ui, p: &Pal, label: &str) -> Response {
+    let label = crate::t(label);
     let ink=link_ink(p);
     ui.scope(|ui| {
         ui.visuals_mut().hyperlink_color=ink;
@@ -1338,6 +1413,7 @@ pub fn setup_link(ui: &mut Ui, p: &Pal, label: &str) -> Response {
 }
 
 pub fn setup_hyperlink(ui: &mut Ui, p: &Pal, label: &str, url: &str) -> Response {
+    let label = crate::t(label);
     let ink=link_ink(p);
     ui.scope(|ui| {
         ui.visuals_mut().hyperlink_color=ink;
@@ -1557,8 +1633,8 @@ fn paint_button_glyph(
     });
     resp.widget_info(|| {
         if let Some((expanded, title)) = ui_icons::disclosure(label) {
-            let verb = if expanded { "Свернуть" } else { "Развернуть" };
-            egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{verb} настройки «{title}»"))
+            let verb = if expanded { crate::t("Свернуть") } else { crate::t("Развернуть") };
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::tf!("{verb} настройки «{title}»"))
         } else {
             egui::WidgetInfo::labeled(egui::Role::Button, enabled, ui_icons::button_name(label, kind))
         }
@@ -1674,7 +1750,7 @@ pub fn tg_button(ui: &mut Ui, p: &Pal, size: f32) -> Response {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text("Telegram-канал FastClipper: новости и обновления")
+    resp.on_hover_text(crate::t("Telegram-канал FastClipper: новости и обновления"))
 }
 
 /// Сегменты с плашкой, которая плавно переезжает к выбранному. Возвращает true, если выбор сменился.
@@ -1789,7 +1865,7 @@ fn seg_row(
         if hv > 0.0 {
             pnt.rect_filled(*r, CornerRadius::same(7), p.soft_hover.gamma_multiply(hv * 0.7));
         }
-        resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),i==c&&!none,items[i]));
+        resp.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,resp.enabled(),i==c&&!none,crate::t(items[i])));
         inset(ui,p,*r,6,press_depth(ui,resp));
         let under=pill.contains(r.center()) && show>0.5;
         let col=if under {p.on_accent}else{p.text};
@@ -1854,6 +1930,7 @@ pub(crate) fn toggle_height(ui: &mut Ui,p: &Pal,on: &mut bool,hit_height: f32) -
 
 /// Галочка с подписью.
 pub fn check(ui: &mut Ui, p: &Pal, on: &mut bool, text: &str) -> Response {
+    let text = crate::t(text);
     let available=ui.available_width();
     let galley=if ui.layout().main_dir().is_vertical() {
         ui.painter().layout(text.to_string(),f(T_TEXT),p.text,(available-26.).max(60.))
@@ -1950,6 +2027,7 @@ pub fn input(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32) ->
 }
 
 pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32, password: bool, enabled: bool) -> Response {
+    let hint = crate::t(hint);
     let input=egui::TextEdit::singleline(text)
             .hint_text(egui::RichText::new(hint).font(f(T_TEXT)).color(p.muted))
             .password(password)
@@ -2004,12 +2082,14 @@ pub fn path_row(ui: &mut Ui, p: &Pal, path: &str, buttons: impl FnOnce(&mut Ui))
 
 /// Подпись в форме: колонка одной ширины, текст по середине строки.
 pub fn form_label(ui: &mut Ui, p: &Pal, text: &str, width: f32, muted: bool) {
+    let text = crate::t(text);
     let (r, _) = ui.allocate_exact_size(vec2(width, CTL_H), Sense::hover());
     ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(r.left_center(), Align2::LEFT_CENTER, text, f(T_TEXT), if muted { p.muted } else { p.text });
 }
 
 /// Пустое состояние списка: иконка, строка и подсказка по центру свободного места.
 pub fn empty(ui: &mut Ui, p: &Pal, ic: char, title: &str, hint: &str) {
+    let (title, hint) = (crate::t(title), crate::t(hint));
     let r = ui.available_rect_before_wrap();
     let c = pos2(r.center().x, r.top() + (r.height() * 0.42).clamp(60.0, 400.0));
     icon(ui, c - vec2(0.0, 34.0), ic, 36.0, p.idle);
@@ -2116,7 +2196,7 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
             changed = true;
             }
         ui.data_mut(|d| d.insert_temp(hid, txt));
-        label(ui, p, "код цвета, например #9146ff", T_HINT, true);
+        label(ui, p, crate::t("код цвета, например #9146ff"), T_HINT, true);
     });
     changed
 }
@@ -2185,7 +2265,7 @@ pub fn time_label(seconds: f64, decimals: usize) -> String {
     let sign = if seconds < 0.0 && ticks > 0 { "-" } else { "" };
     let fraction = if decimals == 0 { String::new() } else { format!(".{:0decimals$}", ticks % scale) };
     if whole < 60 {
-        format!("{sign}{whole}{fraction} с")
+        crate::tf!("{sign}{whole}{fraction} с")
     } else if whole < 3600 {
         format!("{sign}{}:{:02}{fraction}", whole / 60, whole % 60)
     } else {
@@ -2343,7 +2423,7 @@ pub(crate) fn clipboard_button(
             .is_some_and(|t| (0.0..1.15).contains(&(now-t)));
         if marked { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.15)); }
         let mark=marked.then_some('\u{e182}');
-        let spoken = marked.then(|| format!("{label} · скопировано"));
+        let spoken = marked.then(|| crate::tf!("{label} · скопировано"));
         let name = spoken.as_deref().unwrap_or(label);
         if compact {
             let icon=mark.unwrap_or('\u{e1ca}').to_string();
@@ -2419,7 +2499,7 @@ pub(crate) use speech::{speech_help, speech_picker, speech_ready};
 pub fn help(ui: &mut Ui, p: &Pal, text: &str) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
     help_at(ui, p, r.center(), resp.id, resp.hovered());
-    resp.on_hover_text(text)
+    resp.on_hover_text(crate::t(text))
 }
 
 pub fn help_at(ui: &Ui, p: &Pal, c: egui::Pos2, id: Id, hovered: bool) {

@@ -228,7 +228,7 @@ impl WindowsHost {
         drop(listener);
         let mut child = cmd
             .spawn()
-            .map_err(|err| format!("Не удалось запустить локальную Ollama. {err}"))?;
+            .map_err(|err| crate::tf!("Не удалось запустить локальную Ollama. {err}"))?;
         // Both handles stay live for the duration of this call. The job initially has no members.
         if unsafe {
             AssignProcessToJobObject(
@@ -240,7 +240,7 @@ impl WindowsHost {
         {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Не удалось изолировать локальную Ollama. Запуск остановлен.".into());
+            return Err(crate::t("Не удалось изолировать локальную Ollama. Запуск остановлен.").into());
         }
         let host = Self {
             _job: job,
@@ -257,7 +257,7 @@ impl WindowsHost {
                 return Err(INTERRUPTED.into());
             }
             if let Some(status) = child.try_wait().map_err(|_| FAILED)? {
-                return Err(format!(
+                return Err(crate::tf!(
                     "Локальная Ollama завершилась при запуске ({status})."
                 ));
             }
@@ -273,7 +273,7 @@ impl WindowsHost {
             std::thread::sleep(Duration::from_millis(120));
         }
         Err(last_error.unwrap_or_else(|| {
-            "Локальная Ollama не успела запуститься за минуту. Повтори попытку, когда нагрузка снизится.".into()
+            crate::t("Локальная Ollama не успела запуститься за минуту. Повтори попытку, когда нагрузка снизится.").into()
         }))
     }
 }

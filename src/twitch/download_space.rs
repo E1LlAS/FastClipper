@@ -11,12 +11,12 @@ pub(super) fn budget(path: &Path, expected: Option<u64>, hard_cap: u64) -> Resul
 
 fn budget_with(probe: impl FnOnce() -> io::Result<Option<u64>>, expected: Option<u64>, hard_cap: u64) -> Result<u64, String> {
     if expected.is_some_and(|bytes| bytes > hard_cap) {
-        return Err("Скачиваемый файл больше лимита.".into());
+        return Err(crate::t("Скачиваемый файл больше лимита.").into());
     }
-    let available = probe().map_err(|error| format!("Не удалось проверить место в папке загрузки: {error}"))?;
+    let available = probe().map_err(|error| crate::tf!("Не удалось проверить место в папке загрузки: {error}"))?;
     let limit = available.map_or(hard_cap, |bytes| hard_cap.min(bytes.saturating_sub(RESERVE)));
     if limit == 0 || expected.is_some_and(|bytes| bytes > limit) {
-        return Err("Недостаточно свободного места в папке загрузки.".into());
+        return Err(crate::t("Недостаточно свободного места в папке загрузки.").into());
     }
     Ok(limit)
 }

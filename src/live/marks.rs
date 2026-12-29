@@ -75,7 +75,7 @@ impl Rules {
         w::wrap(
             ui,
             p,
-            "Читаем чат без отправки сообщений. Один автор даёт один голос. После порога новые голоса дополняют ту же метку в течение окна подсчёта. Команды через пробел, до 32 вариантов.",
+            crate::t("Читаем чат без отправки сообщений. Один автор даёт один голос. После порога новые голоса дополняют ту же метку в течение окна подсчёта. Команды через пробел, до 32 вариантов."),
             w::T_HINT,
             true,
         );
@@ -90,7 +90,7 @@ impl Rules {
             w::wrap(
                 ui,
                 p,
-                "Нет активных команд. Начни с ! и добавь буквы или цифры.",
+                crate::t("Нет активных команд. Начни с ! и добавь буквы или цифры."),
                 w::T_HINT,
                 false,
             );
@@ -114,52 +114,52 @@ impl Rules {
             w::wrap(
                 ui,
                 p,
-                "Без подтверждённой роли голос не учитывается.",
+                crate::t("Без подтверждённой роли голос не учитывается."),
                 w::T_HINT,
                 true,
             );
         }
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "Зрителей", w::T_TEXT, false);
+            w::label(ui, p, crate::t("Зрителей"), w::T_TEXT, false);
             w::number(ui, egui::DragValue::new(&mut self.minimum).range(1..=1000));
-            w::label(ui, p, "за", w::T_TEXT, false);
+            w::label(ui, p, crate::t("за"), w::T_TEXT, false);
             w::number(
                 ui,
                 egui::DragValue::new(&mut self.window)
                     .range(2..=120)
-                    .suffix(" с"),
+                    .suffix(crate::t(" с")),
             );
-            w::label(ui, p, "Пауза", w::T_TEXT, false);
+            w::label(ui, p, crate::t("Пауза"), w::T_TEXT, false);
             w::number(
                 ui,
                 egui::DragValue::new(&mut self.cooldown)
                     .range(5..=1800)
-                    .suffix(" с"),
+                    .suffix(crate::t(" с")),
             );
         });
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, "До команды", w::T_TEXT, false);
+            w::label(ui, p, crate::t("До команды"), w::T_TEXT, false);
             w::number(
                 ui,
                 egui::DragValue::new(&mut self.before)
                     .range(1..=120)
-                    .suffix(" с"),
+                    .suffix(crate::t(" с")),
             );
-            w::label(ui, p, "После", w::T_TEXT, false);
+            w::label(ui, p, crate::t("После"), w::T_TEXT, false);
             w::number(
                 ui,
                 egui::DragValue::new(&mut self.after)
                     .range(0..=60)
-                    .suffix(" с"),
+                    .suffix(crate::t(" с")),
             );
         });
         w::wrap(
             ui,
             p,
             if self.marker_only {
-                "Метки появятся в «Записи → Метки чата». Команда сама по себе не создаёт видео."
+                crate::t("Метки появятся в «Записи → Метки чата». Команда сама по себе не создаёт видео.")
             } else {
-                "При достижении порога клип сохраняется независимо от оценки. Учитываются настройки источника и Twitch."
+                crate::t("При достижении порога клип сохраняется независимо от оценки. Учитываются настройки источника и Twitch.")
             },
             w::T_HINT,
             true,

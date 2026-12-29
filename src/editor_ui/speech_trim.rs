@@ -17,10 +17,10 @@ impl EditorUi {
         if self.trim_job.is_some() {
             if w::button_compact(ui,p,"Остановить анализ речи",Kind::Soft,compact).clicked() {
                 self.trim_job=None;
-                self.say("Анализ остановлен. Границы клипа не изменились.");
+                self.say(crate::t("Анализ остановлен. Границы клипа не изменились."));
             }
-        } else if btn_if(ui,p,"Целые фразы",Kind::Soft,!self.sub_busy)
-            .on_hover_text("Если край попал в речь, захватить фразу целиком. Ctrl+Z отменяет изменение.").clicked()
+        } else if btn_if(ui,p,crate::t("Целые фразы"),Kind::Soft,!self.sub_busy)
+            .on_hover_text(crate::t("Если край попал в речь, захватить фразу целиком. Ctrl+Z отменяет изменение.")).clicked()
         {
             self.start_speech_trim();
         }
@@ -31,7 +31,7 @@ impl EditorUi {
         let quality=subs::MODELS[self.sub_quality].0.to_owned();
         if !subs::ready(&quality) {
             if self.verified_words().is_empty() {
-                self.say("Сначала загрузи модель речи в разделе «Субтитры».");
+                self.say(crate::t("Сначала загрузи модель речи в разделе «Субтитры»."));
             } else {
                 self.apply_speech_trim(edit::speech_trim::expand(self.verified_words(),self.e.a,self.e.b,self.e.dur));
             }
@@ -52,7 +52,7 @@ impl EditorUi {
             let read=|| {
                 let mut words=Vec::new();
                 for (from,to) in windows {
-                    if running.load(Ordering::Relaxed) { return Err("анализ остановлен".into()); }
+                    if running.load(Ordering::Relaxed) { return Err(crate::t("анализ остановлен").into()); }
                     words.extend(subs::transcribe_track(&source,from,to,&quality,&lang,&running,&|_,_|{},audio)?);
                 }
                 Ok(words)
@@ -61,7 +61,7 @@ impl EditorUi {
             ctx.request_repaint();
         });
         self.trim_job=Some(TrimJob { path,edit_stamp:stamp(&self.e),file,stop,result });
-        self.say("Распознаю речь только возле начала и конца клипа…");
+        self.say(crate::t("Распознаю речь только возле начала и конца клипа…"));
     }
 
     pub(super) fn poll_speech_trim(&mut self) {
@@ -69,11 +69,11 @@ impl EditorUi {
         let result=match job.result.try_recv() {
             Ok(result)=>result,
             Err(std::sync::mpsc::TryRecvError::Empty)=>return,
-            Err(_)=>Err("анализ речи прервался".into()),
+            Err(_)=>Err(crate::t("анализ речи прервался").into()),
         };
         let job=self.trim_job.take().unwrap();
         if self.e.path != job.path || stamp(&self.e)!=job.edit_stamp || cam_file(&self.e.path)!=job.file {
-            self.say("Во время анализа монтаж изменился. Текущие границы оставлены.");
+            self.say(crate::t("Во время анализа монтаж изменился. Текущие границы оставлены."));
             return;
         }
         match result {
@@ -82,7 +82,7 @@ impl EditorUi {
                 if let Some(bounds)=edit::speech_trim::expand(self.verified_words(),self.e.a,self.e.b,self.e.dur) {
                     self.apply_speech_trim(Some(bounds));
                 } else {
-                    self.say(format!("Не удалось проверить края: {err}"));
+                    self.say(crate::tf!("Не удалось проверить края: {err}"));
                 }
             }
         }
@@ -94,9 +94,9 @@ impl EditorUi {
             self.move_start(start);
             self.e.b=end;
             self.commit_step();
-            self.say("Подогнал края по фразам. Их можно поправить на шкале.");
+            self.say(crate::t("Подогнал края по фразам. Их можно поправить на шкале."));
         } else {
-            self.say("Рядом с краями нет обрезанных фраз или не хватает меток речи.");
+            self.say(crate::t("Рядом с краями нет обрезанных фраз или не хватает меток речи."));
         }
     }
 }

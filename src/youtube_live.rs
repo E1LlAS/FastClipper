@@ -121,19 +121,19 @@ fn agent() -> ureq::Agent {
 
 fn get_page(agent: &ureq::Agent, url: &str) -> R<Option<String>> {
     let mut response = agent.get(url).header("Accept-Language", "en-US,en;q=0.9").call()
-        .map_err(|_| "Не удалось подключиться к YouTube".to_string())?;
+        .map_err(|_| crate::t("Не удалось подключиться к YouTube").to_string())?;
     match response.status().as_u16() {
         200 => {
             let text = response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_string()
-                .map_err(|_| "Не удалось прочитать ответ YouTube".to_string())?;
+                .map_err(|_| crate::t("Не удалось прочитать ответ YouTube").to_string())?;
             if text.contains("action=\"https://consent.youtube.com/") {
-                return Err("YouTube запросил подтверждение доступа в браузере".into());
+                return Err(crate::t("YouTube запросил подтверждение доступа в браузере").into());
             }
             Ok(Some(text))
         }
         404 | 410 => Ok(None),
-        401 | 403 => Err("Доступ к публичной странице YouTube отклонён".into()),
-        code => Err(format!("Запрос к YouTube завершился ошибкой ({code})")),
+        401 | 403 => Err(crate::t("Доступ к публичной странице YouTube отклонён").into()),
+        code => Err(crate::tf!("Запрос к YouTube завершился ошибкой ({code})")),
     }
 }
 
@@ -179,17 +179,17 @@ fn read_status(login: &str, page: &str) -> R<Option<Status>> {
                 hls: None,
             }));
             }
-        return Err("YouTube не вернул статус общедоступного эфира".into());
+        return Err(crate::t("YouTube не вернул статус общедоступного эфира").into());
     };
 
     let status = player["playabilityStatus"]["status"].as_str().unwrap_or_default();
     match status {
         "OK" | "LIVE_STREAM_OFFLINE" => {}
         "LOGIN_REQUIRED" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED" => {
-            return Err("Для просмотра этого эфира YouTube требуется вход или подтверждение".into());
+            return Err(crate::t("Для просмотра этого эфира YouTube требуется вход или подтверждение").into());
         }
-        "UNPLAYABLE" | "ERROR" => return Err("Эфир недоступен на YouTube".into()),
-        _ => return Err("YouTube вернул неизвестный статус эфира".into()),
+        "UNPLAYABLE" | "ERROR" => return Err(crate::t("Эфир недоступен на YouTube").into()),
+        _ => return Err(crate::t("YouTube вернул неизвестный статус эфира").into()),
     }
 
     let details = &player["videoDetails"];
@@ -225,7 +225,7 @@ fn read_status(login: &str, page: &str) -> R<Option<Status>> {
 
 fn status(login: &str) -> R<Option<Status>> {
     static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Status)>>> = LazyLock::new(Default::default);
-    let login = parse_login(login).ok_or("Некорректная ссылка на канал или эфир YouTube")?;
+    let login = parse_login(login).ok_or(crate::t("Некорректная ссылка на канал или эфир YouTube"))?;
     {
         let cache = CACHE.lock().unwrap();
         if let Some((updated, value)) = cache.get(&login)
@@ -329,8 +329,8 @@ fn ytdlp_streams(page: &str, max_h: u32) -> R<Option<Stream>> {
         "--simulate", "--dump-single-json", "--socket-timeout", "6",
         "--retries", "0", "--extractor-retries", "0", "--", page
     ]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()))
-        .map_err(|_| "Не удалось запустить yt-dlp для просмотра эфира".to_string())?;
-    let stdout = child.stdout.take().ok_or("Не удалось прочитать ответ yt-dlp")?;
+        .map_err(|_| crate::t("Не удалось запустить yt-dlp для просмотра эфира").to_string())?;
+    let stdout = child.stdout.take().ok_or(crate::t("Не удалось прочитать ответ yt-dlp"))?;
     let reader = std::thread::spawn(move || {
         let mut output = Vec::new();
         stdout.take(8 * 1024 * 1024).read_to_end(&mut output).map(|_| output)
@@ -344,13 +344,13 @@ fn ytdlp_streams(page: &str, max_h: u32) -> R<Option<Stream>> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("Истекло время ожидания плейлиста YouTube".into());
+                return Err(crate::t("Истекло время ожидания плейлиста YouTube").into());
             }
         }
     }
-    let output = reader.join().map_err(|_| "Не удалось прочитать ответ yt-dlp")?
-        .map_err(|_| "Не удалось прочитать ответ yt-dlp")?;
-    let value: Value = serde_json::from_slice(&output).map_err(|_| "yt-dlp вернул неожиданный ответ")?;
+    let output = reader.join().map_err(|_| crate::t("Не удалось прочитать ответ yt-dlp"))?
+        .map_err(|_| crate::t("Не удалось прочитать ответ yt-dlp"))?;
+    let value: Value = serde_json::from_slice(&output).map_err(|_| crate::t("yt-dlp вернул неожиданный ответ"))?;
     Ok(choose_formats(&value, max_h))
 }
 
@@ -377,8 +377,8 @@ fn choose_formats(value: &Value, max_h: u32) -> Option<Stream> {
 }
 
 pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
-    let status = status(login)?.ok_or("Эфир YouTube не найден")?;
-    if !status.user.live { return Err("Эфир YouTube сейчас не идёт".into()); }
+    let status = status(login)?.ok_or(crate::t("Эфир YouTube не найден"))?;
+    if !status.user.live { return Err(crate::t("Эфир YouTube сейчас не идёт").into()); }
     if let Some(master) = status.hls.as_deref()
         && let Some(playlist) = get_page(&agent(), master)? {
         if let Some(chosen) = hls_choice(&playlist, max_h) {
@@ -393,14 +393,14 @@ pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)>
     } else {
         live_page(login)
     };
-    let selected = ytdlp_streams(&link, max_h)?.ok_or("YouTube не предоставил публичный HLS-поток для записи")?;
+    let selected = ytdlp_streams(&link, max_h)?.ok_or(crate::t("YouTube не предоставил публичный HLS-поток для записи"))?;
     Ok((selected.video, selected.audio))
 }
 
 
 fn initial_chat(page: &str) -> R<Option<(String, Value, Option<String>)>> {
     let Some(data) = initial_json(page, "ytInitialData") else {
-        return Err("YouTube не предоставил общедоступный чат".into());
+        return Err(crate::t("YouTube не предоставил общедоступный чат").into());
     };
     let renderer = data.pointer("/contents/liveChatRenderer").unwrap_or(&Value::Null);
     if !renderer.is_object() { return Ok(None); }
@@ -411,7 +411,7 @@ fn initial_chat(page: &str) -> R<Option<(String, Value, Option<String>)>> {
         return Ok(None);
     };
     let context = script_json::<Value>(page, "\"INNERTUBE_CONTEXT\":")
-        .filter(|context| context["client"].is_object()).ok_or("YouTube не предоставил данные публичного чата")?;
+        .filter(|context| context["client"].is_object()).ok_or(crate::t("YouTube не предоставил данные публичного чата"))?;
     let key = script_json::<String>(page, "\"INNERTUBE_API_KEY\":");
     Ok(Some((token.to_string(), context, key)))
 }
@@ -478,18 +478,18 @@ pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &st
         let mut response = agent.post(&endpoint)
             .header("Origin", HOME)
             .send_json(json!({"context": &context, "continuation": &token}))
-            .map_err(|_| "Потеряно соединение с чатом YouTube".to_string())?;
+            .map_err(|_| crate::t("Потеряно соединение с чатом YouTube").to_string())?;
         match response.status().as_u16() {
             200 => {}
             404 | 410 => return Ok(()),
-            401 | 403 => return Err("Доступ к публичному чату YouTube отклонён".into()),
-            code => return Err(format!("Запрос к чату YouTube завершился ошибкой ({code})")),
+            401 | 403 => return Err(crate::t("Доступ к публичному чату YouTube отклонён").into()),
+            code => return Err(crate::tf!("Запрос к чату YouTube завершился ошибкой ({code})")),
         }
         let data = response.body_mut().read_json::<Value>()
-            .map_err(|_| "YouTube вернул неожиданный ответ чата".to_string())?;
+            .map_err(|_| crate::t("YouTube вернул неожиданный ответ чата").to_string())?;
         let Some(chat) = data.pointer("/continuationContents/liveChatContinuation") else {
             if let Some(error) = data.get("error") {
-                return Err(format!("YouTube сообщил об ошибке чата ({})", error["code"].as_u64().unwrap_or_default()));
+                return Err(crate::tf!("YouTube сообщил об ошибке чата ({})", error["code"].as_u64().unwrap_or_default()));
             }
             return Ok(());
         };

@@ -419,7 +419,7 @@ impl Player {
         self.ended = false;
         if let Err(e)=self.spawn(from,to) {
             self.ended=true;
-            self.play_error=Some(format!("Не удалось запустить FFmpeg: {e}"));
+            self.play_error=Some(crate::tf!("Не удалось запустить FFmpeg: {e}"));
             return;
         }
         self.play_error=None;
@@ -578,9 +578,9 @@ impl Player {
     /// По каким часам идёт ролик: для проверки.
     pub fn clock_name(&self) -> &'static str {
         match self.clock {
-            Clock::Pending(_) => "ждёт звук",
-            Clock::Audio => "по звуку",
-            Clock::Wall(..) => "по часам",
+            Clock::Pending(_) => crate::t("ждёт звук"),
+            Clock::Audio => crate::t("по звуку"),
+            Clock::Wall(..) => crate::t("по часам"),
         }
     }
 

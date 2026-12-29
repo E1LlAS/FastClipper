@@ -136,7 +136,7 @@ impl App {
             self.thumbs.insert(id, t);
         }
         if history_changed && let Err(error) = self.history.save() {
-            self.say_err(format!(
+            self.say_err(crate::tf!(
                 "Длительность обновлена, но историю не удалось сохранить. {error}"
             ));
         }

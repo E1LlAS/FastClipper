@@ -27,27 +27,29 @@ impl App {
     }
 
     pub(super) fn check_media_references(&self) -> Result<(), String> {
+        self.editor.check_publication_storage()?;
         if store::unread_projects() || self.editor.unsafe_to_cleanup() {
-            return Err("Не все проекты удалось прочитать или сохранить. Проверь черновики и закрой окно сборки ролика.".into());
+            return Err(crate::t("Не все проекты удалось прочитать или сохранить. Проверь черновики и закрой окно сборки ролика.").into());
         }
         store::verify_project_files(&store::app_dir()).map_err(|_|
-            "Изменён или занят файл проекта. Закрой другие программы, открой FastClipper заново и повтори.".to_owned())
+            crate::t("Изменён или занят файл проекта. Закрой другие программы, открой FastClipper заново и повтори.").to_owned())
     }
 
     fn storage_protected_paths(&self) -> Result<Vec<String>, String> {
         if self.storage_jobs_active() {
-            return Err("Дождись завершения обработки или записи.".into());
+            return Err(crate::t("Дождись завершения обработки или записи.").into());
         }
         self.check_media_references()?;
         let mut paths = self.eng.exports.try_protected_paths()?;
+        paths.extend(self.editor.post_paths());
         {
             let state = self
                 .store
                 .try_lock()
-                .map_err(|_| "Каталог сейчас обновляется. Повтори действие чуть позже.")?;
+                .map_err(|_| crate::t("Каталог сейчас обновляется. Повтори действие чуть позже."))?;
             state
                 .ensure_catalog_removal()
-                .map_err(|_| "Не удалось подтвердить содержимое каталога.")?;
+                .map_err(|_| crate::t("Не удалось подтвердить содержимое каталога."))?;
             paths.extend(
                 state
                     .clips
@@ -79,7 +81,7 @@ impl App {
             let reservation = self.eng.files.exclusive();
             let paths = if reservation.is_none() {
                 Err(
-                    "Файлы используются для записи или обработки видео. Повтори после завершения."
+                    crate::t("Файлы используются для записи или обработки видео. Повтори после завершения.")
                         .into(),
                 )
             } else {
@@ -103,7 +105,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() * 0.43 - 38.).max(0.));
                     ui.spinner();
-                    w::title(ui, p, "Хранилище", w::T_TITLE);
+                    w::title(ui, p, crate::t("Хранилище"), w::T_TITLE);
                     ui.add_space(6.);
                     w::wrap(
                         ui,
@@ -140,7 +142,7 @@ impl App {
         let activity = self.activity.prepare_close(ctx, &self.eng);
         let saving_obs=self.studio_link.finishing();
         if saving_obs && !self.draining_auxiliary {
-            self.say_hint("Завершаю сохранение повтора и настроек OBS перед выходом…");
+            self.say_hint(crate::t("Завершаю сохранение повтора и настроек OBS перед выходом…"));
         }
         let importing = self.poll_desktop_import();
         self.draining_auxiliary =
