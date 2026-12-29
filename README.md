@@ -7,6 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe"><img src="docs/img/111/windows.svg" width="192" height="44" alt="Скачать FastClipper для Windows (EXE)"></a>
+  <a href="README.en.md"><img src="docs/img/111/eng.svg" width="82" height="44" alt="Eng — Read in English"></a>
 </p>
 <p align="center">
   <a href="docs/guide.md">Как начать</a> · <a href="docs/CHANGELOG.md#1111">Версия 1.1.1.1</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
