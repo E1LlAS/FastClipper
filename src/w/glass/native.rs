@@ -4,11 +4,15 @@ use super::motion::travel;
 use super::*;
 use std::{cell::Cell, rc::Rc};
 
+mod slider;
+
 fn scope() -> Id {
     Id::unique("liquid-controls")
 }
 pub(in crate::w) fn configure(ctx: &egui::Context, p: &Pal) {
+    let rail = slider::Ink::new(p);
     ctx.data_mut(|d| {
+        d.insert_temp(scope().with("slider"), rail);
         if p.glass {
             d.insert_temp(scope(), *p);
         } else {
@@ -268,90 +272,47 @@ impl GlassUi for Ui {
 }
 
 pub(crate) fn number(ui: &mut Ui, widget: impl egui::Widget) -> Response {
-    let Some(native) = Native::reserve(ui) else {
-        return ui.add(widget);
-    };
+    let id = ui.layer_id();
+    let start = ui.ctx().graphics(|g| g.get(id).map_or(0, |list| list.next_idx().0));
     let resp = ui.add(widget);
     if !ui.is_rect_visible(resp.rect) {
         return resp;
     }
-    let id = ui.layer_id();
     // Markers may be circles, rectangles or narrow capsules. The rail
     // determines which part is a thumb, as opposed to a numeric entry.
-    let parts = ui.ctx().graphics_mut(|g| {
-        let Some(list) = g.get_mut(id) else {
+    let parts = ui.ctx().graphics(|g| {
+        let Some(list) = g.get(id) else {
             return Vec::new();
         };
         let mut parts = Vec::new();
-        for i in native.slot.0 + 1..list.next_idx().0 {
-            let at = egui::layers::ShapeIdx(i);
-            list.mutate_shape(at, |item| {
-                let r = match &item.shape {
-                    Shape::Rect(rect)
-                        if rect.brush.is_none() && rect.fill != Color32::TRANSPARENT =>
-                    {
-                        rect.rect
-                    }
-                    Shape::Circle(circle) => {
-                        Rect::from_center_size(circle.center, Vec2::splat(circle.radius * 2.))
-                    }
-                    _ => return,
-                };
-                if r.is_positive() && resp.rect.expand(4.).contains_rect(r) {
-                    parts.push((at, r));
+        for (i, item) in list.all_entries().enumerate().skip(start) {
+            let r = match &item.shape {
+                Shape::Rect(rect) if rect.brush.is_none() && rect.fill != Color32::TRANSPARENT => rect.rect,
+                Shape::Circle(circle) => {
+                    Rect::from_center_size(circle.center, Vec2::splat(circle.radius * 2.))
                 }
-            });
+                _ => continue,
+            };
+            if r.is_positive() && resp.rect.expand(4.).contains_rect(r) {
+                parts.push((egui::layers::ShapeIdx(i), r));
+            }
         }
         parts
     });
-    let p = &native.p;
-    let track = parts
-        .iter()
-        .filter(|(_, r)| r.height() < 12. && r.width() > 30.)
-        .max_by(|a, b| a.1.width().total_cmp(&b.1.width()))
-        .map(|(_, r)| *r);
-    let handle = track.and_then(|bar| {
-        parts
-            .iter()
-            .find(|(_, r)| {
-                r.height() >= 12.
-                    && r.width() < 1.25 * r.height()
-                    && bar.expand(3.).contains(r.center())
-            })
-            .map(|(_, r)| *r)
-    });
-    let painter = ui.painter();
+    let glass = ui.ctx().data(|d| d.get_temp::<Pal>(scope()));
+    let marker = slider::paint(ui, &resp, &parts, glass.as_ref());
+    let Some(p) = glass.as_ref() else { return resp };
+    // Slider returns the union of the rail and its adjacent DragValue.
+    // Its ID belongs to the focused child. Only that child gets a ring.
+    let child = marker.and_then(|_| ui.ctx().read_response(resp.id));
     for (at, r) in parts {
-        if let (Some(bar), Some(knob)) = (track, handle) {
-            if r == bar {
-                let track = Rect::from_center_size(r.center(), vec2(r.width(), 6.));
-                let base = Face::Field(0.).shape(painter, p, track, 3., Optical::default());
-                painter.set(at, base);
-                let from = track.left_center() + vec2(2., 0.);
-                let to = knob.center() - vec2(7.5, 0.);
-                if to.x > from.x {
-                    painter.line_segment([from, to], Stroke::new(2.2, p.text.gamma_multiply(0.86)));
-                }
-                continue;
-            }
-            if r.height() < 12. && bar.expand(0.5).contains_rect(r) {
-                painter.set(at, Shape::Noop);
-                continue;
-            }
-            if r == knob {
-                let v = Optical::read(ui, &resp, knob);
-                let d = 18. + 1.8 * v.flow[2] + 2.1 * v.motion[1];
-                let cap = Rect::from_center_size(knob.center(), Vec2::splat(d));
-                painter.set(at, Face::Thumb.shape(painter, p, cap, d * 0.5, v));
-                painter.circle_filled(cap.center(), 2.55, p.text);
-                focus(ui, p, &resp, cap.expand(4.));
-                continue;
-            }
-        }
-        if r.height() >= 20. && r.width() >= 18. {
-            let field = Face::Field(f32::from(resp.has_focus()));
-            painter.set(at, field.control(ui, p, r, Some(&resp)));
-            focus(ui, p, &resp, r);
+        if Some(at) != marker && r.height() >= 20. && r.width() >= 18. {
+            let target = child.as_ref().unwrap_or(&resp);
+            let focused = target.has_focus() && target.rect.contains(r.center());
+            let field = Face::Field(f32::from(focused));
+            let optics = (marker.is_none() || focused || ui.rect_contains_pointer(r)).then_some(&resp);
+            ui.painter().set(at, field.control(ui, p, r, optics));
+            if focused { focus(ui, p, target, r); }
         }
     }
     resp

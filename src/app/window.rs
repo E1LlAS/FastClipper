@@ -4,11 +4,11 @@ use super::*;
 impl App {
     /// One global navigation row; its rectangle, slot order and presentation
     /// are functions of viewport and font only, never of the chosen route.
-    pub(super) fn main_navigation(&mut self, root: &mut Ui, p: &Pal, now: f64, streams: bool) {
+    pub(super) fn main_navigation(&mut self, root: &mut Ui, p: &Pal, now: f64, streams: bool, fill: egui::Color32) {
         egui::Panel::top("global_main_navigation")
             .exact_size(54.)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
                 left: 16,
                 right: 16,
                 top: 11,
@@ -116,15 +116,20 @@ impl App {
                             settings_width
                         };
                         let room = (space - settings_width - export_width - 12.).max(0.);
-                        let pad = (12. - (native - room).max(0.) / (2 * row.len()) as f32).floor();
+                        // Keep the tabs centred while an 8 pt side inset is possible.
+                        // Below that, shift the group before squeezing any label further.
+                        let mid = origin.x + width / 2.;
+                        let centered = 2. * (mid - begin).min(begin + room - mid);
+                        let sides = (2 * row.len()) as f32;
+                        let tab_room = centered.max(native - 4. * sides).min(room);
+                        let pad = (12. - (native - tab_room).max(0.) / sides).floor();
                         let mut next = TAB_ORDER
                             .iter()
                             .position(|&i| i == self.tab)
                             .unwrap_or(TAB_ORDER.len());
                         if pad >= 5. {
-                            let row_width = native - (12. - pad) * (2 * row.len()) as f32;
-                            let start =
-                                (origin.x + width / 2. - row_width / 2.).min(begin + room - row_width);
+                            let row_width = native - (12. - pad) * sides;
+                            let start = (mid - row_width / 2.).min(begin + room - row_width);
                             ui.add_space((start - begin).max(0.));
                             if w::seg_stationary(ui, p, "tabs", &row, &mut next, pad) {
                                 self.go_tab(TAB_ORDER[next], now);
@@ -282,13 +287,14 @@ impl App {
         }
     }
 
-    pub(super) fn statusbar(&mut self, ui: &mut Ui, p: &Pal, quiet: bool) {
+    pub(super) fn statusbar(&mut self, ui: &mut Ui, p: &Pal, quiet: bool, snow: bool) {
+        let fill = if snow { egui::Color32::TRANSPARENT } else { p.bg };
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
                 left: 18,
                 right: 18,
                 top: 4,
-                bottom: 10,
+                bottom: if snow { w::winter::GUTTER as i8 } else { 10 },
             }))
             .show_separator_line(false)
             .show(ui, |ui| {
@@ -297,12 +303,19 @@ impl App {
                     let busy = self.busy || (self.progress > 0.001 && self.progress < 0.999);
                     let t = ui.ctx().animate_bool_with_time(Id::unique("busy"), busy, 0.25);
                     let right = if t > 0.01 { 360.0 * t } else { 0.0 };
+                    let mut status_width = ui.available_width() - right;
+                    if snow {
+                        let row = Rect::from_min_size(ui.next_widget_position(), vec2(status_width, 22.));
+                        let safe = w::winter::status_space(ui, row, 472.);
+                        ui.add_space((safe.left() - row.left()).max(0.));
+                        status_width = safe.width();
+                    }
                     let (ir, _) = ui.allocate_exact_size(vec2(16.0, 22.0), Sense::hover());
                     // в редакторе строка молчит, пока нечего сказать: тогда и значка нет
                     if self.toast.is_none() && !(self.status.is_empty() && quiet) {
                         w::icon(ui, ir.center(), '\u{e2ce}', 15.0, p.muted);
                     }
-                    let wv = (ui.available_width() - right).max(100.0);
+                    let wv = (ui.available_width() - right).min(status_width - 24.).max(100.0);
                     ui.allocate_ui_with_layout(
                         vec2(wv, 22.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -317,13 +330,13 @@ impl App {
                             } else {
                                 String::new()
                             };
-                            let idle = if !hint.is_empty() && !busy {
-                                hint
-                            } else if !self.status.is_empty() || quiet {
+                            let (primary, extra) = footer_messages(&self.status, &hint, busy, self.toast.is_some());
+                            let idle = if primary.is_some() || quiet {
                                 String::new()
                             } else {
                                 let (all, on) = self.cfg(|c| {
-                                    (c.streamers.len(), c.streamers.iter().filter(|s| s.watch).count())
+                                    let visible = c.streamers.iter().filter(|s| crate::youtube_live::can_watch(&s.login));
+                                    (visible.clone().count(), visible.filter(|s| s.watch).count())
                                 });
                                 match (all, on) {
                                     (0, _) => crate::t("Чтобы следить за эфиром, добавь канал в панели «Стримеры».")
@@ -332,20 +345,28 @@ impl App {
                                     _ => crate::tf!("Слежу за каналами · {on}"),
                                 }
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(if self.toast.is_some() {
-                                        ""
-                                    } else if self.status.is_empty() || !idle.is_empty() {
-                                        idle.as_str()
-                                    } else {
-                                        self.status.as_str()
-                                    })
-                                    .font(w::f(w::T_HINT))
-                                    .color(p.muted),
-                                )
-                                .truncate(),
-                            );
+                            let show = |ui: &mut Ui, text: &str| {
+                                let label = egui::Label::new(
+                                    egui::RichText::new(text).font(w::f(w::T_HINT)).color(p.muted),
+                                ).truncate();
+                                if snow && !text.is_empty() {
+                                    w::winter::status_label(ui, label, p.bg);
+                                } else {
+                                    ui.add(label);
+                                }
+                            };
+                            show(ui, primary.unwrap_or(&idle));
+                            // Successes and errors stay in self.status after
+                            // their toast expires. Share only unused space.
+                            if let Some(extra) = extra {
+                                let width = ui.painter().layout_no_wrap(
+                                    extra.to_owned(), w::f(w::T_HINT), p.muted,
+                                ).size().x;
+                                if ui.available_width() >= width + 24. {
+                                    ui.add_space(20.);
+                                    show(ui, extra);
+                                }
+                            }
                         },
                     );
                     if t > 0.01 {
@@ -376,4 +397,25 @@ impl App {
                 });
             });
     }
+}
+
+// None asks the caller for the normal idle copy. Never replace a result,
+// error, next step or progress message with an incidental snow gesture.
+fn footer_messages<'a>(status: &'a str, hint: &'a str, busy: bool, toast: bool)
+    -> (Option<&'a str>, Option<&'a str>)
+{
+    if toast { return (Some(""), None); }
+    let snow = (!busy && !hint.is_empty()).then_some(hint);
+    if !status.is_empty() || busy { (Some(status), snow) } else { (snow, None) }
+}
+
+#[test]
+fn snow_help_only_uses_spare_footer_space() {
+    let message = "Сохранённых записей нет";
+    let help = "Зажми и потяни к полу";
+    assert_eq!(footer_messages(message, help, false, false), (Some(message), Some(help)));
+    assert_eq!(footer_messages(message, help, true, false), (Some(message), None));
+    assert_eq!(footer_messages(message, help, false, true), (Some(""), None));
+    assert_eq!(footer_messages("", help, false, false), (Some(help), None));
+    assert_eq!(footer_messages("", "", false, false), (None, None));
 }

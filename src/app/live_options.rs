@@ -1,13 +1,21 @@
 use super::*;
 use crate::live::Settings;
 
+pub(super) fn label_width(ui: &Ui) -> f32 {
+    (ui.available_width() * 0.39).min(w::FORM_LABEL)
+}
+
 pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
-    let label_width = (ui.available_width() * 0.39).min(w::FORM_LABEL);
+    let label_width = label_width(ui);
+    // Match the speech comparison target so its question mark and every
+    // ordinary tooltip share an axis, even with voice commands disabled.
     let label_tip = |ui: &mut Ui, title: &str, tip: &str| {
         ui.horizontal(|ui| {
             let space = ui.spacing().item_spacing.x;
-            w::form_label(ui, p, title, label_width - 18. - space, false);
-            w::help(ui, p, tip);
+            w::form_label(ui, p, title, label_width - 22. - space, false);
+            let (r, resp) = ui.allocate_exact_size(vec2(22., 24.), egui::Sense::hover());
+            w::help_at(ui, p, r.center(), resp.id, resp.hovered());
+            resp.on_hover_text(crate::t(tip));
         });
     };
     let row = |ui: &mut Ui, label: &str, pre: &mut u32, post: &mut u32| {
@@ -21,6 +29,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
             },
         );
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.x = 58.;
             w::label(ui, p, crate::t("До"), w::T_TEXT, false);
             crate::w::number(ui,egui::DragValue::new(pre).range(3..=120).suffix(crate::t(" с")));
             w::label(ui, p, crate::t("После"), w::T_TEXT, false);
@@ -58,9 +67,16 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
                     &mut live.command_pre,
                     &mut live.command_post,
                 );
-                w::form_label(ui, p, "Модель речи", label_width, false);
+                ui.horizontal(|ui| {
+                    let space = ui.spacing().item_spacing.x;
+                    w::form_label(ui, p, "Модель речи", label_width - 22. - space, false);
+                    w::speech_help(ui, p);
+                });
                 let mut model = live.accurate as usize;
-                w::speech_picker(ui, p, "voice_model", &mut model);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    w::speech_choices(ui, p, "voice_model", &mut model);
+                });
                 live.accurate = model == 1;
                 ui.end_row();
             }
@@ -126,6 +142,12 @@ pub(super) use picker::Picker;
 
 const SITES: [&str; 3] = ["Twitch", "Kick", "YouTube"];
 
+// Keep persisted indices stable. Site 2 and sort mode 9 are still valid
+// metadata when reopening this profile in the standard build.
+fn visible_sites() -> &'static [&'static str] {
+    if cfg!(fc_creator) { &SITES[..2] } else { &SITES }
+}
+
 pub(super) fn explicit_site(text: &str) -> bool {
     let text = text.trim();
     text.contains('/') || text.starts_with("yt:") || text.ends_with("@kick")
@@ -150,7 +172,7 @@ pub(super) fn channel(text: &str, selected: usize) -> Result<String, &'static st
     if text.trim().is_empty() {
         return Err(crate::t("Введи ник или вставь ссылку на канал."));
     }
-    let site = SITES.get(selected).ok_or(crate::t("Выбери площадку под ником."))?;
+    let site = visible_sites().get(selected).ok_or(crate::t("Выбери площадку под ником."))?;
     platforms::parse(site, text).ok_or(crate::t("Проверь ник на выбранной площадке."))
 }
 
@@ -159,7 +181,11 @@ fn nick_needs_a_site() {
     assert!(channel("prostomaluy", 3).is_err());
     assert_eq!(channel("prostomaluy", 0).unwrap(), "prostomaluy");
     assert_eq!(channel("prostomaluy", 1).unwrap(), "prostomaluy@kick");
-    assert_eq!(channel("@Prostomaluy", 2).unwrap(), "yt:@Prostomaluy");
+    if cfg!(fc_creator) {
+        assert!(channel("@Prostomaluy", 2).is_err());
+    } else {
+        assert_eq!(channel("@Prostomaluy", 2).unwrap(), "yt:@Prostomaluy");
+    }
     assert!(channel("x-y", 0).is_err());
 }
 
@@ -167,8 +193,13 @@ fn nick_needs_a_site() {
 fn links_override_selection() {
     assert_eq!(channel("https://kick.com/abc", 0).unwrap(), "abc@kick");
     assert_eq!(channel("twitch.tv/abc", 1).unwrap(), "abc");
-    assert_eq!(channel("youtube.com/@Example", 3).unwrap(), "yt:@Example");
-    assert_eq!(channel("youtu.be/abcdefghijk", 0).unwrap(), "yt:abcdefghijk");
+    if cfg!(fc_creator) {
+        assert!(channel("youtube.com/@Example", 3).is_err());
+        assert!(channel("youtu.be/abcdefghijk", 0).is_err());
+    } else {
+        assert_eq!(channel("youtube.com/@Example", 3).unwrap(), "yt:@Example");
+        assert_eq!(channel("youtu.be/abcdefghijk", 0).unwrap(), "yt:abcdefghijk");
+    }
 }
 
 // Регистр @ника YouTube не различает, но ID видео и канала регистрозависимы.
@@ -195,8 +226,16 @@ pub(super) struct Dialog {
 }
 
 impl Dialog {
+    // A visible child of a hidden channel continues using its original
+    // group's settings. Editing it must not detach the group or change IDs.
+    fn settings_owner<'a>(row: &'a Streamer, cfg: &'a store::Config) -> &'a Streamer {
+        row.linked_to.as_ref().filter(|id| !crate::youtube_live::can_watch(id))
+            .and_then(|id| cfg.streamers.iter().find(|r| r.login == *id))
+            .unwrap_or(row)
+    }
+
     fn new(channels: Vec<Streamer>, editing: bool, cfg: &store::Config) -> Self {
-        let local = channels[0].live.as_ref();
+        let local = Self::settings_owner(&channels[0], cfg).live.as_ref();
         Self {
             original: channels[0].login.clone(),
             confirm_only: false,
@@ -243,10 +282,11 @@ impl Dialog {
         self.live.normalize();
         let local = (!self.inherit).then_some(self.live);
         if self.editing {
+            let profile = Self::settings_owner(&self.channels[0], cfg).login.clone();
             let Some(s) = cfg
                 .streamers
                 .iter_mut()
-                .find(|s| s.login == self.channels[0].login)
+                .find(|s| s.login == profile)
             else {
                 return 0;
             };
@@ -304,7 +344,7 @@ impl App {
                 .iter()
                 .flat_map(|d| d.channels.iter().map(|s| login_key(&s.login))),
         );
-        channels.retain(|s| have.insert(login_key(&s.login)));
+        channels.retain(|s| crate::youtube_live::can_watch(&s.login) && have.insert(login_key(&s.login)));
         if channels.is_empty() {
             self.say_hint(if batch {
                 crate::t("Нет новых стримеров в эфире.")
@@ -453,27 +493,50 @@ mod tests {
 
     #[test]
     fn live_controls_fit_modal_and_settings() {
-        for (theme, width) in [("dark", 548.), ("light", 548.), ("dark", 760.)] {
+        use crate::i18n::{self, Language};
+        for (language, theme, width) in [
+            (Language::En, "dark", 548.),
+            (Language::En, "light", 548.),
+            (Language::En, "dark", 760.),
+            (Language::Ru, "dark", 548.),
+            (Language::Ru, "light", 548.),
+            (Language::Ru, "dark", 760.),
+        ] {
+            i18n::set(language);
             let ctx = egui::Context::default();
             w::setup_fonts(&ctx);
             let palette = w::palette(theme);
             w::apply_style(&ctx, &palette);
             let mut opts = Settings::default();
-            for command in [true, true, false] {
+            for (frame, command) in [true, true, false].into_iter().enumerate() {
                 opts.command = command;
                 let input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 620.))),
                     ..Default::default()
                 };
+                let mut value_column = 0.;
+                let mut bounds = Rect::NOTHING;
                 let mut out = ctx.run_ui(input, |ui| {
+                    value_column = ui.cursor().left() + label_width(ui) + w::GAP_L;
                     controls(ui, &palette, &mut opts);
-                    assert!(
-                        ui.min_rect().right() <= width + 1.,
-                        "{width}: {:?}",
-                        ui.min_rect()
-                    );
+                    bounds = ui.min_rect();
                 });
                 out.textures_delta.clear();
+                assert!(bounds.right() <= width + 1., "{language:?} {theme} {width} frame {frame}: {bounds:?}");
+                // The first pass lets egui measure the grid. A second label
+                // width accidentally added to a cell still fits in wide windows
+                // but strands the inputs against the far right.
+                if frame > 0 {
+                    let starts: Vec<_> = out.shapes.iter().filter_map(|entry| {
+                        if let egui::Shape::Text(line) = &entry.shape
+                            && line.galley.text() == crate::t("До") {
+                            return Some(line.pos.x);
+                        }
+                        None
+                    }).collect();
+                    assert_eq!(starts.len(), if command { 2 } else { 1 }, "{language:?} {theme} {width}");
+                    assert!(starts.iter().all(|x| (x - value_column).abs() <= 2.), "{language:?} {theme} {width}: {starts:?} vs {value_column}");
+                }
             }
         }
     }

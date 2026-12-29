@@ -50,7 +50,7 @@ impl EditorUi {
                         .map(|m| Outcome::Voice(m, true))
                 });
             }
-            if btn_if(ui, p, crate::t("Разделить"), Kind::Accent, ready && to > from).clicked() {
+            if btn_if(ui, p, "Разделить", Kind::Accent, ready && to > from).clicked() {
                 let gains = self
                     .studio
                     .sample

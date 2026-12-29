@@ -54,10 +54,6 @@ impl App {
         self.export_panel.open=true;
         self.say(crate::t("Перед выходом поставь очередь на паузу или дождись завершения экспорта."));
     }
-    pub(crate) fn notice_post_before_exit(&mut self) {
-        self.export_panel.open_publications();
-        self.say(crate::t("Клип отправляется. Перед выходом дождись завершения или останови отправку в очереди."));
-    }
 
     pub(super) fn check_for_update(&mut self, manual: bool) {
         self.update_state = if manual {
@@ -119,7 +115,7 @@ impl App {
                     .on_hover_text(crate::t("Установить обновление и перезапустить программу. Закрытие окна отменит установку."))
                     .clicked()
                 {
-                    if self.editor.is_exporting() || self.eng.exports.is_busy() || self.editor.share_busy() {
+                    if self.editor.is_exporting() || self.eng.exports.is_busy() {
                         self.notice_export_before_exit();
                     } else {
                         update::RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::Release);

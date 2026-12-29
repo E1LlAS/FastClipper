@@ -113,6 +113,30 @@ pub(crate) fn observed_connection(path: &Path) -> io::Result<Option<Vec<u8>>> {
     read_inner(path, Some(65_536), false)
 }
 fn read_inner(path: &Path, reload_limit: Option<u64>, reload: bool) -> io::Result<Option<Vec<u8>>> {
+    read_with(path, reload, |file| {
+        let mut bytes = Vec::new();
+        if let Some(max) = reload_limit {
+            if file.metadata()?.len() > max {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file.take(max + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > max {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    })
+}
+
+/// Stream larger documents without first allocating a buffer for the whole
+/// file. The same identity checks surround both streaming and ordinary reads.
+pub(super) fn read_with<T>(
+    path: &Path,
+    reload: bool,
+    read: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     check_profile(path)?;
     let mut file = open(path)?;
     let before = file.as_ref().map(inspect).transpose()?;
@@ -130,22 +154,11 @@ fn read_inner(path: &Path, reload_limit: Option<u64>, reload: bool) -> io::Resul
     let Some(file) = file.as_mut() else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    if let Some(max) = reload_limit {
-        if before.is_some_and(|meta| meta.size > max) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        (&mut *file).take(max + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-    } else {
-        file.read_to_end(&mut bytes)?;
-    }
+    let value = read(file)?;
     if Some(inspect(file)?) != before || current(path)? != before {
         return Err(changed());
     }
-    Ok(Some(bytes))
+    Ok(Some(value))
 }
 
 // Existing drafts were registered when the editor opened them. A draft

@@ -1,5 +1,7 @@
 use super::*;
 use crate::review::install::{self as pack, QWEN, SPEECH};
+#[cfg(test)]
+mod ui_tests;
 mod versions;
 
 enum Completion {
@@ -49,7 +51,11 @@ fn catalog() -> Vec<Model> {
             _ => continue,
         };
         spec.label = label;
-        list.push(Model { spec, use_for, bytes });
+        list.push(Model {
+            spec,
+            use_for,
+            bytes,
+        });
     }
     list.push(Model {
         spec: Spec {
@@ -62,7 +68,21 @@ fn catalog() -> Vec<Model> {
         bytes: 1_588_012,
     });
     for (name, label, use_for) in [
-        (SPEECH, crate::t("Модуль Whisper"), crate::t("Нужен только для распознавания через Whisper")),
+        (
+            SPEECH,
+            "Whisper CLI",
+            crate::t("Нужен только для распознавания через Whisper"),
+        ),
+        (
+            pack::BGE,
+            "BGE-M3",
+            crate::t("Поиск по фразам и расшифровкам на компьютере"),
+        ),
+        (
+            pack::UPSCALE,
+            "Real-ESRGAN AnimeVideo v3",
+            crate::t("Увеличение вдвое · нужна видеокарта с Vulkan"),
+        ),
         (
             QWEN,
             "Qwen3‑VL 2B Instruct",
@@ -85,11 +105,13 @@ fn catalog() -> Vec<Model> {
         subs::tiny::FILE => 0,
         "ggml-large-v3-turbo-q5_0.bin" => 1,
         SPEECH => 2,
-        FACE => 3,
-        "nudenet-320n-ir9.onnx" => 4,
-        "nudenet-640m-ir9.onnx" => 5,
-        QWEN => 6,
-        _ => 7,
+        pack::BGE => 3,
+        FACE => 4,
+        "nudenet-320n-ir9.onnx" => 5,
+        "nudenet-640m-ir9.onnx" => 6,
+        pack::UPSCALE => 7,
+        QWEN => 8,
+        _ => 9,
     });
     list
 }
@@ -106,13 +128,141 @@ fn size(bytes: u64) -> String {
     if bytes == 0 {
         return crate::t("0 МБ").into();
     }
-    if bytes >= 1_000_000_000 {
+    let formatted = if bytes >= 1_000_000_000 {
         crate::tf!("{:.2} ГБ", bytes as f64 / 1e9)
     } else {
         crate::tf!("{:.1} МБ", bytes as f64 / 1e6)
+    };
+    if crate::i18n::english() {
+        formatted
+    } else {
+        formatted.replace('.', ",")
     }
-    .replace('.', ",")
 }
+
+/// All entry points use the function as the primary text. Right aligned
+/// names may move to their own line, never overlap or push the action away.
+fn feature(name: &str) -> &'static str {
+    match name {
+        subs::tiny::FILE => crate::t("Распознавание речи"),
+        "ggml-large-v3-turbo-q5_0.bin" => crate::t("Речь на шумных записях"),
+        SPEECH => crate::t("Модуль распознавания речи"),
+        FACE => crate::t("Поиск вебки на видеокарте"),
+        "nudenet-320n-ir9.onnx" => crate::t("Размытие 18+"),
+        "nudenet-640m-ir9.onnx" => crate::t("Точное размытие 18+"),
+        QWEN => crate::t("Оценка клипов"),
+        pack::BGE => crate::t("Поиск по смыслу"),
+        pack::UPSCALE => crate::t("Увеличение чёткости ×2"),
+        _ => crate::t("Распознавание речи"),
+    }
+}
+
+fn model_line(ui: &mut Ui, p: &Pal, spec: Spec, status: &str, action: impl FnOnce(&mut Ui)) {
+    w::model_heading(ui, p, feature(spec.name), spec.label);
+    let speech = spec.name == subs::tiny::FILE || spec.name == subs::MODELS[1].1;
+    let widest = ["Установить", "Скачать", "Удалить…"]
+        .into_iter()
+        .max_by(|a, b| w::button_width(ui, a).total_cmp(&w::button_width(ui, b)))
+        .unwrap();
+    w::model_details(ui, p, status, speech, &[widest], action);
+}
+
+#[cfg(test)]
+#[test]
+fn feature_names_and_models_hold_opposite_edges_without_overlap() {
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    let p = w::palette("dark");
+    w::apply_style(&ctx, &p);
+    for language in [crate::i18n::Language::En, crate::i18n::Language::Ru] {
+        crate::i18n::set(language);
+        for width in [820., 548., 280.] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                for m in catalog() {
+                    let bounds = ui.available_rect_before_wrap();
+                    let (left, right) =
+                        w::model_heading(ui, &p, feature(m.spec.name), m.spec.label);
+                    assert!(
+                        (bounds.left() - left.left()).abs() < 1.1
+                            && (bounds.right() - right.right()).abs() < 1.1,
+                        "{width}: {} {bounds:?} {left:?} {right:?}",
+                        m.spec.label
+                    );
+                    assert!(
+                        !left.intersects(right),
+                        "{width}: {} {left:?} {right:?}",
+                        m.spec.label
+                    );
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn model_actions_hold_their_column_in_welcome_and_settings() {
+    use crate::i18n::{self, Language};
+    let rows = [
+        Model {
+            spec: tiny_spec(),
+            use_for: "",
+            bytes: 0,
+        },
+        Model {
+            spec: Spec {
+                label: "Whisper large-v3-turbo · Q5_0",
+                name: "test",
+                ..tiny_spec()
+            },
+            use_for: "",
+            bytes: 0,
+        },
+    ];
+    for language in [Language::En, Language::Ru] {
+        i18n::set(language);
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        w::apply_style(&ctx, &p);
+        for width in [760., 548., 280.] {
+            let mut right = 0.;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width + 32., 640.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(width);
+                    right = ui.available_rect_before_wrap().right();
+                    for (row, status) in rows
+                        .iter()
+                        .zip(["≈ 25 MB", crate::t("Уже в Ollama · 1,93 ГБ")])
+                    {
+                        model_line(ui, &p, row.spec, status, |ui| {
+                            w::button(ui, &p, "Установить", Kind::Soft);
+                        });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            let actions = w::test_button_rects(&ctx, "Установить");
+            assert_eq!(actions.len(), 2, "{width}: {actions:?}");
+            assert!(
+                actions
+                    .iter()
+                    .all(|rect| (rect.right() - right).abs() <= 1.),
+                "{width}: {actions:?}"
+            );
+        }
+    }
+}
+
 fn allowed(root: &Path, path: &Path) -> bool {
     let Some(app) = root.parent() else {
         return false;
@@ -167,8 +317,12 @@ pub(super) struct Manager {
     message: String,
     deleting: bool,
     pub(in crate::app) external_qwen: bool,
+    external_search: bool,
+    external_upscale: bool,
     pub(in crate::app) stop_reviews: bool,
     speech_on_enable: bool,
+    // Preserve the clicked row while both parts of a speech install are fetched.
+    origin: Option<&'static str>,
 }
 impl Manager {
     fn poll(&mut self) -> bool {
@@ -179,7 +333,9 @@ impl Manager {
             Ok(Completion::Message(msg)) => self.message = msg,
             Ok(Completion::Catalogue(Ok(report))) => self.versions = Some(*report),
             Ok(Completion::Catalogue(Err(e))) => self.message = e,
-            Err(mpsc::TryRecvError::Disconnected) => self.message = crate::t("Операция прервана").into(),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.message = crate::t("Операция прервана").into()
+            }
             Err(mpsc::TryRecvError::Empty) => return false,
         }
         self.job = None;
@@ -225,6 +381,7 @@ impl Manager {
         self.message.clear();
         self.confirm.clear();
         self.versions = None;
+        self.origin = None;
         self.scanning = true;
         self.version_action = true;
         std::thread::spawn(move || {
@@ -233,12 +390,19 @@ impl Manager {
             ctx.request_repaint();
         });
     }
-    fn run(&mut self, ctx: egui::Context, items: Vec<Spec>, delete: bool, upgrade: Option<versions::Offer>) {
+    fn run(
+        &mut self,
+        ctx: egui::Context,
+        items: Vec<Spec>,
+        delete: bool,
+        upgrade: Option<versions::Offer>,
+    ) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         self.job = Some((progress.clone(), rx));
         self.message.clear();
         self.versions = None;
+        self.origin = None;
         self.deleting = delete;
         self.version_action = upgrade.is_some();
         self.stop_reviews = delete;
@@ -260,7 +424,8 @@ impl Manager {
                 }
                 let step = |msg: String| {
                     if let Ok(mut text) = progress.current.lock() {
-                        *text = crate::tf!("{} из {} · {} · {msg}", index + 1, items.len(), s.label);
+                        *text =
+                            crate::tf!("{} из {} · {} · {msg}", index + 1, items.len(), s.label);
                     }
                 };
                 step(crate::t("Проверка").into());
@@ -375,6 +540,18 @@ impl Panel {
     pub(in crate::app) fn external_rating(&mut self, available: bool) {
         self.models.external_qwen = available;
     }
+    pub(in crate::app) fn extra_sources(&mut self, search: bool, upscale: bool) {
+        self.models.external_search = search;
+        self.models.external_upscale = upscale;
+    }
+    fn external(&self, name: &str) -> bool {
+        match name {
+            QWEN => self.models.external_qwen,
+            pack::BGE => self.models.external_search,
+            pack::UPSCALE => self.models.external_upscale,
+            _ => false,
+        }
+    }
     pub(in crate::app) fn model_install(&mut self, ui: &Ui, only: Option<&str>) -> bool {
         if self.job.is_some() || self.model_active() {
             return false;
@@ -384,7 +561,7 @@ impl Panel {
             .into_iter()
             .map(|m| m.spec)
             .filter(|s| only.is_none_or(|name| name == s.name))
-            .filter(|s| !(s.name == QWEN && self.models.external_qwen))
+            .filter(|s| !self.external(s.name))
             .filter(|s| installed(&root, *s).is_none())
             .collect::<Vec<_>>();
         if !todo.is_empty() {
@@ -393,22 +570,55 @@ impl Panel {
         true
     }
     pub(in crate::app) fn models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.progress_ui(ui, p, true);
+        if self.models.origin.is_none() && !self.models.message.is_empty() {
+            w::wrap(ui, p, &self.models.message, w::T_HINT, true);
+        }
         self.model_rows(ui, p, enabled, |_| true);
     }
 
     pub(in crate::app) fn speech_models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.model_activity(ui, p);
+        if self.models.origin.is_some_and(|name| {
+            !matches!(name, subs::tiny::FILE | SPEECH) && name != subs::MODELS[1].1
+        }) {
+            self.models.busy(ui, p);
+        }
         self.model_rows(ui, p, enabled, |name| {
             name == subs::tiny::FILE || name == subs::MODELS[1].1 || name == SPEECH
         });
     }
 
+    pub(in crate::app) fn model_activity(&mut self, ui: &mut Ui, p: &Pal) {
+        self.progress_ui(ui, p, true);
+        if self.models.origin.is_none() {
+            self.models.busy(ui, p);
+            if !self.models.message.is_empty() {
+                w::wrap(ui, p, &self.models.message, w::T_HINT, true);
+            }
+        }
+    }
+
+    pub(in crate::app) fn speech_and_search(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.model_rows(ui, p, enabled, |name| {
+            name == subs::tiny::FILE
+                || name == subs::MODELS[1].1
+                || name == SPEECH
+                || name == pack::BGE
+        });
+    }
+    pub(in crate::app) fn picture_models(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.model_rows(ui, p, enabled, |name| {
+            name == FACE || name.starts_with("nudenet-") || name == pack::UPSCALE
+        });
+    }
+    pub(in crate::app) fn rating_model(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        self.model_rows(ui, p, enabled, |name| name == QWEN);
+    }
     fn model_rows(&mut self, ui: &mut Ui, p: &Pal, enabled: bool, show: impl Fn(&str) -> bool) {
         let root = store::tools_dir();
-        self.progress_ui(ui, p, true);
-        let busy = self.job.is_some() || self.models.job.is_some();
-        if !self.models.message.is_empty() {
-            w::wrap(ui, p, &self.models.message, w::T_HINT, true);
-        }
+        let busy = self.tasks();
+        let mut first = true;
         let mut action = None;
         let models = catalog();
         let bundle = whisper_bundle(&models, &root);
@@ -419,52 +629,78 @@ impl Panel {
             }
             let companion = bundle.filter(|_| spec.name == subs::MODELS[1].1);
             let disk = installed(&root, spec);
-            ui.separator();
+            if !first {
+                ui.add_space(w::GAP_XS);
+                ui.separator();
+                ui.add_space(w::GAP_XS);
+            }
+            first = false;
             ui.push_id(spec.name, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if spec.name == subs::tiny::FILE || spec.name == subs::MODELS[1].1 {
-                        w::speech_help(ui, p);
+                let external = self.external(spec.name) && disk.is_none();
+                let status = if external {
+                    if spec.name==pack::UPSCALE {crate::t("Подключено с компьютера").to_owned()}else{crate::t("Подключено через Ollama").to_owned()}
+                } else if let Some(len) = disk {
+                    let state = if len.abs_diff(m.bytes) > m.bytes / 5 {
+                        crate::t("Проверь файл")
+                    } else {
+                        crate::t("На диске")
+                    };
+                    format!("{state} · {}", size(len))
+                } else {
+                    let total=m.bytes+companion.map_or(0,|extra|extra.bytes);
+                    match spec.name {
+                        subs::tiny::FILE | FACE => crate::tf!("Без интернета · {}",size(total)),
+                        pack::BGE => crate::t("1,19 ГБ · после установки 1,26 ГБ").into(),
+                        pack::UPSCALE => crate::t("46 МБ · нужен Vulkan").into(),
+                        SPEECH => crate::t("9,2 МБ").into(),
+                        QWEN => crate::t("3,74 ГБ · после установки 3,36 ГБ").into(),
+                        "ggml-large-v3-turbo-q5_0.bin" if companion.is_some() => crate::t("583 МБ вместе с модулем речи").into(),
+                        _ => size(total),
                     }
-                    w::title(ui, p, spec.label, w::T_TEXT);
-                    if self.models.external_qwen && spec.name == QWEN && disk.is_none() {
-                        w::label(ui, p, crate::t("Уже в Ollama · 1,93 ГБ"), w::T_HINT, true);
-                    } else if let Some(len) = disk {
-                        let status = if len.abs_diff(m.bytes) > m.bytes / 5 {
-                            crate::t("Проверь файл")
-                        } else {
-                            crate::t("На диске")
-                        };
-                        w::label(ui, p, format!("{status} · {}", size(len)), w::T_HINT, true);
-                        if !busy
-                            && w::button_sized(ui, p, "✕", Kind::Ghost, 32.)
-                                .on_hover_text(crate::tf!("Удалить {}", spec.label))
-                                .clicked()
-                        {
+                };
+                let from_row = self.models.origin == Some(spec.name)
+                    || (self.models.origin == Some(SPEECH) && companion.is_some());
+                let operation = self.models.job.as_ref().filter(|_| from_row).map(|(progress,_)| progress.clone());
+                let detail = operation.as_ref().map(|progress| {
+                    if progress.stop.load(Relaxed) { return crate::t("Останавливаю…").to_owned(); }
+                    progress.current.lock().ok()
+                        .filter(|text| !text.is_empty()).map(|text|text.clone())
+                        .unwrap_or_else(||crate::t("Подготовка…").to_owned())
+                });
+                let line=ui.scope(|ui|model_line(ui, p, spec, detail.as_deref().unwrap_or(&status), |ui| {
+                    if let Some(progress) = &operation {
+                        if !self.models.deleting && !progress.stop.load(Relaxed)
+                            && w::button(ui,p,"Остановить",Kind::Soft).clicked() {
+                            progress.stop.store(true,Relaxed);
+                        }
+                        ui.spinner();
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                        return;
+                    }
+                    if external {return;}
+                    let locked = if busy {
+                        Some(crate::t("Дождись завершения текущей операции."))
+                    } else if disk.is_none() && !enabled {
+                        Some(crate::t("Сначала включи «Использовать нейросети»."))
+                    } else {None};
+                    if disk.is_some() {
+                        if w::feature_button(ui, p, "Удалить…", Kind::Ghost, locked)
+                            .on_hover_text(crate::tf!("Удалить {}", spec.label)).clicked() {
                             self.models.all = false;
                             self.models.confirm = vec![spec];
                         }
-                    } else {
-                        let total = m.bytes + companion.map_or(0, |extra| extra.bytes);
-                        w::label(ui, p, format!("≈ {}", size(total)), w::T_HINT, true);
-                        if enabled && !busy && w::button(ui, p, "Установить", Kind::Soft).clicked() {
-                            action = Some(if let Some(extra) = companion {
-                                vec![extra.spec, spec]
-                            } else {
-                                vec![spec]
-                            });
-                        }
+                    } else if w::feature_button(ui, p, if matches!(spec.name,subs::tiny::FILE|FACE) {"Установить"}else{"Скачать"}, Kind::Soft, locked).clicked() {
+                        let group = if let Some(extra) = companion { vec![extra.spec, spec] } else { vec![spec] };
+                        action = Some((spec.name, group));
                     }
-                });
-                let desc = if companion.is_some() {
-                    crate::t("Для шумных записей. Установятся модель и модуль Whisper.")
-                } else if spec.name == QWEN && self.models.external_qwen && disk.is_none() {
-                    crate::t("Внешняя модель. FastClipper не удаляет файлы общей Ollama.")
-                } else if spec.name == subs::tiny::FILE && !subs::tiny::available() {
-                    crate::t("Положи speech-tools/tinyasr-cli.exe рядом с FastClipper и нажми «Установить».")
-                } else {
-                    m.use_for
-                };
-                w::wrap(ui, p, desc, w::T_HINT, true);
+                }));
+                line.response.on_hover_text(m.use_for);
+                if from_row && !busy && !self.models.message.is_empty() {
+                    w::wrap(ui,p,&self.models.message,w::T_HINT,true);
+                }
+                if spec.name==subs::tiny::FILE && !subs::tiny::available(){
+                    w::wrap(ui,p,crate::t("Положи speech-tools/tinyasr-cli.exe рядом с FastClipper и нажми «Установить»."),w::T_HINT,true);
+                }
                 if !self.models.all
                     && self.models.confirm.len() == 1
                     && self.models.confirm[0].name == spec.name
@@ -474,8 +710,9 @@ impl Panel {
                 }
             });
         }
-        if let Some(items) = action {
+        if let Some((origin, items)) = action {
             self.start_models(ui, items, false);
+            self.models.origin = Some(origin);
         }
     }
     fn start_models(&mut self, ui: &Ui, items: Vec<Spec>, delete: bool) {
@@ -494,13 +731,18 @@ impl Panel {
         w::wrap(
             ui,
             p,
-            crate::tf!("Удалить {names} ({})? Клипы и исходники сохранятся.", size(bytes)),
+            crate::tf!(
+                "Удалить {names} ({})? Клипы и исходники сохранятся.",
+                size(bytes)
+            ),
             w::T_TEXT,
             false,
         );
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Да, удалить", Kind::Danger).clicked() {
+                let row = (!self.models.all).then(|| self.models.confirm[0].name);
                 self.start_models(ui, self.models.confirm.clone(), true);
+                self.models.origin = row;
             }
             if w::button(ui, p, "Отмена", Kind::Soft).clicked() {
                 self.models.confirm.clear();
@@ -508,13 +750,18 @@ impl Panel {
         });
     }
     pub(in crate::app) fn model_summary(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
+        if self.models.origin.is_some() || !self.models.busy(ui, p) {
+            self.model_summary_controls(ui, p, enabled);
+        }
+    }
+    pub(in crate::app) fn model_summary_controls(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
         let root = store::tools_dir();
         let mut added = vec![];
         let mut missing = vec![];
         let mut disk = 0;
         let mut left = 0;
         for m in catalog() {
-            if self.models.external_qwen && m.spec.name == QWEN && installed(&root, m.spec).is_none() {
+            if self.external(m.spec.name) && installed(&root, m.spec).is_none() {
                 continue;
             }
             if let Some(bytes) = installed(&root, m.spec) {
@@ -525,17 +772,20 @@ impl Panel {
                 missing.push(m.spec);
             }
         }
-        w::title(
+        w::wrap(
             ui,
             p,
-            crate::tf!("Общий размер моделей FastClipper · ≈ {}", size(disk + left)),
-            w::T_HEAD,
+            crate::t(
+                "В комплект входят речь, поиск, изображение и оценка клипов. Инструменты звука и монтажа устанавливаются отдельно.",
+            ),
+            w::T_HINT,
+            true,
         );
         w::wrap(
             ui,
             p,
             crate::tf!(
-                "Установлено {} из {} · Занято {} · Осталось установить ≈ {}",
+                "Компоненты · {} из {} · На диске {} · Для остальных нужно ≈ {}",
                 added.len(),
                 added.len() + missing.len(),
                 size(disk),
@@ -556,7 +806,7 @@ impl Panel {
                 true,
             );
         }
-        if self.job.is_some() || self.models.busy(ui, p) {
+        if self.tasks() {
             return;
         }
         if !enabled && !missing.is_empty() {
@@ -570,7 +820,9 @@ impl Panel {
         }
         let mut scan = false;
         ui.horizontal_wrapped(|ui| {
-            if enabled && !missing.is_empty() && w::button(ui, p, "Установить все", Kind::Accent).clicked()
+            if enabled
+                && !missing.is_empty()
+                && w::button(ui, p, "Установить комплект", Kind::Soft).clicked()
             {
                 if free.is_some_and(|v| v < left) {
                     self.models.message = crate::t("Недостаточно места на диске").into();
@@ -579,9 +831,12 @@ impl Panel {
                 }
             }
             scan = w::button(ui, p, "Проверить версии", Kind::Soft)
-                .on_hover_text(crate::t("Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания."))
+                .on_hover_text(crate::t(
+                    "Сверить локальные файлы с каталогом этой версии FastClipper. Без скачивания.",
+                ))
                 .clicked();
-            if !added.is_empty() && w::button(ui, p, "Удалить все", Kind::Danger).clicked() {
+            if !added.is_empty() && w::button(ui, p, "Удалить комплект…", Kind::Ghost).clicked()
+            {
                 self.models.all = true;
                 self.models.confirm = added;
             }
@@ -614,7 +869,9 @@ impl Panel {
         }
         if locked || self.job.is_some() {
             let hint = if locked {
-                crate::t("Проверь доступ к папке моделей и дождись завершения операций с хранилищем.")
+                crate::t(
+                    "Проверь доступ к папке моделей и дождись завершения операций с хранилищем.",
+                )
             } else {
                 crate::t("Дождись завершения поиска компонентов.")
             };
@@ -624,7 +881,8 @@ impl Panel {
         if self.models.version_action && !self.models.message.is_empty() {
             w::wrap(ui, p, &self.models.message, w::T_HINT, false);
         }
-        if w::button(ui, p, "Проверить обновления моделей", Kind::Soft).clicked() {
+        if w::button(ui, p, "Проверить обновления моделей", Kind::Soft).clicked()
+        {
             self.models.scan(ui.ctx().clone());
             ui.ctx().request_repaint();
             return;
@@ -634,13 +892,14 @@ impl Panel {
 
     fn version_report(&mut self, ui: &mut Ui, p: &Pal, free: Option<u64>) {
         if let Some(report) = &mut self.models.versions
-            && let Some(offer) = report.display(ui, p, free) {
+            && let Some(offer) = report.display(ui, p, free)
+        {
             self.rows.clear();
             self.summary.clear();
             self.models
                 .run(ui.ctx().clone(), vec![offer.next.spec], false, Some(offer));
             ui.ctx().request_repaint();
-            }
+        }
     }
 }
 #[test]
@@ -672,9 +931,12 @@ fn catalog_counts_shared_models_once() {
     let items = catalog();
     let names: HashSet<_> = items.iter().map(|m| m.spec.name).collect();
     assert_eq!(names.len(), items.len());
-    assert_eq!(items.len(), 7);
-    assert_eq!(size(items.iter().map(|m| m.bytes).sum()), "4,11 ГБ");
-    let tiny = items.iter().find(|m| m.spec.name == subs::tiny::FILE).unwrap();
+    assert_eq!(items.len(), 9);
+    assert_eq!(size(items.iter().map(|m| m.bytes).sum()), "5,38 ГБ");
+    let tiny = items
+        .iter()
+        .find(|m| m.spec.name == subs::tiny::FILE)
+        .unwrap();
     assert_eq!(size(tiny.bytes), "46,2 МБ");
     assert_eq!(tiny.spec.hash.len(), 64);
     assert!(tiny.spec.model() && !pack::is_pack(tiny.spec.name));
@@ -686,7 +948,10 @@ fn whisper_groups_only_a_fresh_install() {
     let root = d.0.join("tools");
     let models = catalog();
     assert_eq!(whisper_bundle(&models, &root).unwrap().spec.name, SPEECH);
-    let weights = models.iter().find(|m| m.spec.name == subs::MODELS[1].1).unwrap();
+    let weights = models
+        .iter()
+        .find(|m| m.spec.name == subs::MODELS[1].1)
+        .unwrap();
     let path = weights.spec.target(&root);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, b"existing").unwrap();
@@ -703,7 +968,11 @@ fn whisper_groups_only_a_fresh_install() {
 fn model_lifecycle_is_local_and_selective() {
     let d = crate::live::SessionDir::new("model-manager").unwrap();
     let root = d.0.join("tools");
-    let s = catalog().into_iter().find(|m| m.spec.name == FACE).unwrap().spec;
+    let s = catalog()
+        .into_iter()
+        .find(|m| m.spec.name == FACE)
+        .unwrap()
+        .spec;
     let progress = Progress::default();
     let row = Row::new(s, &root, &progress);
     install_tracked(&root, &row, &progress.stop, &|_| {}, &|| false).unwrap();

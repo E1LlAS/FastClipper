@@ -62,7 +62,7 @@ pub(crate) struct Limits {
 }
 
 fn human(bytes: u64) -> String {
-    if bytes == 0 {
+    let size: String = if bytes == 0 {
         crate::t("0 Б").into()
     } else if bytes < 1_000_000 {
         crate::tf!("{:.1} КБ", bytes as f64 / 1e3)
@@ -70,5 +70,6 @@ fn human(bytes: u64) -> String {
         crate::tf!("{:.1} МБ", bytes as f64 / 1e6)
     } else {
         crate::tf!("{:.2} ГБ", bytes as f64 / 1e9)
-    }
+    };
+    if crate::i18n::english() { size } else { size.replace('.', ",") }
 }

@@ -4,6 +4,14 @@ use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2}
 
 const COLUMN_GAP: f32 = 8.;
 const CAPTION: f32 = 58.;
+const MEDIA_INSET: f32 = 4.;
+
+fn media_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        rect.min + vec2(MEDIA_INSET, MEDIA_INSET),
+        vec2(rect.width() - 2. * MEDIA_INSET, rect.height() - CAPTION),
+    )
+}
 
 fn geometry(available: f32) -> (usize, f32, f32) {
     // Allocate the scrollbar gutter before row virtualization. Filling the
@@ -11,7 +19,7 @@ fn geometry(available: f32) -> (usize, f32, f32) {
     let usable = (available - 12.).max(40.);
     let cols = ((usable + COLUMN_GAP) / 275.).round().max(1.) as usize;
     let width = ((usable + COLUMN_GAP) / cols as f32 - COLUMN_GAP).floor();
-    let height = ((width - 8.) * 9. / 16.).round() + CAPTION;
+    let height = ((width - 2. * MEDIA_INSET) * 9. / 16.).round() + CAPTION;
     (cols, width, height)
 }
 
@@ -47,8 +55,36 @@ fn selection_fill(p: &Pal) -> Color32 {
     p.card
 }
 
+// Use the very same two layers for painting and text contrast. The hover
+// wash fades out while the selection settles, so neither label should sample
+// the unselected card during that transition.
+fn card_washes(p: &Pal, hover: f32, selection: f32) -> (Color32, Color32) {
+    let picked = if selection > 0. { selection_fill(p) } else { p.sel };
+    (p.soft_hover.gamma_multiply(hover * (1. - selection)), picked.gamma_multiply(selection))
+}
+
 pub(super) fn selection_zone(rect: Rect) -> Rect {
-    Rect::from_min_size(rect.min + vec2(5., 5.), vec2(36., 36.))
+    // Keep the checkmark level with the chat marker on the opposite edge.
+    Rect::from_center_size(rect.min + vec2(26., 26.), vec2(36., 36.))
+}
+
+// Cards and rows use the same leading words. Only abbreviate a word when
+// the first word on its own is already wider than the cell.
+pub(super) fn clip_title(paint: &egui::Painter, name: &str, font: egui::FontId, width: f32) -> String {
+    let short = fit_text(paint, name, font, width, false);
+    if short == name {
+        return short;
+    }
+    let Some(prefix) = short.strip_suffix('…') else { return short };
+    let end = if name[prefix.len()..].starts_with(char::is_whitespace) {
+        prefix
+    } else if let Some((whole, _)) = prefix.rsplit_once(char::is_whitespace) {
+        whole
+    } else {
+        return short;
+    };
+    let whole = end.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '·' | '-' | ':' | ',' | '|'));
+    if whole.is_empty() { short } else { format!("{whole}…") }
 }
 
 // Glass libraries share one continuous work surface. Keep the text readable
@@ -104,9 +140,6 @@ pub(super) fn table_row(ui: &Ui, p: &Pal, resp: &egui::Response, selected: bool,
     if selected || hover > 0. {
         paint.rect_filled(r, 0, ink.wash);
     }
-    if selected {
-        tick(ui, resp, r.left_center() + vec2(11., 0.), p.text);
-    }
     if resp.has_focus() && !resp.hovered() {
         paint.hline(r.x_range(), r.bottom() - 1., Stroke::new(1.5, p.text));
     } else if !last {
@@ -134,13 +167,14 @@ pub(super) fn score_cell(
     let baseline = if status.is_empty() { y } else { y - 8. };
     paint.text(pos2(x + 25., baseline), Align2::RIGHT_CENTER, score, w::fb(w::T_TEXT), color);
     if cell.width() >= 109. {
-        paint.text(pos2(x + 33., baseline), Align2::LEFT_CENTER, grade, w::f(w::T_HINT), color);
+        paint.text(pos2(x + 33., baseline), Align2::LEFT_CENTER, crate::t(grade), w::f(w::T_HINT), color);
     } else {
         grade_mark(ui, pos2(x + 43., baseline), grade, 16., color, resp.id.with("grade"),
             resp.hovered() || resp.has_focus());
     }
     if !status.is_empty() {
-        paint.text(pos2(x, y + 9.), Align2::LEFT_CENTER, status, w::f(w::T_HINT), secondary);
+        let label = fit_text(&paint, status, w::f(w::T_HINT), cell.width() - 4., false);
+        paint.text(pos2(x, y + 9.), Align2::LEFT_CENTER, label, w::f(w::T_HINT), secondary);
     }
 }
 
@@ -154,10 +188,15 @@ pub(super) fn grid(ui: &mut Ui, id: Id, count: usize, h: f32, mut item: impl FnM
     inner.set_clip_rect(area.intersect(ui.clip_rect()));
     let (cols, width, height) = geometry(area.width());
     inner.spacing_mut().item_spacing.y = 10.;
+    let rows = count.div_ceil(cols);
+    // Keep both gutters fixed while selection opens the preview or batch
+    // actions. The floating scroll bar can appear without moving a card.
+    let grid_width = cols as f32 * (width + COLUMN_GAP) - COLUMN_GAP;
+    let inset = ((area.width() - grid_width) * 0.5).max(0.);
     egui::ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
-        .show_rows(&mut inner, height, count.div_ceil(cols), |ui, range| {
+        .show_rows(&mut inner, height, rows, |ui, range| {
             for row in range {
                 let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
                 for col in 0..cols {
@@ -166,7 +205,7 @@ pub(super) fn grid(ui: &mut Ui, id: Id, count: usize, h: f32, mut item: impl FnM
                         break;
                     }
                     let rect = Rect::from_min_size(
-                        line.min + vec2((width + COLUMN_GAP) * col as f32, 0.),
+                        line.min + vec2(inset + (width + COLUMN_GAP) * col as f32, 0.),
                         vec2(width, height),
                     );
 
@@ -210,14 +249,21 @@ fn caption_value(
 
 impl Card<'_> {
     pub fn draw(self, ui: &mut Ui, p: &Pal, rect: Rect) -> (egui::Response, Option<Rect>) {
+        self.draw_with_selection(ui, p, rect, false)
+    }
+
+    pub fn draw_with_selection(
+        self, ui: &mut Ui, p: &Pal, rect: Rect, selecting: bool,
+    ) -> (egui::Response, Option<Rect>) {
         let resp = ui
             .interact(rect, self.id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), self.selected, self.title)
         });
+        let show_other_marks = selecting && self.multi_select;
         if p.glass {
-            let score_zone = self.glass_card(ui, p, rect, &resp);
+            let score_zone = self.glass_card(ui, p, rect, &resp, show_other_marks);
             return (resp, score_zone);
         }
         let Self {
@@ -235,17 +281,24 @@ impl Card<'_> {
         let down = w::press_depth(ui, &resp);
         let pick = w::glide(ui, resp.id.with("pick"), f32::from(selected), 0.15);
         let paint = ui.painter_at(rect);
-        let picked = if pick > 0. { selection_fill(p) } else { p.sel };
+        let (hover_wash, selection_wash) = card_washes(p, k, pick);
+        let caption_bg = p.card.blend(hover_wash).blend(selection_wash);
         if pick > 0. || k > 0. {
-            paint.rect_filled(rect, 12, p.soft_hover.gamma_multiply(k * (1. - pick)));
-            paint.rect_filled(rect, 12, picked.gamma_multiply(pick));
+            paint.rect_filled(rect, 12, hover_wash);
+            paint.rect_filled(rect, 12, selection_wash);
         }
-        let media = Rect::from_min_size(
-            rect.min + vec2(4., 4.),
-            vec2(rect.width() - 8., rect.height() - CAPTION),
-        )
-        .shrink2(vec2(1.6 * down, 0.9 * down))
-        .translate(vec2(0., if w::motion(ui) { -1.5 * k } else { 0. }));
+        // The labels follow the resting image edges even while the thumbnail animates.
+        let frame = media_rect(rect);
+        let media = frame
+            .shrink2(vec2(1.6 * down, 0.9 * down))
+            .translate(vec2(0., if w::motion(ui) { -1.5 * k } else { 0. }));
+        if p.festive {
+            // The hit target includes transparent padding above the picture.
+            // Follow the painted top during hover/press, keeping the support
+            // width stable so snowballs never slide sideways on a click.
+            let top = Rect::from_min_max(pos2(rect.left(), media.top()), rect.max);
+            w::winter::ledge(ui, resp.id, top, MEDIA_INSET + 10., 5.);
+        }
         paint.rect_filled(media, 9, p.field);
         if let Some(t) = cover {
             let s = t.size_vec2();
@@ -280,7 +333,7 @@ impl Card<'_> {
 
         // A click selects the item. The small check target explicitly adds or
         // removes one clip, so a mouse-only workflow needs no modifier key.
-        let shown = if multi_select { k.max(strength) } else { pick };
+        let shown = if show_other_marks { 1. } else if multi_select { k.max(strength) } else { pick };
         if shown > 0. {
             let at = selection_zone(rect).center();
             paint.circle_filled(at, 11., Color32::from_black_alpha((160. * shown) as u8));
@@ -294,14 +347,15 @@ impl Card<'_> {
             }
         }
         if viewer_mark {
-            let label = paint.layout_no_wrap(crate::t("Метка чата").into(), w::fb(12.), Color32::WHITE);
-            let edge = media.right_top() + vec2(-7., 7.);
-            let badge = Rect::from_min_size(
-                edge - vec2(label.size().x + 12., 0.),
-                label.size() + vec2(12., 6.),
-            );
+            let right = frame.right() - 7.;
+            let room = right - selection_zone(rect).right() - 6. - 12.;
+            let name = fit_text(&paint, crate::t("Метка чата"), w::fb(12.), room, false);
+            let label = paint.layout_no_wrap(name, w::fb(12.), Color32::WHITE);
+            let size = label.size() + vec2(12., 10.);
+            let center = pos2(right - size.x * 0.5, selection_zone(rect).center().y);
+            let badge = Rect::from_center_size(center, size);
             paint.rect_filled(badge, 5, Color32::from_black_alpha(198));
-            paint.galley(badge.min + vec2(6., 3.), label, Color32::WHITE);
+            paint.galley(badge.min + vec2(6., 5.), label, Color32::WHITE);
         }
         if duration.is_finite() && duration > 0. {
             let label = paint.layout_no_wrap(media_duration(duration), w::fb(12.), Color32::WHITE);
@@ -312,38 +366,38 @@ impl Card<'_> {
             paint.rect_filled(badge, 5, Color32::from_black_alpha(205));
             paint.galley(badge.min + vec2(6., 3.), label, Color32::WHITE);
         }
-        let at = rect.left_bottom() + vec2(7., -37.);
+        let at = pos2(frame.left(), rect.bottom() - 37.);
 
         paint.text(
             at,
             Align2::LEFT_CENTER,
-            fit_text(&paint, title, w::fb(15.), media.width() - 9., false),
+            clip_title(&paint, title, w::fb(15.), frame.width()),
             w::fb(15.),
             p.text,
         );
-        let right = score.as_ref().map_or(8., |(text, _)| {
-            paint.layout_no_wrap(text.clone(), w::fb(13.), p.text).size().x + 20.
+        let right = score.as_ref().map_or(0., |(text, _)| {
+            paint.layout_no_wrap(text.clone(), w::fb(13.), p.text).size().x + 12.
         });
         paint.text(
             at + vec2(0., 20.),
             Align2::LEFT_CENTER,
-            fit_text(&paint, meta, w::f(13.), media.width() - right, false),
+            fit_text(&paint, meta, w::f(13.), frame.width() - right, false),
             w::f(13.),
-            p.muted,
+            rating_ink(p.muted, caption_bg),
         );
         let score_zone = score.map(|(text, ink)| {
             let width = caption_value(ui, &resp, &paint,
-                rect.right_bottom() + vec2(-7., -17.),
+                pos2(frame.right(), rect.bottom() - 17.),
                 &text,
                 w::fb(13.),
-                rating_ink(ink, w::lerp(w::lerp(p.card, p.soft_hover, k), picked, pick)),
+                rating_ink(ink, caption_bg),
             );
             score_zone(rect, width)
         });
         (resp, score_zone)
     }
 
-    fn glass_card(&self, ui: &Ui, p: &Pal, rect: Rect, resp: &egui::Response) -> Option<Rect> {
+    fn glass_card(&self, ui: &Ui, p: &Pal, rect: Rect, resp: &egui::Response, selecting: bool) -> Option<Rect> {
         let paint = ui.painter_at(rect);
         let focus = resp.has_focus() && !resp.hovered();
         let picked = w::glass_progress(ui, resp.id.with("card-picked"), self.selected);
@@ -352,10 +406,7 @@ impl Card<'_> {
         if picked > 0. || hover > 0. {
             paint.rect_filled(rect, 9, ink.wash);
         }
-        let media = Rect::from_min_size(
-            rect.min + vec2(4., 4.),
-            vec2(rect.width() - 8., rect.height() - CAPTION),
-        );
+        let media = media_rect(rect);
         if let Some(t) = self.cover {
             let size = t.size_vec2();
             let fit = Rect::from_center_size(media.center(), size * (media.width() / size.x).min(media.height() / size.y));
@@ -371,13 +422,13 @@ impl Card<'_> {
                 resp.hovered() || resp.has_focus());
         }
 
-        let visible = if self.multi_select { picked.max(hover).max(f32::from(focus)) } else { picked };
+        let visible = if selecting { 1. } else if self.multi_select { picked.max(hover).max(f32::from(focus)) } else { picked };
         w::glass_card_mark(ui, p, resp, selection_zone(rect), picked, visible);
         // Keep time and rating in the caption, readable even with a bright,
         // vertical or letterboxed cover. The two rows truncate independently.
-        let left = rect.left() + 7.;
-        let right = rect.right() - 7.;
-        let caption = |y: f32, text: &str, font: egui::FontId, color: Color32, value: &str, value_ink: Color32| {
+        let left = media.left();
+        let right = media.right();
+        let caption = |y: f32, text: &str, font: egui::FontId, color: Color32, value: &str, value_ink: Color32, title: bool| {
             let reserved = if value.is_empty() {
                 0.
             } else {
@@ -385,7 +436,8 @@ impl Card<'_> {
             };
             let free = right - left - reserved;
             if free >= 18. {
-                let label = fit_text(&paint, text, font.clone(), free, false);
+                let label = if title { clip_title(&paint, text, font.clone(), free) }
+                    else { fit_text(&paint, text, font.clone(), free, false) };
                 let clip = rect.with_max_x(left + free).intersect(paint.clip_rect());
                 paint.with_clip_rect(clip).text(pos2(left, y), Align2::LEFT_CENTER, label, font, color);
             }
@@ -396,7 +448,7 @@ impl Card<'_> {
         } else {
             String::new()
         };
-        caption(rect.bottom() - 36., self.title, w::fb(14.5), p.text, &duration, ink.secondary);
+        caption(rect.bottom() - 36., self.title, w::fb(14.5), p.text, &duration, ink.secondary, true);
         let marked;
         let meta = if self.viewer_mark {
             marked = if self.meta.is_empty() { crate::t("Метка чата").to_owned() } else { crate::tf!("Метка чата  ·  {}", self.meta) };
@@ -407,7 +459,7 @@ impl Card<'_> {
         let (score, color) = self.score.as_ref().map_or(("", ink.secondary), |(s,c)| {
             (s.as_str(), rating_ink(*c, ink.limit))
         });
-        let reserved = caption(rect.bottom() - 16., meta, w::f(w::T_HINT), ink.secondary, score, color);
+        let reserved = caption(rect.bottom() - 16., meta, w::f(w::T_HINT), ink.secondary, score, color, false);
         if focus {
             paint.hline(left..=right, rect.bottom() - 1., Stroke::new(1.5, p.text));
         }
@@ -453,6 +505,25 @@ fn rating_ink_keeps_readable_grades_across_list_states() {
 }
 
 #[test]
+fn selected_clip_metadata_keeps_contrast_during_hover_and_selection() {
+    for theme in ["dark", "light", "oled", "ny", "ny_dark"] {
+        for accent in ["", "000000", "ffffff", "42de96", "9146ff"] {
+            let p = w::palette_with(theme, accent, "");
+            for hover in [0., 0.5, 1.] {
+                for selected in [0., 0.25, 0.5, 0.75, 1.] {
+                    let (wash, pick) = card_washes(&p, hover, selected);
+                    let bg = p.card.blend(wash).blend(pick);
+                    if selected == 1. && !p.festive { assert_eq!(bg, p.sel); }
+                    let ink = rating_ink(p.muted, bg);
+                    assert!(w::contrast_ratio(ink, bg) >= 4.5, "{theme} {accent} {hover} {selected}");
+                    if w::contrast_ratio(p.muted, bg) >= 4.5 { assert_eq!(ink, p.muted); }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn glass_library_keeps_grades_and_labels_readable_in_all_states() {
     for theme in ["glass_light", "glass_dark"] {
         let p = w::palette(theme);
@@ -486,6 +557,50 @@ fn selected_winter_cards_keep_both_caption_lines_readable_with_custom_accents() 
             }
         }
     }
+}
+
+#[test]
+fn clip_title_retains_the_same_words_in_both_library_views() {
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    ctx.run_ui(Default::default(), |ui| {
+        for (name, first, available) in [
+            ("Большая гонка — решающий поворот", "Большая гонка…", "Большая гонка — реша…"),
+            ("First moments of the stream", "First moments…", "First moments o…"),
+        ] {
+            for font in [w::f(w::T_TEXT), w::fb(15.)] {
+                let width = ui.painter().layout_no_wrap(available.into(), font.clone(), Color32::WHITE).size().x;
+                assert_eq!(clip_title(ui.painter(), name, font.clone(), width), first);
+                assert_eq!(clip_title(ui.painter(), name, font, 1600.), name);
+            }
+        }
+    }).textures_delta.clear();
+}
+
+#[test]
+fn opening_a_preview_does_not_shift_the_library_sideways() {
+    let ctx = egui::Context::default();
+    let first_card_x = |available| {
+        let mut left = None;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(996., 680.))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let area = ui.available_rect_before_wrap();
+            grid(ui, Id::unique("stable-grid"), 9, available, |_, i, rect| {
+                if i == 0 {
+                    left = Some(rect.left());
+                }
+                if i == 3 {
+                    let inset = left.unwrap() - area.left();
+                    assert!((area.right() - rect.right() - inset).abs() <= 1.);
+                }
+            });
+        }).textures_delta.clear();
+        left.unwrap()
+    };
+    assert_eq!(first_card_x(610.), first_card_x(450.));
 }
 
 #[test]

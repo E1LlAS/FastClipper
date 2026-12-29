@@ -10,6 +10,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+#[cfg(fc_creator)]
+pub(crate) mod web_import;
+
+// Official standalone Windows x64 build, 2026.12.12.
+pub(crate) const YTDLP_SHA256: &str = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6";
+
 const TITLES: &[&str] = &[
     "{name} выдал момент на стриме",
     "Чат взорвался на стриме {name}",
@@ -99,6 +105,7 @@ mod description_tests {
 pub fn ytdlp_path() -> PathBuf {
     let path = tools_dir().join("manual").join("yt-dlp.exe");
     [ff::imported("yt-dlp.exe"), ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
+        .or_else(||crate::review::install::tool("yt-dlp.exe"))
         .or_else(||ff::which("yt-dlp.exe")).unwrap_or(path)
 }
 
@@ -106,9 +113,11 @@ pub fn ytdlp_path() -> PathBuf {
 /// unpinned feed and no fallback to previous unverified downloads.
 pub fn ensure_ytdlp(_say: &dyn Fn(String)) -> R<PathBuf> {
     let p = ytdlp_path();
-    if p.is_file() { Ok(p) } else {
-        Err(crate::tf!("Для YouTube установи официальный yt-dlp.exe рядом с FastClipper, в PATH или в {}.", tools_dir().join("manual").display()))
-    }
+    if p.is_file() { return Ok(p); }
+    #[cfg(fc_creator)]
+    return Err(web_import::tool_required().into());
+    #[cfg(not(fc_creator))]
+    Err(crate::t("Для видео по ссылке открой «Настройки → Программа» и нажми «Скачать для видео».").into())
 }
 
 /// Останавливает процесс вместе с его потомками: yt-dlp.exe сам запускает настоящий процесс и ffmpeg,
@@ -125,8 +134,19 @@ fn kill_tree(child: &mut std::process::Child) {
 fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<String> {
     let cancelled = || stop.is_some_and(|s| s.load(Ordering::Acquire));
     if cancelled() { return Err("остановлено".into()); }
+    #[cfg(fc_creator)]
+    let exe = ytdlp_path();
+    #[cfg(not(fc_creator))]
     let exe = ensure_ytdlp(&|_| {})?;
-    let mut c = Command::new(exe);
+    let mut c = Command::new(&exe);
+    #[cfg(fc_creator)]
+    {
+        web_import::configure(&mut c, args)?;
+        let fallback = AtomicBool::new(false);
+        if !crate::storage::model_versions::matches(&exe, YTDLP_SHA256, None, stop.unwrap_or(&fallback)) {
+            return Err(web_import::tool_required().into());
+        }
+    }
     ff::hide(&mut c);
     if let Some(f) = ff::ffmpeg() {
         c.arg("--ffmpeg-location").arg(f.parent().unwrap_or(Path::new(".")));
@@ -264,11 +284,13 @@ fn yv(e: &Value) -> YtVideo {
     }
 }
 
+#[cfg(not(fc_creator))]
 pub fn yt_search(q: &str, count: u32) -> R<Vec<YtVideo>> {
     yt_search_with_stop(q, count, None)
 }
 
 pub fn yt_search_with_stop(q: &str, count: u32, stop: Option<&AtomicBool>) -> R<Vec<YtVideo>> {
+    if cfg!(fc_creator) { return Err(crate::youtube_live::import_disabled().into()); }
     let out = ytdlp(&["--flat-playlist".into(), "-J".into(), format!("ytsearch{count}:{q}")], stop, |_| {})?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     Ok(d["entries"].as_array().cloned().unwrap_or_default().iter().filter(|e| e["id"].is_string()).map(|e| {
@@ -294,7 +316,11 @@ pub fn yt_info(url: &str) -> R<YtVideo> {
 pub fn yt_info_with_stop(url: &str, stop: &AtomicBool) -> R<YtVideo> {
     let out = ytdlp(&["-J".into(), "--skip-download".into(), "--".into(), url.into()], Some(stop), |_| {})?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
-    let video = yv(&d);
+    let mut video = yv(&d);
+    if cfg!(fc_creator) {
+        // Keep the accepted source, not a redirected or inferred YouTube URL.
+        video.url = url.to_owned();
+    }
     if video.live {
         return Err(crate::t("Эфир ещё идёт. Для нарезки записи дождись его завершения.").into());
     }

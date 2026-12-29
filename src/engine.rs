@@ -31,6 +31,18 @@ pub enum RecordingSource {
     FileOrUrl(String),
 }
 
+#[cfg(fc_creator)]
+impl RecordingSource {
+    pub(crate) fn check_import(&self) -> Result<(), &'static str> {
+        match self {
+            Self::YouTube(_) => Err(crate::youtube_live::import_disabled()),
+            Self::FileOrUrl(url) if !std::path::Path::new(url).is_absolute() && url.contains("://") =>
+                crate::extra::web_import::extractor(url).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Outcomes with a known severity must not be reclassified by their wording.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Notice {
@@ -61,7 +73,7 @@ pub enum Event {
     Stock(Result<PathBuf, String>,u64,Option<String>),
     Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
     SubsStep(String, Arc<AtomicBool>),
-    Edited { job_id: u64, superseded: bool, source_id: String, stamp: String, result: Result<RenderedClip, String>, catalog_error: Option<std::io::Error> },
+    Edited { superseded: bool, source_id: String, stamp: String, result: Result<RenderedClip, String>, catalog_error: Option<std::io::Error> },
     ExportsDone { succeeded: usize, failed: usize },
     EditorOpened(Clip),
     OpenEditor(Clip),
@@ -392,7 +404,8 @@ impl Engine {
     pub fn sync_watchers(&self) {
         self.poke.store(true, Ordering::SeqCst);
         let cfg = self.cfg();
-        let wanted: HashSet<String> = cfg.streamers.iter().filter(|s| s.watch).map(|s| s.login.clone()).collect();
+        let active = cfg.streamers.iter().filter(|s| s.watch && crate::youtube_live::can_watch(&s.login));
+        let wanted: HashSet<String> = active.clone().map(|s| s.login.clone()).collect();
         let mut w = self.watchers.lock().unwrap();
         w.retain(|login, flag| {
             if wanted.contains(login) {
@@ -402,7 +415,7 @@ impl Engine {
                 false
             }
         });
-        for s in cfg.streamers.iter().filter(|s| s.watch) {
+        for s in active {
             if !w.contains_key(&s.login) {
                 let flag = Arc::new(AtomicBool::new(false));
                 w.insert(s.login.clone(), flag.clone());
@@ -417,7 +430,9 @@ impl Engine {
     pub fn status_poller(&self) {
         let e = self.clone();
         std::thread::spawn(move || loop {
-            let idle: Vec<String> = e.cfg().streamers.iter().filter(|s| !s.watch).map(|s| s.login.clone()).collect();
+            let idle: Vec<String> = e.cfg().streamers.iter()
+                .filter(|s| !s.watch && crate::youtube_live::can_watch(&s.login))
+                .map(|s| s.login.clone()).collect();
             for login in idle {
                 if let Ok(Some(u)) = twitch::user_info(&login) {
                     e.set_status(&login, |st| {

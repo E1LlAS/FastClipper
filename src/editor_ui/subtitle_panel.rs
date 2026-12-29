@@ -26,9 +26,9 @@ impl EditorUi {
 
     fn add_phrase_button(&mut self, ui: &mut Ui, p: &Pal, width: f32) {
         let label = if width >= w::button_width(ui, "Добавить фразу") {
-            crate::t("Добавить фразу")
+            "Добавить фразу"
         } else {
-            crate::t("Добавить")
+            "Добавить"
         };
         let compact = width < w::button_width(ui, label);
         let add = w::button_compact(ui, p, label, Kind::Soft, compact)

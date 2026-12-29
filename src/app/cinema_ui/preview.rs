@@ -298,7 +298,7 @@ impl Sample {
             if let Some(voice) = offer.voices.get(selection.voice) {
                 ui.label(voice);
             }
-            close = w::button(ui, p, "Закрыть", Kind::Ghost).clicked();
+            close = w::button(ui, p, "Закрыть", Kind::Soft).clicked();
         });
         if close {
             self.clear();

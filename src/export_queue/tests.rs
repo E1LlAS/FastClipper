@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn completed_cancelled_and_rejected_exports_are_not_an_empty_queue() {
+    let mut dashboard = Dashboard::default();
+    assert_eq!(dashboard.summary(), "Очередь пуста.");
+    dashboard.rejected = 2;
+    assert_eq!(dashboard.summary(), "Ошибок · 2");
+    dashboard.rejected = 0;
+    let spec = forecast::Spec::from(&testkit::request(Path::new("example"), "Part"));
+    let row = |id, status| Row { progress: None, record: Record {
+        id, ordinal:id, batch:1, status, forecast:spec.clone(), single_pass:false, saved_frames:0,
+        title:"Клип".into(), source_id:"x".into(), error:String::new(), approved:vec![], review:None,
+        media:vec![], missing:vec![], output:None, project:None, publication:None, superseded:false,
+    }};
+    dashboard.rows = vec![row(1, Status::Done), row(2, Status::Done)];
+    assert_eq!(dashboard.summary(), "Готово · 2");
+    dashboard.rows.extend([row(3, Status::Cancelled), row(4, Status::FileOnly)]);
+    let summary = dashboard.summary();
+    for label in ["Готово · 2", "Ошибок · 1", "Отменено · 1"] {
+        assert!(summary.contains(label), "{summary}");
+    }
+    assert!(!summary.contains("пуста"));
+}
+
+#[test]
 fn resolution_preserves_portrait_or_landscape_and_uses_even_pixels(){
     let opt=Options{resolution:Resolution::Hd,..Default::default()};
     assert_eq!(opt.size((1080,1920)),(720,1280));

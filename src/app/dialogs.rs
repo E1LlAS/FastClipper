@@ -35,7 +35,7 @@ impl App {
             self.setup_dialog(ui, p, dir);
             return;
         }
-        if let Some(pick) = self.confirm_uninstall {
+        if let Some(pick) = self.confirm_uninstall.take() {
             self.uninstall_dialog(ui, p, pick);
             return;
         }
@@ -214,100 +214,12 @@ impl App {
         }
     }
 
-    fn setup_dialog(&mut self, ui: &mut Ui, p: &Pal, mut dir: String) {
-        let mut done = false;
-        egui::Modal::new(Id::unique("setup")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
-            ui.set_width((ui.ctx().content_rect().width() - 72.).clamp(280., 580.));
-            ui.horizontal(|ui| {
-                logo(ui, p, 44.0, self.now());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    w::title(ui, p, crate::t("Добро пожаловать в FastClipper"), w::T_TITLE);
-                    w::label(ui, p, crate::t("Здесь можно делать клипы из эфиров, записей и своих видео."), w::T_TEXT, true);
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let en = crate::i18n::english();
-                    let switch = if en { "Русский" } else { "English" };
-                    if w::button(ui, p, switch, Kind::Soft).clicked() {
-                        let language = if en { crate::i18n::Language::Ru } else { crate::i18n::Language::En };
-                        self.set_cfg(|cfg| cfg.ui_language = language);
-                        crate::i18n::set(language);
-                        ui.ctx().request_repaint();
-                    }
-                });
-            });
-            ui.add_space(w::GAP_L);
-            w::title(ui, p, crate::t("Папка для клипов и записей"), w::T_TEXT);
-
-            {
-                let shown = store::root_in(std::path::Path::new(&dir)).to_string_lossy().to_string();
-                let mut pick = false;
-                w::path_row(ui, p, &shown, |ui| {
-                    pick = w::button(ui, p, "Выбрать", Kind::Soft).clicked();
-                });
-                if pick
-                    && let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder() {
-                    dir = d.to_string_lossy().to_string();
-                    }
-            }
-            ui.add_space(w::GAP_M);
-            ui.separator();
-            ui.horizontal_wrapped(|ui|{
-                w::title(ui,p,crate::t("Нейросети"),w::T_HEAD);
-                if w::button(ui,p,if self.setup_models {"Свернуть"}else{"Управление моделями"},Kind::Soft).clicked(){
-                    self.setup_models = !self.setup_models;
-                    if self.setup_models { self.desk.advanced=false; }
-                }
-            });
-            if !self.setup_models && self.components.model_progress(ui,p){
-                w::wrap(ui,p,crate::t("Установка в фоне · полный комплект около 4,11 ГБ на диске. Монтаж уже доступен."),w::T_HINT,true);
-            }else {
-                w::wrap(ui,p,crate::t("Для обычного монтажа модели не нужны. Для речи по умолчанию используется TinyASR. Другие модели можно установить отдельно."),w::T_HINT,true);
-            }
-            if self.setup_models {
-                w::modal_scroll((ui.ctx().content_rect().height()-420.).clamp(112.,400.)).id_salt("setup_models").auto_shrink([false,true]).show(ui,|ui|{
-                    ui.set_width((ui.available_width()-12.).max(260.));
-                    let enabled = self.neural_toggle(ui, p);
-                    self.components.model_summary(ui,p,enabled);
-                    self.components.models_ui(ui,p,enabled);
-                });
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if !self.setup_models {
-                    w::title(ui, p, crate::t("Тема"), w::T_HEAD);
-                }
-                let label = if self.setup_models {
-                    "Тема, качество и стример"
-                } else if self.desk.advanced {
-                    "Скрыть параметры"
-                } else {
-                    "Другие параметры"
-                };
-                if w::button(ui, p, label, Kind::Soft).clicked() {
-                    self.setup_models = false;
-                    self.desk.advanced = !self.desk.advanced;
-                }
-            });
-            let mut enter=false;
-            let mut bad_nick=false;
-            let advanced = self.desk.advanced || self.test_setup_go;
-            if !self.setup_models || self.test_setup_go {
-            w::modal_scroll((ui.ctx().content_rect().height()-420.).max(110.)).id_salt(("setup_more", advanced))
-                .auto_shrink([false,true]).show(ui, |ui| {
-            ui.set_width((ui.available_width()-12.).max(260.));
-            if let Some(theme) = w::theme_picker(ui, p, &self.theme) {
-                self.theme = theme.into();
-                self.set_cfg(|c| c.theme = theme.into());
-                self.repal(ui.ctx());
-            }
-            if !advanced { return; }
-            ui.add_space(w::GAP_M);
-            w::title(ui, p, crate::t("Цвет"), w::T_TEXT);
-            if w::accent_ui::locked(&self.theme) {
-                w::accent_ui::fixed_controls(ui, &self.pal);
-            } else {
-            ui.horizontal(|ui| {
+    fn setup_advanced(&mut self, ui: &mut Ui, p: &Pal) -> (bool, bool) {
+        w::title(ui, p, crate::t("Цвет"), w::T_TEXT);
+        if w::accent_ui::locked(&self.theme) {
+            w::accent_ui::fixed_controls(ui, &self.pal);
+        } else {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let cur = self.cfg(|c| c.accent.clone());
                 let theme_col = w::palette(&self.theme).accent;
@@ -333,47 +245,190 @@ impl App {
                     self.palette_open = Some(0);
                 }
             });
+        }
+        ui.add_space(w::GAP_M);
+        w::title(ui, p, crate::t("Качество видео"), w::T_TEXT);
+        w::wrap(ui, p, crate::t("Чем выше разрешение, тем больше файл. Качество зависит от исходного видео."), w::T_HINT, true);
+        let q = [480u32, 720, 1080, 1440];
+        let mut qi = q.iter().position(|x| *x == self.cfg(|c| c.quality)).unwrap_or(2);
+        if w::seg_fit(ui, p, "setup_qual", &["480", "720", "1080", "2K"], &mut qi) {
+            self.set_cfg(|c| c.quality = q[qi]);
+        }
+        ui.add_space(w::GAP_M);
+        w::title(ui, p, crate::t("Первый канал · необязательно"), w::T_TEXT);
+        let nick = w::input(ui, p, &mut self.setup_nick, "Ник или ссылка на канал", ui.available_width());
+        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(Id::unique("setup_focus_channel"))).unwrap_or(false) {
+            nick.request_focus();
+            nick.scroll_to_me(Some(egui::Align::Center));
+        }
+        live_options::choose_site(ui, p, "setup_site", &self.setup_nick, &mut self.setup_site);
+        let error = live_options::channel(&self.setup_nick, self.setup_site).err().filter(|_| !self.setup_nick.trim().is_empty());
+        let bad_nick = error.is_some();
+        let enter = nick.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if let Some(hint) = error {
+            w::wrap(ui, p, hint, w::T_HINT, false);
+        } else if let Ok(login) = live_options::channel(&self.setup_nick,self.setup_site) {
+            w::wrap(ui,p,if crate::youtube_live::is(&login) {
+                crate::t("После добавления FastClipper начнёт следить за эфиром.")
+            } else {
+                crate::t("После добавления FastClipper начнёт следить за эфиром и скачает лучшие клипы зрителей.")
+            },w::T_HINT,true);
+        }
+        (enter, bad_nick)
+    }
+
+    fn setup_content(&mut self, ui: &mut Ui, p: &Pal, dir: &mut String) -> (bool, bool) {
+        let header = |ui: &mut Ui, title: Option<&str>, button: &str| {
+            ui.horizontal(|ui| {
+                if let Some(title) = title {
+                    w::title(ui, p, crate::t(title), w::T_HEAD);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if matches!(button, "Свернуть" | "Развернуть") {
+                        let width = w::button_width(ui, "Свернуть").max(w::button_width(ui, "Развернуть"));
+                        if width > ui.available_width() {
+                            return w::button_compact(ui, p, button, Kind::Soft, true).clicked();
+                        }
+                        w::button_sized(ui, p, button, Kind::Soft, width).clicked()
+                    } else {
+                        w::button(ui, p, button, Kind::Soft).clicked()
+                    }
+                }).inner
+            }).inner
+        };
+
+        w::title(ui, p, crate::t("Папка для клипов и записей"), w::T_HEAD);
+        let shown = store::root_in(std::path::Path::new(dir.as_str())).to_string_lossy().to_string();
+        let pick = ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), w::CTL_H),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let pick = w::button(ui, p, "Выбрать", Kind::Soft).clicked();
+                let width = ui.available_width();
+                let mut short = fit_text(ui.painter(), &shown, w::f(w::T_TEXT), width - 22., true);
+                w::input_ex(ui, p, &mut short, "", width, false, false).on_disabled_hover_text(shown);
+                pick
+            },
+        ).inner;
+        if pick && let Some(d) = rfd::FileDialog::new().set_directory(dir.as_str()).pick_folder() {
+            *dir = d.to_string_lossy().to_string();
+        }
+        ui.add_space(w::GAP_S);
+        ui.separator();
+        self.setup_video_tools(ui,p);
+        let manage = if self.setup_models { "Свернуть" } else { "Управление моделями" };
+        if header(ui, Some("Нейросети"), manage) {
+            self.setup_models = !self.setup_models;
+            if self.setup_models {
+                self.desk.advanced = false;
             }
-            ui.add_space(w::GAP_M);
-            w::title(ui, p, crate::t("Качество видео"), w::T_TEXT);
-            w::label(ui, p, crate::t("Чем выше разрешение, тем больше файл. Качество зависит от исходного видео."), w::T_HINT, true);
-            let q = [480u32, 720, 1080, 1440];
-            let mut qi = q.iter().position(|x| *x == self.cfg(|c| c.quality)).unwrap_or(2);
-            if w::seg(ui, p, "setup_qual", &["480", "720", "1080", "2K"], &mut qi) {
-                self.set_cfg(|c| c.quality = q[qi]);
+        }
+        if !self.setup_models && self.components.model_progress(ui,p){
+            w::wrap(ui,p,crate::t("Модели устанавливаются в фоне. Можно продолжить настройку."),w::T_HINT,true);
+        } else {
+            w::wrap(ui,p,crate::t("Для обычного монтажа модели не нужны. Для речи по умолчанию используется TinyASR. Другие модели можно установить отдельно."),w::T_HINT,true);
+        }
+        if self.setup_models {
+            let enabled = self.neural_toggle(ui, p);
+            self.components.model_summary(ui,p,enabled);
+            self.components.models_ui(ui,p,enabled);
+        }
+        ui.separator();
+        if self.setup_models && header(ui, None, "Тема, качество и стример") {
+            self.setup_models = false;
+            self.desk.advanced = true;
+        }
+        if !self.setup_models || self.test_setup_go {
+            w::title(ui, p, crate::t("Тема"), w::T_HEAD);
+            if let Some(theme) = w::theme_picker(ui, p, &self.theme) {
+                self.theme = theme.into();
+                self.set_cfg(|c| c.theme = theme.into());
+                self.repal(ui.ctx());
             }
-            ui.add_space(w::GAP_M);
-            w::title(ui, p, crate::t("Первый канал · необязательно"), w::T_TEXT);
-            let nick = w::input(ui, p, &mut self.setup_nick, "Ник или ссылка на канал", ui.available_width());
-            live_options::choose_site(ui, p, "setup_site", &self.setup_nick, &mut self.setup_site);
-            let error = live_options::channel(&self.setup_nick, self.setup_site).err().filter(|_| !self.setup_nick.trim().is_empty());
-            bad_nick = error.is_some();
-            enter=nick.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if let Some(hint) = error {
-                w::label(ui, p, hint, w::T_HINT, false);
-            } else if let Ok(login) = live_options::channel(&self.setup_nick,self.setup_site) {
-                w::wrap(ui,p,if crate::youtube_live::is(&login) {
-                    crate::t("После добавления FastClipper начнёт следить за эфиром.")
-                } else {
-                    crate::t("После добавления FastClipper начнёт следить за эфиром и скачает лучшие клипы зрителей.")
-                },w::T_HINT,true);
+            ui.add_space(w::GAP_XS);
+            let toggle = if self.desk.advanced { "Свернуть" } else { "Развернуть" };
+            if header(ui, Some("Цвет, качество и канал"), toggle) {
+                self.desk.advanced = !self.desk.advanced;
             }
+            if self.desk.advanced || self.test_setup_go {
+                return self.setup_advanced(ui, p);
+            }
+        }
+        let mut bad_nick = false;
+        if !self.setup_nick.trim().is_empty() {
+            // Скрытие блока не сбрасывает ник и не прячет ошибку или фоновую загрузку.
+            bad_nick=live_options::channel(&self.setup_nick,self.setup_site).is_err();
+            if !bad_nick {
+                w::wrap(ui,p,crate::t("Канал выбран. Уточнить или убрать его можно в параметрах."),w::T_HINT,true);
+            }
+        }
+        (false, bad_nick)
+    }
+
+    fn setup_dialog(&mut self, ui: &mut Ui, p: &Pal, mut dir: String) {
+        let mut done = false;
+        egui::Modal::new(Id::unique("setup")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 72.).clamp(280., 580.));
+            let en = crate::i18n::english();
+            let switch = if en { "Русский" } else { "English" };
+            let heading = ui.horizontal(|ui| {
+                logo(ui, p, 44., self.now());
+                let room = (ui.available_width() - ui.spacing().item_spacing.x - w::button_width(ui, switch)).max(60.);
+                ui.vertical(|ui| {
+                    ui.set_width(room);
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    let title = crate::t("Добро пожаловать в FastClipper");
+                    let subtitle = crate::t("Здесь можно делать клипы из эфиров, записей и своих видео.");
+                    let text_height = ui.painter().layout(title.into(), w::fb(w::T_TITLE), p.text, room).size().y
+                        + 1. + ui.painter().layout(subtitle.into(), w::f(w::T_TEXT), p.muted, room).size().y;
+                    ui.add_space(((44. - text_height) * 0.5).max(0.));
+                    w::title(ui, p, title, w::T_TITLE);
+                    w::wrap(ui, p, subtitle, w::T_TEXT, true);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if w::button(ui, p, switch, Kind::Soft).clicked() {
+                        let language = if en { crate::i18n::Language::Ru } else { crate::i18n::Language::En };
+                        self.set_cfg(|cfg| cfg.ui_language = language);
+                        crate::i18n::set(language);
+                        ui.ctx().request_repaint();
+                    }
+                });
             });
-            }
-            if !advanced && !self.setup_nick.trim().is_empty() {
-                // Скрытие блока не сбрасывает ник и не прячет ошибку или фоновую загрузку.
-                bad_nick=live_options::channel(&self.setup_nick,self.setup_site).is_err();
-                let hint=if bad_nick {crate::t("Открой параметры и проверь канал.")}else{crate::t("Канал выбран. Уточнить или убрать его можно в параметрах.")};
-                w::wrap(ui,p,hint,w::T_HINT,true);
-            }
-            ui.add_space(w::GAP_L);
+            // Keep the title and Start button visible, with one continuous scroll
+            // region for the form even on a small display or at high DPI.
+            let height = ui.ctx().content_rect().height();
+            let compact = height < 740.;
+            let gap = if compact { w::GAP_S } else { w::GAP_L };
+            let fixed = 72. + heading.response.rect.height() + w::CTL_H + 2. * (gap + ui.spacing().item_spacing.y);
+            ui.add_space(gap);
+            let (enter, bad_nick) = w::modal_scroll((height - fixed).max(82.))
+                .id_salt(("setup_body", self.setup_models, self.desk.advanced))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // Keep the channel input with its label on a 680 pt window.
+                    // Only tighten gaps within groups, preserving section spacing.
+                    if compact && self.desk.advanced {
+                        ui.spacing_mut().item_spacing.y = w::GAP_XS;
+                    }
+                    self.setup_content(ui, p, &mut dir)
+                })
+                .inner;
+            ui.add_space(gap);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // самопроверка с FC_SETUP_NICK вписывает ник и нажимает «Начать» сама
                 let auto = std::mem::take(&mut self.test_setup_go);
                 let start = ui.add_enabled_ui(!bad_nick, |ui| w::button_sized(ui, p, "Начать", Kind::Accent, 140.0)).inner;
                 if (start.clicked() || enter || auto) && !bad_nick { done = true; }
-                if self.setup_nick.trim().is_empty() {
-                    w::label(ui, p, crate::t("Всё можно изменить в настройках."), w::T_HINT, true);
+                if bad_nick {
+                    // This stays visible even when the channel section is collapsed or scrolled away.
+                    if w::button(ui, p, "Проверить канал", Kind::Soft).clicked() {
+                        self.setup_models = false;
+                        self.desk.advanced = true;
+                        ui.ctx().data_mut(|d| d.insert_temp(Id::unique("setup_focus_channel"), true));
+                        ui.ctx().request_repaint();
+                    }
+                } else if self.setup_nick.trim().is_empty() {
+                    w::wrap(ui, p, crate::t("Всё можно изменить в настройках."), w::T_HINT, true);
                 }
             });
         });
@@ -409,88 +464,6 @@ impl App {
         } else {
             self.setup_dir = Some(dir);
         }
-    }
-
-    fn uninstall_dialog(&mut self, ui: &mut Ui, p: &Pal, mut pick: [bool; 3]) {
-        let (out, n_clips) = {
-            let st = self.store.lock().unwrap();
-            (st.cfg.out_dir.clone(), st.clips.len())
-        };
-        let mut close = false;
-        let mut go = false;
-        egui::Modal::new(Id::unique("uninstall")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
-            ui.set_width(600.0);
-            // заголовок с предупреждающим значком: действие необратимое
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                w::icon(ui, ir.center(), '\u{e4e0}', 24.0, p.danger);
-                w::title(ui, p, crate::t("Удалить FastClipper?"), w::T_TITLE);
-            });
-            w::wrap(ui, p, crate::t("Отметь, что удалить. Вернуть удалённое будет нельзя.").to_string(), w::T_TEXT, true);
-            ui.add_space(w::GAP_S);
-            let app = store::app_dir().to_string_lossy().to_string();
-            let clips_hint = crate::tf!("Записи из списка ({n_clips} шт.) и их собственные файлы. Исходники, общие и неопознанные файлы останутся.");
-            // (название, пояснение, путь)
-            let rows = [
-                (crate::t("Настройки и шаблоны"), crate::t("Библиотека (если не отмечена ниже), черновики, шрифты и личные файлы останутся.").to_string(), app.clone()),
-                (crate::t("Проверенные модели распознавания"), crate::t("Удалятся только совпавшие с контрольной суммой модели. Ручные инструменты, кэш и другие файлы останутся.").to_string(), format!("{app}\\models")),
-                (crate::t("Клипы из списка"), clips_hint, out.clone()),
-            ];
-            for (i, (title, hint, path)) in rows.iter().enumerate() {
-                // каждая часть — своя карточка: галочка слева, название жирным, путь одной строкой
-                let on = pick[i];
-                w::glass_group(ui, p, egui::Frame::new().fill(p.field).stroke(Stroke::new(1.0, if on { p.danger.gamma_multiply(0.45) } else { p.border })).corner_radius(10).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 10 }), |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        w::check(ui, p, &mut pick[i], "");
-                        let (tr, tresp) = ui.allocate_exact_size(vec2(ui.available_width(), w::CTL_H), Sense::click());
-                        tresp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,tresp.enabled(), *title));
-                        ui.painter().text(tr.left_center(), Align2::LEFT_CENTER, *title, w::fb(w::T_TEXT), if p.glass && on {p.danger} else {p.text});
-                        if tresp.clicked() {
-                            pick[i] = !pick[i];
-                        }
-                        if tresp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        ui.vertical(|ui| {
-                            if !hint.is_empty() {
-                                w::wrap(ui, p, hint.clone(), w::T_HINT, true);
-                            }
-                            // путь не переносится: середина сворачивается в многоточие, целиком он в подсказке
-                            let font = egui::FontId::monospace(12.0);
-                            let shown = fit_text(ui.painter(), path, font.clone(), ui.available_width() - 4.0, true);
-                            ui.add(egui::Label::new(egui::RichText::new(shown).font(font).color(p.muted)).truncate()).on_hover_text(path.as_str());
-                        });
-                    });
-                });
-                ui.add_space(w::GAP_XS);
-            }
-            ui.add_space(w::GAP_XS);
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                w::icon(ui, ir.center(), '\u{e2ce}', 15.0, p.muted);
-                ui.vertical(|ui| w::wrap(ui, p, crate::t("Сам файл FastClipper.exe программа удалить не может. После удаления откроется папка с ним: удали его сам.").to_string(), w::T_HINT, true));
-            });
-            ui.add_space(w::GAP_L);
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let any = pick.iter().any(|x| *x);
-                if w::button_dim(ui, p, "Удалить выбранное", Kind::Danger, any, false).clicked() && any {
-                    go = true;
-                }
-                if w::button(ui, p, "Отмена", Kind::Soft).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    close = true;
-                }
-            });
-        });
-        if go {
-            self.uninstall(pick);
-        }
-        self.confirm_uninstall = if close { None } else { Some(pick) };
     }
 
     /// Consume successful removals per ID, including completed retries.

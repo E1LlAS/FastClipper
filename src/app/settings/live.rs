@@ -107,11 +107,13 @@ impl App {
             {
                 disconnect_twitch = true;
             }
-            ui.label(
-                egui::RichText::new(&self.token_state.0)
-                    .font(w::f(w::T_HINT))
-                    .color(if self.token_state.1 { p.ok } else { p.muted }),
-            );
+            if !self.token_state.0.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.token_state.0)
+                        .font(w::f(w::T_HINT))
+                        .color(if self.token_state.1 { p.ok } else { p.muted }),
+                );
+            }
             if !cfg.token.is_empty() {
                 ui.horizontal(|ui| {
                     w::form_label(ui, p, "Создавать клип на Twitch с моего аккаунта", 300.0, false);

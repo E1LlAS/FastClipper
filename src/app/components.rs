@@ -18,6 +18,7 @@ use std::{
 };
 type R<T> = Result<T, String>;
 mod models;
+mod downloads;
 const REAL: &str = "realesrgan-ncnn-vulkan.exe";
 const REAL_FILES: [&str; 2] = [
     "models/realesr-animevideov3-x2.bin",
@@ -340,6 +341,9 @@ fn trusted_local(spec: Spec, candidate: &Candidate) -> bool {
     if name != spec.name {
         return false;
     }
+    if spec.name.starts_with("ff") && crate::review::install::video_digest(spec.name)==Some(digest.as_str()) {
+        return true;
+    }
     let expected = if spec.model() {
         spec.hash
     } else {
@@ -348,8 +352,7 @@ fn trusted_local(spec: Spec, candidate: &Candidate) -> bool {
             "ffmpeg.exe" => "589e50b766d251afdf181dd664d40bd94407e200b019989fd7468c7d118a28d0",
             "ffplay.exe" => "6de07c2f9e5580f6250220341a449b62e03b7b6619848011d9178b1f7599630e",
             "ffprobe.exe" => "02264dfa4f56baaa31e443ece8aa16d397f6b008200e7fd184d22b9009e75fd3",
-            // yt-dlp/yt-dlp, Windows x64, 2026.12.12.
-            "yt-dlp.exe" => "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+            "yt-dlp.exe" => crate::extra::YTDLP_SHA256,
             _ => return false,
         }
     };
@@ -375,7 +378,14 @@ impl Row {
         } else {
             target.join(spec.name)
         };
-        let installed = local(&target) && inspect(spec, &file, &progress.stop, true).is_ok();
+        let installed = if target.exists() {
+            local(&target) && inspect(spec, &file, &progress.stop, true).is_ok()
+        } else {
+            crate::review::install::package_for(spec.name).is_some_and(|pack|{
+                crate::review::install::installed(root,pack).is_some()
+                    && crate::review::install::verify_installed(root,pack,&progress.stop).is_ok()
+            })
+        };
         let repair = !installed && target.exists();
         let status = if installed {
             crate::t("Установлено и проверено")
@@ -407,7 +417,7 @@ fn scan(root: &Path, roots: Vec<(PathBuf, usize)>, progress: &Progress) -> Vec<R
         if progress.stop.load(Relaxed) {
             break;
         }
-        if !dir.is_absolute() || dir == root.join("imported") || !local(&dir) {
+        if !dir.is_absolute() || dir == root.join("imported") || dir == root.join("verified") || !local(&dir) {
             continue;
         }
         if visited.get(&dir).is_some_and(|d| *d >= depth) {
@@ -469,7 +479,7 @@ fn scan(root: &Path, roots: Vec<(PathBuf, usize)>, progress: &Progress) -> Vec<R
                         } else if row.spec.model() {
                             crate::t("Проверена SHA-256")
                         } else {
-                            crate::t("Windows x64 · проверь источник")
+                            crate::t("Найдена другая сборка · выбери, только если доверяешь источнику")
                         }
                         .into();
                     }
@@ -721,12 +731,15 @@ pub(super) struct Panel {
     job: Option<(Arc<Progress>, mpsc::Receiver<Vec<Row>>, bool)>,
     summary: String,
     full: bool,
+    download_report: bool,
+    individual: bool,
 }
 impl Panel {
     pub(super) fn tasks(&self)->bool{self.job.is_some()||self.model_active()}
     fn start(&mut self, ctx: egui::Context, installing: bool, folder: Option<PathBuf>) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
+        self.download_report=false;
         self.job = Some((progress.clone(), rx, installing));
         let mut rows = std::mem::take(&mut self.rows);
         self.models.confirm.clear();
@@ -817,7 +830,9 @@ impl Panel {
                     let ready = rows.iter().filter(|r| r.installed).count();
                     let found = rows.iter().filter(|r| !r.found.is_empty()).count();
                     let copied = progress.copied.load(Relaxed);
-                    self.summary = if *installing {
+                    self.summary = if self.download_report {
+                        crate::tf!("Готово программ · {ready} из {}. Установлено сейчас · {copied}.",rows.len())
+                    } else if *installing {
                         crate::tf!(
                             "Установлено сейчас · {copied}. Всего в FastClipper · {ready} из {}.",
                             rows.len()
@@ -886,12 +901,17 @@ impl Panel {
             return false;
         }
         if models_only {return refresh;}
+        self.quick_choices(ui,p);
+        if self.job.is_some(){return refresh}
+        ui.add_space(w::GAP_S);
+        ui.separator();
+        w::title(ui,p,crate::t("На компьютере"),w::T_TEXT);
         ui.horizontal_wrapped(|ui| {
-            if w::button(ui, p, "Найти и установить проверенные", Kind::Accent).clicked()
+            if w::button(ui, p, "Найти на ПК", Kind::Soft).clicked()
             {
                 self.start(ui.ctx().clone(), false, None);
             }
-            if w::button(ui, p, "Найти и установить из папки…", Kind::Soft).clicked()
+            if w::button(ui, p, "Выбрать папку…", Kind::Soft).clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
                 self.start(ui.ctx().clone(), false, Some(path));
@@ -901,15 +921,16 @@ impl Panel {
         if self.job.is_some() {
             return refresh;
         }
-        if self.rows.is_empty() {
+        if self.rows.is_empty() || self.download_report {
             w::wrap(
                 ui,
                 p,
-                crate::t("Автоматически скопирую найденные модели и программы с известной SHA-256. Исходники останутся на месте. Остальные сборки и замену файлов можно выбрать в отчёте."),
+                crate::t("Уже скачал файлы? Поиск подключит проверенные копии без интернета. Остальные можно выбрать в отчёте."),
                 w::T_HINT,
                 true,
             );
         }
+        if self.download_report {return refresh}
         if !self.summary.is_empty() {
             w::wrap(ui, p, &self.summary, w::T_HINT, true);
         }
@@ -951,7 +972,7 @@ impl Panel {
                                     _ => crate::t("Скачать · 574 МБ"),
                                 });
                             } else {
-                                w::setup_hyperlink(ui, p, "Где скачать", spec.url);
+                                w::setup_hyperlink(ui, p, "Сайт проекта", spec.url);
                             }
                         }
                     });

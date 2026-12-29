@@ -123,14 +123,19 @@ pub(crate) fn speech_ready(ui: &Ui, model: &str) -> bool {
 }
 
 pub(crate) fn speech_picker(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize) {
-    let ready = [tiny::installed(), speech_ready(ui, WHISPER)];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.;
         speech_help(ui, p);
-        if model_choices(ui, p, id, selected, ready) {
-            crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
-        }
+        speech_choices(ui, p, id, selected);
     });
+}
+
+/// Grid forms place the comparison icon in their shared help column.
+pub(crate) fn speech_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize) {
+    let ready = [tiny::installed(), speech_ready(ui, WHISPER)];
+    if model_choices(ui, p, id, selected, ready) {
+        crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
+    }
 }
 
 /// Gray choices open setup without selecting or downloading a missing model.

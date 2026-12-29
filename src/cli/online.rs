@@ -14,6 +14,7 @@ pub(super) fn selftest(out: &str, speech: Option<&str>) {
         "клипы зрителей: {:?}",
         twitch::top_clips("buster", "LAST_WEEK", 2).map(|v| v.len())
     ));
+    #[cfg(not(fc_creator))]
     lines.push(format!(
         "youtube: {:?}",
         extra::ensure_ytdlp(&|_| {})

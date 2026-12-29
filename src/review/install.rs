@@ -12,6 +12,12 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+mod verified;
+pub(crate) const VIDEO: &str = "ffmpeg-9.1";
+pub(crate) const LINKS: &str = "yt-dlp-2026.12.12";
+pub(crate) const UPSCALE: &str = "realesrgan-20220424";
+pub(crate) const BGE: &str = "bge-m3";
+pub(super) const BGE_MANIFEST: &str = "models/manifests/registry.ollama.ai/library/bge-m3/latest";
 pub(crate) const QWEN: &str = "qwen3-vl-2b-instruct";
 pub(crate) const SPEECH: &str = "speech-tools-b5907";
 const SPEECH_PINS: &str = include_str!("speech.pins");
@@ -28,10 +34,13 @@ const SPEECH_URL: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
 
 pub(crate) fn is_pack(name: &str) -> bool {
-    matches!(name, QWEN | SPEECH)
+    matches!(name, QWEN | SPEECH | VIDEO | LINKS | UPSCALE | BGE)
 }
 pub(crate) fn dir(tools: &Path, name: &str) -> PathBuf {
-    crate::storage::for_tools(tools).join(name)
+    match name {
+        VIDEO | LINKS => tools.join("verified").join(name),
+        _ => crate::storage::for_tools(tools).join(name),
+    }
 }
 pub(super) fn path(name: &str) -> PathBuf {
     dir(&store::tools_dir(), name)
@@ -39,6 +48,10 @@ pub(super) fn path(name: &str) -> PathBuf {
 fn list(name: &str) -> &'static str {
     match name {
         QWEN => portable::PINS,
+        VIDEO => include_str!("video.pins"),
+        LINKS => include_str!("links.pins"),
+        UPSCALE => include_str!("upscale.pins"),
+        BGE => include_str!("bge.pins"),
         SPEECH => SPEECH_PINS,
         _ => "",
     }
@@ -64,7 +77,9 @@ pub(crate) fn bytes(name: &str) -> u64 {
     pins(name).map(|(_, _, s)| s).sum()
 }
 fn manifest(name: &str) -> Option<&'static [u8]> {
-    if name.starts_with("models/manifests-v2/") {
+    if name == BGE_MANIFEST {
+        Some(include_bytes!("bge-v1.json"))
+    } else if name.starts_with("models/manifests-v2/") {
         Some(include_bytes!("qwen-v2.json"))
     } else if name.starts_with("models/manifests/") {
         Some(include_bytes!("qwen-v1.json"))
@@ -80,9 +95,35 @@ pub(crate) fn installed(tools: &Path, name: &str) -> Option<u64> {
     let ready = match name {
         QWEN => d.join("runtime/ollama.exe").is_file() && d.join(portable::MANIFEST).is_file(),
         SPEECH => d.join("runtime/whisper-cli.exe").is_file(),
+        BGE => d.join("runtime/ollama.exe").is_file() && d.join(BGE_MANIFEST).is_file()
+            && d.join("models/blobs/sha256-daec91ffb5dd0c27411bd71f29932917c49cf529a641d0168496c3a501e3062c").is_file(),
+        VIDEO | LINKS | UPSCALE => pins(name).all(|(p, _, len)| {
+            portable::regular(&d.join(p)).is_ok_and(|f| f.is_file() && f.len() == len)
+        }),
         _ => false,
     };
     ready.then(|| parse_pins(installed_list(&d, name)).map(|(_, _, bytes)| bytes).sum())
+}
+pub(crate) fn video_digest(exe:&str) -> Option<&'static str> {
+    pins(VIDEO).find(|(path,_,_)|path.strip_prefix("runtime/")==Some(exe)).map(|(_,h,_)|h)
+}
+pub(crate) fn package_for(exe: &str) -> Option<&'static str> {
+    match exe {
+        "ffmpeg.exe" | "ffplay.exe" | "ffprobe.exe" => Some(VIDEO),
+        "yt-dlp.exe" => Some(LINKS),
+        "whisper-cli.exe" => Some(SPEECH),
+        "realesrgan-ncnn-vulkan.exe" => Some(UPSCALE),
+        _ => None,
+    }
+}
+pub(crate) fn tool(exe: &str) -> Option<PathBuf> {
+    let name = package_for(exe)?;
+    let root = path(name);
+    let path = root.join("runtime").join(exe);
+    (portable::regular(&root).is_ok_and(|m|m.is_dir())
+        && portable::regular(&root.join(MARKER)).is_ok_and(|m|m.is_file() && m.len() == name.len() as u64)
+        && portable::regular(&root.join("runtime")).is_ok_and(|m|m.is_dir())
+        && portable::regular(&path).is_ok_and(|m|m.is_file())).then_some(path)
 }
 pub(crate) fn speech_tool(name: &str) -> Option<PathBuf> {
     if name != "whisper-cli.exe" {
@@ -158,7 +199,7 @@ fn download(
     } else {
         "Ollama"
     };
-    let r = twitch::model_agent()
+    let r = verified::agent()
         .get(url)
         .call()
         .map_err(|_| crate::tf!("Нет соединения с {source}."))?;
@@ -189,10 +230,11 @@ fn unpack(
         let Some(rel) = p.strip_prefix("runtime/") else {
             continue;
         };
-        let member = if name == SPEECH {
-            format!("Release/{rel}")
-        } else {
-            rel.to_owned()
+        let member = match name {
+            SPEECH => format!("Release/{rel}"),
+            VIDEO if rel == "LICENSE" => format!("ffmpeg-9.1-essentials_build/{rel}"),
+            VIDEO => format!("ffmpeg-9.1-essentials_build/bin/{rel}"),
+            _ => rel.to_owned(),
         };
         let mut item = zip.by_name(&member).map_err(|_| bad)?;
         if item.size() != s {
@@ -225,7 +267,12 @@ const QWEN_CACHE: &[(&str, u64, &str)] = &[
     ),
 ];
 
-fn clear_qwen_cache(root: &Path, entries: &[(&str, u64, &str)]) {
+const BGE_CACHE: &[(&str,u64,&str)] = &[(
+    "sha256-daec91ffb5dd0c27411bd71f29932917c49cf529a641d0168496c3a501e3062c.json",
+    1161,
+    "202e8c8cd5ac0678525af6222f983986fbf8812a210b2fc6ef654572308f00d2"
+)];
+fn clear_model_cache(root: &Path, entries: &[(&str, u64, &str)]) {
     let models = root.join("models");
     let cache = models.join("metadata");
     if ![root, &models, &cache]
@@ -255,8 +302,10 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     if !is_pack(name) {
         return Err(crate::t("Нет такой модели.").into());
     }
+    check(stop)?;
     if installed(tools, name).is_some() {
-        return Ok(());
+        step(crate::t("Проверяю SHA-256").into());
+        return verify_installed(tools, name, stop);
     }
     if name == QWEN && super::ollama::external_ready() {
         step("Модель уже есть в Ollama.".into());
@@ -270,69 +319,52 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     }
     check(stop)?;
     if name == QWEN {
-        clear_qwen_cache(&dst, QWEN_CACHE);
+        clear_model_cache(&dst, QWEN_CACHE);
+    } else if name == BGE {
+        clear_model_cache(&dst, BGE_CACHE);
     }
     if dst.try_exists().unwrap_or(true) {
         return Err(crate::t("Папка компонентов уже занята. Проверь файлы.").into());
     }
-    let need = bytes(name) + 100_000_000;
+    // The compressed archive and unpacked runtime coexist until all files pass verification.
+    let need = bytes(name).max(verified::archive_bytes(name) + pins(name)
+        .filter(|(p,_,_)| p.starts_with("runtime/")).map(|(_,_,len)|len).sum::<u64>()) + 100_000_000;
     if twitch::download_space::available_on(parent)
         .map_err(|_| FILE_ERROR)?
         .is_some_and(|b| b < need)
     {
-        return Err(crate::t("Недостаточно места в папке моделей.").into());
+        return Err(crate::t("На диске недостаточно места для установки компонента.").into());
     }
     let stage = parent.join(format!(".fc-model-{:032x}", rand::random::<u128>()));
     fs::create_dir(&stage).map_err(|_| FILE_ERROR)?;
     let _guard = Stage(stage.clone());
-    let archive = stage.join("modules.zip");
-    let (url, len, digest) = if name == SPEECH {
-        (
-            SPEECH_URL,
-            9_168_428,
-            "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
-        )
-    } else {
-        (
-            RUNTIME_URL,
-            1_808_745_969,
-            "200af8fb0c11526e1f35fff6302edd18908e571da77d30a228eeed49a73b0ec1",
-        )
-    };
-    step("Подключаюсь к GitHub…".into());
-    download(url, &archive, len, digest, stop, &|n| {
-        step(format!(
-            "Модули · {} из {} МБ",
-            n / 1_000_000,
-            len / 1_000_000
-        ))
-    })?;
-    unpack(&stage, &archive, name, stop, step)?;
-    fs::remove_file(archive).map_err(|_| FILE_ERROR)?;
+    verified::runtime(&stage, name, stop, step)?;
+    let model_total = pins(name).filter(|(p,_,_)|p.starts_with("models/blobs/"))
+        .map(|(_,_,len)|len).sum::<u64>();
     let mut received = 0u64;
     for (p, hash, size) in pins(name).filter(|(p, _, _)| p.starts_with("models/")) {
         check(stop)?;
         let out = stage.join(p);
         fs::create_dir_all(out.parent().unwrap()).map_err(|_| FILE_ERROR)?;
         if let Some(data) = manifest(p) {
-            fs::write(&out, data).map_err(|_| FILE_ERROR)?;
+            transfer(data, fs::File::create_new(&out).map_err(|_| FILE_ERROR)?, size, hash, stop, &|_| {})?;
         } else if p.starts_with("models/blobs/") {
-            let url = format!("https://registry.ollama.ai/v2/library/qwen3-vl/blobs/sha256:{hash}");
+            let family = if name == BGE { "bge-m3" } else { "qwen3-vl" };
+            let url = format!("https://registry.ollama.ai/v2/library/{family}/blobs/sha256:{hash}");
             download(&url, &out, size, hash, stop, &|n| {
-                step(format!(
-                    "Модель · {} из 1931 МБ",
-                    (received + n) / 1_000_000
-                ))
+                step(crate::tf!("Модель · {} из {} МБ", (received + n) / 1_000_000, model_total / 1_000_000))
             })?;
             received += size;
         }
     }
-    step("Проверяю комплект…".into());
+    step(crate::t("Проверяю комплект…").into());
+    portable::verify(&stage, list(name), stop).map_err(|_| HASH_ERROR)?;
     check(stop)?;
     fs::write(stage.join(MARKER), name.as_bytes()).map_err(|_| FILE_ERROR)?;
     if dst.try_exists().unwrap_or(true) {
         return Err(crate::t("Папка уже занята.").into());
     }
+    check(stop)?;
     fs::rename(&stage, &dst).map_err(|_| FILE_ERROR)?;
     Ok(())
 }
@@ -378,7 +410,9 @@ pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {
         let _ = fs::remove_dir(folder);
     }
     if name == QWEN {
-        clear_qwen_cache(&d, QWEN_CACHE);
+        clear_model_cache(&d, QWEN_CACHE);
+    } else if name == BGE {
+        clear_model_cache(&d, BGE_CACHE);
     }
     let _ = fs::remove_dir(&d);
     Ok(())
@@ -449,19 +483,19 @@ mod tests {
         let extra = cache.join("other.json");
         fs::write(&path, "abc").unwrap();
         fs::write(root.join(MARKER), QWEN).unwrap();
-        clear_qwen_cache(&root, &expected);
+        clear_model_cache(&root, &expected);
         assert!(path.exists());
         fs::remove_file(root.join(MARKER)).unwrap();
         fs::write(&path, "def").unwrap();
         fs::write(&extra, "abc").unwrap();
-        clear_qwen_cache(&root, &expected);
+        clear_model_cache(&root, &expected);
         assert_eq!(fs::read(&path).unwrap(), b"def");
         fs::write(&path, "abc").unwrap();
-        clear_qwen_cache(&root, &expected);
+        clear_model_cache(&root, &expected);
         assert!(!path.exists());
         assert_eq!(fs::read(&extra).unwrap(), b"abc");
         fs::remove_file(extra).unwrap();
-        clear_qwen_cache(&root, &expected);
+        clear_model_cache(&root, &expected);
         assert!(!root.exists());
     }
     #[test]

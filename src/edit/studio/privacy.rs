@@ -12,6 +12,7 @@ use windows::{
     Storage::Streams::DataWriter,
 };
 
+mod grouped;
 mod qr;
 
 pub(crate) const WARNING: &str = "Автоматическое распознавание может пропускать личные данные и ошибочно скрывать другие области. Перед публикацией обязательно проверьте результат самостоятельно";
@@ -491,8 +492,27 @@ impl Ocr {
             }
         }
         bmp.Close()?;
+        if opt.on(Kind::Bank) {
+            for candidate in grouped::find(gray, w, h) {
+                include_grouped_number(&mut hits, candidate);
+            }
+        }
         Ok(hits)
     }
+}
+
+// OCR sometimes returns only a portion of the number. Preserve the wider
+// region and keep other categories independently selectable for review.
+fn include_grouped_number(hits: &mut Vec<(Kind, Rect4)>, candidate: Rect4) {
+    for (kind, old) in hits.iter_mut() {
+        if *kind == Kind::Bank
+            && intersection(*old, candidate) > area(*old).min(area(candidate)) * 0.7
+        {
+            *old = union(*old, candidate);
+            return;
+        }
+    }
+    hits.push((Kind::Bank, candidate));
 }
 
 fn push_detection(
@@ -650,6 +670,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grouped_number_extends_partial_ocr_without_merging_unrelated_masks() {
+        let line = [0.1, 0.3, 0.7, 0.4];
+        let other = [0.1, 0.5, 0.7, 0.6];
+        let mut hits = vec![(Kind::Notice, line), (Kind::Bank, [0.3, 0.3, 0.7, 0.4])];
+        for candidate in [line, other, line] {
+            include_grouped_number(&mut hits, candidate);
+        }
+        assert_eq!(hits, [(Kind::Notice, line), (Kind::Bank, line), (Kind::Bank, other)]);
+    }
+
+    #[test]
     fn privacy_layout_roundtrips_and_requires_individual_review() {
         let mut e = Edit {
             a: 0.,
@@ -804,6 +835,9 @@ mod tests {
         ] {
             assert!(hits.iter().any(|(k, _)| *k == kind), "{kind:?}");
         }
+        opts.enabled[Kind::Bank as usize] = false;
+        let without_bank = engine.read(&pixels, 1280, 800, &opts).unwrap();
+        assert!(!without_bank.iter().any(|(k, _)| *k == Kind::Bank));
         opts.enabled = [false; 7];
         opts.enabled[Kind::Phrase as usize] = true;
         let filtered = engine.read(&pixels, 1280, 800, &opts).unwrap();

@@ -120,10 +120,10 @@ impl App {
             if self.desk.imports.is_some() {
                 ui.label(crate::t("Импортирую видео…"));
             } else if self.desk.smart == Smart::Normal {
-                ui.label(crate::t("Перетащи видео из проводника"));
+                w::label(ui, p, crate::t("Перетащи видео из проводника"), w::T_HINT, true);
             }
             if self.desk.dialog.is_none() {
-                ui.label(egui::RichText::new(crate::t("F6: к карточкам")).color(p.muted));
+                w::label(ui, p, crate::t("F6: к карточкам"), w::T_HINT, true);
             }
         });
     }
@@ -207,8 +207,11 @@ impl App {
         let d = &mut frame.data;
         let smart = frame.mode;
         let at = d.current;
-        let compact_header = ui.available_width() < 670.;
         let show_actions = at != 0 || has_items;
+        let gap = ui.spacing().item_spacing.x;
+        let actions_width = w::button_width(ui, "Добавить") + w::button_width(ui, "Новая папка")
+            + 2. * gap + if show_actions { w::button_width(ui, "Действия") + gap } else { 0. };
+        let compact_header = ui.available_width() < (actions_width + 310.).max(670.);
         let toolbar = |this: &mut Self, ui: &mut Ui| {
             if w::button(
                 ui,
@@ -236,18 +239,28 @@ impl App {
         };
         ui.horizontal(|ui| {
             if smart != Smart::Normal {
-                ui.strong(smart.label());
+                w::title(ui, p, smart.label(), 22.);
                 return;
             }
             let path = d.path(at);
-            let reserved = if compact_header { 90. } else { 360. };
-            let budget = (ui.available_width() - reserved).max(125.);
+            let heading = if path.len() == 1 { 22. } else { w::T_HEAD };
             if path.len() > 1
                 && smart == Smart::Normal
                 && w::button_compact(ui, p, "Назад", Kind::Soft, true).clicked()
             {
                 pending.enter = Some(path[path.len() - 2]);
             }
+            // Reserve the translated actions and separators before sharing
+            // the remaining width among the visible folder names.
+            let mut names = path.len().min(3);
+            let separator = |s: &str| ui.painter().layout_no_wrap(s.into(), w::f(w::T_TEXT), p.muted).size().x + 2. * gap;
+            let dividers = match path.len() {
+                0 | 1 => 0.,
+                2 => separator("/"),
+                3 => 2. * separator("/"),
+                _ => separator("… /") + separator("/"),
+            };
+            let mut budget = ui.available_width() - dividers - if compact_header { 0. } else { actions_width };
             for (index, k) in path.iter().enumerate() {
                 if index != 0 && index + 2 < path.len() {
                     continue;
@@ -269,20 +282,22 @@ impl App {
                 let label = fit_text(
                     ui.painter(),
                     full,
-                    w::fb(w::T_HEAD),
-                    budget / path.len().min(3) as f32,
+                    w::fb(heading),
+                    (budget / names as f32).max(0.),
                     false,
                 );
                 let r = ui
                     .add(
                         egui::Label::new(
                             egui::RichText::new(label)
-                                .font(w::fb(w::T_HEAD))
+                                .font(w::fb(heading))
                                 .color(if *k == at { p.text } else { p.muted }),
                         )
                         .sense(Sense::click()),
                     )
                     .on_hover_text(d.breadcrumb(*k));
+                budget -= r.rect.width();
+                names -= 1;
                 if *k != at {
                     if r.clicked() {
                         pending.enter = Some(*k)
@@ -382,7 +397,7 @@ impl App {
                 {
                     self.desk.show(Dialog::To(self.desk.selection.clone(), true));
                 }
-                if w::button(ui, p, "Снять выбор", Kind::Ghost).clicked() {
+                if w::button(ui, p, "Снять выбор", Kind::Soft).clicked() {
                     self.desk.selection.clear();
                 }
             });
@@ -426,7 +441,10 @@ impl App {
             .id_salt(("workspace", at))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let start = ui.cursor().min;
+                let grid_width = step.x * cols as f32;
+                let grid_height = layout.iter().map(|(_, slot)| *slot).max()
+                    .map_or(0., |last| (last / cols + 2) as f32 * step.y);
+                let start = ui.cursor().min + vec2(((ui.available_width() - grid_width) * 0.5).max(0.), 0.);
                 let grid = |slot: usize| {
                     Rect::from_min_size(
                         start + vec2((slot % cols) as f32 * step.x, (slot / cols) as f32 * step.y),
@@ -434,11 +452,7 @@ impl App {
                     )
                     .shrink(5.)
                 };
-                let bottom = layout.iter().map(|(_, s)| *s).max().unwrap_or(0) / cols + 2;
-                let area = Rect::from_min_size(
-                    start,
-                    vec2(step.x * cols as f32, (bottom as f32 * step.y).max(height)),
-                );
+                let area = Rect::from_min_size(start, vec2(grid_width, grid_height.max(height)));
                 let canvas = self.desk.select_area(ui, p, area, layout, grid);
                 self.desktop_canvas(ui, p, frame, items, &canvas, area);
                 let dragging = egui::DragAndDrop::payload::<Item>(ui.ctx());
@@ -552,39 +566,38 @@ impl App {
             }
         });
         if items.is_empty() {
-            let center = area.center();
-            folder_icon(
-                ui,
-                p,
-                Rect::from_center_size(center - vec2(0., 54.), vec2(88., 64.)),
-                false,
-            );
-            ui.painter().text(
-                center,
-                Align2::CENTER_CENTER,
-                if smart == Smart::Favorite {
-                    crate::t("Нет избранных клипов")
-                } else if at == 0 {
-                    crate::t("Рабочий стол пуст")
-                } else {
-                    crate::t("Папка пуста")
-                },
-                w::fb(w::T_TITLE),
-                p.text,
-            );
-            ui.painter().text(
-                center + vec2(0., 28.),
-                Align2::CENTER_CENTER,
-                if smart == Smart::Favorite {
-                    crate::t("Добавь клип в избранное через меню ⋯")
-                } else if smart == Smart::Normal {
-                    crate::t("Перетащи видео сюда или нажми «Добавить»")
-                } else {
-                    crate::t("В библиотеке пока нет клипов")
-                },
-                w::f(w::T_TEXT),
-                p.muted,
-            );
+            let title = if smart == Smart::Favorite {
+                crate::t("Нет избранных клипов")
+            } else if at == 0 {
+                crate::t("Рабочий стол пуст")
+            } else {
+                crate::t("Папка пуста")
+            };
+            let hint = if smart == Smart::Favorite {
+                crate::t("Добавь клип в избранное через меню ⋯")
+            } else if smart == Smart::Normal {
+                crate::t("Перетащи видео сюда или нажми «Добавить»")
+            } else {
+                crate::t("В библиотеке пока нет клипов")
+            };
+            let paint = ui.painter_at(area);
+            let centered = |text: &str, font, ink| {
+                let mut job = egui::text::LayoutJob::simple(text.into(), font, ink, area.width().max(1.));
+                job.halign = egui::Align::Center;
+                paint.layout_job(job)
+            };
+            let title = centered(title, w::fb(w::T_TITLE), p.text);
+            let hint = centered(hint, w::f(w::T_TEXT), p.muted);
+            let text_h = title.size().y + 6. + hint.size().y;
+            let art_h = if area.height() >= text_h + 88. { 76. } else { 0. };
+            let mut at = area.center() - vec2(0., 0.5 * (text_h + art_h));
+            if art_h > 0. {
+                folder_icon(ui, p, Rect::from_center_size(at + vec2(0., 32.), vec2(88., 64.)), false);
+                at.y += art_h;
+            }
+            let hint_at = at + vec2(0., title.size().y + 6.);
+            paint.galley(at, title, p.text);
+            paint.galley(hint_at, hint, p.muted);
         }
     }
 
@@ -673,7 +686,6 @@ impl App {
             Item::Video(key) => self.desktop_clip_tile(ui, p, frame, &cell, key, videos),
             Item::Channel(key) => self.desktop_channel_tile(ui, p, frame, &cell, key),
         };
-        let mut tip = None;
         if r.dragged()
             && let Some(mouse) = ui.input(|i| i.pointer.interact_pos())
         {
@@ -698,8 +710,11 @@ impl App {
         }
         let painter = ui.painter();
         let short = fit_text(painter, &title, w::fb(w::T_TEXT), tile.width() - 10., false);
-        if short != title {
-            tip = Some(title.clone())
+        let short_sub = fit_text(painter, &sub, w::f(w::T_HINT), tile.width() - 10., true);
+        if short_sub != sub {
+            r.clone().on_hover_text(format!("{title}\n{sub}"));
+        } else if short != title {
+            r.clone().on_hover_text(&title);
         }
         painter.text(
             tile.center_top() + vec2(0., 103.),
@@ -711,13 +726,10 @@ impl App {
         painter.text(
             tile.center_top() + vec2(0., 123.),
             Align2::CENTER_CENTER,
-            sub,
+            short_sub,
             w::f(w::T_HINT),
             secondary,
         );
-        if let Some(t) = tip {
-            r.clone().on_hover_text(t);
-        }
         let rect = Rect::from_min_size(tile.right_top() + vec2(-28., 1.), vec2(28., 24.));
         let more = ui
             .interact(rect, id.with("more"), Sense::click())
@@ -729,11 +741,8 @@ impl App {
             } else {
                 w::accent_glyph_between(p, p.text, p.bg, p.soft, p.soft, false)
             };
-            let at = if p.glass {
-                rect.center() - vec2(0., 5.)
-            } else {
-                rect.center()
-            };
+            // Same top rail as the colour, favourite and selection marks.
+            let at = tile.right_top() + vec2(-12., 8.);
             w::icon_hover_for(
                 ui,
                 at,

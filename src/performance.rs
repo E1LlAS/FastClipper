@@ -320,6 +320,64 @@ pub(crate) fn ollama_options()->serde_json::Value {
 pub(crate) fn ai_background()->bool {gaming() || background()}
 pub(crate) fn ai_contended()->bool {!AI.lock().unwrap_or_else(|e|e.into_inner()).queue.is_empty()}
 fn gb(n:u64)->String{crate::tf!("{:.1} ГБ",n as f64/1073741824.)}
+
+fn performance_row(
+    ui: &mut egui::Ui,
+    p: &w::Pal,
+    title: &str,
+    controls_x: f32,
+    controls: impl FnOnce(&mut egui::Ui),
+) {
+    // The expanded Memory group is indented. Anchor the values to the
+    // parent panel, and put the title above them if the font needs more room.
+    let width = controls_x - ui.cursor().left() - w::GAP_L;
+    let text = crate::t(title);
+    let fits = ui.painter().layout_no_wrap(text.into(), w::f(w::T_TEXT), p.text).size().x <= width
+        && ui.available_width() - width - w::GAP_L >= ui.spacing().slider_width + 84.;
+    if !fits {
+        w::wrap(ui, p, text, w::T_TEXT, false);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if fits {
+            let gap = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = w::GAP_L;
+            w::form_label(ui, p, title, width, false);
+            ui.spacing_mut().item_spacing.x = gap;
+        }
+        controls(ui);
+    });
+}
+
+fn performance_slider(ui: &mut egui::Ui, value: &mut u32, max: u32, suffix: &str) {
+    // Keep egui's slider, drag value, selection and keyboard handling. Its
+    // value centres a line box, while the form label centres the visible ink.
+    let layer = ui.layer_id();
+    let start = ui.ctx().graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0));
+    let rect = w::number(ui, egui::Slider::new(value, 1..=max).suffix(suffix)).rect;
+    if !ui.is_rect_visible(rect) { return; }
+    let number = ui.ctx().graphics(|g| {
+        g.get(layer)?.all_entries().skip(start).find_map(|entry| match &entry.shape {
+            egui::Shape::Text(t) => Some((t.galley.clone(), t.pos.y)),
+            _ => None,
+        })
+    });
+    let Some((line, before)) = number else { return };
+    let dy = w::label_top(ui.painter(), &line, rect.center().y) - before;
+    if dy.abs() < 0.01 { return; }
+    ui.ctx().graphics_mut(|g| {
+        let Some(list) = g.get_mut(layer) else { return };
+        for i in start..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                let caret = matches!(&entry.shape, egui::Shape::LineSegment { points, .. }
+                    if points[0].x == points[1].x && points[0].x > rect.center().x);
+                if caret || matches!(&entry.shape, egui::Shape::Text(_)) {
+                    entry.shape.translate(egui::vec2(0., dy));
+                }
+            });
+        }
+    });
+}
+
 pub(crate) fn panel(ui:&mut egui::Ui,p:&w::Pal,cfg:&mut store::Config) {
     let s=&mut cfg.performance;
     let m=machine().clone();
@@ -338,29 +396,44 @@ pub(crate) fn panel(ui:&mut egui::Ui,p:&w::Pal,cfg:&mut store::Config) {
         w::wrap(ui,p,crate::t("Windows ML использует выбранную карту. Для NVENC передаём номер карты NVIDIA, для AMD и Intel выбираем тип кодировщика. Драйверы и сторонние программы могут выбрать другую карту."),w::T_HINT,true);
     }
     let encoder=match ff::gpu_known() {Some(Some(enc)) if cfg.gpu_encode=>enc, None if cfg.gpu_encode=>crate::t("идёт проверка"),_=>"CPU · libx264"};
-    w::label(ui,p,crate::tf!("Кодировщик: {encoder}   ·   Потоков на задачу: {}   ·   Задач одновременно: {}",threads(),export_limit()),w::T_TEXT,false);
-    ui.add_space(6.);
+    w::wrap(ui,p,crate::tf!("Кодировщик: {encoder}   ·   Потоков на задачу: {}   ·   Задач одновременно: {}",threads(),export_limit()),w::T_TEXT,false);
+    ui.add_space(w::GAP_S);
     ui.horizontal_wrapped(|ui|{
+        ui.spacing_mut().item_spacing.x = w::GAP_L;
         w::check(ui,p,&mut cfg.gpu_encode,"Кодирование на GPU");
-        w::check(ui,p,&mut s.decode,"Декодирование на GPU при анализе");
         if cfg.gpu_encode {w::check(ui,p,&mut s.filters,"Размытие фона OpenCL при экспорте");}
     });
-    ui.horizontal(|ui|{
-        w::label(ui,p,crate::t("Нейросети"),w::T_TEXT,false);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        w::check(ui,p,&mut s.decode,"Декодирование на GPU при анализе");
+        w::wrap(ui,p,crate::t("Декодирование на GPU ускоряет анализ видео."),w::T_HINT,true);
+    });
+    let controls_x = ui.cursor().left() + (ui.available_width() * 0.39).min(w::FORM_LABEL) + w::GAP_L;
+    performance_row(ui, p, "Нейросети", controls_x, |ui| {
         let mut idx=usize::from(cfg.neural_cpu);
         if w::seg(ui,p,"perf-neural",&["GPU","CPU"],&mut idx){cfg.neural_cpu=idx==1;}
         if !cfg.neural_enabled {w::label(ui,p,crate::t("Нейросети выключены"),w::T_HINT,true);}
     });
-    w::wrap(ui,p,crate::t("Декодирование ускоряет анализ видео. Выбор устройства нейросетей действует отдельно для Windows ML, Ollama и совместимых программ распознавания речи. Real-ESRGAN требует Vulkan."),w::T_HINT,true);
+    w::wrap(ui,p,crate::t("Выбор устройства нейросетей действует отдельно для Windows ML, Ollama и совместимых программ распознавания речи. Real-ESRGAN требует Vulkan."),w::T_HINT,true);
     if s.mode==4 {
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Потоки кодировщика CPU"),w::T_TEXT,false);w::slider_u32(ui,&mut s.threads,1,m.cpus.max(2),"");});
+        performance_row(ui, p, "Потоки кодировщика CPU", controls_x, |ui| {
+            performance_slider(ui, &mut s.threads, m.cpus.max(2), "");
+        });
     }
-    ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Параллельные экспорты"),w::T_TEXT,false);w::slider_u32(ui,&mut s.jobs,1,4,"");});
+    performance_row(ui, p, "Параллельные экспорты", controls_x, |ui| {
+        performance_slider(ui, &mut s.jobs, 4, "");
+    });
     w::check(ui,p,&mut s.low,"Низкий приоритет фоновой обработки");
     ui.collapsing(crate::t("Память и нейросети"),|ui|{
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Резерв ОЗУ"),w::T_TEXT,false);w::slider_u32(ui,&mut s.ram_reserve,1,16,crate::t(" ГБ"));});
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Задачи нейросетей"),w::T_TEXT,false);w::slider_u32(ui,&mut s.ai_jobs,1,3,"");});
-        ui.horizontal_wrapped(|ui|{w::label(ui,p,crate::t("Кадров за раз при авторазмытии"),w::T_TEXT,false);w::slider_u32(ui,&mut s.batch,1,2,"");});
+        performance_row(ui, p, "Резерв ОЗУ", controls_x, |ui| {
+            performance_slider(ui, &mut s.ram_reserve, 16, crate::t(" ГБ"));
+        });
+        performance_row(ui, p, "Задачи нейросетей", controls_x, |ui| {
+            performance_slider(ui, &mut s.ai_jobs, 3, "");
+        });
+        performance_row(ui, p, "Кадров за раз при авторазмытии", controls_x, |ui| {
+            performance_slider(ui, &mut s.batch, 2, "");
+        });
         let (active,waiting) = {
             let slots = AI.lock().unwrap_or_else(|e|e.into_inner());
             (slots.active,slots.queue.len())
@@ -376,7 +449,7 @@ pub(crate) fn game_panel(ui:&mut egui::Ui,p:&w::Pal,s:&mut Settings){
     w::seg_fit(ui,p,"game_export",&["Снизить нагрузку","Приостановить очередь","Оставить экспорт"],&mut s.game_export);
     if s.game==1{
         w::label(ui,p,crate::t("Исключения"),w::T_TEXT,false);
-        w::input(ui,p,&mut s.exceptions,"Имена .exe через запятую",ui.available_width().min(500.));
+        w::input(ui,p,&mut s.exceptions,"Имена .exe через запятую",ui.available_width());
     }
     w::wrap(ui,p,crate::t("Во время игры нейросети обрабатывают одну задачу и один кадр за раз. Ограничения потоков и приоритета применяются при запуске новых процессов. Выбор выше относится к экспорту."),w::T_HINT,true);
 }
@@ -384,6 +457,67 @@ pub(crate) fn game_panel(ui:&mut egui::Ui,p:&w::Pal,s:&mut Settings){
 mod game_qa;
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]
+    fn parallel_exports_value_and_caption_share_an_optical_axis() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        w::apply_style(&ctx, &p);
+        let mut jobs = 1;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(760.);
+            let column = ui.cursor().left() + w::FORM_LABEL + w::GAP_L;
+            performance_row(ui, &p, "Параллельные экспорты", column, |ui| {
+                performance_slider(ui, &mut jobs, 4, "");
+            });
+        });
+        out.textures_delta.clear();
+        let first_ink = |text: &str| out.shapes.iter().find_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return None };
+            if t.galley.text() != text { return None; }
+            let row = t.galley.rows.first()?;
+            let glyph = row.glyphs.first()?;
+            let top = t.pos.y + row.pos.y + glyph.pos.y + glyph.uv_rect.offset.y;
+            Some(top.round() + glyph.uv_rect.size.y * 0.5)
+        }).expect("visible slider text");
+        let label = first_ink(crate::t("Параллельные экспорты"));
+        let digit = first_ink("1");
+        assert!((label - digit).abs() <= 1., "{label} vs {digit}");
+    }
+
+    #[test]
+    fn performance_controls_align_inside_the_expanded_memory_group() {
+        for language in [crate::i18n::Language::En, crate::i18n::Language::Ru] {
+            crate::i18n::set(language);
+            let ctx = egui::Context::default();
+            w::setup_fonts(&ctx);
+            let p = w::palette("dark");
+            w::apply_style(&ctx, &p);
+            let mut positions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                positions.clear();
+                ui.set_width(760.);
+                let column = ui.cursor().left() + w::FORM_LABEL + w::GAP_L;
+                let mut field = |ui: &mut egui::Ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(180., w::CTL_H), egui::Sense::hover());
+                    positions.push((r.left(), column));
+                };
+                performance_row(ui, &p, "Нейросети", column, &mut field);
+                performance_row(ui, &p, "Параллельные экспорты", column, &mut field);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin { left: 18, ..Default::default() })
+                    .show(ui, |ui| {
+                        performance_row(ui, &p, "Кадров за раз при авторазмытии", column, field);
+                    });
+            });
+            out.textures_delta.clear();
+            assert_eq!(positions.len(), 3);
+            for (x, column) in positions {
+                assert!((x - column).abs() <= 1., "{x} vs {column}");
+            }
+        }
+    }
+
     #[test]
     fn nested_cancel_and_detached_response_share_exactly_one_slot() {
         let stop = AtomicBool::new(false);

@@ -21,6 +21,8 @@ impl EditorUi {
         .find(|s| frame.axis.pixels / (frame.axis.visible / s) >= label_space)
         .unwrap_or(7200.0);
         let mut t = (frame.axis.from / step - 1e-8).ceil() * step;
+        let limits = frame.header.intersect(ruler_painter.clip_rect()).shrink2(vec2(1., 0.));
+        let mut next_label_x = limits.left();
         while t <= (frame.axis.from + frame.axis.visible).min(frame.axis.duration) + 1e-6 {
             let xx = output_x(t);
             ruler_painter.line_segment(
@@ -32,8 +34,14 @@ impl EditorUi {
                 w::f(10.5),
                 p.muted,
             );
-            let tx = (xx + 3.0).min(frame.bounds.right() - label.size().x - 2.0);
-            ruler_painter.galley(pos2(tx, frame.ruler - 1.0 - label.size().y), label, p.muted);
+            // Centre the visible digits, including custom fonts with unequal side bearings.
+            let ink = label.mesh_bounds;
+            let left = (xx - ink.width() * 0.5).max(limits.left()).min(limits.right() - ink.width());
+            if left >= next_label_x {
+                next_label_x = left + ink.width() + w::GAP_XS;
+                let tx = left - ink.left();
+                ruler_painter.galley(pos2(tx, frame.ruler - 1.0 - label.size().y), label, p.muted);
+            }
             t += step;
         }
         let kept = Rect::from_min_max(pos2(x(self.e.a), track.top()), pos2(x(self.e.b), track.bottom()));
@@ -97,6 +105,23 @@ impl EditorUi {
     pub(super) fn draw_ranges(&self, ui: &Ui, p: &Pal, frame: &Frame, pinned: Option<&Ui>) {
         let hover_pos = frame.response.hover_pos();
         let ruler_painter = &frame.ruler_painter;
+        // Show the exact source interval on hover or keyboard focus. Existing edits and
+        // the playhead are painted on top, and the preview never receives pointer input.
+        if let Some(range) = self.cut_preview(ui)
+            && let Some((x0, x1)) = frame.axis.span(&range)
+        {
+            let lane = frame.track.shrink2(vec2(0., 2.));
+            let preview = ruler_painter.with_clip_rect(lane);
+            let interval = Rect::from_min_max(pos2(x0, lane.top()), pos2(x1, lane.bottom()));
+            preview.rect_filled(interval, 2., Color32::from_black_alpha(116));
+            for x in [x0 + 1., x1 - 1.] {
+                preview.vline(x, lane.shrink(1.).y_range(), Stroke::new(1.7, Color32::WHITE));
+            }
+            if interval.width() >= 16. {
+                let center = interval.center();
+                preview.hline(center.x - 3.5..=center.x + 3.5, center.y, Stroke::new(1.5, Color32::WHITE));
+            }
+        }
         for (i, rg) in self.e.ranges.iter().enumerate() {
             let Some((x0, x1)) = frame.axis.span(rg) else {
                 continue;

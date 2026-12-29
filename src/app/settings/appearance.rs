@@ -1,11 +1,22 @@
 //! Theme, font, and mascot controls.
 use super::*;
 
+// Keep wrapped controls in the second column, including with larger custom fonts.
+fn mascot_row(ui: &mut Ui, p: &Pal, title: &str, controls: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        w::form_label(ui, p, title, 140., false);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = w::GAP_L;
+            controls(ui);
+        });
+    });
+}
+
 impl App {
     fn color_row(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config, title: &str, target: usize) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            w::form_label(ui, p, title, 140., false);
             ui.spacing_mut().item_spacing.x = 2.0;
-            w::form_label(ui, p, title, 141.0, false);
             let cur = cfg.color(target).clone();
             let mut pick: Option<String> = None;
             // первый кружок – «как задумано темой»: у лого в праздничной теме это его родной цвет, иначе цвет акцента
@@ -74,8 +85,8 @@ impl App {
                 }
             });
             if self.theme.starts_with("ny") {
-                w::check(ui,p,&mut cfg.winter_snow,"Интерактивный снег").on_hover_text(crate::t("Зажми левую кнопку и прокати снежок. Поставь шары друг на друга, чтобы собрать снеговика. Три быстрых клика его разбивают."));
-                w::label(
+                w::check(ui,p,&mut cfg.winter_snow,"Интерактивный снег").on_hover_text(crate::t("Зажми левую кнопку и веди мышью по снегу или по свободному месту в окне. Сложи снежки друг на друга. Клик разбирает снеговика, правая кнопка убирает один шар."));
+                w::wrap(
                     ui,
                     p,
                     if cfg.logo_calm {
@@ -126,20 +137,14 @@ impl App {
             if !p.glass {
                 self.color_row(ui, p, cfg, crate::t("Цвет Фастика"), 1);
             }
-            let row = |ui: &mut Ui, title: &str| {
-                ui.spacing_mut().item_spacing.x = 2.;
-                w::form_label(ui, p, title, 141., false);
-                ui.spacing_mut().item_spacing.x = 16.;
-            };
-            ui.horizontal_wrapped(|ui| {
-                    row(ui, crate::t("Поведение"));
-                    w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим")
-                        .on_hover_text(crate::t("Отключить автоматические сценки, полёты, сдвиг курсора, снег и реакции значков на наведение"));
-                    ui.add_enabled_ui(!cfg.logo_calm, |ui| {
-                        w::check(ui,p,&mut cfg.logo_nudge,"Самолётик двигает курсор")
-                            .on_hover_text(crate::t("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей."));
-                    });
+            mascot_row(ui, p, "Поведение", |ui| {
+                w::check(ui, p, &mut cfg.logo_calm, "Спокойный режим")
+                    .on_hover_text(crate::t("Отключить автоматические сценки, полёты, сдвиг курсора, снег и реакции значков на наведение"));
+                ui.add_enabled_ui(!cfg.logo_calm, |ui| {
+                    w::check(ui,p,&mut cfg.logo_nudge,"Самолётик двигает курсор")
+                        .on_hover_text(crate::t("Если курсор долго стоит на месте, самолётик может сдвинуть его на несколько пикселей."));
                 });
+            });
             if cfg.logo_calm {
                 w::label(
                     ui,
@@ -149,8 +154,7 @@ impl App {
                     true,
                 );
             }
-            ui.horizontal_wrapped(|ui| {
-                row(ui, crate::t("В свободное время"));
+            mascot_row(ui, p, "В свободное время", |ui| {
                 let s = &mut cfg.scenes;
                 w::check(ui, p, &mut s.phone, "Телефон");
                 w::check(ui, p, &mut s.movie, "Кино");
@@ -158,14 +162,12 @@ impl App {
                 w::check(ui, p, &mut s.tea, "Чай");
                 w::check(ui, p, &mut s.ball, "Мяч");
             });
-            ui.horizontal_wrapped(|ui| {
-                row(ui, crate::t("Во время работы"));
+            mascot_row(ui, p, "Во время работы", |ui| {
                 w::check(ui, p, &mut cfg.scenes.code, "Кодить при обработке");
                 w::check(ui, p, &mut cfg.scenes.clap, "Хлопушка при новом клипе");
             });
             if cfg.scenes.phone || cfg.scenes.movie {
-                ui.horizontal_wrapped(|ui| {
-                    row(ui, crate::t("Телефон и кино"));
+                mascot_row(ui, p, "Телефон и кино", |ui| {
                     let mut duration = usize::from(cfg.scenes.short);
                     if w::seg(ui, p, "scene_duration", &["Надолго", "Коротко"], &mut duration) {
                         cfg.scenes.short = duration == 1;
@@ -184,16 +186,15 @@ impl App {
                 });
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                row(ui, crate::t("Помощник"));
-                w::toggle(ui, p, &mut cfg.scenes.helper).on_hover_text(crate::t("Показывать помощника в сценках"));
+            mascot_row(ui, p, "Помощник", |ui| {
+                w::toggle_height(ui, p, &mut cfg.scenes.helper, w::CTL_H)
+                    .on_hover_text(crate::t("Показывать помощника в сценках"));
             });
             if cfg.scenes.helper {
                 if !p.glass {
                     self.color_row(ui, p, cfg, crate::t("Цвет помощника"), 2);
                 }
-                ui.horizontal(|ui| {
-                    row(ui, crate::t("Глаза помощника"));
+                mascot_row(ui, p, "Глаза помощника", |ui| {
                     if w::seg(
                         ui,
                         p,
@@ -204,8 +205,7 @@ impl App {
                         self.pal = w::configured(&self.theme, cfg);
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    row(ui, crate::t("Занятия"));
+                mascot_row(ui, p, "Занятия", |ui| {
                     let s = &mut cfg.scenes;
                     if s.phone {
                         w::check(ui, p, &mut s.share, "Смотреть вместе");

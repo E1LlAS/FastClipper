@@ -187,7 +187,7 @@ impl App {
             }
         } else {
             self.editor.export_origin(source_id, stamp);
-            self.editor.finish_publication(result, catalog_error)
+            self.editor.finish_export_result(result, catalog_error)
         };
         self.show_export_notice(notice, file);
     }
@@ -272,18 +272,12 @@ impl App {
             }
 
             Event::Edited {
-                job_id,
                 superseded,
                 source_id,
                 stamp,
                 result,
                 catalog_error,
             } => {
-                match &result {
-                    Err(message) => self.editor.share_failed(job_id, message.clone()),
-                    Ok(done) => self.editor.share_completion(job_id,
-                        (!superseded && catalog_error.is_none()).then_some(&done.clip)),
-                }
                 self.finish_export(superseded, source_id, stamp, result, catalog_error);
             }
         }
@@ -301,6 +295,5 @@ impl App {
             || self.eng.reviews.snapshot().running
             || self.editor.studio_running()
             || self.editor.batch_running()
-            || self.editor.share_busy()
     }
 }

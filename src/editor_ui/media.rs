@@ -67,7 +67,7 @@ impl EditorUi {
             .map(|i| self.e.banners[i].clone())
             .unwrap_or(self.bn_next.clone());
         let mut changed = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             w::form_label(ui, p, "Размер", 61., true);
             let mut v = bn.w * 100.0;
             if w::stepper(ui, p, &mut v, 5.0, 5.0, 100.0, 0, " %") {
@@ -75,7 +75,7 @@ impl EditorUi {
                 changed = true;
             }
             let mut s = (bn.w * 100.0) as f32;
-            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
+            tools::fit_plain_slider(ui);
             if crate::w::number(ui, egui::Slider::new(&mut s, 5.0..=100.0).show_value(false)).changed() {
                 bn.w = s as f64 / 100.0;
                 changed = true;
@@ -112,7 +112,7 @@ impl EditorUi {
             ] {
                 ui.horizontal(|ui| {
                     w::form_label(ui, p, label, TOOL_LABEL, true);
-                    ui.spacing_mut().slider_width = (ui.available_width() - 64.).clamp(50., 160.);
+                    tools::fit_value_slider(ui, 0.);
                     crate::w::number(ui, egui::Slider::new(value, min..=100).suffix(" %"));
                 });
             }
@@ -200,9 +200,13 @@ impl EditorUi {
         });
         ui.horizontal_wrapped(|ui| {
             w::form_label(ui, p, "Анимация", TOOL_LABEL, true);
+            let room = ui.available_rect_before_wrap().width();
+            let preview = w::button_width(ui, "Показать") + ui.spacing().item_spacing.x;
+            let combo = if idx.is_some() && room >= preview + 132. { room - preview } else { room };
             egui::ComboBox::from_id_salt("banim")
                 .selected_text(crate::t(&bn.anim))
-                .width(170.0)
+                .width(combo)
+                .truncate()
                 .show_combo(ui, |ui| {
                     for a in edit::BANNER_ANIMS {
                         if ui.fc_choice(bn.anim == *a, crate::t(a)).clicked() && bn.anim != *a {
@@ -227,7 +231,8 @@ impl EditorUi {
             w::form_label(ui, p, "Уход", TOOL_LABEL, true);
             egui::ComboBox::from_id_salt("bout")
                 .selected_text(crate::t(&bn.out))
-                .width(170.0)
+                .width(ui.available_width())
+                .truncate()
                 .show_combo(ui, |ui| {
                     for a in edit::BANNER_OUTS {
                         if ui.fc_choice(bn.out == *a, crate::t(a)).clicked() && bn.out != *a {
@@ -240,7 +245,7 @@ impl EditorUi {
                 .on_hover_text(crate::t("Как медиа уходит в конце"));
         });
         if idx.is_none() || bn.video {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, "Звук", 61., true);
                 if idx.is_some() && !bn.sound {
                     w::label(ui, p, crate::t("в этом ролике нет звука"), w::T_HINT, true);
@@ -251,7 +256,7 @@ impl EditorUi {
                         changed = true;
                     }
                     let mut sl = bn.vol * 100.0;
-                    ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
+                    tools::fit_plain_slider(ui);
                     if crate::w::number(ui, egui::Slider::new(&mut sl, 0.0..=200.0).show_value(false))
                         .changed()
                     {
@@ -261,16 +266,12 @@ impl EditorUi {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт медиа")
-                .on_hover_text(
-                    crate::t("Клип замирает на этом кадре, пока идёт медиа, и становится длиннее на его время"),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-        });
+        if w::check(ui, p, &mut bn.pause, "Останавливать видео, пока идёт медиа")
+            .on_hover_text(crate::t("Клип замирает на этом кадре, пока идёт медиа, и становится длиннее на его время"))
+            .changed()
+        {
+            changed = true;
+        }
         if bn.pause {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.;
@@ -288,7 +289,7 @@ impl EditorUi {
                 bn.x = 0.5;
                 changed = true;
             }
-            if btn_if(ui, p, crate::t("Удалить"), Kind::Ghost, idx.is_some())
+            if btn_if(ui, p, "Удалить", Kind::Ghost, idx.is_some())
                 .on_hover_text(crate::t("Убрать выбранное медиа из клипа: клавиша Delete"))
                 .clicked()
             {
@@ -506,7 +507,7 @@ impl EditorUi {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             w::form_label(ui, p, "Громкость", 74., true);
-            ui.spacing_mut().slider_width = (ui.available_rect_before_wrap().width() - 68.).max(60.);
+            tools::fit_value_slider(ui, 0.);
             let mut percent = (r.beep * 100.).round() as u32;
             if w::slider_u32(ui, &mut percent, 1, 100, "%") {
                 r.beep = percent as f32 / 100.;

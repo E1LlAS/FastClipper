@@ -5,7 +5,7 @@ use super::*;
 use crate::editor_ui::file_drop::{Stamp, Target};
 use std::{path::PathBuf, sync::mpsc};
 
-const MISSING_NOTICE: &str = "Не найден FFmpeg. Открой «Инструменты и модели», чтобы подключить его.";
+const MISSING_NOTICE: &str = "FFmpeg можно скачать в разделе «Настройки → Программа».";
 
 enum Action {
     Import(Target, Vec<PathBuf>),
@@ -294,6 +294,21 @@ impl App {
         self.video_tools.check(ui.ctx());
     }
 
+    pub(super) fn setup_video_tools(&mut self, ui:&mut Ui, p:&Pal){
+        if !self.video_tools.missing() && !self.components.downloading(){return}
+        w::title(ui,p,crate::t("Открытие видео и импорт по ссылке"),w::T_HEAD);
+        if self.components.downloading() {
+            if self.components.basic_progress(ui,p){self.components_refreshed(ui);}
+        } else {
+            ui.horizontal_wrapped(|ui|{
+                self.components.basic_button(ui,p,false);
+                w::label(ui,p,crate::t("До 144 МБ · FFmpeg, FFprobe, FFplay и yt-dlp"),w::T_HINT,true);
+            });
+            self.components.download_result(ui,p);
+        }
+        ui.separator();
+    }
+
     pub(super) fn video_tools_settings(&mut self, ui: &mut Ui, p: &Pal) {
         if self.settings_anchor == Some(SettingsAnchor::VideoTools) {
             self.settings_anchor = None;
@@ -304,18 +319,15 @@ impl App {
             let message = if checking {
                 crate::t("Проверяю FFmpeg…")
             } else if self.video_tools.available() {
-                crate::t("Основной FFmpeg найден")
+                crate::t("FFmpeg готов к работе")
             } else {
-                crate::t("Для открытия видео нужен ffmpeg.exe")
+                crate::t("Для открытия и экспорта видео нужен FFmpeg")
             };
             w::label(ui, p, message, w::T_TEXT, false);
             if !checking && w::setup_link(ui, p, "Проверить снова").clicked() {
                 self.video_tools.check(ui.ctx());
             }
         });
-        if !self.video_tools.available() {
-            w::wrap(ui, p, HELP, w::T_HINT, true);
-        }
         ui.add_space(w::GAP_S);
     }
 
@@ -355,7 +367,14 @@ impl VideoTools {
                 w::title(ui, p, if found { crate::t("FFmpeg найден") } else { crate::t("Не найден FFmpeg") }, w::T_TITLE);
                 w::wrap(ui, p, format!("«{file}»"), w::T_TEXT, false);
                 if !found {
-                    w::wrap(ui, p, HELP, w::T_HINT, true);
+                    w::wrap(ui, p, crate::t(HELP), w::T_HINT, true);
+                    if !self.expanded {
+                        if components.tasks() {
+                            refresh |= components.basic_progress(ui,p);
+                            components.model_progress(ui,p);
+                        }
+                        components.download_result(ui,p);
+                    }
                 }
                 if self.checked_again && !found && !checking {
                     w::wrap(
@@ -374,21 +393,24 @@ impl VideoTools {
                     } else if found {
                         retry = w::button(ui, p, button, Kind::Accent).clicked();
                     } else {
+                        if !self.expanded {
+                            components.basic_button(ui,p,true);
+                        }
                         if w::button(
                             ui,
                             p,
                             if self.expanded {
                                 "Скрыть инструменты"
                             } else {
-                                "Инструменты и модели"
+                                "Другие варианты"
                             },
-                            Kind::Accent,
+                            Kind::Soft,
                         )
                         .clicked()
                         {
                             self.expanded = !self.expanded;
                         }
-                        if w::button(ui, p, "Проверить снова", Kind::Soft).clicked() {
+                        if !components.tasks() && w::setup_link(ui, p, "Проверить снова").clicked() {
                             self.check(ui.ctx());
                         }
                     }
@@ -422,7 +444,7 @@ impl VideoTools {
     }
 }
 
-const HELP: &str = "Подключи проверенный ffmpeg.exe через «Инструменты и модели» или положи его рядом с FastClipper. Для экспорта есть отдельная настройка.";
+const HELP: &str = "Скачай FFmpeg прямо здесь. После установки можно продолжить с выбранным файлом.";
 
 #[cfg(test)]
 mod tests {
@@ -533,14 +555,15 @@ mod tests {
         };
         frame(&mut state, vec![]);
         let labels = frame(&mut state, vec![]);
-        for expected in ["Не найден FFmpeg", "тест 2026.mp4", "Проверить снова", "Отмена"]
+        for expected in ["Не найден FFmpeg", "тест 2026.mp4", "Скачать FFmpeg · 120 МБ", "Проверить снова", "Отмена"]
         {
             assert!(labels.contains(expected), "{expected} / {labels}");
         }
         assert!(!labels.contains("приватно"));
         state.expanded = true;
         frame(&mut state, vec![]);
-        assert!(frame(&mut state, vec![]).contains("Найти и установить из папки"));
+        let expanded=frame(&mut state, vec![]);
+        assert!(expanded.contains("Скачать для видео") && expanded.contains("Выбрать папку"),"{expanded}");
         state.complete(true);
         frame(&mut state, vec![]);
         assert!(frame(&mut state, vec![]).contains("Открыть в редакторе"));

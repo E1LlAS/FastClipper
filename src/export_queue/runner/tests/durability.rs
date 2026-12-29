@@ -37,7 +37,8 @@ fn rejected_first_middle_or_last_is_reported_by_id_and_prevents_clean_completion
         assert_eq!(std::fs::read(blocker).unwrap(),b"existing");
         for job in &mut owner.index.jobs {job.status=Status::Done;}
         owner.publish(1);
-        assert!(owner.view.current.lock().unwrap().summary().contains("ошибок 1"));
+        let summary=owner.view.current.lock().unwrap().summary();
+        assert_eq!(summary.split_whitespace().collect::<Vec<_>>(), ["Готово","·","9","Ошибок","·","1"]);
         owner.completion();
         assert!(matches!(events.try_recv(),Ok(Event::ExportsDone{succeeded:9,failed:1})));
     }
@@ -353,7 +354,8 @@ fn catalog_error_survives_later_success_in_summary_and_on_disk() {
     assert_eq!(recorded.jobs[0].status,Status::FileOnly);
     assert!(!recorded.jobs[0].error.is_empty());
     assert_eq!(recorded.jobs[1].status,Status::Done);
-    assert!(owner.view.current.lock().unwrap().summary().contains("ошибок 1"));
+    let summary=owner.view.current.lock().unwrap().summary();
+    assert_eq!(summary.split_whitespace().collect::<Vec<_>>(), ["Готово","·","1","Ошибок","·","1"]);
     assert_ne!(owner.view.shutdown_epoch.load(Ordering::Acquire),0);
 }
 

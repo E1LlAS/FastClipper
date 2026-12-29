@@ -32,7 +32,6 @@ mod captions;
 mod media;
 mod tools;
 mod output;
-pub(crate) mod share;
 mod qa;
 pub(crate) mod file_drop;
 mod asset_preview;
@@ -591,7 +590,6 @@ pub struct EditorUi {
     narrow_page: usize,
     narrow_tool_view: Option<(usize, usize)>,
     last_saved: Option<String>,
-    share: share::Share,
     pub want_editor: bool,
     /// нажали «К списку клипов»: приложение должно открыть вкладку «Клипы»
     pub from_desktop:bool,
@@ -1038,7 +1036,6 @@ impl EditorUi {
             narrow_page: 0,
             narrow_tool_view: None,
             last_saved: None,
-            share: share::Share::default(),
             want_editor: false,
             from_desktop:false,
             want_clips: false,
@@ -1308,7 +1305,8 @@ impl EditorUi {
                     None => self.say(crate::t("Выбери шаблон в списке.")),
                 }
             }
-            let more = w::button_compact(ui, p, "Сохранить как шаблон", Kind::Soft, true);
+            let compact = ui.available_width() < w::button_width(ui, "Сохранить как шаблон");
+            let more = w::button_compact(ui, p, "Сохранить как шаблон", Kind::Soft, compact);
             egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(270.0);
                 ui.spacing_mut().item_spacing.y = 6.0;

@@ -197,6 +197,13 @@ mod tests {
     }
 
     #[test]
+    fn share_copy_buttons_keep_the_same_icon() {
+        for action in ["Скопировать название", "Скопировать описание", "Скопировать подпись целиком"] {
+            assert_eq!(w::icon_parts(action).0, Some('\u{e1ca}'), "{action}");
+        }
+    }
+
+    #[test]
     fn compact_buttons_keep_spoken_actions_instead_of_symbols() {
         for label in ["✕", "×", "‹", "›", "‹ Пик", "Пик ›", "▸", "←", "→", "↑", "↓", "+", "−"] {
             assert_ne!(button_name(label, Kind::Soft), label);

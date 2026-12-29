@@ -278,7 +278,7 @@ impl EditorUi {
                     self.jump_key(target, k.at);
                 }
             }
-            if btn_if(ui, p, crate::t("Копировать"), Kind::Soft, exact.is_some()).clicked() {
+            if btn_if(ui, p, "Копировать", Kind::Soft, exact.is_some()).clicked() {
                 self.studio.key.copied = exact.map(|k| (focus, k));
             }
             let paste = self
@@ -286,7 +286,7 @@ impl EditorUi {
                 .key
                 .copied
                 .filter(|(p, _)| *p == focus && editable);
-            if btn_if(ui, p, crate::t("Вставить"), Kind::Soft, paste.is_some()).clicked()
+            if btn_if(ui, p, "Вставить", Kind::Soft, paste.is_some()).clicked()
                 && let Some((_, key)) = paste
             {
                 self.e.studio.put_key(target, focus, Key { at, ..key });

@@ -177,15 +177,6 @@ mod dpapi {
     }
 }
 
-// A publication contains JPEG covers, not just small login tokens. Its
-// on-disk base64 JSON is bounded separately to 48 MiB by the queue.
-pub(crate) fn publication_vault(data:&[u8],seal:bool)->io::Result<Vec<u8>>{
-    #[cfg(windows)]
-    { dpapi::call(&super::app_dir(),data,seal,36*1024*1024) }
-    #[cfg(not(windows))]
-    { let _=(data,seal); Err(unavailable()) }
-}
-
 pub(super) fn seal(protection: &impl Protector, profile: &Path, login: &Login) -> io::Result<Envelope> {
     if !login.valid() { return Err(invalid()); }
     let bytes = serde_json::to_vec(login).map_err(|_| invalid())?;

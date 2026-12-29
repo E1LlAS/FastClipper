@@ -8,7 +8,37 @@ mod models;
 
 use crate::store::Config;
 
+/// Fade overflowing settings to their actual card color. The last two
+/// physical pixels cover tiny arcs from controls just beyond the viewport.
+fn settings_edge(ui: &Ui, fill: egui::Color32, mut rect: egui::Rect, size: f32, remaining: f32, top: bool) {
+    let height = size.min(rect.height() * 0.5).min(remaining);
+    if height <= 0. || !rect.is_positive() {
+        return;
+    }
+    rect.max.x -= ui.spacing().scroll.bar_width;
+    let end = (2. / ui.ctx().pixels_per_point()).min(height);
+    let mut rim = rect;
+    let direction = if top {
+        rim.max.y = rect.min.y + end;
+        rect.max.y = rect.min.y + height;
+        rect.min.y = rim.max.y;
+        egui::Direction::TopDown
+    } else {
+        rim.min.y = rect.max.y - end;
+        rect.min.y = rect.max.y - height;
+        rect.max.y = rim.min.y;
+        egui::Direction::BottomUp
+    };
+    ui.painter().rect_filled(rim, 0, fill);
+    if rect.is_positive() {
+        ui.painter().add(egui::Shape::gradient_rect(
+            rect, direction, [fill, egui::Color32::TRANSPARENT],
+        ));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 enum Page {
     Saving,
     Live,
@@ -33,13 +63,27 @@ const PAGES_BY_ID: [Page; PAGES.len()] = [
     Page::Keys,
 ];
 
-// Models and Program trade places in the navigation. The swap is its own inverse.
-fn navigation_index(i: usize) -> usize {
-    match i {
-        3 => 4,
-        4 => 3,
-        _ => i,
-    }
+// Navigation order is independent of page IDs used by settings links,
+// keyboard binding capture and scroll memory. Both layouts use the same list.
+const NAV: [Page; PAGES.len()] = [
+    Page::Saving, Page::Appearance, Page::Keys,
+    Page::Live, Page::Obs,
+    Page::Models, Page::Performance, Page::Storage,
+    Page::Program,
+];
+
+fn starts_group(page: Page) -> bool {
+    matches!(page, Page::Live | Page::Models | Page::Program)
+}
+
+// Keep the app/update page at the bottom, with the same hit area as its
+// neighbours. In short windows reduce white space before shrinking the rows.
+fn rail_sizes(available: f32, gap: f32) -> (f32, f32) {
+    let rows = NAV.len() as f32;
+    let free = available - gap * (rows - 1.) - 2.;
+    let extra = ((free - rows * 30.) / 3.).clamp(0., 12.);
+    let row = ((free - 3. * extra) / rows).clamp(24., 42.).floor();
+    (row, extra)
 }
 
 // These fields belong to independent workflows. An in-flight edit of a setting
@@ -60,7 +104,7 @@ impl App {
         let mut pg = if self.page != 0 {
             PAGES.len()
         } else {
-            navigation_index(self.desk.settings)
+            self.desk.settings
         };
         let mut changed = false;
         if sidebar {
@@ -71,13 +115,28 @@ impl App {
                     .id_salt("settings-nav")
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            nav.add_space(6.);
+            // Align with the first section heading after the pane's two top gaps.
+            nav.add_space(w::GAP_XS + w::GAP_S - (w::T_TITLE - w::T_HEAD) * 0.5);
             w::title(&mut nav, p, crate::t("Настройки"), w::T_TITLE);
-            nav.add_space(12.);
-            let row = ((rail.bottom() - nav.cursor().min.y) / PAGES.len() as f32
-                - nav.spacing().item_spacing.y)
-                .clamp(28., 42.);
-            for (i, &label) in PAGES.iter().enumerate() {
+            nav.add_space(w::GAP_S);
+            let gap = nav.spacing().item_spacing.y;
+            let (row, extra) = rail_sizes(rail.bottom() - nav.cursor().min.y, gap);
+            for page in NAV {
+                let i = page as usize;
+                let label = PAGES[i];
+                if starts_group(page) {
+                    if page == Page::Program {
+                        let space = (rail.bottom() - row - nav.cursor().min.y - 1.).max(0.);
+                        nav.add_space(space);
+                    } else {
+                        nav.add_space(extra);
+                    }
+                    let y = nav.cursor().min.y - (gap + extra) * 0.5;
+                    if gap + extra >= 7. {
+                        nav.painter().hline(rail.left()+12. ..=rail.right()-26., y,
+                            Stroke::new(1., p.text.gamma_multiply(0.12)));
+                    }
+                }
                 let (r, resp) = nav.allocate_exact_size(vec2(rail.width() - 14., row), Sense::click());
                 let selected = pg == i;
                 let paint = nav.painter();
@@ -148,7 +207,7 @@ impl App {
                     }
                 }
                 resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), selected, label)
+                    egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), selected, crate::t(label))
                 });
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !selected {
                     pg = i;
@@ -168,7 +227,10 @@ impl App {
                     .width(208.)
                     .selected_text(crate::t(PAGES.get(pg).copied().unwrap_or("Журнал работы")))
                     .show_combo(ui, |ui| {
-                        for (i, &label) in PAGES.iter().enumerate() {
+                        for page in NAV {
+                            let i = page as usize;
+                            let label = PAGES[i];
+                            if starts_group(page) { ui.separator(); }
                             if ui.fc_value(&mut pg, i, crate::t(label)).changed() {
                                 changed = true;
                             }
@@ -177,7 +239,7 @@ impl App {
             });
         }
         if changed {
-            self.desk.settings = navigation_index(pg);
+            self.desk.settings = pg;
             self.page = 0;
             self.page_t0 = now;
         }
@@ -244,7 +306,10 @@ impl App {
         if let Some(y) = self.test_scroll.take() {
             area = area.vertical_scroll_offset(y);
         }
-        area.show(ui, |ui| {
+        let fade = ui.spacing().scroll.fade;
+        ui.spacing_mut().scroll.fade.strength = 0.;
+        let viewport = area.show(ui, |ui| {
+            ui.spacing_mut().scroll.fade = fade;
             ui.set_width((ui.available_width() - 8.0).clamp(280., 1060.));
 
             let before = self.cfg(Clone::clone);
@@ -273,12 +338,7 @@ impl App {
                     self.program_actions(ui, p);
                 }
                 Page::Models => {
-                    self.settings_models(ui, p, &mut cfg);
-                    section(ui, p, crate::t("Оценка клипов"), |ui| {
-                        self.review_settings(ui, p, &mut cfg)
-                    });
-                    self.settings_model_sizes(ui, p, &mut cfg, active);
-                    self.settings_extra_models(ui, p, &mut cfg);
+                    self.settings_models(ui, p, &mut cfg, active);
                 }
                 Page::Performance => {
                     section(ui, p, crate::t("Производительность"), |ui| {
@@ -305,6 +365,14 @@ impl App {
                 self.disconnect_account();
             }
         });
+        ui.spacing_mut().scroll.fade = fade;
+        if !p.glass && fade.strength > 0. {
+            let rect = viewport.inner_rect;
+            let y = viewport.state.clamped_offset().y;
+            let below = viewport.content_size.y - rect.height() - y;
+            settings_edge(ui, p.card, rect, fade.size, y, true);
+            settings_edge(ui, p.card, rect, fade.size, below, false);
+        }
     }
 
     fn commit_settings(&mut self, cfg: Config) {
@@ -394,12 +462,12 @@ impl App {
         ui.add_space(w::GAP_S);
         // удаление программы: в самом низу, чтобы не нажать случайно
         section(ui, p, crate::t("Удаление программы"), |ui| {
-            ui.horizontal(|ui| {
-                    if w::button(ui, p, "Удалить FastClipper", Kind::Danger).clicked() {
-                        self.confirm_uninstall = Some([true, true, false]);
-                    }
-                    w::wrap(ui, p, crate::t("Можно удалить настройки, проверенные модели и записи клипов по отдельности. Личные и общие файлы сохранятся."), w::T_HINT, true);
-                });
+            ui.horizontal_wrapped(|ui| {
+                if w::button(ui, p, "Удалить FastClipper", Kind::Danger).clicked() {
+                    self.confirm_uninstall = Some(uninstall::Dialog::default());
+                }
+                w::wrap(ui, p, crate::t("Удали настройки, модели или клипы по отдельности. Изначально ничего не выбрано."), w::T_HINT, true);
+            });
         });
         ui.add_space(w::GAP_S);
     }
@@ -456,20 +524,31 @@ mod tests {
     use super::*;
     #[test]
     fn navigation_maps_visible_sections_to_the_right_page_and_back() {
-        for (i, name) in PAGES.iter().enumerate() {
-            let id = navigation_index(i);
-            assert_eq!(navigation_index(id), i);
-            match *name {
-                "Нейросети" => {
-                    assert_eq!(id, SettingsAnchor::Review.page());
-                    assert_eq!(id, SettingsAnchor::Speech.page());
-                }
-                "Программа" => assert_eq!(id, SettingsAnchor::VideoTools.page()),
-                "Сохранение" => assert_eq!(id, SettingsAnchor::Gpu.page()),
-                _ => assert_eq!(i, id),
+        let mut ids = std::collections::HashSet::new();
+        for page in NAV {
+            let id = page as usize;
+            assert!(ids.insert(id));
+            assert_eq!(PAGES_BY_ID[id], page);
+        }
+        assert_eq!(ids.len(), PAGES.len());
+        assert_eq!(NAV.last(), Some(&Page::Program));
+        assert_eq!(PAGES[Page::Program as usize], "Программа");
+        assert_eq!(PAGES[Page::Keys as usize], "Горячие клавиши");
+        assert_eq!(SettingsAnchor::Speech.page(), Page::Models as usize);
+        assert_eq!(SettingsAnchor::Review.page(), Page::Models as usize);
+        assert_eq!(SettingsAnchor::VideoTools.page(), Page::Program as usize);
+        assert_eq!(SettingsAnchor::Gpu.page(), Page::Saving as usize);
+    }
+
+    #[test]
+    fn settings_rail_fits_short_windows_without_shrinking_the_last_action() {
+        for h in [312., 330., 380., 430., 600., 1024.] {
+            for gap in [4., 6., 8., 10.] {
+                let (row, extra) = rail_sizes(h, gap);
+                assert!(row >= 24.);
+                assert!(9. * row + 8. * gap + 3. * extra <= h);
             }
         }
-        assert_eq!(navigation_index(PAGES.len()), PAGES.len());
     }
 
     #[test]

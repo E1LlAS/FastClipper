@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const NEED_MODEL: &str = "Для поиска по смыслу запусти локальную Ollama и установи модель эмбеддингов, например bge-m3 или embeddinggemma.";
+const NEED_MODEL: &str = "Скачай BGE-M3 в разделе «Настройки → Нейросети» или запусти Ollama с моделью для поиска.";
 fn client() -> ureq::Agent {
     ureq::Agent::config_builder()
         .proxy(None)
@@ -88,6 +88,7 @@ fn cosine(a: &[i8], b: &[i8]) -> Option<f32> {
     (aa > 0. && bb > 0.).then(|| (ab / (aa * bb).sqrt()).clamp(-1., 1.) as f32)
 }
 pub(super) struct Query {
+    runtime: crate::review::EmbeddingSession,
     client: ureq::Agent,
     name: String,
     digest: String,
@@ -98,8 +99,9 @@ impl Query {
     pub fn new(phrase: &str, task: &Control) -> Result<Self, String> {
         store::require_neural()?;
         let client = client();
+        let runtime=crate::review::EmbeddingSession::open(&task.stop)?;
         let data = client
-            .get("http://127.0.0.1:11434/api/tags")
+            .get(runtime.url("tags"))
             .call()
             .map_err(|_| NEED_MODEL)?
             .body_mut()
@@ -109,6 +111,7 @@ impl Query {
             .map_err(|_| NEED_MODEL)?;
         let (name, digest) = local(&data).ok_or(NEED_MODEL)?;
         let mut query = Self {
+            runtime,
             client,
             name,
             digest,
@@ -138,7 +141,7 @@ impl Query {
             .collect::<Vec<_>>();
         let output = self
             .client
-            .post("http://127.0.0.1:11434/api/embed")
+            .post(self.runtime.url("embed"))
             .send_json(json!({"model":self.name,"input":inputs,"truncate":true,"keep_alive":0,"options":crate::performance::ollama_options()}))
             .map_err(|_| crate::t("Локальная Ollama не смогла вычислить эмбеддинги."))?
             .body_mut()

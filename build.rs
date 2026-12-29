@@ -22,20 +22,8 @@ fn speech_installer(out: &std::path::Path) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-check-cfg=cfg(fc_publish_dev)");
+    // The public build allows local editing and import only.
     println!("cargo:rustc-check-cfg=cfg(fc_creator)");
-    for key in ["FC_SHARE_LOCAL_TEST","FC_GOOGLE_CLIENT_ID","FC_SHARE_EXCHANGE","FC_CREATOR"] {
-        println!("cargo:rerun-if-env-changed={key}");
-    }
-    let private = std::env::var("FC_SHARE_LOCAL_TEST").as_deref() == Ok("1");
-    if private {
-        println!("cargo:rustc-cfg=fc_publish_dev");
-    }
-    // A build that can post to YouTube must use the official API only.
-    if private || std::env::var("FC_CREATOR").as_deref() == Ok("1") ||
-       (std::env::var_os("FC_GOOGLE_CLIENT_ID").is_some() && std::env::var_os("FC_SHARE_EXCHANGE").is_some()) {
-        println!("cargo:rustc-cfg=fc_creator");
-    }
     // Make small, immediately available swatches once, at build time.
     // The full-size wallpaper is decoded only when actually selected.
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

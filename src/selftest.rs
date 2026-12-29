@@ -74,7 +74,10 @@ enum S {
     Pointer(f32,f32,Option<bool>),
     Tracked(&'static str, Option<bool>),
     SnowTap,
-    SnowMove(f32, Option<bool>),
+    WaitForLanding,
+    SnowRemove,
+    SnowAt(f32, f32, Option<bool>),
+    SnowMove(egui::Vec2, Option<bool>),
     Sweep(f32, Option<bool>),
     WaitCam,
     WaitCinema,
@@ -118,36 +121,72 @@ const SETUP_PLAN: &[S] = &[
 ];
 const WINTER_PLAN:&[S]=&[
     S::Wait(0.25), S::Shot("first"), S::Wait(6.2), S::Shot("surface"),
-    // Gather most for the base. Lift the smaller balls clear of the snow
-    // before carrying them across the ledge, so they don't keep growing.
-    S::Pointer(367.,108.,None), S::Pointer(367.,108.,Some(true)),
-    S::Pointer(433.,108.,None), S::Pointer(515.,108.,None), S::Pointer(575.,108.,None),
-    S::Pointer(575.,108.,Some(false)), S::Wait(0.4), S::Shot("ball"),
+    // Geometry is relative to the window and the current powder line.
+    S::Sweep(0.06,None), S::Sweep(0.06,Some(true)),
+    S::Sweep(0.13,None), S::Sweep(0.20,None), S::Sweep(0.27,None),
+    S::Sweep(0.27,Some(false)), S::Wait(0.4), S::Shot("ball"),
     S::Do(|_,ctx,log| log.push(format!("base: {:?}",crate::w::winter::test_figure(ctx)))),
-    S::Pointer(823.,108.,None), S::Pointer(823.,108.,Some(true)),
-    S::Pointer(777.,108.,None), S::Pointer(735.,108.,None), S::Pointer(732.,76.,None),
-    S::Pointer(575.,76.,None), S::Pointer(575.,76.,Some(false)), S::Wait(0.5), S::Shot("snowman"),
+    S::Sweep(0.55,None), S::Sweep(0.55,Some(true)),
+    S::Sweep(0.50,None), S::Sweep(0.46,None), S::SnowAt(0.46, 0.14, None),
+    S::SnowAt(0.27, 0.14, None), S::Wait(0.24), S::SnowAt(0.27, 0.14, Some(false)),
+    S::WaitForLanding, S::Wait(0.32), S::Shot("snowman"),
     S::Do(|_,ctx,log|log.push(format!("pair: {:?}",crate::w::winter::test_figure(ctx)))),
-    S::Pointer(956.,108.,None), S::Pointer(956.,108.,Some(true)),
-    S::Pointer(915.,108.,None), S::Pointer(913.,65.,None), S::Pointer(575.,65.,None),
-    S::Pointer(575.,65.,Some(false)), S::Wait(0.45), S::Shot("scarf"),
+    S::Sweep(0.74,None), S::Sweep(0.74,Some(true)),
+    S::Sweep(0.70,None), S::SnowAt(0.70,0.2,None), S::SnowAt(0.27,0.2,None),
+    S::Wait(0.22), S::SnowAt(0.27,0.2,Some(false)), S::WaitForLanding, S::Wait(0.32), S::Shot("scarf"),
     S::Do(|_,ctx,log|log.push(format!("tower: {:?}",crate::w::winter::test_figure(ctx)))),
-    S::SnowMove(0.,Some(true)), S::SnowMove(75.,None), S::SnowMove(180.,None),
-    S::SnowMove(180.,Some(false)),S::Wait(0.55),S::Shot("moved"),
-    S::Wait(0.45), S::SnowTap, S::SnowTap, S::SnowTap, S::Wait(0.045), S::Shot("powder"),
+    S::SnowMove(egui::Vec2::ZERO,Some(true)), S::SnowAt(0.18, 0.22, None), S::SnowAt(0.14, 0.72, None),
+    S::Shot("high"), S::SnowAt(0.13,0.94,None), S::Shot("header"),
+    S::SnowAt(0.005,0.56,None), S::Shot("edge"),
+    S::SnowAt(0.995,0.56,None), S::Shot("edge-right"),
+    S::SnowAt(0.40,0.51,None), S::Shot("card-crossing"),
+    S::SnowAt(0.87, 0.62, None), S::Shot("across"),
+    S::SnowAt(0.72,0.2,None), S::Wait(0.32), S::SnowAt(0.72,0.2,Some(false)),
+    S::Wait(0.22), S::Shot("falling"), S::WaitForLanding, S::Wait(0.12), S::Shot("moved"),
+    S::Do(|_,ctx,log|log.push(format!("carried: {:?}",crate::w::winter::test_figure(ctx)))),
+    S::SnowTap, S::Wait(0.2), S::Shot("split"),
+    S::Do(|_,ctx,log|log.push(format!("split: {:?}",crate::w::winter::test_figure(ctx)))),
+    S::SnowRemove, S::Wait(0.075), S::Shot("powder"),
     S::Wait(0.75), S::Do(|_,ctx,log|{
-        log.push(format!("after taps: {:?}",crate::w::winter::test_figure(ctx)));
-    }), S::Shot("broken"),S::Wait(4.),S::Shot("refill"),
+        log.push(format!("removed one: {:?}",crate::w::winter::test_figure(ctx)));
+    }), S::Shot("broken"),S::Wait(3.),S::Shot("refill"),
     S::Do(|a,_,_|a.go_tab(2,a.now())),S::Wait(0.4),S::Shot("recordings"),
     S::Sweep(0.04,None), S::Sweep(0.04,Some(true)),
     S::Sweep(0.09,None), S::Sweep(0.14,None), S::Sweep(0.19,None), S::Sweep(0.24,None),
     S::Sweep(0.29,None), S::Sweep(0.34,None), S::Sweep(0.39,None), S::Sweep(0.44,None),
     S::Sweep(0.49,None), S::Sweep(0.54,None), S::Sweep(0.59,None), S::Sweep(0.64,None),
     S::Sweep(0.69,None), S::Sweep(0.74,None), S::Sweep(0.79,None), S::Sweep(0.84,None),
-    S::Sweep(0.89,None), S::Sweep(0.94,None), S::Sweep(0.94,Some(false)), S::Wait(0.75),
-    S::Do(|a,ctx,log|{
-        log.push(format!("long roll: {:?} y={}",crate::w::winter::test_figure(ctx),a.test_snow_line()));
-    }),S::Shot("giant"),S::Wait(0.38)
+    S::Sweep(0.89,None), S::Sweep(0.94,None), S::Shot("giant-held"),
+    S::Sweep(0.94,Some(false)), S::Wait(0.75),
+    S::Do(|_,ctx,log|{
+        log.push(format!("long roll: {:?} y={}",crate::w::winter::test_figure(ctx),ctx.content_rect().bottom()));
+    }),S::Shot("giant"),S::Wait(0.85),S::Shot("giant-rest"),
+];
+#[cfg(debug_assertions)]
+const WINTER_IMPACTS:&[S]=&[
+    S::Wait(1.0),
+    S::Do(|a,ctx,_| { a.go_tab(1,a.now()); crate::w::winter::test_stack(ctx,0.84,&[96.,74.,56.]); }),
+    S::Wait(0.6),
+    S::Shot("portrait"),
+    S::SnowMove(egui::Vec2::ZERO, Some(true)),
+    S::SnowMove(egui::vec2(0., 16.), None),
+    S::Shot("pressure"),
+    S::SnowMove(egui::vec2(0., 31.), None),
+    S::Shot("crumble"),
+    S::SnowMove(egui::vec2(0., 31.), Some(false)),
+    S::WaitForLanding,
+    S::Shot("survivors"),
+    S::Do(|_,ctx,log| { log.push(format!("pressure: {:?}",crate::w::winter::test_figure(ctx))); crate::w::winter::test_stack(ctx,0.14,&[52.,40.,31.]); }),
+    S::Wait(0.42),
+    S::SnowMove(egui::Vec2::ZERO,Some(true)),
+    S::SnowAt(0.14,0.80,None),
+    S::Wait(0.24),
+    S::SnowAt(0.14,0.80,Some(false)),
+    S::Wait(0.83),
+    S::Shot("high-fall"),
+    S::WaitForLanding,
+    S::Shot("landed"),
+    S::Do(|_,ctx,log| log.push(format!("high drop: {:?}",crate::w::winter::test_figure(ctx)))),
 ];
 const METRICS_PLAN:&[S]=&[
     S::Wait(0.65),
@@ -202,7 +241,26 @@ const GLASS_PLAN: &[S] = &[
     S::Do(|a,_,_|a.test_toast(2)), S::Wait(0.45), S::Shot("notice-error"), S::Wait(0.15),
 ];
 
+// Walk the local tools setup and feature inventory without starting a download.
+const COMPONENTS_PLAN:&[S]=&[
+    S::Wait(0.6),
+    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.55), S::Shot("video-tools"),
+    S::Do(|a,_,_|a.test_preferences(4)), S::Wait(0.8), S::Shot("speech"),
+    S::Do(|a,_,_|a.test_scroll(360.)), S::Wait(0.5), S::Shot("picture"),
+    S::Do(|a,_,_|a.test_scroll(800.)), S::Wait(0.5), S::Shot("rating"),
+    S::Do(|a,_,_|a.test_scroll(5000.)), S::Wait(0.5), S::Shot("management"),
+    S::Do(|a,ctx,_|{a.test_scroll(0.);ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(990.,620.)));}),
+    S::Wait(0.65), S::Shot("speech-small"),
+    S::Do(|a,_,_|a.test_scroll(380.)), S::Wait(0.4), S::Shot("picture-small"),
+    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.6), S::Shot("tools-small"),
+];
+
 const COPY_PLAN: &[S] = &[
+    S::Wait(0.65), S::Shot("home"),
+    S::Do(|a,ctx,_|{ a.test_theme(ctx,"oled"); a.test_preferences(8); }),
+    S::Wait(0.6), S::Shot("shortcuts"),
+    S::Do(|a,ctx,_|{ a.test_theme(ctx,"dark"); a.test_preferences(0); }),
+    S::Wait(0.6), S::Shot("saving"),
     S::Wait(0.7), S::Do(|a,_,_|a.test_preferences(1)), S::Wait(0.6), S::Shot("live"),
     S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.6), S::Shot("appearance"),
     S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.6), S::Shot("program"),
@@ -1105,6 +1163,7 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         else if std::env::var_os("FC_TEST_VIDEO").is_some() { VIDEO_PLAN }
         else if std::env::var_os("FC_TEST_LINK").is_some() { LINK_PLAN }
         else if std::env::var_os("FC_TEST_WELCOME").is_some() { SETUP_PLAN }
+        else if std::env::var_os("FC_TEST_COMPONENTS").is_some() { COMPONENTS_PLAN }
         else if std::env::var_os("FC_TEST_COPY").is_some() { COPY_PLAN }
         else if std::env::var_os("FC_TEST_DRAG").is_some(){DRAG_PLAN}
         else if std::env::var_os("FC_TEST_DESK").is_some() { DESK_PLAN }
@@ -1126,6 +1185,8 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
         else if std::env::var_os("FC_TEST_DRAFTS").is_some() { DRAFT_PLAN }
         else if std::env::var_os("FC_TEST_RECORDING").is_some() { RECORDING_PLAN } else { PLAN };
     #[cfg(debug_assertions)]
+    let plan = if std::env::var_os("FC_TEST_IMPACTS").is_some() { WINTER_IMPACTS } else { plan };
+    #[cfg(debug_assertions)]
     let plan = if std::env::var_os("FC_TEST_DESIGNER").is_some() { designer::PLAN } else { plan };
     #[cfg(debug_assertions)]
     let plan=if std::env::var_os("FC_TEST_INTERACTION").is_some(){interaction::PLAN}else{plan};
@@ -1133,15 +1194,11 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     let plan = if std::env::var_os("FC_TEST_OBS_FIRST").is_some() { designer::OBS_FIRST } else { plan };
     #[cfg(debug_assertions)]
     let plan = if std::env::var_os("FC_TEST_OBS_DOCK").is_some() { designer::OBS_DOCK } else { plan };
-    #[cfg(debug_assertions)]
-    let plan = if std::env::var_os("FC_TEST_PUBLISH").is_some() { designer::PUBLISH } else { plan };
     let action = plan.get(t.step);
     #[cfg(debug_assertions)]
     let action = if std::env::var_os("FC_TEST_LOCALE").is_some() {
-        let publishing = std::env::var_os("FC_TEST_PUBLISH").is_some();
         let video = std::env::var_os("FC_TEST_LOCALE_VIDEO").is_some();
         designer::LANGUAGE.iter()
-            .chain(designer::PUBLISH.iter().filter(|_| publishing))
             .chain(designer::EDITOR_LANGUAGE.iter().filter(|_| video))
             .nth(t.step)
     } else { action };
@@ -1175,12 +1232,12 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
                 t.input.push(egui::Event::PointerButton { pos, button:egui::PointerButton::Primary, pressed, modifiers:Default::default() });
             }
         }
-        S::SnowMove(dx, button) => {
+        S::SnowMove(offset, button) => {
             if *button == Some(true) && let Some((pos,_,_)) = crate::w::winter::test_figure(ctx) {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique("snow_origin"),pos));
             }
             if let Some(origin)=ctx.data(|d|d.get_temp::<egui::Pos2>(egui::Id::unique("snow_origin"))) {
-                let pos=origin + egui::vec2(*dx, 0.);
+                let pos = origin + *offset;
                 t.input.push(egui::Event::PointerMoved(pos));
                 if let Some(pressed) = *button {
                     t.input.push(egui::Event::PointerButton {
@@ -1189,20 +1246,29 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
                 }
             }
         }
-        S::SnowTap => {
+        S::WaitForLanding => {
+            if !crate::w::winter::test_settled(ctx) && now < 52. {
+                t.wait_until=now+0.035;
+                return false;
+            }
+        }
+        S::SnowTap | S::SnowRemove => {
             let item = crate::w::winter::test_figure(ctx);
             t.log.push(format!("tap: {item:?}"));
             if let Some((pos, _, _)) = item {
                 t.input.push(egui::Event::PointerMoved(pos));
                 for pressed in [true,false] {
                     t.input.push(egui::Event::PointerButton {
-                        pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()
+                        pos,button:if matches!(s, S::SnowRemove) {egui::PointerButton::Secondary}
+                            else {egui::PointerButton::Primary},pressed,modifiers:Default::default()
                     });
                 }
             }
         }
-        S::Sweep(x,button) => {
-            let pos = egui::pos2(ctx.content_rect().width() * x, app.test_snow_line() - 3.);
+        S::Sweep(x,button) | S::SnowAt(x,_,button) => {
+            let y = if let S::SnowAt(_, h, _) = s { ctx.content_rect().bottom() * (1. - h) }
+                else { ctx.content_rect().bottom() - 3. };
+            let pos = egui::pos2(ctx.content_rect().width() * x, y);
             t.input.push(egui::Event::PointerMoved(pos));
             if let Some(pressed) = *button {
                 t.input.push(egui::Event::PointerButton {

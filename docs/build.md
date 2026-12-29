@@ -6,10 +6,27 @@
 
 ```powershell
 $env:CARGO_TARGET_DIR = "C:\fc-target"
-cargo build --release
+cargo build --release --locked
 ```
 
 Готовый файл: `C:\fc-target\release\fastclipper.exe`. Папка сборки вынесена в короткий путь, потому что в длинном пути не создаются файлы (ошибка LNK1104).
+
+### Сборка для распространения
+
+Чтобы локальные пути в диагностике Rust не раскрывали имя пользователя и расположение исходников, запусти сборку в отдельном окне PowerShell из корня проекта. Если кэш Cargo лежит за пределами домашней папки, добавь его путь в список.
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\fc-target"
+$paths = @($env:USERPROFILE, $env:CARGO_TARGET_DIR, $PWD.Path)
+$flags = foreach ($path in $paths) {
+    "--remap-path-prefix=$path=/build"
+    "--remap-path-prefix=$($path.Replace('\','/'))=/build"
+}
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+cargo build --release --locked
+```
+
+Флаг меняет пути, которые записывает компилятор. Перед распространением отдельно проверь готовый EXE и содержимое архива.
 
 ### Локальное распознавание речи
 

@@ -1,61 +1,81 @@
-//! Snow belongs to the free lip above the main workspace. No native mouse
-//! hooks, no global input capture, no particles over the video or controls.
+//! Window-wide snowfall and snow play. All positions, including the cursor
+//! and the launch height, use the same coordinates as the visible workspace.
 use super::*;
 use egui::{Painter, Pos2};
+mod clearance;
+pub(crate) use clearance::{status_label, status_space};
+mod composite;
 mod fall;
 mod figure;
+mod impact;
+mod input;
 mod paint;
 mod play;
+mod shelves;
+pub(crate) use shelves::ledge;
 mod view;
-use view::Room;
 const N: usize = 384;
 const MAX: usize = 24;
 const STANDARD_R: f32 = 10.3;
 const MAX_DEPTH: f32 = 24.;
 const JOIN: f32 = 0.83;
-// Leave the workspace where it is for ordinary snowmen. Extra headroom
-// for large figures is negotiated with the panel in space().
-pub(crate) const SPACE: f32 = 59.0;
-const SKY: f32 = SPACE - 5.0;
+pub(crate) const GUTTER: f32 = MAX_DEPTH + 8.;
+// Reference column for the slowest flakes' velocity and the weather tests.
+const SKY: f32 = 54.;
+#[cfg(test)]
+const SPACE: f32 = SKY + 5.;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Snowball {
     x: f32,
+    /// Stable UI support. None is the bottom of the window.
+    shelf: Option<Id>,
     r: f32,
     torso: f32,
     head: f32,
     bob: f32,
+    // Surface identity follows each physical snowball, bottom to top.
+    seeds: [u32; 3],
+    squeeze: f32,
 }
 #[derive(Clone, Copy)]
 struct Drag {
     ball: Snowball,
     last: f32,
-    rolling: bool,
-    origin: f32,
+    source: Option<Snowball>,
     offset: egui::Vec2,
-    floor: f32,
-    grab_scale: f32,
+    previous: Pos2,
+    origin: Pos2,
     area: f32,
 }
-#[derive(Clone, Copy)]
-struct Taps {
-    index: usize,
-    count: u8,
-    last: f64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Full,
+    Single,
+    Stack,
+    Split,
+    SplitBlocked,
+    Removed,
+    Crumbled,
+    Burst,
 }
 #[derive(Clone)]
 struct Bank {
+    next_shape: u32,
     height: [f32; N],
     // Fresh flakes settle into the visible drift over several frames.
     fresh: [f32; N],
     settling: [f32; N],
     fresh_lip: [f32; N],
     gathered: [f32; N],
+    absorbed: Vec<Snowball>,
     balls: Vec<Snowball>,
     drag: Option<Drag>,
-    taps: Option<Taps>,
-    scale: f32,
-    sky: f32,
+    press: Option<Pos2>,
+    floor_since: Option<f64>,
+    last_action: Option<(Action, f64)>,
+    span: f32,
+    radius_limit: f32,
     last: f64,
     flakes: Vec<fall::Flake>,
     seed: u64,
@@ -63,260 +83,151 @@ struct Bank {
     elapsed: f32,
     eddy: f32,
     eddy_timer: f32,
-    drift: f32,
+    wind_point: Option<(Pos2, f64)>,
+    shelves: shelves::Shelves,
     gusts: Vec<fall::Gust>,
     ledge: [f32; N],
     air: Vec<play::Flight>,
     powder: Vec<play::Powder>,
 }
 
-pub(crate) fn space(ui: &Ui) -> f32 {
-    let mut room = Room::load(ui);
-    let shown = room.reserve(ui, super::motion(ui));
-    room.save(ui);
-    shown
+fn id() -> Id {
+    Id::unique("fc_snow_ledge")
 }
 
-pub(crate) fn ledge(ui: &mut Ui, surface: Rect, now: f64, dark: bool) {
-    let mut room = Room::load(ui);
-    let floor = surface.top();
-    let rail = Rect::from_min_max(
-        pos2(surface.left() + 4., floor - (room.shown - 1.)),
-        pos2(surface.right() - 4., floor + 6.),
-    );
-    let width = rail.width();
-    if width < 100. || !rail.is_finite() {
-        return;
-    }
-    let id = Id::unique("fc_snow_ledge");
-    let mut snow = ui
-        .ctx()
-        .data_mut(|d| d.remove_temp::<Bank>(id))
-        .unwrap_or_default();
-    let pointer = ui.input(|i| i.pointer.interact_pos());
-    let (active, hidden) = ui.input(|i| {
-        (
-            i.focused,
-            i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true),
-        )
+fn carry_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, id().with("carry"))
+}
+fn figure_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, id().with("figures"))
+}
+
+pub(crate) fn suspend(ctx: &egui::Context) {
+    // A drag must not resume when leaving full screen or re-enabling snow.
+    ctx.data_mut(|d| {
+        d.remove::<Bank>(id());
+        d.remove::<shelves::Layout>(id());
+        d.remove::<clearance::Footprints>(id().with("bounds"));
+        d.remove::<String>(id().with("hint"));
+        d.remove::<Option<(Pos2, usize, f32)>>(id().with("figure"));
     });
-    if hidden {
-        snow.cancel(width);
-        snow.last = now;
-        ui.ctx().data_mut(|d| d.insert_temp(id, snow));
+}
+
+pub(crate) fn page(ui: &mut Ui, now: f64, dark: bool) {
+    let ctx = ui.ctx();
+    let field = ctx.content_rect();
+    let floor = field.bottom();
+    let width = field.width();
+    if width < 100. || field.height() < 80. || !field.is_finite() {
+        suspend(ctx);
         return;
     }
+    let id = id();
+    ctx.plugin_or_default::<composite::SnowOverlay>();
+    let mut snow = ctx.data_mut(|d| d.remove_temp::<Bank>(id)).unwrap_or_default();
+    let (active, hidden, pointer) = ui.input(|i| (
+        i.focused,
+        i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true),
+        i.pointer.interact_pos(),
+    ));
+    let active = active && !hidden && ctx.memory(|m| m.top_modal_layer().is_none());
+    if !active {
+        snow.wind_point = None;
+        snow.press = None;
+        snow.floor_since = None;
+        snow.cancel(width);
+    }
+    if hidden {
+        snow.last = now;
+        ctx.data_mut(|d| {
+            d.remove::<shelves::Layout>(id);
+            d.insert_temp(id, snow);
+        });
+        return;
+    }
+    snow.span = field.height();
+    snow.radius_limit = view::ball_limit(field);
     snow.resize(width);
-    snow.sky = room.shown - 5.;
-    let hit = ui.interact(
-        rail,
-        ui.scope_id().with("snow_touch"),
-        Sense::click_and_drag(),
-    );
-    let pos = |x: f32| ((x - rail.left()) / width).clamp(0., 1.);
-    let at = |x: f32| rail.left() + x * width;
     let moving = super::motion(ui);
+    if snow.last == 0. && snow.height.iter().all(|h| *h == 0.) {
+        snow.dust(width);
+    }
     if moving {
         snow.advance(now, width);
-        if active && let Some(m) = pointer.filter(|&m| rail.contains(m)) {
-            let delta = ui.input(|i| i.pointer.delta());
-            let delta = delta * (23.0 / delta.length().max(23.0));
-            if delta.length_sq() > 0.01 {
-                for f in &mut snow.flakes {
-                    let dist = ((at(f.x) - m.x) / 45.).powi(2)
-                        + ((floor - (1. - f.y) * snow.sky - m.y) / 22.).powi(2);
-                    let weight = (1. - dist).max(0.).powi(2) * f.depth * 0.52;
-                    f.x = (f.x + delta.x * weight / width).rem_euclid(1.);
-                    f.y = (f.y + delta.y * weight / snow.sky).clamp(-0.2, 1.);
-                }
-            }
-        }
     } else {
-        if snow.last == 0. {
-            for i in 1..=90 {
-                snow.advance(i as f64 / 20., width);
-            }
-            snow.flakes.clear();
-        }
         snow.rest(width);
         snow.last = now;
     }
-    let mut hand = None;
-    if snow.drag.is_none() {
-        snow.fit(rail, floor, None);
-    }
-    if !active
-        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-        || (pointer.is_none() && !ui.input(|i| i.pointer.primary_down()))
-    {
-        snow.cancel(width);
-    } else if let Some(mouse) = pointer {
-        let primary = egui::PointerButton::Primary;
-        if hit.drag_started_by(primary) {
-            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(mouse);
-            let x = pos(origin.x);
-            let slot = snow.pick(rail, floor, origin);
-            if slot.is_some() || origin.y >= floor - snow.depth(x) - 11. {
-                let foot = slot.map_or(pos2(origin.x, floor), |i| {
-                    snow.foot(rail, floor, snow.balls[i])
-                });
-                let offset = if slot.is_some() {
-                    (foot - origin) / snow.scale
-                } else {
-                    egui::Vec2::ZERO
-                };
-                snow.pick_up(x, slot);
-                if let Some(d) = &mut snow.drag {
-                    d.offset = offset;
-                    d.floor = foot.y;
-                }
-            }
-        }
-        let was_dragging = snow.drag.is_some();
-        if let Some(d) = snow.drag {
-            // Expansion moves the floor down under a stationary mouse.
-            // Continue a horizontal roll in either the old or the new bed.
-            let rolling = d.rolling
-                && mouse.y >= floor.min(d.floor) - snow.depth(pos(mouse.x)).max(12.) - 5.
-                && mouse.y <= floor.max(d.floor) + 18.;
-            if rolling {
-                snow.roll(pos(mouse.x), width);
-            } else if let Some(d) = &mut snow.drag {
-                d.last = pos(mouse.x);
-            }
-            let mut b = snow.drag.unwrap().ball;
-            let x = b.within_rail(pos(mouse.x + d.offset.x * snow.scale), width);
-            b.x = x;
-            let offset = if d.rolling { b.r } else { d.offset.y };
-            let lift = if rolling {
-                0.
-            } else {
-                // A taller preview may zoom the scene out. Measure the drag
-                // against its initial projection to avoid amplifying the lift
-                // every frame when the mouse leaves through the top edge.
-                ((d.floor - mouse.y.max(rail.top())) / d.grab_scale - offset).max(0.)
-            };
-            let inside = rail.expand2(vec2(8., 13.)).contains(mouse);
-            if ui.input(|i| i.pointer.primary_down()) {
-                let mut held = lift.max(snow.support(b));
-                if inside && let Some(i) = snow.nearest(x, width, b.r.max(6.)) {
-                    let base = snow.balls[i];
-                    if base.count() + b.count() <= 3 {
-                        b.x = b.within_rail(base.x, width);
-                        held = snow.support(base) + base.contact(b);
-                    }
-                }
-                hand = Some((b, held));
-            } else if inside {
-                snow.drop_at(x, width, lift, ui.input(|i| i.pointer.velocity()), moving);
-            } else {
-                snow.cancel(width);
-            }
-        }
-        // Count completed primary clicks, never the release after a drag.
-        // egui's built-in triple click would reject clicks on different
-        // tiers. Several complete clicks can also share one input frame.
-        if !was_dragging && !hit.drag_stopped_by(primary) && hit.clicked_by(primary) {
-            ui.input(|input| {
-                for event in &input.events {
-                    if let egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        ..
-                    } = event
-                    {
-                        snow.tap(snow.pick(rail, floor, *pos), now, width);
-                    }
-                }
-            });
-        } else if ui.input(|i| i.pointer.any_released()) {
-            snow.taps = None;
-        }
-        if !was_dragging
-            && hit.secondary_clicked()
-            && let Some(i) = snow.pick(rail, floor, mouse)
-        {
-            snow.clear(i);
-        }
-        if !moving {
-            snow.rest(width);
-        }
-    }
-    let mut wanted = snow.fit(rail, floor, hand);
-    // Let fragments fall through the space the snowman occupied before
-    // sliding the workspace back up underneath them.
-    if snow.powder.iter().any(|f| f.returned > 0.) {
-        wanted = wanted.max(room.wanted);
-    }
-    if room.wanted != wanted {
-        room.wanted = wanted;
-        room.save(ui);
-        ui.ctx().request_repaint();
-    }
-    let dragging = snow.drag.is_some();
-    let hover = hit.hovered();
-    let hint = if !hover || dragging {
-        ""
-    } else if snow.balls.iter().any(|b| b.torso > 0.) {
-        crate::t("Перетащи снеговика  ·  Три клика разбивают его  ·  ПКМ убирает")
-    } else if snow.balls.iter().any(|b| b.head > 0.) {
-        crate::t("Добавь третий снежок для шарфа  ·  Три клика разбивают снеговика")
-    } else if snow.balls.is_empty() {
-        crate::t("Проведи по снегу с зажатой левой кнопкой, чтобы скатать снежок")
+
+    let (hand, hover) = if active {
+        snow.pointer(ui, field, pointer, moving)
     } else {
-        crate::t("Положи второй снежок на первый, чтобы собрать снеговика")
+        (None, false)
     };
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(id.with("hint"), hint.to_owned()));
-    hit.on_hover_cursor(if dragging {
-        egui::CursorIcon::Grabbing
-    } else {
-        egui::CursorIcon::Grab
-    });
-    let p = ui.painter().with_clip_rect(ui.ctx().content_rect());
-    if moving {
-        paint::sky(&p, &snow, rail, floor, dark);
+    if !moving { snow.rest(width); }
+    let dragging = snow.drag.is_some();
+    let hint = if active { snow.hint_at(field, pointer, hover) } else { "" };
+    if dragging || hover {
+        ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
-    paint::surface(&p, &snow, surface, rail, dark, moving);
-    figure::scene(&p, &snow, rail, floor, pointer, dark);
-    let probe = snow
-        .balls
-        .iter()
+    // The sky is composited at the end of the page pass. Keep settled and
+    // moving figures in front of thumbnails, including after mouse release.
+    let p = ctx.layer_painter(ui.layer_id());
+    if moving {
+        paint::sky(&p, &snow, field, floor, dark);
+    }
+    let bed = Rect::from_min_max(pos2(field.left() - 16., floor), field.right_bottom() + vec2(16., 5.));
+    paint::surface(&p, &snow, bed, field, dark, moving);
+    let front = ctx.layer_painter(figure_layer()).with_clip_rect(field);
+    let mut footprints = figure::scene(&front, &snow, field, floor, pointer, dark);
+    if let Some((ball, foot)) = hand {
+        footprints.include(ball, foot);
+        figure::carried(&p.with_clip_rect(field), ball, foot, pointer, dark);
+    }
+    let probe = snow.balls.iter()
         .max_by(|a, b| a.count().cmp(&b.count()).then_with(|| a.r.total_cmp(&b.r)))
         .map(|&b| {
-            let foot = snow.foot(rail, floor, b);
-            let center = b.shown(snow.scale).circles(foot, 0.)[0].0;
+            let foot = snow.foot(field, floor, b);
+            let center = snow.visible(b, width).circles(foot, 0.)[0].0;
             (center, b.count(), b.r)
         });
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(id.with("figure"), probe));
-    if let Some((b, lift)) = hand {
-        let foot = pos2(at(b.x), floor - lift * snow.scale);
-        figure::draw(
-            &p.with_clip_rect(rail),
-            b.shown(snow.scale),
-            foot,
-            pointer,
-            dark,
-        );
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    }
-    let busy = dragging
-        || hover
-        || !snow.air.is_empty()
-        || !snow.powder.is_empty()
+    let busy = dragging || !snow.air.is_empty() || !snow.powder.is_empty()
         || snow.balls.iter().any(|b| b.bob > 0.);
-    ui.ctx().data_mut(|d| d.insert_temp(id, snow));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, shelves::Layout::begin(field, dark, moving));
+        d.insert_temp(id.with("bounds"), footprints);
+        d.insert_temp(id.with("hint"), hint.to_owned());
+        d.insert_temp(id.with("figure"), probe);
+        d.insert_temp(id, snow);
+    });
     if moving {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(if busy { 16 } else { 30 }));
+        ctx.request_repaint_after(std::time::Duration::from_millis(if busy { 16 } else { 33 }));
     }
 }
 
 pub(crate) fn test_figure(ctx: &egui::Context) -> Option<(egui::Pos2, usize, f32)> {
     ctx.data(|d| d.get_temp(Id::unique("fc_snow_ledge").with("figure")))
         .flatten()
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn test_stack(ctx: &egui::Context, x: f32, radii: &[f32]) {
+    ctx.data_mut(|d| {
+        let Some(mut bank) = d.remove_temp::<Bank>(id()) else { return };
+        bank.balls.clear();
+        bank.air.clear();
+        bank.powder.clear();
+        bank.last_action = None;
+        bank.balls.push(Snowball::from_parts(
+            x, radii, &[31_938_187, 793_638_105, 315_238][..radii.len()],
+        ));
+        d.insert_temp(id(), bank);
+    });
+}
+
+pub(crate) fn test_settled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Bank>(id()))
+        .is_some_and(|b| b.drag.is_none() && b.air.is_empty())
 }
 
 pub(crate) fn hint(ui: &Ui) -> String {

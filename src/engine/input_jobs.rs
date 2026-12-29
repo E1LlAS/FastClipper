@@ -25,6 +25,12 @@ impl Engine {
         resume: Option<Resume>,
     ) {
         self.start(move |e| {
+            #[cfg(fc_creator)]
+            if let Err(message) = source.check_import() {
+                e.log(message);
+                e.emit(Event::Notice(Notice::Error(message.into())));
+                return;
+            }
             if let Some(seconds) = part_seconds {
                 e.slice_recording(source, &cfg, seconds);
                 return;

@@ -261,7 +261,6 @@ impl EditorUi {
                 }
                 return;
             }
-            let label = crate::t("Найти паузы");
             let scan_reason = audio_unavailable.or_else(|| {
                 if !(0.8..=3600.).contains(&self.e.span()) {
                     Some(crate::t("Выбери отрезок от 0,8 секунды до часа."))
@@ -269,8 +268,7 @@ impl EditorUi {
                     None
                 }
             });
-            if ui
-                .fc_add(scan_reason.is_none(), egui::Button::new(label), false)
+            if w::button_dim(ui, p, "Найти паузы", Kind::Soft, scan_reason.is_none(), false)
                 .on_hover_text(
                     crate::t("Найти тихие участки от 0,8 секунды. Вырезки появятся только после подтверждения."),
                 )
@@ -297,7 +295,8 @@ impl EditorUi {
             let mut add = false;
             let mut dismiss = false;
             ui.horizontal_wrapped(|ui| {
-                add = ui.fc_add(enabled, egui::Button::new(&label), false).on_disabled_hover_text(audio_unavailable.unwrap_or_default())
+                add = w::button_dim(ui, p, &label, Kind::Soft, enabled, false)
+                    .on_disabled_hover_text(audio_unavailable.unwrap_or_default())
                     .on_hover_text(crate::t("Добавить на таймлайн. Границы можно изменить, а вырезки удалить или отменить Ctrl+Z."))
                     .clicked() && enabled;
                 dismiss = w::button(ui,p,"Не добавлять",Kind::Soft).clicked();
@@ -328,24 +327,29 @@ impl EditorUi {
                 (self.e.b - self.player.now_pos().max(self.e.a) < 0.1)
                     .then_some(crate::t("Передвинь курсор ближе к началу фрагмента."))
             });
-            for (label, enhanced, tip) in [
-                (crate::t("До"), false, crate::t("Пять секунд исходного звука от курсора")),
-                (
-                    crate::t("После"),
-                    true,
-                    crate::t("Тот же фрагмент с обработкой, без изменения проекта"),
-                ),
-            ] {
-                if ui
-                    .fc_add(preview_reason.is_none(), egui::Button::new(label), false)
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(preview_reason.unwrap_or_default())
-                    .clicked()
-                    && preview_reason.is_none()
-                {
-                    self.audition_dialogue(enhanced);
-                }
-            }
+            // The two listening actions belong together, including on a second row.
+            let width = w::button_width(ui, "До").max(w::button_width(ui, "После"));
+            let pair = width * 2. + ui.spacing().item_spacing.x;
+            ui.allocate_ui_with_layout(
+                vec2(pair, w::CTL_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    for (label, enhanced, tip) in [
+                        ("До", false, crate::t("Пять секунд исходного звука от курсора")),
+                        ("После", true, crate::t("Тот же фрагмент с обработкой, без изменения проекта")),
+                    ] {
+                        let button = ui.add_enabled_ui(preview_reason.is_none(), |ui| {
+                            w::button_exact(ui, p, label, Kind::Soft, width)
+                        }).inner;
+                        if button.on_hover_text(tip)
+                            .on_disabled_hover_text(preview_reason.unwrap_or_default())
+                            .clicked() && preview_reason.is_none()
+                        {
+                            self.audition_dialogue(enhanced);
+                        }
+                    }
+                },
+            );
             if self.audition_active() && w::button(ui, p, "Стоп звука", Kind::Soft).clicked() {
                 self.audio_ab = None;
             }

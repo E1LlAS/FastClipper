@@ -69,21 +69,48 @@ fn save_preset(cfg: &mut crate::store::Config, preset: Option<&Preset>) {
     if let Some(preset) = preset { cfg.accent_preset = preset.id.to_string(); }
 }
 
+const CHIP_WIDTH: f32 = 29.;
+const CHIP_SIDE: f32 = 20.;
+const PICKER_WIDTH: f32 = 225.;
+
 fn chip(sample: Chip) -> egui::Atom<'static> {
-    egui::Atom::paint(vec2(29., 24.), move |ui, args| {
-        let r = Rect::from_center_size(args.rect.center(), vec2(23., 23.));
+    egui::Atom::paint(vec2(CHIP_WIDTH, CHIP_SIDE), move |ui, args| {
+        let r = Rect::from_center_size(args.rect.center(), Vec2::splat(CHIP_SIDE));
         let pnt = ui.painter();
-        pnt.rect_filled(r, 7, sample.fill);
+        pnt.rect_filled(r, 6, sample.fill);
         // Keep the sampled ink exact even when it nearly matches the theme.
         if contrast_ratio(sample.fill, sample.ink) < 2.5 {
             let edge = legible_ink(Color32::WHITE, sample.fill).gamma_multiply(0.65);
             let px = 1. / pnt.pixels_per_point();
             for offset in [vec2(px,0.),vec2(-px,0.),vec2(0.,px),vec2(0.,-px)] {
-                pnt.text(r.center()+offset, Align2::CENTER_CENTER, "Aa", fb(11.5), edge);
+                icon_label(pnt, r.center()+offset, Align2::CENTER_CENTER, "Aa", fb(11.5), edge);
             }
         }
-        pnt.text(r.center(), Align2::CENTER_CENTER, "Aa", fb(11.5), sample.ink);
+        icon_label(pnt, r.center(), Align2::CENTER_CENTER, "Aa", fb(11.5), sample.ink);
     })
+}
+
+// Align the closed pickers with the form label and action. The combo still
+// owns its popup, pointer and keyboard handling, and the trailing chevron.
+pub(super) fn combo_value(ui: &Ui, value: &str, width: f32, swatch: bool) -> egui::Atom<'static> {
+    let s = ui.spacing();
+    let lead = if swatch { CHIP_WIDTH + s.icon_spacing } else { 0. };
+    let room = (width - 2. * s.button_padding.x - lead - s.icon_width - s.icon_spacing).max(1.);
+    let mut job = egui::text::LayoutJob::simple_singleline(value.into(), fb(T_TEXT), Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let line = ui.painter().layout_job(job);
+    egui::Atom::paint(vec2(line.size().x.ceil().min(room), CHIP_SIDE), move |ui, args| {
+        let y = label_top(ui.painter(), &line, args.rect.center().y);
+        ui.painter().galley(pos2(args.rect.left(), y), line.clone(), args.fallback_text_color);
+    })
+}
+
+pub(super) fn describe_picker(response: &Response, label: String, value: &str) {
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, response.enabled(), &label);
+        info.current_text_value = Some(value.to_owned());
+        info
+    });
 }
 
 fn choice(ui: &mut Ui, p: &Pal, name: &str, sample: Chip, current: bool) -> bool {
@@ -170,25 +197,37 @@ pub(crate) fn fixed_controls(ui: &mut Ui, p: &Pal) -> (Response, Response) {
     let controls = ui.horizontal_wrapped(|ui| {
         form_label(ui, p, "Цвет акцента", 140., false);
         ui.add_enabled_ui(false, |ui| {
+            let value = crate::t("Цвет темы");
             let picker = egui::ComboBox::from_id_salt("glass_fixed_tint")
-                .selected_text((chip(Chip::native(p,p.accent)), crate::t("Цвет темы")))
-                .width(225.).wrap_mode(egui::TextWrapMode::Truncate)
-                .show_combo(ui, |_| ()).response.on_disabled_hover_text(FIXED_HINT);
-            picker.widget_info(|| egui::WidgetInfo::labeled(
-                egui::Role::ComboBox, false, crate::t("Цвет акцента: цвет темы")));
-            let custom = button(ui, p, "Свой цвет…", Kind::Soft).on_disabled_hover_text(FIXED_HINT);
+                .selected_text((chip(Chip::native(p,p.accent)), combo_value(ui, value, PICKER_WIDTH, true)))
+                .width(PICKER_WIDTH).wrap_mode(egui::TextWrapMode::Truncate)
+                .show_combo(ui, |_| ()).response.on_disabled_hover_text(crate::t(FIXED_HINT));
+            describe_picker(&picker, crate::t("Цвет акцента: цвет темы").into(), value);
+            let custom = button(ui, p, "Свой цвет…", Kind::Soft).on_disabled_hover_text(crate::t(FIXED_HINT));
             (picker, custom)
         }).inner
     }).inner;
-    wrap(ui, p, FIXED_HINT, T_HINT, true);
+    wrap(ui, p, crate::t(FIXED_HINT), T_HINT, true);
     controls
+}
+
+// A closed combo sits between the card and the soft button fill. The
+// slider rail's contrast against the card alone is insufficient here.
+pub(super) fn picker_edge(p: &Pal) -> Stroke {
+    field_stroke(&Pal { field: p.soft, ..*p }, false, false)
+}
+
+fn trigger_edge(v: &mut egui::Visuals, p: &Pal) {
+    v.widgets.inactive.bg_stroke = picker_edge(p);
+    v.widgets.hovered = v.widgets.inactive;
+    v.widgets.hovered.bg_stroke = Stroke::new(1., p.text);
 }
 
 pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store::Config) -> bool {
     let id=ui.make_persistent_id("appearance_accent_custom");
     if locked(theme) {
         ui.ctx().data_mut(|d| d.remove::<Draft>(id));
-        wrap(ui,p,FIXED_HINT,T_HINT,true);
+        wrap(ui,p,crate::t(FIXED_HINT),T_HINT,true);
         return false;
     }
     let mut draft=ui.ctx().data(|d|d.get_temp::<Draft>(id));
@@ -209,7 +248,8 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
             // the accent, but bright accents cannot wash out the selected name.
             let v=ui.visuals_mut();
             let option_hover=v.widgets.hovered;
-            v.widgets.hovered=v.widgets.inactive;
+            let option_idle=v.widgets.inactive;
+            trigger_edge(v,p);
             v.widgets.active.bg_fill=p.soft_hover;
             v.widgets.active.weak_bg_fill=p.soft_hover;
             v.widgets.open.bg_fill=p.soft_hover;
@@ -219,12 +259,13 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
             v.selection.bg_fill=p.soft_hover;
             v.selection.stroke=Stroke::new(1.,p.text);
             egui::ComboBox::from_id_salt("appearance_accent_presets")
-            .selected_text((chip(shown_chip),name.as_str()))
-            .width(225.).height(385.).wrap_mode(egui::TextWrapMode::Truncate)
+            .selected_text((chip(shown_chip),combo_value(ui, &name, PICKER_WIDTH, true)))
+            .width(PICKER_WIDTH).height(385.).wrap_mode(egui::TextWrapMode::Truncate)
             .show_combo(ui,|ui|{
                 // The closed trigger is the current swatch. Unselected
                 // options in the popup still get their ordinary response.
                 ui.visuals_mut().widgets.hovered=option_hover;
+                ui.visuals_mut().widgets.inactive=option_idle;
                 if choice(ui,p,crate::t("Цвет темы"), Chip::native(p,palette(theme).accent),native) { pick=Some(None); }
                 for v in &PRESETS {
                     if choice(ui,p,crate::t(v.name),preset_chip(p,v),current.is_some_and(|x|x.id==v.id)){
@@ -236,7 +277,7 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
         let open=shown.inner.is_some();
         let combo=shown.response;
         ui.ctx().data_mut(|d| d.insert_temp(was_open_id,open));
-        combo.widget_info(||egui::WidgetInfo::labeled(egui::Role::ComboBox,combo.enabled(),crate::tf!("Цвет акцента: {name}")));
+        describe_picker(&combo, crate::tf!("Цвет акцента: {name}"), &name);
         if combo.has_focus(){
             ui.painter().rect_stroke(combo.rect.shrink(1.),6,Stroke::new(1.5,p.text),StrokeKind::Inside);
         }
@@ -272,6 +313,72 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, theme: &str, cfg: &mut crate::store
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_pickers_keep_the_form_height_and_caption_axis() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let p = palette("dark");
+        apply_style(&ctx, &p);
+        let rows = [
+            ("Accent color", "Theme color", "Custom color", true),
+            ("Interface font", "Auto", "Reset", false),
+        ];
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(620.);
+            for (title, value, action, swatch) in rows {
+                ui.horizontal_wrapped(|ui| {
+                    form_label(ui, &p, title, 140., false);
+                    let label = combo_value(ui, value, PICKER_WIDTH, swatch);
+                    let combo = egui::ComboBox::from_id_salt(title).width(PICKER_WIDTH);
+                    let combo = if swatch {
+                        combo.selected_text((chip(Chip::native(&p, p.accent)), label))
+                    } else { combo.selected_text(label) };
+                    let selected = combo.show_combo(ui, |_| ()).response;
+                    let button = button(ui, &p, action, Kind::Soft);
+                    assert_eq!(selected.rect.height(), CTL_H, "{title}");
+                    assert_eq!(selected.rect.height(), button.rect.height(), "{title}");
+                    assert_eq!(selected.rect.center().y, button.rect.center().y, "{title}");
+                });
+            }
+        });
+        out.textures_delta.clear();
+        // Check the drawn capitals, not text boxes with different leading.
+        let axis = |label: &str| {
+            out.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None };
+                if t.galley.job.text != label { return None; }
+                let row = &t.galley.rows[0];
+                let mut cap = Rect::NOTHING;
+                let vertices = &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()];
+                for v in &vertices[..4] { cap.extend_with(v.pos); }
+                Some((t.pos.y + row.pos.y).round() + cap.center().y)
+            }).unwrap_or_else(|| panic!("missing {label}"))
+        };
+        for (title, value, action, _) in rows {
+            let y = [axis(title), axis(value), axis(action)];
+            let top = y.into_iter().fold(f32::INFINITY, f32::min);
+            let bottom = y.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            assert!(bottom - top <= 1., "{title}: {y:?}");
+        }
+    }
+
+    #[test]
+    fn accent_trigger_keeps_font_picker_contrast_and_neutral_hover() {
+        for theme in ["light", "dark", "oled", "ny", "ny_dark"] {
+            let p = palette(theme);
+            let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+            v.widgets.inactive.bg_fill = p.soft;
+            trigger_edge(&mut v, &p);
+            let idle = v.widgets.inactive;
+            let hover = v.widgets.hovered;
+            assert_eq!(idle.bg_stroke, picker_edge(&p));
+            assert!(contrast_ratio(idle.bg_stroke.color, p.card) >= 3., "{theme}");
+            assert!(contrast_ratio(idle.bg_stroke.color, idle.bg_fill) >= 3., "{theme}");
+            assert_ne!(idle.bg_stroke, hover.bg_stroke);
+            assert_eq!(idle.bg_fill, hover.bg_fill);
+        }
+    }
 
     #[test]
     fn own_names_keep_persisted_ids_and_active_colors() {

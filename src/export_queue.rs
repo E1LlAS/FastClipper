@@ -25,8 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize, Ordering}};
 
-pub(crate) use ui::{Panel,request_shutdown,option_fields};
-pub(crate) use ui::{Preflight, SharePhase};
+pub(crate) use ui::{Panel,Preflight,request_shutdown,option_fields};
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Resolution {
@@ -258,7 +257,13 @@ impl Dashboard {
         if active == 0 {
             let done = self.rows.iter().filter(|r|r.record.status==Status::Done).count();
             let failed = self.rows.iter().filter(|r|matches!(r.record.status, Status::Failed | Status::FileOnly)).count().saturating_add(self.rejected);
-            return crate::tf!("Очередь пуста. Готово {done}, ошибок {failed}.");
+            let cancelled = self.rows.iter().filter(|r| r.record.status == Status::Cancelled).count();
+            let mut totals = Vec::new();
+            if done > 0 { totals.push(crate::tf!("Готово · {}", done)); }
+            if failed > 0 { totals.push(crate::tf!("Ошибок · {failed}")); }
+            if cancelled > 0 { totals.push(crate::tf!("Отменено · {cancelled}")); }
+            if totals.is_empty() { return crate::t("Очередь пуста.").into(); }
+            return totals.join("     ");
         }
         let (mut length,mut encoded) = (0.,0.);
         let mut lanes = vec![0f64;self.limit.clamp(1,8)];
@@ -399,17 +404,6 @@ impl Queue {
     pub fn active_count(&self) -> usize { self.dashboard().active() }
     pub fn accepted_job_active(&self,id:u64) ->bool {
         self.dashboard().rows.iter().any(|r|r.record.id==id && !r.record.superseded && r.record.status.live())
-    }
-    /// Snapshot one export owned by the share panel, never an unrelated queue item.
-    pub(crate) fn share_progress(&self, id: u64) -> Option<(&'static str, f32, String)> {
-        let board = self.dashboard();
-        let row = board.rows.iter().find(|r| r.record.id == id)?;
-        let paused = row.record.status == Status::Waiting && (board.paused || board.recovery);
-        let status = if paused {Status::Paused} else {row.record.status};
-        Some((status.title(), row.encoded(row.snapshot().as_ref()) as f32, row.record.error.clone()))
-    }
-    pub(crate) fn cancel_share(&self, id: u64) {
-        self.act(Action::Cancel(id));
     }
     fn protection_error_for(&self,current:&Dashboard)->Option<&'static str> {
         if self.view.loading.load(Ordering::Acquire) {

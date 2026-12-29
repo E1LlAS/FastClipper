@@ -3,6 +3,13 @@ use crate::{engine, extra, ff, open_profile_writer, score, store};
 
 // --movietest ссылка_или_файл файл_отчёта: только поиск моментов в фильме, без нарезки
 pub(super) fn analyze(input: &str, report: &str) {
+    #[cfg(fc_creator)]
+    if !std::path::Path::new(input).is_file()
+        && (!input.starts_with("http") || extra::web_import::extractor(input).is_err())
+    {
+        let _ = std::fs::write(report, extra::web_import::unsupported());
+        return;
+    }
     let stop = std::sync::atomic::AtomicBool::new(false);
     let t0 = std::time::Instant::now();
     let mut lines = vec![];

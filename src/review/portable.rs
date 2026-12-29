@@ -17,7 +17,7 @@ use std::{
 pub(super) const MANIFEST: &str =
     "models/manifests/registry.ollama.ai/library/qwen3-vl/2b-instruct";
 pub(super) const PINS: &str = include_str!("portable.pins");
-const INCOMPLETE: &str = "Повреждены файлы оценки клипов. Проверь комплект в «Нейросетях».";
+const INCOMPLETE: &str = "Не удалось проверить файлы компонента. Проверь установку в настройках FastClipper.";
 const INTERRUPTED: &str = "Оценка остановлена.";
 const FAILED: &str =
     "Не удалось запустить локальную Ollama. Проверь доступную память и файлы модели.";
@@ -133,7 +133,7 @@ impl Session {
         #[cfg(windows)]
         if local.0 == Local::default().0 && bundled() {
             let (model, child) =
-                WindowsHost::launch(&super::install::path(super::install::QWEN), stop)?;
+                WindowsHost::launch(super::install::QWEN, stop)?;
             return Ok(Self {
                 model,
                 _child: Some(child),
@@ -146,6 +146,30 @@ impl Session {
         })
     }
 }
+/// A search owns its own loopback runtime until the last batch is done.
+/// Listing available features never starts a service or downloads a file.
+pub(crate) struct EmbeddingSession {
+    port: u16,
+    #[cfg(windows)]
+    _child: Option<WindowsHost>,
+}
+impl EmbeddingSession {
+    pub(crate) fn installed() -> bool {
+        cfg!(windows) && super::install::installed(&crate::store::tools_dir(),super::install::BGE).is_some()
+    }
+    pub(crate) fn open(stop:&AtomicBool) -> Result<Self,String> {
+        if stop.load(Ordering::Acquire) {return Err(INTERRUPTED.into())}
+        #[cfg(windows)]
+        if Self::installed() {
+            let (model,child)=WindowsHost::launch(super::install::BGE,stop)?;
+            return Ok(Self{port:model.0,_child:Some(child)});
+        }
+        Ok(Self{port:Local::default().0,#[cfg(windows)] _child:None})
+    }
+    pub(crate) fn url(&self,op:&str)->String{
+        format!("http://127.0.0.1:{}/api/{op}",self.port)
+    }
+}
 #[cfg(windows)]
 struct WindowsHost {
     // Closing this job on normal exit, cancellation or process termination also
@@ -155,7 +179,7 @@ struct WindowsHost {
 }
 #[cfg(windows)]
 impl WindowsHost {
-    fn launch(root: &Path, stop: &AtomicBool) -> Result<(Local, Self), String> {
+    fn launch(pack: &str, stop: &AtomicBool) -> Result<(Local, Self), String> {
         use std::{
             net::{Ipv4Addr, TcpListener},
             os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -163,7 +187,8 @@ impl WindowsHost {
             time::{Duration, Instant},
         };
         use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
-        verify(root, PINS, stop)?;
+        let root = super::install::path(pack);
+        super::install::verify_installed(&crate::store::tools_dir(),pack,stop)?;
         let job = unsafe {
             let handle =
                 CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(|_| FAILED)?;
@@ -262,7 +287,13 @@ impl WindowsHost {
                 ));
             }
             if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok() {
-                match model.ready() {
+                let ready = if pack == super::install::BGE {
+                    (crate::edit::clip_review::bge_at(model.0) == Some(true))
+                        .then_some(()).ok_or_else(||crate::t("Не удалось открыть BGE-M3. Проверь файлы модели.").to_owned())
+                } else {
+                    model.ready()
+                };
+                match ready {
                     Ok(()) if child.try_wait().map_err(|_| FAILED)?.is_none() => {
                         return Ok((model, host));
                     }

@@ -200,8 +200,13 @@ impl App {
     pub(super) fn streamer_cards(&mut self, ui: &mut Ui, p: &Pal) {
         let (mut streamers, folded, shared_live) =
             self.cfg(|c| (c.streamers.clone(), c.folded_cards.clone(), c.shared_live));
+        // Filter the view, never the saved profile. A linked Twitch or Kick
+        // channel with a hidden owner is displayed as its own card.
+        streamers.retain(|s| crate::youtube_live::can_watch(&s.login));
         if streamers.is_empty() {
-            w::wrap(ui, p, crate::t("Добавь канал с Twitch, Kick или YouTube."), w::T_HINT, true);
+            let hint = if cfg!(fc_creator) { crate::t("Добавь канал с Twitch или Kick.") }
+                else { crate::t("Добавь канал с Twitch, Kick или YouTube.") };
+            w::wrap(ui, p, hint, w::T_HINT, true);
             return;
         }
         let status = self.eng.status.lock().unwrap().clone();
@@ -234,7 +239,7 @@ impl App {
                     top: 8,
                     bottom: 9,
                 });
-            ui.push_id(("streamer", &row.login), |ui| {
+            let card = ui.push_id(("streamer", &row.login), |ui| {
                 w::glass_group(ui, p, frame, |ui| {
                     ui.set_width(ui.available_width());
                     let others = linked.get(&row.login);
@@ -412,6 +417,10 @@ impl App {
                     }
                 })
             });
+            if p.festive {
+                let key = ui.scope_id().with(("streamer-card", &row.login));
+                w::winter::ledge(ui, key, card.inner.response.rect, 12., 4.);
+            }
             ui.add_space(2.);
         }
         if let Some((id, on)) = toggle {

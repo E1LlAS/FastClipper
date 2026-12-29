@@ -112,7 +112,9 @@ fn n(v: &Value, k: &str) -> u64 {
 
 /// Логин из ника или ссылки twitch.tv/ник.
 pub fn parse_login(text: &str) -> Option<String> {
-    if let Some(yt) = crate::youtube_live::parse_login(text) { return Some(yt); }
+    if let Some(yt) = crate::youtube_live::parse_login(text) {
+        return crate::youtube_live::can_watch(&yt).then_some(yt);
+    }
     if let Some(k) = crate::kick::parse_login(text) {
         return Some(k);
     }

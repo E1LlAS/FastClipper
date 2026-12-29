@@ -22,13 +22,24 @@ pub(super) const LANGUAGE: &[S] = &[
     S::Do(|a,_,_|a.test_preferences(0)), S::Wait(0.52), S::Shot("en-saving"),
     S::Do(|a,_,_|a.test_preferences(1)), S::Wait(0.52), S::Shot("en-live"),
     S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.52), S::Shot("en-appearance"),
-    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.52), S::Shot("en-models"),
-    S::Do(|a,_,_|a.test_preferences(4)), S::Wait(0.52), S::Shot("en-app"),
+    S::Do(|_,ctx,_|ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1650.,910.)))),
+    S::Wait(0.72), S::Shot("en-appearance-wide"),
+    S::Do(|_,ctx,_|ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360.,820.)))),
+    S::Do(|a,_,_|a.test_preferences(4)), S::Wait(0.52), S::Shot("en-models"),
+    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.52), S::Shot("en-app"),
     S::Do(|a,_,_|a.test_preferences(5)), S::Wait(0.52), S::Shot("en-performance"),
     S::Do(|a,_,_|a.test_preferences(6)), S::Wait(0.52), S::Shot("en-storage"),
     S::Do(|a,_,_|a.test_preferences(7)), S::Wait(0.52), S::Shot("en-obs"),
     S::Do(|a,_,_|a.test_preferences(8)), S::Wait(0.52), S::Shot("en-shortcuts"),
+    S::Do(|a,_,_|a.test_reset_prompt(1)), S::Wait(0.32), S::Shot("en-reset-confirm"),
+    S::Do(|a,_,_|a.test_reset_prompt(2)), S::Wait(0.32), S::Shot("en-reset-undo"),
+    S::Do(|a,_,_|a.test_reset_prompt(0)),
     S::Do(|a,_,_|a.test_language(false, 0)), S::Wait(0.55), S::Shot("ru-home"),
+    S::Do(|a,ctx,_| { a.test_theme(ctx, "oled"); a.test_preferences(8); }),
+    S::Wait(0.65), S::Shot("ru-shortcuts"),
+    S::Do(|a,_,_|a.test_preferences(3)), S::Wait(0.6), S::Shot("ru-program"),
+    S::Do(|a,ctx,_| { a.test_theme(ctx, "dark"); a.test_preferences(0); }),
+    S::Wait(0.7), S::Shot("ru-saving"),
     S::Do(|a,_,_|a.test_language(true, 0)), S::Wait(0.3),
 ];
 
@@ -84,37 +95,6 @@ pub(super) fn record_ui_text(ctx: &egui::Context, dir: &std::path::Path, name: &
     let _ = std::fs::write(dir.join(format!("{name}.txt")), labels.join("\n"));
 }
 
-pub(super) const PUBLISH:&[S]=&[
-    S::Wait(0.55),
-    S::Do(|a,ctx,_|{a.test_theme(ctx,"dark");a.editor.test_publishing(ctx,0);}),
-    S::Wait(1.7), S::Shot("post-studio"),
-    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,1)),
-    S::Wait(0.65), S::Shot("post-youtube"),
-    S::Do(|a,ctx,_|a.test_theme(ctx,"glass_dark")),
-    S::Wait(1.0), S::Shot("post-glass-youtube"),
-    S::Do(|a,ctx,_|a.test_theme(ctx,"dark")),
-    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,6)),
-    S::Wait(0.45), S::Shot("post-time"),
-    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,7)),
-    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,2)),
-    S::Wait(0.65), S::Shot("post-tiktok"),
-    S::Do(|a,ctx,_|a.test_theme(ctx,"glass_light")),
-    S::Wait(0.8), S::Shot("post-glass-tiktok"),
-    S::Do(|a,ctx,_|a.test_theme(ctx,"dark")),
-    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,3)),
-    S::Wait(0.65), S::Shot("post-review"),
-    S::Do(|a,ctx,_|a.editor.test_publishing(ctx,8)),
-    S::Wait(0.35), S::Shot("post-skipped"),
-    S::Do(|a,ctx,_|{a.test_theme(ctx,"light");a.editor.test_publishing(ctx,4);
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(960.,620.)));}),
-    S::Wait(0.9), S::Shot("post-compact"),
-    S::Do(|a,ctx,_|{a.editor.test_publishing(ctx,5);a.test_export_panel(true);}),
-    S::Wait(0.6), S::Shot("post-queue"),
-    S::Do(|a,_,_|{a.test_export_panel(false);a.test_preferences(7);}),
-    S::Wait(0.8), S::Shot("post-obs"),
-    S::Wait(0.3),
-];
-
 fn blur(ctx: &egui::Context) {
     ctx.memory_mut(|m| {
         if let Some(id) = m.focused() {
@@ -145,23 +125,40 @@ pub(super) const OBS_FIRST: &[S] = &[
 ];
 
 pub(super) const PLAN: &[S] = &[
+    S::Do(|a, ctx, _| {
+        if let Ok(theme) = std::env::var("FC_TEST_WINTER_LIBRARY")
+            && matches!(theme.as_str(), "ny" | "ny_dark")
+        {
+            a.test_theme(ctx, &theme);
+        }
+    }),
     S::Wait(2.),
     S::Do(|a, _, log| log.push(a.test_clip_thumbs())),
     S::Shot("01-clips"),
-    S::Pointer(356., 185., None),
+    // Inside the first two 36 pt selection targets in both the spaced and winter layouts.
+    S::Pointer(372., 188., None),
     S::Wait(0.18),
     S::Shot("02-hover"),
-    S::Pointer(356., 185., Some(true)),
-    S::Pointer(356., 185., Some(false)),
+    S::Pointer(372., 188., Some(true)),
+    S::Pointer(372., 188., Some(false)),
     S::Wait(0.52),
     S::Do(report),
     S::Shot("03-single"),
-    S::Pointer(603., 185., Some(true)),
-    S::Pointer(603., 185., Some(false)),
+    S::Pointer(618., 188., Some(true)),
+    S::Pointer(618., 188., Some(false)),
     S::Pointer(320., 60., None),
     S::Wait(0.4),
     S::Do(report),
     S::Shot("04-batch"),
+    S::Do(|a, _, _| a.test_library_renders(true)),
+    S::Wait(0.35),
+    S::Do(report),
+    S::Shot("04-ready-batch"),
+    S::Pointer(800., 185., None),
+    S::Wait(0.18),
+    S::Shot("04-ready-hover"),
+    S::Pointer(320., 60., None),
+    S::Do(|a, _, _| a.test_library_renders(false)),
     S::Do(|_, ctx, _| ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1100., 680.)))),
     S::Wait(0.55),
     S::Shot("05-compact"),
@@ -218,16 +215,25 @@ pub(super) const PLAN: &[S] = &[
     }),
     S::Wait(0.55),
     S::Shot("15-highlight"),
-    S::Do(|_, ctx, _| ctx.set_zoom_factor(1.35)),
+    // A fixed FC_TEST_METRICS scale overrides the interactive zoom. Resize
+    // too, so both captures exercise a different layout in either mode.
+    S::Do(|_, ctx, _| {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280., 790.)));
+        ctx.set_zoom_factor(1.15);
+    }),
     S::Wait(0.65),
+    S::Do(|_, ctx, log| log.push(format!("cards-zoom {:?} ppp={:.3}", ctx.content_rect().size(), ctx.pixels_per_point()))),
     S::Shot("16-zoom"),
-    S::Do(|_, ctx, _| ctx.set_zoom_factor(1.65)),
+    S::Do(|_, ctx, _| ctx.set_zoom_factor(1.)),
+    S::Wait(0.25),
+    S::Do(|_, ctx, _| ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(990., 612.)))),
     S::Wait(0.65),
+    S::Do(|_, ctx, log| log.push(format!("cards-narrow {:?} ppp={:.3}", ctx.content_rect().size(), ctx.pixels_per_point()))),
     S::Shot("17-narrow"),
     S::Do(|a, _, _| a.test_local_recordings(false)),
     S::Wait(0.65),
     S::Shot("18-recordings-narrow"),
-    S::Do(|_, ctx, _| ctx.set_zoom_factor(1.)),
+    S::Do(|_, ctx, _| ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1360., 820.)))),
     S::Wait(0.6),
 ];
 

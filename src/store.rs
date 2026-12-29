@@ -23,7 +23,6 @@ pub(crate) fn connection_vault(bytes:&[u8],seal:bool)->std::io::Result<Vec<u8>> 
     if seal { credential::System.protect(&app_dir(),bytes) }
     else { credential::System.unprotect(&app_dir(),bytes) }
 }
-pub(crate) use credential::publication_vault;
 
 
 /// Выставляется при удалении программы: после этого на диск ничего не сохраняется.
@@ -39,14 +38,6 @@ fn portable_profile() -> io::Result<Option<PathBuf>> {
     } else if let Some(output) = std::env::var_os("FC_TEST") {
         if output.is_empty() { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
         Ok(Some(std::path::absolute(output)?.join("FastClipperProfile")))
-    } else if option_env!("FC_SHARE_LOCAL_TEST") == Some("1") {
-        // A double click on the private build must open the same isolated
-        // profile as tools/publish-auth/local.mjs, never the main outbox.
-        let root = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|root| root.is_absolute())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        Ok(Some(root.join("FastClipper").join("PublishTest").join("Profile")))
     } else { Ok(None) }
 }
 
@@ -1535,13 +1526,18 @@ pub(crate) fn write_json<T: Serialize>(p: &Path, v: &T) -> io::Result<()> {
 }
 
 fn stage_json<T: Serialize>(p: &Path, v: &T) -> io::Result<(PendingFile, document::Target)> {
+    stage_document(p, |file| file.write_all(&serde_json::to_vec_pretty(v)?))
+}
+
+fn stage_document(
+    p: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<(PendingFile, document::Target)> {
     let target = document::Target::begin(p)?;
     if UNREAD.lock().unwrap_or_else(|e|e.into_inner()).iter().any(|path|path==p) {
         return Err(io::Error::new(io::ErrorKind::InvalidData,crate::t("Исходный файл не прочитан и оставлен без изменений")));
     }
-    let text = serde_json::to_vec_pretty(v)?;
     let (tmp, mut file) = PendingFile::create(p, "tmp")?;
-    file.write_all(&text)?;
+    write(&mut file)?;
     file.sync_all()?;
     drop(file);
     Ok((tmp,target))

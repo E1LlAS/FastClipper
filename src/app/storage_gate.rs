@@ -27,7 +27,6 @@ impl App {
     }
 
     pub(super) fn check_media_references(&self) -> Result<(), String> {
-        self.editor.check_publication_storage()?;
         if store::unread_projects() || self.editor.unsafe_to_cleanup() {
             return Err(crate::t("Не все проекты удалось прочитать или сохранить. Проверь черновики и закрой окно сборки ролика.").into());
         }
@@ -41,7 +40,6 @@ impl App {
         }
         self.check_media_references()?;
         let mut paths = self.eng.exports.try_protected_paths()?;
-        paths.extend(self.editor.post_paths());
         {
             let state = self
                 .store

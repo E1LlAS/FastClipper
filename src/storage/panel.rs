@@ -347,7 +347,7 @@ impl Panel {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, p: &w::Pal, active: bool) {
+    fn header(&mut self, ui: &mut egui::Ui, p: &w::Pal, active: bool, model_only: bool) {
         if !self.initialized && !self.active() {
             self.initialized = true;
             if self.rows.is_none() {
@@ -383,11 +383,11 @@ impl Panel {
                 } else if w::button(ui, p, "Остановить", w::Kind::Soft).clicked() {
                     self.stop();
                 }
-            } else {
+            } else if !model_only || self.rows.is_none() || !self.status.is_empty() || state.error.is_some() || state.offline(true) {
                 if w::button(ui, p, "Обновить список", w::Kind::Soft).clicked() {
                     self.run(Job::Scan, vec![]);
                 }
-                if !active && w::button(ui, p, "Проверить диски", w::Kind::Soft).clicked() {
+                if !active && (!model_only || state.offline(true)) && w::button(ui, p, "Проверить диски", w::Kind::Soft).clicked() {
                     self.request(Job::Refresh);
                 }
             }
@@ -428,8 +428,9 @@ impl Panel {
         active: bool,
         updates: impl FnOnce(&mut egui::Ui, bool),
     ) {
-        self.header(ui, p, active);
+        self.header(ui, p, active, false);
         let busy = active || self.active();
+        let label_width = (ui.available_width() * 0.39).min(w::FORM_LABEL);
         if let Some(rows) = self.rows.clone() {
             let total = rows
                 .buckets
@@ -440,13 +441,15 @@ impl Panel {
                 let group = &rows.buckets[i];
                 ui.push_id(i, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        w::form_label(ui, p, label, 245., false);
+                        ui.spacing_mut().item_spacing.x = w::GAP_L;
+                        w::form_label(ui, p, label, label_width, false);
                         w::label(ui, p, human(group.size), w::T_TEXT, false);
-                        if !busy
-                            && !group.candidates.is_empty()
-                            && w::button(ui, p, "Очистить", w::Kind::Soft).clicked()
-                        {
-                            self.request(Job::Review(i, rows.clone()));
+                        if !busy && !group.candidates.is_empty() {
+                            let room = ui.available_rect_before_wrap().width();
+                            ui.add_space((room - w::button_width(ui, "Очистить") - 1.).max(0.));
+                            if w::button(ui, p, "Очистить", w::Kind::Soft).clicked() {
+                                self.request(Job::Review(i, rows.clone()));
+                            }
                         }
                     })
                 });
@@ -523,7 +526,8 @@ impl Panel {
             &mut limits.age,
         );
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, crate::t("Лимит кэша"), w::T_TEXT, false);
+            ui.spacing_mut().item_spacing.x = w::GAP_L;
+            w::form_label(ui, p, "Лимит кэша", label_width, false);
             w::slider_u32(ui, &mut limits.max_gb, 0, 100, crate::t(" ГБ"));
             w::label(ui, p, crate::t("0 — без ограничения"), w::T_HINT, true);
         });
@@ -548,13 +552,16 @@ impl Panel {
                 let editable = !busy && !state.offline(model) && state.error.is_none();
                 ui.horizontal_wrapped(|ui| {
                     let input = &mut self.inputs[usize::from(model)];
-                    w::edit_field(
-                        ui,
-                        p,
-                        editable,
-                        egui::TextEdit::singleline(input)
-                            .hint_text(crate::t("Папка назначения"))
-                            .desired_width(270.),
+                    // Keep the Browse button aligned between the two paths even
+                    // when only one destination has been entered.
+                    let actions = w::button_width(ui, "Обзор…")
+                        + w::button_width(ui, "Перенести кэш").max(w::button_width(ui, "Перенести модели"))
+                        + ui.spacing().item_spacing.x * 2.;
+                    let width = (ui.available_width() - actions - 1.).max(130.);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, w::CTL_H),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| w::input_ex(ui, p, input, "Папка назначения", width, false, editable),
                     );
                     if editable
                         && w::button(ui, p, "Обзор…", w::Kind::Soft).clicked()
@@ -582,7 +589,10 @@ impl Panel {
     }
 
     pub fn model_controls(&mut self, ui: &mut egui::Ui, p: &w::Pal, active: bool, enabled: bool) {
-        self.header(ui, p, active);
+        if self.rows.is_none() {
+            self.header(ui,p,active,true);
+            return
+        }
         let state = roots::current();
         let busy = active || self.active() || state.offline(true) || state.error.is_some();
         let Some(rows) = self.rows.clone() else { return };
@@ -590,40 +600,52 @@ impl Panel {
             ui.push_id(model.file(), |ui| {
                 let path = state.root(true).join(model.file());
                 let installed = rows.models.get(&path);
-                ui.horizontal_wrapped(|ui| {
-                    w::title(ui, p, model.label(), w::T_TEXT);
+                ui.add_space(w::GAP_XS);
+                ui.separator();
+                ui.add_space(w::GAP_XS);
+                let action=match model {
+                    Model::Person=>crate::t("Слежение за человеком"),
+                    Model::Portrait=>crate::t("Удаление фона вебки"),
+                    Model::Voice=>crate::t("Отделение голоса"),
+                    Model::Yamnet=>crate::t("Распознавание звуков"),
+                    Model::UltraFace=>crate::t("Поиск вебки на видеокарте"),
+                };
+                let line = ui.scope(|ui| {
+                    w::model_heading(ui, p, action, model.label());
                     if let Some(file) = installed {
-                        let label = if file.size == model.size() {
-                            crate::t("На диске")
-                        } else {
-                            crate::t("Размер отличается")
-                        };
-                        w::label(ui, p, format!("{label} · {}", human(file.size)), w::T_HINT, true);
-                        if !busy && w::button(ui, p, "Проверить", w::Kind::Soft).clicked() {
-                            self.request(Job::Verify(model, false));
-                        }
-                        if file.size == model.size() && !busy && w::button(ui, p, "Удалить…", w::Kind::Soft).clicked() {
-                            self.request(Job::Verify(model, true));
-                        }
-                        if w::button(ui, p, "Показать файл", w::Kind::Ghost).clicked() {
-                            crate::app::reveal(&path.to_string_lossy());
-                        }
+                        let same = file.size == model.size();
+                        let label = if same { crate::t("На диске") } else { crate::t("Размер отличается") };
+                        let detail = format!("{label} · {}", human(file.size));
+                        w::model_details(ui, p, &detail, false, &["Удалить…", "Проверить", "Показать файл"], |ui| {
+                            if same && !busy && w::button(ui, p, "Удалить…", w::Kind::Ghost).clicked() {
+                                self.request(Job::Verify(model, true));
+                            }
+                            if !busy && w::button(ui, p, "Проверить", w::Kind::Soft).clicked() {
+                                self.request(Job::Verify(model, false));
+                            }
+                            if w::button(ui, p, "Показать файл", w::Kind::Soft).clicked() {
+                                crate::app::reveal(&path.to_string_lossy());
+                            }
+                        });
                     } else {
-                        w::label(
-                            ui,
-                            p,
-                            crate::tf!("Для установки · {}", human(model.size())),
-                            w::T_HINT,
-                            true,
-                        );
-                        if enabled && !busy && w::button(ui, p, "Установить", w::Kind::Soft).clicked() {
-                            self.request(Job::Install(model));
-                        }
+                        w::model_details(ui, p, &human(model.size()), false, &["Скачать"], |ui| {
+                            let locked = if !enabled {
+                                Some(crate::t("Сначала включи «Использовать нейросети»."))
+                            } else if busy {
+                                Some(crate::t("Дождись завершения текущей операции."))
+                            } else { None };
+                            if w::feature_button(ui, p, "Скачать", w::Kind::Soft, locked).clicked() {
+                                self.request(Job::Install(model));
+                            }
+                        });
                     }
                 });
-                w::wrap(ui, p, model.description(), w::T_HINT, true);
+                line.response.on_hover_text(model.description());
                 if installed.is_some_and(|file| file.size != model.size()) {
-                    w::wrap(ui, p, crate::t("Нажми «Показать файл» и перемести его в другую папку. Затем нажми «Обновить список» и «Установить»."), w::T_HINT, true);
+                    if !busy && w::setup_link(ui, p, "Обновить список").clicked() {
+                        self.run(Job::Scan, vec![]);
+                    }
+                    w::wrap(ui, p, crate::t("Нажми «Показать файл» и перемести его в другую папку. Затем обнови список и нажми «Скачать»."), w::T_HINT, true);
                 }
                 if let Some(Confirmation::Model(item)) = &self.confirm
                     && item.model == model
@@ -653,12 +675,8 @@ impl Panel {
                 }
             });
         }
-        w::wrap(
-            ui,
-            p,
-            crate::t("Проверка сверяет файл с версией модели из текущей поставки FastClipper. Неизвестный файл можно найти через «Показать файл»."),
-            w::T_HINT,
-            true,
-        );
+        if busy || !self.status.is_empty() || rows.skipped > 0 {
+            self.header(ui, p, active, true);
+        }
     }
 }

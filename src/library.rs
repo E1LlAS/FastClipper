@@ -503,7 +503,7 @@ impl Library {
                         source_link(ui,if self.tab==0 {"Openverse"} else {source},&page.source);
                     } else {w::label(ui,p,source,w::T_HINT,true);}
                     if matches.iter().any(|item|matches!(self.thumbs.get(&item.id),Some(Thumbnail::Failed|Thumbnail::Gone)))
-                        && w::button(ui,p,"Обновить превью",Kind::Ghost).clicked() {
+                        && w::button(ui,p,"Обновить превью",Kind::Soft).clicked() {
                         self.thumbs.retain(|_,thumb|matches!(thumb,Thumbnail::Ready(_)));
                     }
                 });
@@ -514,7 +514,7 @@ impl Library {
                     add_online|=w::button_dim(ui,p,if busy{"Добавляю…"}else{"Добавить в клип"},Kind::Accent,ready,false).clicked()&&ready;
                     pick_local=w::button_dim(ui,p,"Импорт файла…",Kind::Soft,!busy,false)
                         .on_hover_text(crate::t("GIF, PNG, APNG, JPEG, WebP, TGS и стикеры WebM")).clicked()&&!busy;
-                    close=w::button(ui,p,"Закрыть",Kind::Ghost).clicked();
+                    close=w::button(ui,p,"Закрыть",Kind::Soft).clicked();
                 });
                 if let Some(page)=next_page{self.lookup(ctx,page);}
             });

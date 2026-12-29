@@ -4,11 +4,12 @@ use super::*;
 impl App {
     pub(super) fn settings_clip_defaults(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config) {
         section(ui, p, crate::t("Формат и сохранение"), |ui| {
+            let label_width = live_options::label_width(ui);
             egui::Grid::new("clipopts")
                 .num_columns(2)
                 .spacing([w::GAP_L, w::GAP_S])
                 .show(ui, |ui| {
-                    w::form_label(ui, p, "Формат", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Формат", label_width, false);
                     let mut i = ["vertical", "horizontal", "both"]
                         .iter()
                         .position(|k| *k == cfg.format)
@@ -17,14 +18,14 @@ impl App {
                         cfg.format = ["vertical", "horizontal", "both"][i].into();
                     }
                     ui.end_row();
-                    w::form_label(ui, p, "Вертикаль", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Вертикаль", label_width, false);
                     let mut i = if cfg.vertical_mode == "fill" { 0 } else { 1 };
                     if w::seg(ui, p, "vmode", &["На весь экран", "С размытым фоном"], &mut i)
                     {
                         cfg.vertical_mode = if i == 0 { "fill".into() } else { "fit".into() };
                     }
                     ui.end_row();
-                    w::form_label(ui, p, "Качество видео", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Качество видео", label_width, false);
                     // 1440 берётся, только если стример сам ведёт эфир в 2K; иначе программа возьмёт лучшее, что есть
                     let q = [480, 720, 1080, 1440];
                     let mut i = q.iter().position(|x| *x == cfg.quality).unwrap_or(2);
@@ -32,7 +33,7 @@ impl App {
                         cfg.quality = q[i];
                     }
                     ui.end_row();
-                    w::form_label(ui, p, "Называть клипы по речи", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Называть клипы по речи", label_width, false);
                     ui.horizontal(|ui| {
                         w::toggle(ui, p, &mut cfg.speech_title);
                         let note = match crate::subs::available_model() {
@@ -102,13 +103,14 @@ impl App {
                                 cfg.export_ffmpeg.clear();
                                 crate::ff::set_export_ffmpeg_path("");
                             }
+                            ui.spacing_mut().item_spacing.x = w::GAP_L;
+                            w::setup_hyperlink(ui,p,"Где скачать FFmpeg","https://ffmpeg.org/download.html#build-windows")
+                                .on_hover_text(crate::t("Список поставщиков сборок Windows. Ссылка не устанавливает программу."));
+                            if !crate::ff::gpu_why().is_empty() {
+                                w::setup_hyperlink(ui,p,"Драйверы NVIDIA","https://www.nvidia.com/en-us/drivers/")
+                                    .on_hover_text(crate::t("Открыть официальный выбор драйвера. Обновлять его для экспорта на CPU не нужно."));
+                            }
                         });
-                        w::setup_hyperlink(ui,p,"Где скачать FFmpeg","https://ffmpeg.org/download.html#build-windows")
-                            .on_hover_text(crate::t("Список поставщиков сборок Windows. Ссылка не устанавливает программу."));
-                        if !crate::ff::gpu_why().is_empty() {
-                            w::setup_hyperlink(ui,p,"Драйверы NVIDIA","https://www.nvidia.com/en-us/drivers/")
-                                .on_hover_text(crate::t("Открыть официальный выбор драйвера. Обновлять его для экспорта на CPU не нужно."));
-                        }
                         if cfg.export_ffmpeg.is_empty() {
                             w::wrap(ui,p,crate::t("Обычно не нужно. Если текущий FFmpeg требует более новый драйвер, можно выбрать совместимую сборку только для экспорта."),w::T_HINT,true);
                         } else {
@@ -177,33 +179,34 @@ impl App {
 
     pub(super) fn settings_search(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut Config, active: bool) {
         section(ui, p, crate::t("Записи и ролики"), |ui| {
+            let label_width = live_options::label_width(ui);
             egui::Grid::new("findopts").num_columns(2).spacing([w::GAP_L, w::GAP_S]).show(ui, |ui| {
-                    w::form_label(ui, p, "Секунд до момента", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Секунд до момента", label_width, false);
                     w::slider_u32(ui, &mut cfg.pre, 3, 60, crate::t(" с"));
                     ui.end_row();
-                    w::form_label(ui, p, "Секунд после момента", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Секунд после момента", label_width, false);
                     w::slider_u32(ui, &mut cfg.post, 3, 30, crate::t(" с"));
                     ui.end_row();
-                    w::form_label(ui, p, "Учитывать контекст", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Учитывать контекст", label_width, false);
                     w::check(ui, p, &mut cfg.context, "От начала фразы до конца реакции").on_hover_text(crate::t("Работает в записях стримов, YouTube и фильмах. Начало сдвигается назад до паузы в речи, конец — вперёд до тишины, каждое не больше чем на 8 секунд."));
                     ui.end_row();
-                    w::form_label(ui, p, "Чувствительность поиска", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Чувствительность поиска", label_width, false);
                     ui.horizontal(|ui| {
                         w::label(ui, p, crate::t("меньше"), w::T_HINT, true);
                         crate::w::number(ui,egui::Slider::new(&mut cfg.sensitivity, 1..=5).show_value(false)).on_hover_text(crate::t("Меньше: только самые явные моменты. Больше: ловить и слабые, клипов будет больше"));
                         w::label(ui, p, crate::t("больше"), w::T_HINT, true);
                     });
                     ui.end_row();
-                    w::form_label(ui, p, "Минимальная оценка", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Минимальная оценка", label_width, false);
                     ui.horizontal(|ui| { w::slider_u32(ui, &mut cfg.min_score, 0, 90, ""); w::help(ui,p,"С оценкой 45 останутся моменты от 45 баллов из 100. Укажи 0, чтобы снять ограничение."); });
                     ui.end_row();
-                    w::form_label(ui, p, "Максимум клипов из записи", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Максимум клипов из записи", label_width, false);
                     w::slider_u32(ui, &mut cfg.vod_top, 3, 100, "");
                     ui.end_row();
-                    w::form_label(ui, p, "Учитывать чат и эмоции 7TV", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Учитывать чат и эмоции 7TV", label_width, false);
                     w::toggle(ui, p, &mut cfg.use_chat);
                     ui.end_row();
-                    w::form_label(ui, p, "Учитывать громкость", w::FORM_LABEL, false);
+                    w::form_label(ui, p, "Учитывать громкость", label_width, false);
                     w::toggle(ui, p, &mut cfg.use_audio);
                     ui.end_row();
                 });

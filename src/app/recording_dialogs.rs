@@ -1,6 +1,71 @@
 //! Подборка клипов и разбор отдельной записи.
 use super::*;
 
+const RECORDING_MODES: [&str; 4] = ["Лучшие моменты", "Клипы подряд", "Поиск по тексту", "Вся запись"];
+const LENGTHS: [&str; 4] = ["30 с", "1 мин", "2 мин", "5 мин"];
+const FORMATS: [&str; 3] = ["9:16", "16:9", "Оба"];
+const QUALITY: [&str; 4] = ["480p", "720p", "1080p", "2K"];
+
+// Keep the values on one axis. Stack every label above its control if a
+// longer translation or a wider font leaves too little room for any row.
+fn recording_label_width(ui: &Ui, mode: usize, online: bool) -> f32 {
+    let rows = [
+        (mode == 1, "Длительность части", &LENGTHS[..], 72. + ui.spacing().item_spacing.x),
+        (mode != 3, "Формат", &FORMATS[..], 0.),
+        (online, "Качество загрузки", &QUALITY[..], 0.),
+    ];
+    let mut label = 0_f32;
+    let mut value = 0_f32;
+    for (visible, key, items, extra) in rows {
+        if visible {
+            let line = ui.painter().layout_no_wrap(crate::t(key).into(), w::f(w::T_TEXT), Color32::WHITE);
+            label = label.max(line.size().x.ceil() + w::GAP_S);
+            value = value.max(w::seg_width(ui, items) + extra);
+        }
+    }
+    if label + ui.spacing().item_spacing.x + value <= ui.available_width() { label } else { 0. }
+}
+
+fn recording_row(ui: &mut Ui, p: &Pal, width: f32, label: &str, value: impl FnOnce(&mut Ui)) {
+    if width > 0. {
+        ui.horizontal(|ui| {
+            w::form_label(ui, p, label, width, false);
+            value(ui);
+        });
+    } else {
+        w::label(ui, p, crate::t(label), w::T_TEXT, false);
+        value(ui);
+    }
+}
+
+/// Fit the four labels to the same edges as the title and footer. Each
+/// segment is rounded separately, so change its total padding in whole points.
+fn mode_strip(room: f32, natural: f32) -> (f32, Option<f32>) {
+    let columns = RECORDING_MODES.len() as f32;
+    let extra = ((room - natural) / columns).floor();
+    let padding = 12. + extra * 0.5;
+    if padding >= 6. {
+        (natural + columns * extra, Some(padding))
+    } else {
+        (room, None)
+    }
+}
+
+#[test]
+fn recording_modes_share_the_form_edges_without_clipping_labels() {
+    for (room, natural) in [(520., 481.), (520., 394.), (476.5, 481.), (379., 492.), (240., 481.)] {
+        let (width, padding) = mode_strip(room, natural);
+        assert!(width <= room && room - width < RECORDING_MODES.len() as f32);
+        match padding {
+            Some(pad) => {
+                assert!(pad >= 6.);
+                assert_eq!(natural + (2. * pad - 24.) * RECORDING_MODES.len() as f32, width);
+            }
+            None => assert!(room < natural - 12. * RECORDING_MODES.len() as f32),
+        }
+    }
+}
+
 impl App {
     /// Открывает окно сбора клипов зрителей. `only` – из карточки стримера: отмечен только он.
     pub(super) fn ask_ready(&mut self, only: Option<String>) {
@@ -305,6 +370,11 @@ impl App {
     }
 
     pub(super) fn ask_recording(&mut self, source: RecordingSource, title: String, duration: Option<f64>) {
+        #[cfg(fc_creator)]
+        if let Err(message) = source.check_import() {
+            self.say_hint(message);
+            return;
+        }
         self.cancel_editor_open();
         let probe = if let RecordingSource::FileOrUrl(path) = &source {
             if !path.starts_with("http") && !self.video_tools.missing() {
@@ -357,10 +427,15 @@ impl App {
         let mut activity = None;
         let mut ready = !busy;
         let (mut go, mut cancel) = (false, false);
+        let area = ui.ctx().content_rect().size();
+        let tight = area.y < 440. || area.x < 520.;
+        let margin = if tight { 12 } else { 22 };
+        let gap = if tight { 0. } else { w::GAP_S };
         let modal = egui::Modal::new(Id::unique("recording"))
-            .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(22)).show(ui.ctx(), |ui| {
-            let area = ui.ctx().content_rect().size();
-            ui.set_width((area.x - 64.0).clamp(240.0, 520.0));
+            .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(margin)).show(ui.ctx(), |ui| {
+            let room = (area.x - 2. * margin as f32 - 20.).clamp(240., 520.);
+            let (width, padding) = mode_strip(room, w::seg_width(ui, &RECORDING_MODES));
+            ui.set_width(width);
             w::title(ui, p, crate::t("Разобрать видео"), w::T_TITLE);
             let source_label = match &d.source {
                 RecordingSource::Twitch(id) if crate::kick::is_vod(id) => crate::t("Запись Kick"),
@@ -371,31 +446,46 @@ impl App {
             };
             ui.horizontal(|ui| {
                 w::label(ui, p, source_label, w::T_HINT, true);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(duration) = d.duration {
-                        w::label(ui, p, fmt_len(duration), w::T_HINT, true);
-                    }
-                    ui.add(egui::Label::new(egui::RichText::new(&d.title).font(w::f(w::T_HINT)).color(p.muted)).truncate())
-                        .on_hover_text(&d.title);
+                let duration = d.duration.map(fmt_len);
+                let reserve = duration.as_ref().map_or(0., |s| {
+                    ui.painter().layout_no_wrap(s.clone(), w::f(w::T_HINT), p.muted).size().x.ceil()
+                        + ui.spacing().item_spacing.x
                 });
+                let title = fit_text(ui.painter(), &d.title, w::f(w::T_HINT), ui.available_width() - reserve, false);
+                w::label(ui, p, title, w::T_HINT, true).on_hover_text(&d.title);
+                if let Some(duration) = duration {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        w::label(ui, p, duration, w::T_HINT, true);
+                    });
+                }
             });
-            ui.add_space(w::GAP_S);
+            ui.add_space(gap);
             let old_mode=d.mode;
-            ui.vertical_centered(|ui| {
-                w::seg_padded(ui, p, "recording_mode", &["Лучшие моменты", "Клипы подряд", "Поиск по тексту", "Вся запись"], &mut d.mode, 8.0);
-            });
+            if let Some(padding) = padding {
+                w::seg_stationary(ui, p, "recording_mode", &RECORDING_MODES, &mut d.mode, padding);
+            } else {
+                egui::ComboBox::from_id_salt("recording_mode_compact")
+                    .width(width)
+                    .truncate()
+                    .selected_text(crate::t(RECORDING_MODES[d.mode.min(RECORDING_MODES.len() - 1)]))
+                    .show_combo(ui, |ui| {
+                        for (i, label) in RECORDING_MODES.into_iter().enumerate() {
+                            ui.fc_value(&mut d.mode, i, crate::t(label));
+                        }
+                    });
+            }
             if old_mode==0 && d.mode!=0 && d.continuing {
                 d.cfg=self.eng.cfg();
                 d.transfer=None;
             }
             if d.mode == 2 { transcript=true; return; }
-            ui.add_space(w::GAP_S);
+            ui.add_space(gap);
             crate::frame_ui::scroll_hint(ui);
             // Объём виден рядом с кнопкой запуска и не уезжает за край
             // даже в развёрнутых параметрах на небольшом экране.
             let footer = if !online { 0. } else if d.mode == 0 { 48. } else { 24. };
-            let reserve = 235. + footer + if busy { 24. } else { 0. };
-            w::modal_scroll((area.y - reserve).max(85.0)).id_salt("recording_controls").show(ui, |ui| {
+            let reserve = (if tight { 185. } else { 235. }) + footer + if busy { 24. } else { 0. };
+            w::modal_scroll((area.y - reserve).max(w::CTL_H)).id_salt("recording_controls").show(ui, |ui| {
                 if d.mode==0 && let Some(previous)=&d.pending {
                     w::wrap(ui,p,previous.label(),w::T_TEXT,false);
                     if w::check(ui,p,&mut d.continuing,"Продолжить с сохранёнными параметрами").changed() {
@@ -428,6 +518,7 @@ impl App {
                     if w::button(ui,p,"Добавить в индекс",Kind::Soft).on_hover_text(crate::t("Искать фразы в этой и других записях")).clicked(){activity=Some(true);}
                 });
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(90.0);
+                let label_width = recording_label_width(ui, d.mode, online);
                 let cfg = &mut d.cfg;
                 if d.mode == 0 {
                     w::label(ui, p, crate::t("Максимум клипов"), w::T_TEXT, false);
@@ -440,7 +531,7 @@ impl App {
                         d.advanced = !d.advanced;
                     }
                     if d.advanced {
-                    let threshold = if cfg.min_score == 0 { crate::t("любая оценка") } else { crate::score::grade(cfg.min_score as i32) };
+                    let threshold = if cfg.min_score == 0 { crate::t("любая оценка") } else { crate::t(crate::score::grade(cfg.min_score as i32)) };
                     ui.horizontal_wrapped(|ui| {
                         w::label(ui, p, crate::t("Минимальная оценка"), w::T_TEXT, false);
                         let hint = if cfg.min_score == 0 { threshold.to_string() } else { crate::tf!("{threshold} и выше") };
@@ -459,17 +550,26 @@ impl App {
                             .on_hover_text(crate::t("С распознаванием речи проверю, не оборвалась ли фраза. При отборе с Qwen учту и соседнюю реплику, если в ней завязка или развязка шутки. Запас до 8 с с каждой стороны."));
                     }
                 } else if d.mode == 1 {
-                    w::label(ui, p, crate::t("Длительность части"), w::T_TEXT, false);
-                    ui.horizontal_wrapped(|ui| {
-                        crate::w::number(ui,egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(crate::t(" с")));
-                        let presets = [30, 60, 120, 300];
-                        let mut preset = presets.iter().position(|&s| s == d.seconds).unwrap_or(presets.len());
-                        if w::seg(ui, p, "recording_seconds", &["30 с", "1 мин", "2 мин", "5 мин"], &mut preset) {
-                            d.seconds = presets[preset];
-                        }
+                    recording_row(ui, p, label_width, "Длительность части", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            w::number(ui, egui::DragValue::new(&mut d.seconds).range(1..=3600).suffix(crate::t(" с")));
+                            let presets = [30, 60, 120, 300];
+                            let mut preset = presets.iter().position(|&s| s == d.seconds).unwrap_or(presets.len());
+                            let remaining = ui.available_width();
+                            let natural = w::seg_width(ui, &LENGTHS);
+                            let padding = (12. + ((remaining - natural) / 8.).floor()).clamp(6., 12.);
+                            if w::seg_stationary(ui, p, "recording_seconds", &LENGTHS, &mut preset, padding) {
+                                d.seconds = presets[preset];
+                            }
+                        });
                     });
                     let details = slice_summary(d.duration, d.seconds);
-                    w::wrap(ui, p, details, w::T_HINT, true);
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if label_width > 0. {
+                            ui.add_space(label_width + ui.spacing().item_spacing.x);
+                        }
+                        w::wrap(ui, p, details, w::T_HINT, true);
+                    });
                 } else {
                     w::wrap(ui,p,if online {
                         crate::t("Видео скачается в папку «Записи» и откроется в редакторе.")
@@ -478,31 +578,27 @@ impl App {
                     },w::T_TEXT,false);
                     if !online { return; }
                 }
-                ui.add_space(w::GAP_S);
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = w::GAP_L;
-                    if d.mode!=3 { ui.vertical(|ui| {
-                        w::label(ui, p, crate::t("Формат"), w::T_TEXT, false);
+                if d.mode != 3 {
+                    recording_row(ui, p, label_width, "Формат", |ui| {
                         let formats = ["vertical", "horizontal", "both"];
                         let mut format = formats.iter().position(|f| *f == cfg.format).unwrap_or(1);
-                        if w::seg(ui, p, "recording_format", &["9:16", "16:9", "Оба"], &mut format) {
+                        if w::seg_fit(ui, p, "recording_format", &FORMATS, &mut format) {
                             cfg.format = formats[format].into();
                         }
-                    }); }
-                    if online {
-                        ui.vertical(|ui| {
-                            w::label(ui, p, crate::t("Качество загрузки"), w::T_TEXT, false);
-                            let qualities = [480, 720, 1080, 1440];
-                            let mut quality = qualities.iter().position(|q| *q == cfg.quality).unwrap_or(2);
-                            if w::seg(ui, p, "recording_quality", &["480p", "720p", "1080p", "2K"], &mut quality) {
-                                cfg.quality = qualities[quality];
-                            }
-                        });
-                    }
-                });
+                    });
+                }
+                if online {
+                    recording_row(ui, p, label_width, "Качество загрузки", |ui| {
+                        let qualities = [480, 720, 1080, 1440];
+                        let mut quality = qualities.iter().position(|q| *q == cfg.quality).unwrap_or(2);
+                        if w::seg_fit(ui, p, "recording_quality", &QUALITY, &mut quality) {
+                            cfg.quality = qualities[quality];
+                        }
+                    });
+                }
             });
-            ui.add_space(w::GAP_S);
+            ui.add_space(gap);
             if online { ready &= d.transfer_hint(ui,p); }
             if d.mode == 0 && d.probe.is_some() { ready = false; }
             if busy {
@@ -510,14 +606,17 @@ impl App {
             }
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let action = match d.mode {
-                    0 if d.continuing=>crate::t("Продолжить разбор"),
-                    0 if d.pending.is_some()=>crate::t("Начать заново"),
-                    0=>crate::t("Найти моменты"), 1=>crate::t("Нарезать"),
-                    _ if online && !d.transfer.as_ref().is_some_and(|t|t.result==Some(Transfer::Cached))=>crate::t("Скачать и открыть"),
-                    _=>crate::t("Открыть в редакторе"),
+                    0 if d.continuing => "Продолжить разбор",
+                    0 if d.pending.is_some() => "Начать заново",
+                    0 => "Найти моменты",
+                    1 => "Нарезать",
+                    _ if online && !d.transfer.as_ref().is_some_and(|t| t.result == Some(Transfer::Cached)) => "Скачать и открыть",
+                    _ => "Открыть в редакторе",
                 };
+                let compact_cancel = ui.available_width() < w::button_width(ui, action)
+                    + w::button_width(ui, "Отмена") + ui.spacing().item_spacing.x;
                 go = w::button_dim(ui, p, action, Kind::Accent, ready, false).clicked() && ready;
-                cancel |= w::button(ui, p, "Отмена", Kind::Soft).clicked();
+                cancel |= w::button_compact(ui, p, "Отмена", Kind::Soft, compact_cancel).clicked();
             });
         });
         let track = d.analysis_track();

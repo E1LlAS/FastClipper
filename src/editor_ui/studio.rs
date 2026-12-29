@@ -143,6 +143,16 @@ impl Scope {
         range
     }
 }
+/// The same label column keeps camera, privacy and audio controls aligned.
+/// Long names can use a second line without pushing the value off the edge.
+fn field_label(ui: &mut Ui, p: &Pal, title: &str) -> egui::Response {
+    let width = (ui.available_width() * 0.39).clamp(72., 118.);
+    ui.allocate_ui(vec2(width, w::CTL_H), |ui| {
+        ui.set_width(width);
+        ui.add(egui::Label::new(egui::RichText::new(title).font(w::f(w::T_HINT)).color(p.muted)).wrap())
+    }).inner
+}
+
 fn combo<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: &Pal,
@@ -151,21 +161,15 @@ fn combo<T: Copy + PartialEq>(
     choices: &[(T, &str)],
 ) -> bool {
     let old = *value;
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         let name = choices
             .iter()
             .find(|(k, _)| *k == *value)
             .map_or(crate::t("Выбрать"), |k| k.1);
-        let full = ui.available_width();
-        let label = w::label(ui, p, title, w::T_HINT, true);
-        let width = if ui.available_width() < 124. {
-            full
-        } else {
-            ui.available_width()
-        };
+        let label = field_label(ui, p, title);
         egui::ComboBox::from_id_salt(("studio-choice", title))
             .selected_text(name)
-            .width(width.clamp(90., 220.))
+            .width(ui.available_width())
             .truncate()
             .show_combo(ui, |ui| {
                 for &(k, name) in choices {
@@ -187,15 +191,10 @@ fn number(
     step: f64,
     unit: &str,
 ) -> bool {
-    ui.horizontal_wrapped(|ui| {
-        let width = ui.available_width();
-        let label = w::label(ui, p, title, w::T_HINT, true);
-        let left = if ui.available_width() < 120. {
-            width
-        } else {
-            ui.available_width()
-        };
-        ui.spacing_mut().slider_width = (left - 73.).clamp(42., 228.);
+    ui.horizontal(|ui| {
+        let label = field_label(ui, p, title);
+        ui.spacing_mut().interact_size.x = 68.;
+        tools::fit_value_slider(ui, 0.);
         w::number(
             ui,
             egui::Slider::new(val, lo..=hi).step_by(step).suffix(unit),

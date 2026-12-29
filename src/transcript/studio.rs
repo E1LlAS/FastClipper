@@ -550,29 +550,26 @@ impl Studio {
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("recording_activity"))
             .backdrop_color(w::backdrop(p))
-            .frame(w::card(p).inner_margin(18))
+            .frame(w::card(p).inner_margin(w::GAP_L as i8))
             .show(ui.ctx(), |ui| {
                 let area = ui.ctx().content_rect().size();
                 ui.set_width((area.x - 64.).clamp(240., 850.));
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     let mut tab = self.tab;
+                    let label = if self.work.is_some() { "Свернуть" } else { "Закрыть" };
+                    let room = ui.available_width() - w::button_width(ui, label) - ui.spacing().item_spacing.x;
                     ui.add_enabled_ui(self.work.is_none(), |ui| {
-                        if ui.available_width() >= w::seg_width(ui, &TABS) + 80. {
+                        if room >= w::seg_width(ui, &TABS) {
                             w::seg(ui, p, "activity-tabs", &TABS, &mut tab);
                         } else {
-                            choice(ui, "activity-pages", &TABS, &mut tab, 152.);
+                            choice(ui, "activity-pages", &TABS, &mut tab, room.clamp(80., 240.));
                         }
                     });
                     if self.tab != tab {
                         self.switch(eng, tab);
                     }
-                    let label = if self.work.is_some() {
-                        crate::t("Свернуть")
-                    } else {
-                        crate::t("Закрыть")
-                    };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if w::button(ui, p, label, Kind::Ghost).clicked() {
+                        if w::button(ui, p, label, Kind::Soft).clicked() {
                             close = true;
                         }
                     });
@@ -664,6 +661,7 @@ fn choice(ui: &mut Ui, id: &str, items: &[&str], index: &mut usize, width: f32) 
     egui::ComboBox::from_id_salt(id)
         .selected_text(crate::t(items[*index]))
         .width(width)
+        .truncate()
         .show_combo(ui, |ui| {
             for (i, &item) in items.iter().enumerate() {
                 ui.fc_value(index, i, crate::t(item));
@@ -687,7 +685,7 @@ fn known_sources(eng: &Engine, mut known: Vec<Info>) -> Vec<Info> {
             .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
         {
             Source::Twitch(id.into())
-        } else if crate::yt_preview::video_id(&c.url).is_some() {
+        } else if !cfg!(fc_creator) && crate::yt_preview::video_id(&c.url).is_some() {
             Source::YouTube(c.url.clone())
         } else {
             continue;
@@ -709,6 +707,13 @@ fn known_sources(eng: &Engine, mut known: Vec<Info>) -> Vec<Info> {
             analysis_track: c.source_audio_track(),
         });
     }
+    #[cfg(fc_creator)]
+    known.retain(|info| match &info.source {
+        Source::YouTube(_) => false,
+        Source::FileOrUrl(url) if info.source.local_file().is_none() =>
+            crate::extra::web_import::extractor(url).is_ok(),
+        _ => true,
+    });
     known
 }
 fn resolve_mark(m: &Mark, task: &Control) -> Result<(Info, f64), String> {
@@ -716,6 +721,7 @@ fn resolve_mark(m: &Mark, task: &Control) -> Result<(Info, f64), String> {
         .offset()
         .ok_or(crate::t("Время начала эфира неизвестно. Для этой метки доступно только время по часам."))?;
     if let Some(id) = &m.youtube_id {
+        if cfg!(fc_creator) { return Err(crate::youtube_live::import_disabled().into()); }
         let url = format!("https://www.youtube.com/watch?v={id}");
         if crate::yt_preview::video_id(&url) != Some(id.as_str()) {
             return Err(crate::t("Адрес записи неизвестен.").into());

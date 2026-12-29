@@ -1005,8 +1005,9 @@ impl App {
                     let mut rows=Vec::new();
                     let mut badges=std::collections::HashMap::new();
                     if *kind==0{
-                        for s in store.cfg.streamers.iter().filter(|s|s.linked_to.is_none()){
-                            let linked=store.cfg.streamers.iter().filter(|r|r.login==s.login||r.linked_to.as_ref()==Some(&s.login)).collect::<Vec<_>>();
+                        let visible = store.cfg.streamers.iter().filter(|s| crate::youtube_live::can_watch(&s.login));
+                        for s in visible.clone().filter(|s| s.linked_to.as_deref().is_none_or(|id| !crate::youtube_live::can_watch(id))) {
+                            let linked=visible.clone().filter(|r|r.login==s.login||r.linked_to.as_ref()==Some(&s.login)).collect::<Vec<_>>();
                             let mut label=nick(s).to_string();
                             if !label.to_lowercase().contains(&q){
                                 let Some(r)=linked.iter().find(|r|format!("{} {}",crate::kick::site(&r.login),crate::kick::slug(&r.login)).to_lowercase().contains(&q))else{continue};
@@ -1131,6 +1132,24 @@ impl App {
     }
 }
 
+fn source_rects(area: Rect, min_link: f32) -> ([Rect; 3], Rect) {
+    let width = (area.width() - 36.).clamp(24., 804.);
+    let card_w = (width - 2. * w::GAP_M) / 3.;
+    let compact = area.height() < 288.;
+    let (header, gap, footer) = if compact { (52., w::GAP_M, w::CTL_H) } else { (80., 24., 36.) };
+    let card_h = (area.height() - header - gap - footer).clamp(86., 148.);
+    let y = area.center().y + (header - card_h - gap - footer) * 0.5;
+    let cards = std::array::from_fn(|i| Rect::from_min_size(
+        pos2(area.center().x - width * 0.5 + i as f32 * (card_w + w::GAP_M), y),
+        vec2(card_w, card_h),
+    ));
+    let link = Rect::from_center_size(
+        pos2(area.center().x, y + card_h + gap + footer * 0.5),
+        vec2(card_w.max(min_link).min(width), footer),
+    );
+    (cards, link)
+}
+
 impl App {
     pub(super) fn first_link_step(&mut self) {
         self.picker.cancel_lookup();
@@ -1148,19 +1167,29 @@ impl App {
             return false;
         }
         let s = self.store.lock().unwrap();
-        s.clips.is_empty() && s.cfg.streamers.is_empty() && s.cfg.desktop.empty()
+        s.clips.is_empty() && !s.cfg.streamers.iter().any(|r| crate::youtube_live::can_watch(&r.login)) && s.cfg.desktop.empty()
     }
     fn first_source(&mut self, ui: &mut Ui, p: &Pal, _now: f64) {
         let area = ui.available_rect_before_wrap();
         let streamer = self.desk.step == StartStep::Streamer;
-        let width = (area.width() - 24.).min(486.);
-        let y = (area.center().y - if streamer { 142. } else { 96. }).max(area.top());
+        let width = (area.width() - 24.).clamp(1., 486.);
+        let title = if streamer { crate::t("За кем следить?") } else { crate::t("Скачать клип по ссылке") };
+        let hint = crate::t("Введи ник и выбери площадку или вставь ссылку на канал.");
+        let gap = ui.spacing().item_spacing.y;
+        // Keep the text field stable when validation or extra account options appear.
+        let mut height = ui.painter().layout(title.into(), w::fb(w::T_TITLE), p.text, width).size().y
+            + 2. * (w::GAP_S + gap + w::CTL_H);
+        if streamer {
+            height += ui.painter().layout(hint.into(), w::f(w::T_TEXT), p.muted, width).size().y
+                + w::CTL_H + 2. * gap;
+        }
+        let y = (area.center().y - 0.5 * height).max(area.top());
         let bounds = Rect::from_min_size(pos2(area.center().x - width / 2., y), vec2(width, area.bottom() - y));
         let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(bounds).layout(egui::Layout::top_down(egui::Align::Min)));
         egui::ScrollArea::vertical().id_salt("first_source").auto_shrink([false,true]).show(&mut panel, |ui| {
-            w::title(ui, p, if streamer { crate::t("За кем следить?") } else { crate::t("Скачать клип по ссылке") }, w::T_TITLE);
+            w::title(ui, p, title, w::T_TITLE);
             if streamer {
-                w::wrap(ui, p, crate::t("Введи ник и выбери площадку или вставь ссылку на канал."), w::T_TEXT, true);
+                w::wrap(ui, p, hint, w::T_TEXT, true);
             }
             ui.add_space(w::GAP_S);
             if streamer {
@@ -1187,22 +1216,31 @@ impl App {
             return;
         }
         let area = ui.available_rect_before_wrap();
-        let mid = area.center();
-        let width = (area.width() - 24.).min(816.);
-        let top = mid.y - 143.;
-        let left=mid.x-width*0.5;
+        let (cards, link) = source_rects(area, w::button_width(ui, "Клип по ссылке Twitch или Kick"));
+        let compact = area.height() < 288.;
+        let first = cards[0].left_top();
         let ink=if p.glass {p.text}else{w::legible_ink(p.accent,p.card)};
-        ui.painter().text(pos2(left+6.,top+12.),Align2::LEFT_CENTER,crate::t("Новый клип"),w::fb(32.),p.text);
-        ui.painter().text(pos2(left+6.,top+46.),Align2::LEFT_CENTER,crate::t("Выбери источник видео"),w::f(15.),p.muted);
+        ui.painter().text(first - vec2(0., if compact { 40. } else { 66. }),
+            Align2::LEFT_CENTER, crate::t("Новый клип"), w::fb(if compact { 24. } else { 32. }), p.text);
+        ui.painter().text(first - vec2(0., if compact { 18. } else { 32. }),
+            Align2::LEFT_CENTER, crate::t("Выбери источник видео"), w::f(if compact { w::T_TEXT } else { w::T_HEAD }), p.muted);
         let options = [
-            (crate::t("Следить за эфиром"), "Twitch, Kick, YouTube", "Эфир"),
+            (crate::t("Следить за эфиром"), if cfg!(fc_creator) { "Twitch, Kick" } else { "Twitch, Kick, YouTube" }, "Эфир"),
             (crate::t("Найти моменты"), crate::t("Запись Twitch или Kick"), "Записи"),
             (crate::t("Открыть файл"), crate::t("Видео с компьютера"), "Фильмы"),
         ];
+        let inset = if cards[0].width() < 158. { w::GAP_S }
+            else if cards[0].width() < 202. { w::GAP_M } else { 20. };
+        let text_width = (cards[0].width() - 2. * inset).max(1.);
+        let title_font = if text_width < 140. { w::fb(w::T_TEXT) }
+            else if text_width < 159. { w::fb(w::T_HEAD) } else { w::fb(17.) };
+        let sub_font = if text_width < 159. { w::f(w::T_HINT) } else { w::f(w::T_TEXT) };
         for (i, (label, sub, icon)) in options.iter().enumerate() {
-            let size=width/3.;
-            let tile=Rect::from_min_size(pos2(left+size*i as f32+6.,top+81.),vec2(size-12.,148.));
+            let tile = cards[i];
             let hit=ui.interact(tile,ui.make_persistent_id(("begin",i)),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if p.festive {
+                w::winter::ledge(ui, hit.id, tile, 18., if compact { 5. } else { 15. });
+            }
             hit.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,hit.enabled(),*label));
             let hover = if p.glass {
                 w::glass_progress(ui, hit.id.with("source-arrow"), hit.hovered())
@@ -1221,20 +1259,27 @@ impl App {
             // the hit target independent of the lens's changing thickness.
             let face = w::painted_rect(ui, p, &hit, tile);
             let content = tile.translate(face.center() - tile.center());
-            let point=content.min+vec2(34.,35.);
+            let point = content.min + vec2(inset + 14., if compact { 20. } else { 35. });
             if let Some(ch)=w::icon_for(icon) {
-                w::icon_hover_for(ui,point,ch,28.,ink,hit.id,hit.hovered() || hit.has_focus());
+                w::icon_hover_for(ui,point,ch,if compact { 24. } else { 28. },ink,hit.id,hit.hovered() || hit.has_focus());
             }
             let t=w::symbol_phase(ui,hit.id.with("source-arrow"),hit.hovered() || hit.has_focus());
             let step=3.6*t*t*(3.-2.*t);
-            let arrow=content.right_top()+vec2(-27.+step,26.-step);
+            let arrow = pos2(content.right() - inset - 9. + step, point.y - 5. - step);
             let pen=Stroke::new(1.5,w::lerp(p.muted,ink,hover));
             for start in [vec2(-10.-step,10.+step),vec2(-10.,0.),vec2(0.,10.)] {
                 paint.line_segment([arrow+start,arrow],pen);
             }
-            let x=content.left()+20.;
-            paint.text(pos2(x,content.bottom()-53.),Align2::LEFT_CENTER,label,w::fb(17.),p.text);
-            paint.text(pos2(x,content.bottom()-27.),Align2::LEFT_CENTER,sub,w::f(w::T_TEXT),p.muted);
+            let x = content.left() + inset;
+            let name = fit_text(paint, label, title_font.clone(), text_width, false);
+            let details = fit_text(paint, sub, sub_font.clone(), text_width, false);
+            paint.text(pos2(x, content.bottom() - if compact { 42. } else { 53. }),
+                Align2::LEFT_CENTER, &name, title_font.clone(), p.text);
+            paint.text(pos2(x, content.bottom() - if compact { 19. } else { 27. }),
+                Align2::LEFT_CENTER, &details, sub_font.clone(), p.muted);
+            if name != *label || details != *sub {
+                hit.clone().on_hover_text(format!("{label} · {sub}"));
+            }
             if hit.clicked() {
                 match i {
                     0 => {
@@ -1249,23 +1294,16 @@ impl App {
                 }
             }
         }
-        let link = Rect::from_center_size(pos2(mid.x, top + 271.), vec2(248., 36.));
         let resp = ui
             .interact(link, ui.make_persistent_id("first_link"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,crate::t("Добавить клип по ссылке")));
-        if !p.glass && resp.has_focus(){ui.painter().rect_stroke(link.expand(2.),12,Stroke::new(1.5,p.text),StrokeKind::Outside);}
-        if !w::light_action(ui, p, &resp, 16.) {
-            ui.painter().rect_filled(link, 8, if resp.hovered() { p.soft_hover } else { p.soft });
+        w::paint_button(ui, p, link, &resp, "Клип по ссылке Twitch или Kick", Kind::Soft, true);
+        if p.festive {
+            let gap = link.top() - cards[1].bottom();
+            w::winter::ledge(ui, resp.id, link, 10., (gap - 3.).min(10.));
         }
-        ui.painter().text(
-            w::painted_rect(ui, p, &resp, link).center(),
-            Align2::CENTER_CENTER,
-            crate::t("Добавить клип по ссылке"),
-            w::fb(w::T_TEXT),
-            p.text,
-        );
-        if resp.clicked() {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::t("Клип по ссылке Twitch или Kick")));
+        if resp.on_hover_text(crate::t("Вставить ссылку на клип Twitch или Kick  ·  Ctrl+V")).clicked() {
             self.desk.step = StartStep::Clip;
             self.focus_clip_link = true;
         }
@@ -1276,6 +1314,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_cards_align_with_the_link_and_fit_a_short_window() {
+        for (width, height) in [(1296., 674.), (603.5, 306.), (476., 183.), (400., 192.)] {
+            let area = Rect::from_min_size(pos2(32., 78.), vec2(width, height));
+            let (cards, link) = source_rects(area, 190.);
+            for card in cards {
+                assert!(area.contains_rect(card));
+                assert!(card.bottom() + w::GAP_M <= link.top() + 0.01);
+            }
+            assert!(area.contains_rect(link));
+            assert!((cards[1].center().x - link.center().x).abs() < 0.01);
+            assert!((cards[1].width().max(190.) - link.width()).abs() < 0.01);
+            assert!((link.center().x - area.center().x).abs() < 0.01);
+        }
+    }
     #[test]
     fn imports_use_the_original_folder_and_fall_back_to_root_if_removed() {
         let mut d = Desktop::default();

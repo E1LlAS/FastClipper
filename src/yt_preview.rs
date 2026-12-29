@@ -78,6 +78,10 @@ impl Preview {
 
     pub fn lookup(&mut self, input: &str, ctx: &egui::Context) {
         self.clear();
+        if cfg!(fc_creator) {
+            self.error = Some(crate::youtube_live::import_disabled().into());
+            return;
+        }
         let query = input.trim().to_owned();
         if query.is_empty() { return; }
         let id = video_id(&query).map(str::to_owned);
@@ -162,6 +166,7 @@ impl Preview {
     }
 
     pub fn request_chat_frame(&mut self, ctx: &egui::Context) -> bool {
+        if cfg!(fc_creator) { return false; }
         let Some(url) = self.selected().map(|video| video.url.clone()) else { return false };
         if !self.loading_chat_frame() {
             self.chat_frame = Some(Job::run(ctx, move |stop| extra::yt_frame(&url, stop)));
@@ -369,6 +374,20 @@ mod tests {
         assert!(!preview.request_chat_frame(&ctx));
     }
 
+    #[cfg(fc_creator)]
+    #[test]
+    fn creator_preview_does_not_start_a_worker_for_search_or_paste() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::default();
+        for field in ["a text search", "https://youtu.be/DemoTest_01"] {
+            preview.lookup(field, &ctx);
+            assert_eq!(preview.error.as_deref(), Some(crate::youtube_live::import_disabled()));
+            assert!(preview.rows.is_empty() && preview.rx.is_none() && !preview.loading);
+            assert!(!preview.request_chat_frame(&ctx));
+        }
+    }
+
+    #[cfg(not(fc_creator))]
     #[test]
     #[ignore = "Requires public YouTube access and an isolated APPDATA"]
     fn public_video_card() {

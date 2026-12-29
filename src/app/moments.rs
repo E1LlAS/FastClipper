@@ -467,18 +467,14 @@ impl App {
         card: bool,
         decoration: &Decorations,
     ) -> (f32, bool) {
-        let (share_width, handled) = self.editor.library_share_button(ui, p, c, li, base, card);
-        let mut available = base;
-        available.max.x -= share_width;
-        let (width, action) = buttons(ui, p, c, li, available, card, decoration);
-        let width = width + share_width;
+        let (width, action) = buttons(ui, p, c, li, base, card, decoration);
         match action {
             Some(Activation::Variants(key)) => {
                 self.lists[li].moments.toggle(&key);
                 ui.ctx().request_repaint();
             }
             Some(Activation::Source(target, at)) => self.open_original(ui, target, at),
-            None => return (width, handled),
+            None => return (width, false),
         }
         (width, true)
     }

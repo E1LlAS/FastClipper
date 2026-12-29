@@ -380,24 +380,6 @@ pub(crate) fn glass_group<R>(
     framed(ui, p, frame, Face::Surface(0.28), contents)
 }
 
-/// Tint only this group, including native popups created by its controls.
-/// The regular window palette must be restored before the next sibling.
-pub(crate) fn tinted_group<R>(
-    ui: &mut Ui,
-    parent: &Pal,
-    local: &Pal,
-    frame: egui::Frame,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> egui::InnerResponse<R> {
-    if !active(local) {
-        return frame.show(ui, contents);
-    }
-    native::configure(ui.ctx(), local);
-    let response = framed(ui, local, frame, Face::Surface(0.6), contents);
-    native::configure(ui.ctx(), parent);
-    response
-}
-
 pub(super) fn notification<R>(
     ui: &mut Ui,
     p: &Pal,
@@ -454,15 +436,16 @@ pub(crate) fn input_group(
     frame: egui::Frame,
     contents: impl FnOnce(&mut Ui) -> Response,
 ) -> Response {
-    if !active(p) {
-        return frame.show(ui, contents).inner;
-    }
-    let slot = ui.painter().add(Shape::Noop);
+    let slot = active(p).then(|| ui.painter().add(Shape::Noop));
     let border = Stroke::new(frame.stroke.width, Color32::TRANSPARENT);
-    let out = frame.fill(Color32::TRANSPARENT).stroke(border).show(ui, contents);
-    let mut surface = out.inner.clone();
-    surface.rect = out.response.rect;
-    behind_input(ui, p, &surface, slot);
+    let frame = if slot.is_some() { frame.fill(Color32::TRANSPARENT) } else { frame };
+    let out = frame.stroke(border).show(ui, contents);
+    if let Some(slot) = slot {
+        let mut surface = out.inner.clone();
+        surface.rect = out.response.rect;
+        behind_input(ui, p, &surface, slot);
+    }
+    super::field_edge(ui, p, &out.inner, out.response.rect);
     out.inner
 }
 

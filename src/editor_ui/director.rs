@@ -116,18 +116,19 @@ impl EditorUi {
     pub(super) fn director_controls(&mut self,ui:&mut Ui,p:&Pal,timeline_header:bool) {
         let busy = self.director.job.is_some();
         let unavailable = if busy { None }
-            else if self.clip.is_none() { Some((crate::t("Открой клип, который хочешь смонтировать."),crate::t("Открыть видео"))) }
-            else if self.is_exporting() { Some((crate::t("Идёт экспорт. Режиссёр не меняет клип во время записи файла."),crate::t("К дорожкам"))) }
-            else if self.sub_busy { Some((crate::t("Распознавание речи уже запущено. Дождись его завершения или останови в «Субтитрах»."),crate::t("К субтитрам"))) }
-            else if self.auto_blur.is_running() { Some((crate::t("Сначала дождись уже запущенного авторазмытия или останови его."),crate::t("К размытию"))) }
-            else if !(1.0..=900.).contains(&self.e.span()) { Some((crate::t("Режиссёр работает с отрывками от 1 секунды до 15 минут."),crate::t("К дорожкам"))) }
+            else if self.clip.is_none() { Some((crate::t("Открой клип, который хочешь смонтировать."),"Открыть видео")) }
+            else if self.is_exporting() { Some((crate::t("Идёт экспорт. Режиссёр не меняет клип во время записи файла."),"К дорожкам")) }
+            else if self.sub_busy { Some((crate::t("Распознавание речи уже запущено. Дождись его завершения или останови в «Субтитрах»."),"К субтитрам")) }
+            else if self.auto_blur.is_running() { Some((crate::t("Сначала дождись уже запущенного авторазмытия или останови его."),"К размытию")) }
+            else if !(1.0..=900.).contains(&self.e.span()) { Some((crate::t("Режиссёр работает с отрывками от 1 секунды до 15 минут."),"К дорожкам")) }
             else {None};
-        let label = if busy && timeline_header {crate::t("Остановить анализ")}
-            else if busy {crate::t("Остановить")} else {crate::t("Режиссёр")};
+        let label = if busy && timeline_header { "Остановить анализ" }
+            else if busy { "Остановить" } else { "Режиссёр" };
         let tip = if busy {crate::t("Остановить анализ. Он ещё не менял монтаж.").into()}
             else {crate::tf!("Выбери автоправки перед запуском. Их можно отменить одним шагом. 18+ режим: «{}». Не заменяет просмотр перед экспортом. До 15 минут; недостающие модели загрузятся один раз.",self.auto_blur.requested_mode().label())};
         let (action,help)=w::feature_button_help(ui,p,label,Kind::Soft,unavailable);
         if help {
+            // setup_link translates the caption; route using its language-independent key.
             match unavailable.map(|(_,label)|label) {
                 Some("Открыть видео")=>crate::app::request_video_sources(ui.ctx()),
                 Some("К размытию")=>{
@@ -176,13 +177,13 @@ impl EditorUi {
             && !self.director.running() && (1.0..=900.).contains(&self.e.span());
         let mut start=false;
         let dialog=egui::Modal::new(egui::Id::unique("director_dialog"))
-            .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(18)).show(ui.ctx(),|ui|{
+            .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(w::GAP_L as i8)).show(ui.ctx(),|ui|{
             let bounds=ui.ctx().content_rect();
             ui.set_width((bounds.width()-64.).clamp(200.,380.));
             w::title(ui,p,if choosing {crate::t("Режиссёр")} else {crate::t("Отчёт режиссёра")},w::T_HEAD);
-            ui.add_space(8.);
+            ui.add_space(w::GAP_S);
             w::modal_scroll((bounds.height()-160.).max(90.)).show(ui,|ui|{
-                ui.spacing_mut().item_spacing.y=7.;
+                ui.spacing_mut().item_spacing.y=w::GAP_S;
                 if choosing {
                     let opts=&mut self.director.choices;
                     if can_frame {
@@ -215,7 +216,7 @@ impl EditorUi {
                     let opts=self.director.choices;
                     let enabled=available && (opts.visual || (can_frame && opts.layout) || (gain && opts.volume)
                         || (captions && opts.captions) || (audio && (opts.beeps || opts.pauses)));
-                    start=btn_if(ui,p,crate::t("Запустить"),Kind::Accent,enabled).clicked();
+                    start=btn_if(ui,p,"Запустить",Kind::Accent,enabled).clicked();
                 }
                 if w::button(ui,p,if choosing {"Отмена"} else {"Закрыть"},Kind::Soft).clicked(){ui.close();}
             });

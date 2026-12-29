@@ -176,14 +176,16 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
     let selected = imported::selected(&cfg.imported_ui_fonts,&cfg.ui_font)
         .map(ImportedFont::display_name)
         .unwrap_or_else(|| OPTIONS.iter().find(|x| x.0 == cfg.ui_font).map_or(crate::t("Авто"),|x|crate::t(x.1)).into());
+    let combo_width = (ui.available_width() - 140. - 2. * ui.spacing().item_spacing.x
+        - super::button_width(ui, "Сбросить")).clamp(115., 225.);
     ui.horizontal_wrapped(|ui| {
         super::form_label(ui,p,"Шрифт интерфейса",140.,false);
         let combo=ui.scope(|ui| {
-            let edge=super::audio_slider_rail(p);
-            ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1.,edge);
+            ui.visuals_mut().widgets.inactive.bg_stroke=super::accent_ui::picker_edge(p);
             ui.visuals_mut().widgets.hovered.bg_stroke=egui::Stroke::new(1.,p.text);
             egui::ComboBox::from_id_salt("appearance_ui_font")
-                .selected_text(&selected).width(180.).wrap_mode(egui::TextWrapMode::Truncate)
+                .selected_text(super::accent_ui::combo_value(ui, &selected, combo_width, false))
+                .width(combo_width).wrap_mode(egui::TextWrapMode::Truncate)
                 .show_combo(ui,|ui| {
                 for &(key,name,detail) in OPTIONS {
                     let row = ui.fc_add(available(system,key), egui::Button::selectable(key==cfg.ui_font,crate::t(name)), key==cfg.ui_font)
@@ -199,11 +201,13 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
                 }
                 }).response
         }).inner;
-        combo.widget_info(||egui::WidgetInfo::labeled(egui::Role::ComboBox,combo.enabled(),crate::tf!("Шрифт интерфейса: {selected}")));
+        super::accent_ui::describe_picker(&combo, crate::tf!("Шрифт интерфейса: {selected}"), &selected);
         if combo.has_focus(){
             ui.painter().rect_stroke(combo.rect.shrink(1.),egui::CornerRadius::same(6),egui::Stroke::new(1.5,p.text),egui::StrokeKind::Inside);
         }
-        if ui.fc_add(cfg.ui_font!="auto", egui::Button::new(crate::t("Сбросить")), false).clicked() {
+        if ui.add_enabled_ui(cfg.ui_font != "auto", |ui| {
+            super::button(ui, p, "Сбросить", super::Kind::Soft)
+        }).inner.clicked() {
             next="auto".into();
             error=None;
         }
@@ -258,9 +262,10 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
     let sample_id=egui::Id::unique("ui_font_sample_text");
     let mut sample=ui.ctx().data(|d| d.get_temp::<String>(sample_id))
         .unwrap_or_else(||crate::t("Прямой эфир · Лучшие моменты · 01:24:05").into());
-    let sample_label=ui.label(crate::t("Текст для проверки шрифта"));
-    let specimen=super::edit_field(ui,p,true,egui::TextEdit::multiline(&mut sample).id(sample_id).char_limit(240)
-        .desired_rows(2).desired_width(ui.available_width().min(560.0))
+    let sample_label=super::label(ui,p,crate::t("Введите текст для проверки"),super::T_TEXT,false);
+    let specimen = super::edit_field(ui,p,true,egui::TextEdit::multiline(&mut sample).id(sample_id).char_limit(240)
+        .desired_rows(2).desired_width(ui.available_width())
+        .font(super::f(super::T_TEXT))
         .hint_text(crate::t("Введи свой текст для проверки шрифта"))).labelled_by(sample_label.id);
     if specimen.changed(){ui.ctx().data_mut(|d|d.insert_temp(sample_id,sample));}
     super::wrap(ui,p,crate::t("Меняется только интерфейс. Текст в видео и субтитры не меняются."),super::T_HINT,true);
@@ -357,6 +362,34 @@ mod import_tests {
             ui.label("Ёж · FastClipper · 24");
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn preview_takes_two_lines_and_marks_the_focused_field() {
+        let ctx = egui::Context::default();
+        let absent = Path::new("__nonexistent_font_directory__");
+        apply_at(&ctx, absent, absent, "auto", &[]);
+        let p = super::super::palette("ny");
+        super::super::apply_style(&ctx, &p);
+        let sample = egui::Id::unique("ui_font_sample_text");
+        ctx.data_mut(|d| d.insert_temp(sample, String::new()));
+        let mut cfg = crate::store::Config::default();
+        let mut frame = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 400.))),
+                focused: true, events, ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| settings_at(ui, &p, &mut cfg, absent, absent, || None));
+            out.textures_delta.clear();
+            out
+        };
+        locate(&frame(vec![]), crate::t("Введите текст для проверки"));
+        ctx.memory_mut(|mem| mem.request_focus(sample));
+        let text = "Первая строка\nSecond line";
+        let out = frame(vec![Event::Paste(text.into())]);
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(sample)).as_deref(), Some(text));
+        assert!(out.shapes.iter().any(|item| matches!(&item.shape, Shape::Rect(r)
+            if r.rect.height() > 35. && (r.stroke.width - 1.5).abs() < 0.01)));
     }
 
     #[test]

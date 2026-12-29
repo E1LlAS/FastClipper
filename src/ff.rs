@@ -75,6 +75,7 @@ pub fn ffmpeg() -> Option<PathBuf> {
         *g = [imported("ffmpeg.exe"), exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("manual").join("ffmpeg.exe")]
             .into_iter()
             .find(|c| c.is_file())
+            .or_else(|| crate::review::install::tool("ffmpeg.exe"))
             .or_else(|| which("ffmpeg.exe"));
     }
     g.clone()
@@ -83,10 +84,7 @@ pub fn ffmpeg() -> Option<PathBuf> {
 /// Existing bundled or explicitly installed copies only. Never run a
 /// binary from the old mutable-release cache without a publisher pin.
 pub fn ensure_ffmpeg(_step: &dyn Fn(String)) -> Result<PathBuf, String> {
-    ffmpeg().ok_or_else(|| crate::tf!(
-        "FFmpeg не установлен: скачай проверенную сборку с официального сайта и положи ffmpeg.exe рядом с FastClipper, в PATH или в {}. Старые автоматически скачанные копии не запускаются.",
-        crate::store::tools_dir().join("manual").display()
-    ))
+    ffmpeg().ok_or_else(||crate::t("Нужен FFmpeg. Открой «Настройки → Программа» и нажми «Скачать для видео».").into())
 }
 
 pub(crate) fn ffprobe() -> Option<PathBuf> {
@@ -103,6 +101,7 @@ pub fn ffplay() -> Option<PathBuf> {
 fn companion(name:&str)->Option<PathBuf>{
     ffmpeg().map(|p|p.with_file_name(name)).filter(|p|p.is_file())
         .or_else(||[exe_dir().join(name),crate::store::tools_dir().join("manual").join(name)].into_iter().find(|p|p.is_file()))
+        .or_else(||crate::review::install::tool(name))
         .or_else(||which(name))
 }
 

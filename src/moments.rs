@@ -71,88 +71,86 @@ pub fn model_controls(ui: &mut egui::Ui, p: &Pal, eng: &Engine, active:bool) {
     static RUNNING: AtomicBool = AtomicBool::new(false);
     let installed = yamnet::installed();
     let running = RUNNING.load(Ordering::Acquire);
-    ui.horizontal_wrapped(|ui| {
-        w::label(ui, p, crate::t("YAMNet · аудиособытия"), w::T_TEXT, false);
-        if running {
-            if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
-                eng.cancel();
-            }
-        } else {
-            let ready = !active && !eng.is_busy() && crate::store::neural();
-            if w::button_dim(
-                ui,
-                p,
-                if installed {
-                    "Проверить"
-                } else {
-                    "Установить · 7,5 МБ"
-                },
-                Kind::Soft,
-                ready,
-                false,
-            )
-            .clicked()
-                && ready
-                && !RUNNING.swap(true, Ordering::AcqRel)
-                && !eng.edit_model(move |e| {
-                    struct Reset;
-                    impl Drop for Reset {
-                        fn drop(&mut self) {
-                            RUNNING.store(false, Ordering::Release);
-                        }
-                    }
-                    let _reset = Reset;
-                    let result = yamnet::install(&e);
-                    if !e.stopped() {
-                        e.emit(Event::Say(match result {
-                            Ok(backend) => crate::tf!(
-                                "YAMNet готова · {backend}. Включи анализ в настройках сигналов."
-                            ),
-                            Err(err) => format!("YAMNet · {err}"),
-                        }));
-                    }
-                }) { RUNNING.store(false,Ordering::Release); }
-            if installed {
-                let path=yamnet::path();
-                let key = ui.scope_id().with(("remove_yamnet",&path));
-                let confirm = ui.data(|d| d.get_temp::<bool>(key).unwrap_or_default());
+    let detail = if installed { crate::t("На диске · 7,5 МБ") } else { crate::t("7,5 МБ") };
+    let actions: &[&str] = if installed { &["Проверить", "Да, удалить модель", "Отмена"] } else { &["Остановить"] };
+    let line = ui.scope(|ui| {
+        w::model_heading(ui, p, crate::t("Распознавание звуков"), "YAMNet");
+        w::model_details(ui, p, detail, false, actions, |ui| {
+            if running {
+                if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
+                    eng.cancel();
+                }
+            } else {
+                let ready = !active && !eng.is_busy() && crate::store::neural();
                 if w::button_dim(
                     ui,
                     p,
-                    if confirm {
-                        "Да, удалить модель"
+                    if installed {
+                        "Проверить"
                     } else {
-                        "Удалить"
+                        "Скачать"
                     },
                     Kind::Soft,
-                    !active && !eng.is_busy(),
+                    ready,
                     false,
                 )
                 .clicked()
-                    && !active && !eng.is_busy()
-                {
-                    if confirm {
-                        eng.edit_model(move |e| {
-                            if let Err(msg) = yamnet::remove(&path) {
-                                e.emit(Event::Say(msg));
+                    && ready
+                    && !RUNNING.swap(true, Ordering::AcqRel)
+                    && !eng.edit_model(move |e| {
+                        struct Reset;
+                        impl Drop for Reset {
+                            fn drop(&mut self) {
+                                RUNNING.store(false, Ordering::Release);
                             }
-                        });
+                        }
+                        let _reset = Reset;
+                        let result = yamnet::install(&e);
+                        if !e.stopped() {
+                            e.emit(Event::Say(match result {
+                                Ok(backend) => crate::tf!(
+                                    "YAMNet готова · {backend}. Включи анализ в настройках сигналов."
+                                ),
+                                Err(err) => format!("YAMNet · {err}"),
+                            }));
+                        }
+                    }) { RUNNING.store(false,Ordering::Release); }
+                if installed {
+                    let path=yamnet::path();
+                    let key = ui.scope_id().with(("remove_yamnet",&path));
+                    let confirm = ui.data(|d| d.get_temp::<bool>(key).unwrap_or_default());
+                    if w::button_dim(
+                        ui,
+                        p,
+                        if confirm {
+                            "Да, удалить модель"
+                        } else {
+                            "Удалить"
+                        },
+                        Kind::Soft,
+                        !active && !eng.is_busy(),
+                        false,
+                    )
+                    .clicked()
+                        && !active && !eng.is_busy()
+                    {
+                        if confirm {
+                            eng.edit_model(move |e| {
+                                if let Err(msg) = yamnet::remove(&path) {
+                                    e.emit(Event::Say(msg));
+                                }
+                            });
+                        }
+                        ui.data_mut(|d| d.insert_temp(key, !confirm));
                     }
-                    ui.data_mut(|d| d.insert_temp(key, !confirm));
-                }
-                if confirm && w::button(ui, p, "Отмена", Kind::Soft).clicked() {
-                    ui.data_mut(|d| d.insert_temp(key, false));
+                    if confirm && w::button(ui, p, "Отмена", Kind::Soft).clicked() {
+                        ui.data_mut(|d| d.insert_temp(key, false));
+                    }
                 }
             }
-        }
+        });
     });
-    w::wrap(
-        ui,
-        p,
-        crate::t("Смех, крики, речь, музыка и эффекты. Анализ выполняется на ПК. Испуг, удивление и другие конкретные эмоции не определяются."),
-        w::T_HINT,
-        true,
-    );
+    line.response.on_hover_text(crate::t("Смех, крики, речь, музыка и эффекты. Анализ выполняется на ПК. Испуг, удивление и другие конкретные эмоции не определяются."));
 }
 
 // Quantized model activations, not calibrated class probabilities.

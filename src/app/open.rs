@@ -27,17 +27,22 @@ impl PendingGroup {
 impl App {
     pub(super) fn tab_history(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         use history::Missing;
+        let filters = ["Все", "Клипы", "Из записей"];
+        let stacked = ui.available_width() < w::seg_width(ui, &filters) + ui.spacing().item_spacing.x + 144.;
+        let search = |ui: &mut Ui, query: &mut String| {
+            let width = ui.available_width().min(300.);
+            let hint = if width < 178. { crate::t("  Поиск") } else { crate::t("  Поиск по истории") };
+            catalog_ui::search_field(ui, p, query, hint, width, Some(Id::unique("history_search")));
+        };
         ui.horizontal(|ui| {
-            w::seg(
-                ui,
-                p,
-                "history_kind",
-                &["Все", "Клипы", "Из записей"],
-                &mut self.history.filter,
-            );
-            let width = ui.available_width().clamp(140.0, 300.0);
-            catalog_ui::search_field(ui, p, &mut self.history.query, crate::t("  Поиск по истории"), width, None);
+            w::seg(ui, p, "history_kind", &filters, &mut self.history.filter);
+            if !stacked {
+                search(ui, &mut self.history.query);
+            }
         });
+        if stacked {
+            search(ui, &mut self.history.query);
+        }
         if !self.history.entries.is_empty() {
             w::label(
                 ui,
@@ -77,34 +82,28 @@ impl App {
             .collect();
         if indices.is_empty() {
             if self.history.entries.is_empty() {
-                w::empty(
+                catalog_ui::blank(
                     ui,
                     p,
-                    '\u{e19a}',
-                    "История пока пуста",
-                    "Здесь появятся клипы, которые ты открывал в редакторе.",
+                    catalog_ui::Empty::History,
+                    crate::t("История пока пуста"),
+                    crate::t("Здесь появятся клипы, которые ты открывал в редакторе."),
+                    w::CTL_H,
+                    |ui| {
+                        if w::button(ui, p, "К списку клипов", Kind::Accent).clicked() {
+                            self.go_tab(0, now);
+                        }
+                    },
                 );
-                let area = ui.available_rect_before_wrap();
-                if area.height() > 190. {
-                    let width = w::button_width(ui, "К списку клипов");
-                    let at = pos2(
-                        area.center().x,
-                        area.top() + (area.height() * 0.42).clamp(60., 400.) + 76.,
-                    );
-                    let mut action = ui.new_child(
-                        egui::UiBuilder::new().max_rect(Rect::from_center_size(at, vec2(width, w::CTL_H))),
-                    );
-                    if w::button(&mut action, p, "К списку клипов", Kind::Accent).clicked() {
-                        self.go_tab(0, now);
-                    }
-                }
             } else {
-                w::empty(
+                catalog_ui::blank(
                     ui,
                     p,
-                    '\u{e30c}',
-                    "Ничего не нашлось",
-                    "Проверь поиск или выбери «Все».",
+                    catalog_ui::Empty::Search,
+                    crate::t("Ничего не нашлось"),
+                    crate::t("Проверь поиск или выбери «Все»."),
+                    0.,
+                    |_| {},
                 );
             }
             return;
@@ -112,6 +111,10 @@ impl App {
         let mut open = None;
         let mut forget = None;
         let mut import = false;
+        let gap = ui.spacing().item_spacing.x;
+        let longest_action = ["Восстановить…", "Выбрать исходник…", "Импорт в «Клипы»…", "Продолжить монтаж", "Редактор"]
+            .into_iter().map(|name| w::button_width(ui, name)).fold(0., f32::max);
+        let icon_widths = w::button_width(ui, "✕") + w::CTL_H + 4. + 2. * gap;
         egui::ScrollArea::vertical()
             .id_salt(("history", self.history.filter))
             .auto_shrink([false, false])
@@ -132,7 +135,22 @@ impl App {
                     } else {
                         painter.rect_filled(r, CornerRadius::same(10), p.field);
                     }
-                    let media = Rect::from_min_size(r.min + vec2(9.0, 9.0), vec2(128.0, 72.0));
+                    let action = match missing {
+                        Some(Missing::Restore) => "Восстановить…",
+                        Some(Missing::ChooseSource) => "Выбрать исходник…",
+                        Some(Missing::Import) => "Импорт в «Клипы»…",
+                        None if draft => "Продолжить монтаж",
+                        None => "Редактор",
+                    };
+                    let copy = if c.url.is_empty() { 0. } else { w::CTL_H + 4. + gap };
+                    let actions = w::button_width(ui, action) + gap + w::button_width(ui, "✕") + copy;
+                    let right = r.right() - 9. - actions.max(168.);
+                    // Same image and text column for local files and relinkable projects.
+                    let thumb_width = (r.width() - 169. - longest_action - icon_widths).clamp(64., 128.);
+                    let media = Rect::from_center_size(
+                        r.left_center() + vec2(9. + thumb_width * 0.5, 0.),
+                        vec2(thumb_width, thumb_width * 9. / 16.),
+                    );
                     painter.rect_filled(
                         media,
                         CornerRadius::same(6),
@@ -154,14 +172,6 @@ impl App {
                         Some(('\u{e3d0}', 20.))
                     };
                     let x = media.right() + 14.0;
-                    let action = match missing {
-                        Some(Missing::Restore) => crate::t("Восстановить…"),
-                        Some(Missing::ChooseSource) => crate::t("Выбрать исходник…"),
-                        Some(Missing::Import) => crate::t("Импорт в «Клипы»…"),
-                        None if draft => crate::t("Продолжить монтаж"),
-                        None => crate::t("Редактор"),
-                    };
-                    let right = r.right() - (w::button_width(ui, action) + 108.0).max(208.0);
                     let info = Rect::from_min_max(r.min, pos2(right, r.bottom()));
                     let click = ui
                         .interact(info, Id::unique(("history_open", &c.id)), Sense::click())
@@ -182,7 +192,7 @@ impl App {
                         &painter,
                         &c.library_title(),
                         w::fb(w::T_HEAD),
-                        right - x - 6.0,
+                        right - x - gap,
                         false,
                     );
                     painter.text(
@@ -204,7 +214,7 @@ impl App {
                     painter.text(
                         pos2(x, r.top() + 45.0),
                         Align2::LEFT_CENTER,
-                        fit_text(&painter, &meta, w::f(w::T_TEXT), right - x, false),
+                        fit_text(&painter, &meta, w::f(w::T_TEXT), right - x - gap, false),
                         w::f(w::T_TEXT),
                         p.muted,
                     );
@@ -215,29 +225,30 @@ impl App {
                     painter.text(
                         pos2(x, r.top() + 68.0),
                         Align2::LEFT_CENTER,
-                        fit_text(&painter, &when, w::f(w::T_HINT), right - x, false),
+                        fit_text(&painter, &when, w::f(w::T_HINT), right - x - gap, false),
                         w::f(w::T_HINT),
                         p.muted,
                     );
                     let buttons = Rect::from_min_max(pos2(right, r.top() + 9.0), r.max - vec2(9.0, 9.0));
-                    let mut row = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(buttons)
-                            .id_salt(("history_buttons", &c.id))
-                            .layout(egui::Layout::top_down(egui::Align::Max)),
-                    );
                     let state = match (draft, online) {
                         (true, false) => crate::t("В работе · Нет файла клипа"),
                         (true, true) => crate::t("В работе"),
                         (false, true) => crate::t("На диске"),
                         (false, false) => crate::t("Файла нет"),
                     };
-                    row.label(egui::RichText::new(state).font(w::f(w::T_HINT)).color(if online {
-                        p.muted
-                    } else {
-                        p.danger
-                    }));
-                    row.add_space(2.0);
+                    painter.text(
+                        pos2(buttons.right(), r.top() + 20.),
+                        Align2::RIGHT_CENTER,
+                        fit_text(&painter, state, w::f(w::T_HINT), buttons.width(), false),
+                        w::f(w::T_HINT),
+                        if online { p.muted } else { p.danger },
+                    );
+                    let mut row = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(buttons.with_min_y(buttons.bottom() - w::CTL_H))
+                            .id_salt(("history_buttons", &c.id))
+                            .layout(egui::Layout::top_down(egui::Align::Max)),
+                    );
                     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if w::button(ui, p, "✕", Kind::Soft)
                             .on_hover_text(crate::t("Убрать из истории. Файлы и черновики останутся."))

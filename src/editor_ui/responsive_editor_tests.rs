@@ -182,6 +182,51 @@ fn click(ed: &mut EditorUi, width: f32, at: Pos2) -> egui::FullOutput {
 }
 
 #[test]
+fn inspector_slider_and_caption_rows_stay_inside_their_panel() {
+    let mut ed = test_editor();
+    let p = w::palette("dark");
+    let ctx = ed.ctx.clone();
+    w::apply_style(&ctx, &p);
+    ed.sub_style_open = true;
+    ed.e.sub.plate = true;
+    for (width, brightness) in [(240., -100), (280., 0), (344., 100)] {
+        ed.e.look.bright = brightness;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            ui.set_width(width);
+            ed.tool_look(ui, &p);
+            ed.sub_style(ui, &p);
+            assert!(ui.min_rect().width() <= width + 1., "width {width}, {:?}", ui.min_rect());
+        }).textures_delta.clear();
+    }
+}
+
+#[test]
+fn inspector_custom_colour_wheel_shares_the_last_row() {
+    let ctx = egui::Context::default();
+    let count = paint::COLORS.len() + 1;
+    for width in [158., 170., 200., 208., 256.] {
+        ctx.run_ui(RawInput::default(), |ui| {
+            ui.set_width(width);
+            ui.horizontal_wrapped(|ui| {
+                tools::swatch_grid(ui, count);
+                let mut row = 0.;
+                for i in 0..count {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(28.), Sense::hover());
+                    if i == count - 1 {
+                        assert_eq!(r.top(), row, "orphan wheel at width {width}");
+                    }
+                    row = r.top();
+                }
+            });
+        }).textures_delta.clear();
+    }
+}
+
+#[test]
 fn inline_board_has_one_view_local_history_and_safe_escape() {
     let mut ed = test_editor();
     ed.e.path.clear(); // Never address an actual decoder or a real file.
@@ -333,6 +378,76 @@ fn escape_dismisses_one_layer_at_a_time_in_the_full_editor() {
     frame(&mut ed, width, key(false));
     frame(&mut ed, width, key(true));
     assert!(!ed.full_window());
+}
+
+#[test]
+fn cut_duration_matches_the_applied_range_and_restore_survives_reflow() {
+    use crate::i18n::{self, Language};
+    for language in [Language::Ru, Language::En] {
+        i18n::set(language);
+        for width in [320., 680., 1178., 1360.] {
+            let mut ed = test_editor();
+            ed.e.a = 1.5;
+            ed.e.b = 9.967;
+            ed.player.pos = 8.53;
+            let pending = ed.range_at(ed.player.pos, true);
+            assert!((pending.t0 - 7.).abs() < 1e-6);
+            assert!((pending.t1 - pending.t0 - 1.467).abs() < 1e-6);
+            let end = ed.range_at(ed.e.b, true);
+            assert!((end.t1 - end.t0 - 0.5).abs() < 1e-6);
+            let view = frame(&mut ed, width, vec![]);
+            let duration = w::time_label(1.467, 3);
+            let cut = locate(&view.shapes, &duration).expect("duration without hover");
+            let button = ed.ctx.read_response(ed.timeline_tools.keys[0].unwrap()).unwrap();
+            assert!(button.rect.contains(cut) && button.rect.right() <= width);
+            frame(&mut ed, width, vec![Input::PointerMoved(cut)]);
+            assert!(ed.e.ranges.is_empty());
+            click(&mut ed, width, cut);
+            assert_eq!(ed.e.ranges.as_slice(), &[pending]);
+            let view = frame(&mut ed, width, vec![]);
+            let undo = locate(&view.shapes, crate::t("Вернуть кусок")).expect("restore after cut");
+            click(&mut ed, width, undo);
+            assert!(ed.e.ranges.is_empty() && ed.time_sel.is_none());
+        }
+    }
+    i18n::set(Language::Ru);
+}
+
+#[test]
+fn ruler_centres_the_ink_on_each_tick_and_keeps_both_ends_visible() {
+    let mut ed = test_editor();
+    let ctx = ed.ctx.clone();
+    let p = w::palette("light");
+    for width in [360., 704.] {
+        for (zoom, start) in [(1., 0.), (2., 5.)] {
+            ed.timeline_zoom = zoom;
+            ed.timeline_start = start;
+            let mut origin = Pos2::ZERO;
+            let mut view = ctx.run_ui(RawInput::default(), |ui| {
+                origin = ui.next_widget_position();
+                ed.timeline_with_ruler(ui, &p, width, None);
+            });
+            view.textures_delta.clear();
+            let mut ticks = Vec::new();
+            let mut right = origin.x;
+            for item in &view.shapes {
+                let Shape::Text(line) = &item.shape else { continue };
+                let ink = line.galley.mesh_bounds.translate(line.pos.to_vec2());
+                if ink.center().y > origin.y + 12. { continue; }
+                let Some(t) = w::parse_time(&line.galley.job.text) else { continue };
+                let tick = origin.x + 8. + (width - 16.) * ((t - start) * zoom / ed.e.dur) as f32;
+                assert!(ink.left() >= right && ink.right() <= origin.x + width, "{ink:?}");
+                if t > start && t < ed.e.dur {
+                    assert!((ink.center().x - tick).abs() <= 1., "time {t}: {ink:?}, tick {tick}");
+                }
+                right = ink.right() + w::GAP_XS - 0.5;
+                ticks.push(t);
+            }
+            assert!(ticks.len() >= 3);
+            assert_eq!(ticks.first(), Some(&start));
+            assert_eq!(ticks.last(), Some(&ed.e.dur));
+        }
+    }
 }
 
 #[test]

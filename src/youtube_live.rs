@@ -17,6 +17,15 @@ pub fn is(login: &str) -> bool {
     login.starts_with(PREFIX)
 }
 
+/// Stored YouTube identifiers remain valid metadata, even in publishing builds.
+pub(crate) fn can_watch(login: &str) -> bool {
+    !cfg!(fc_creator) || !is(login)
+}
+
+pub(crate) fn import_disabled() -> &'static str {
+    crate::t("Импорт с YouTube недоступен. Открой видео с компьютера.")
+}
+
 pub fn slug(login: &str) -> &str {
     login.strip_prefix(PREFIX).unwrap_or(login).trim_start_matches('@')
 }
@@ -224,6 +233,8 @@ fn read_status(login: &str, page: &str) -> R<Option<Status>> {
 }
 
 fn status(login: &str) -> R<Option<Status>> {
+    // All live reads, including HLS, the yt-dlp fallback and chat, start here.
+    if cfg!(fc_creator) { return Err(import_disabled().into()); }
     static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Status)>>> = LazyLock::new(Default::default);
     let login = parse_login(login).ok_or(crate::t("Некорректная ссылка на канал или эфир YouTube"))?;
     {
@@ -512,6 +523,7 @@ pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &st
 }
 
 pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str, &str, bool) + Send + 'static) {
+    if cfg!(fc_creator) { return; }
     std::thread::spawn(move || {
         // A temporary network error shouldn't disable chat for the remainder of an active stream.
         // Leave the loop after normal completion or an access restriction.
@@ -552,6 +564,20 @@ mod tests {
 
     const ID: &str = "AbCd0123456";
 
+    #[cfg(fc_creator)]
+    #[test]
+    fn creator_blocks_all_live_entry_points_and_preserves_channel_ids() {
+        let login = "yt:@Example";
+        assert!(is(login));
+        assert!(!can_watch(login));
+        assert!(can_watch("example") && can_watch("example@kick"));
+        assert_eq!(user_info(login).unwrap_err(), import_disabled());
+        assert_eq!(stream_start(login).unwrap_err(), import_disabled());
+        assert_eq!(live_urls(login, 720).unwrap_err(), import_disabled());
+        assert_eq!(public_chat(login, &AtomicBool::new(false), |_, _, _| panic!()).unwrap_err(), import_disabled());
+    }
+
+    #[cfg(not(fc_creator))]
     #[test]
     #[ignore = "требуются рабочий интернет, действующий публичный эфир Cornell Bird Cams и ffmpeg"]
     fn public_youtube_live_sample() {
@@ -562,6 +588,7 @@ mod tests {
         assert_public_sample(&video.expect("получить видео"), audio.as_deref());
     }
 
+    #[cfg(not(fc_creator))]
     #[test]
     #[ignore = "требуются рабочий интернет и открытый публичный чат эфира Cornell Bird Cams"]
     fn public_youtube_chat_cursor() {

@@ -522,7 +522,7 @@ impl Runner {
                 row.status=Status::Failed;
                 row.release_attempt();
                 row.error=error.clone();
-                let _=self.events.send(Event::Edited{job_id:row.id,superseded:row.superseded,source_id:row.source_id.clone(),stamp:String::new(),result:Err(error),catalog_error:None});
+                let _=self.events.send(Event::Edited{superseded:row.superseded,source_id:row.source_id.clone(),stamp:String::new(),result:Err(error),catalog_error:None});
                 if !self.persist() {break;}
             }
             if !self.warning.is_empty() {break;}
@@ -603,7 +603,7 @@ impl Runner {
             row.error=error.clone();
         }
         crate::diagnostics::record(format_args!("Очередь экспорта | {}",row.status.title()));
-        let _=self.events.send(Event::Edited {job_id:row.id,superseded:row.superseded,source_id:row.source_id.clone(),stamp:done.stamp,result,catalog_error});
+        let _=self.events.send(Event::Edited {superseded:row.superseded,source_id:row.source_id.clone(),stamp:done.stamp,result,catalog_error});
     }
 
     fn completion(&mut self) {

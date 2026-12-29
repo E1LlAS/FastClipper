@@ -63,7 +63,7 @@ pub fn start() {
 pub(crate) fn redact(text: &str) -> String {
     use std::sync::LazyLock;
     static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(\b(?:bearer|basic)\s+|\b(?:oauth|access_token|refresh_token|client_secret|api[_-]?key|password|token|пароль|токен)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&<>"']+)"#).unwrap()
+        regex::Regex::new(r#"(?i)(\b(?:bearer|basic)\s+|\b(?:oauth|access_token|refresh_token|(?:fc_(?:tiktok|google)_)?client_secret|code_verifier|authorization_code|code|api[_-]?key|password|token|пароль|токен)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&<>"']+)"#).unwrap()
     });
     static URL: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?i)\b(?:https?|socks[45]h?|wss?|ftp|file)://[^\s<>"']+"#).unwrap()
@@ -84,6 +84,15 @@ pub(crate) fn redact(text: &str) -> String {
     });
     let text = ACCOUNT.replace_all(&text, "[адрес]");
     PATH.replace_all(&text, "[путь]").into_owned()
+}
+
+#[test]
+fn oauth_diagnostics_hide_the_code_verifier_and_token_fields() {
+    let raw = r#"{"code":"fixture-code","code_verifier":"fixture-pkce","access_token":"fixture-grant","refresh_token":"fixture-refresh","client_secret":"fixture-secret"} FC_TIKTOK_CLIENT_SECRET=fixture-server"#;
+    let clean = redact(raw);
+    assert!(!clean.contains("fixture"));
+    assert_eq!(clean.matches("[скрыто]").count(), 6);
+    assert_eq!(redact(&clean), clean);
 }
 
 #[test]

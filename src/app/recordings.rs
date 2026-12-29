@@ -279,11 +279,7 @@ impl App {
                 } else {
                     format!("{date}  ·  {}", v.game)
                 };
-                let title = if v.title.is_empty() {
-                    crate::t("Запись эфира")
-                } else {
-                    &v.title
-                };
+                let title = super::catalog_ui::recording_title(&v.title);
                 let (resp, _) = cards::Card {
                     id: ui.scope_id().with(("recording", &v.id)),
                     title,

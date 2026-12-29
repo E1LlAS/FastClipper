@@ -43,7 +43,12 @@ fn find(d: &Path, depth: u8) -> Option<PathBuf> {
 pub fn exe() -> Option<PathBuf> {
     let exe = crate::ff::imported(EXE);
     if exe.is_file() && let Some(base)=exe.parent() && let Some(found)=find(base,2) { return Some(found); }
-    find(&dir(), 8)
+    find(&dir(), 8).or_else(||{
+        let owned=crate::review::install::tool(EXE)?;
+        let base=owned.parent()?;
+        ["realesr-animevideov3-x2.param","realesr-animevideov3-x2.bin"].iter()
+            .all(|m|base.join("models").join(m).is_file()).then_some(owned)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

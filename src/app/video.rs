@@ -72,11 +72,45 @@ impl State {
         self.changed();
     }
 
+    fn feedback(&self) -> (&'static str, bool) {
+        if let Some(reason) = self.error {
+            return (reason, true);
+        }
+        let hint = match &self.entry {
+            Entry::Invalid(reason) => return (*reason, true),
+            Entry::Empty | Entry::Query if cfg!(fc_creator) => crate::t("Подойдут ссылки на VK Видео, Rutube, Vimeo и другие поддерживаемые площадки."),
+            Entry::Query => crate::t("По названию найдём ролики на YouTube."),
+            Entry::File(_) | Entry::Web(_) => crate::t("Видео можно открыть целиком, найти в нём фразу или нарезать на клипы."),
+            Entry::Vod(_) => crate::t("Клипы из записи эфира появятся в разделе «Клипы»."),
+            _ => crate::t("Подойдут ссылки на YouTube, VK Видео, Rutube и другие сайты."),
+        };
+        (hint, false)
+    }
+
     fn changed(&mut self) {
         self.entry = classify(&self.input);
+        #[cfg(fc_creator)]
+        match &self.entry {
+            Entry::YouTube(_) => self.entry = Entry::Invalid(crate::youtube_live::import_disabled()),
+            Entry::Web(url) if crate::cinema::catalog::title_link(url).is_none() => {
+                if let Err(message) = extra::web_import::extractor(url) {
+                    self.entry = Entry::Invalid(message);
+                }
+            }
+            _ => {}
+        }
         self.results = false;
         self.error = None;
     }
+}
+
+fn video_prompt_bounds(page: Rect, room: Rect, width: f32, fields: f32) -> (Rect, bool) {
+    let art = fields + 52. <= room.height();
+    let height = fields + if art { 52. } else { 0. };
+    let top = (page.center().y - height * 0.5)
+        .clamp(room.top(), (room.bottom() - height).max(room.top()));
+    let left = room.center().x - width * 0.5;
+    (Rect::from_min_size(pos2(left, top), vec2(width, height)), art)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -204,6 +238,15 @@ fn classify(input: &str) -> Entry {
     Entry::Query
 }
 
+// The same field moves from the centred empty state to the results header
+// as soon as a pasted URL is recognised. Keep its caret and focus in both.
+fn video_input_row(
+    ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let row = egui::UiBuilder::new().scope_id(egui::Id::unique("video_input_row"));
+    ui.scope_builder(row, |ui| w::input_row(ui, p, text, hint, buttons)).inner
+}
+
 impl App {
     pub(super) fn show_video_clips(&mut self, kind: usize) {
         self.cinema.visible = false;
@@ -221,7 +264,11 @@ impl App {
             return;
         }
         match self.video.entry.clone() {
-            Entry::Empty => self.video.error = Some(crate::t("Вставь ссылку, введи запрос или выбери файл.")),
+            Entry::Empty => self.video.error = Some(if cfg!(fc_creator) {
+                crate::t("Ссылка на видео или путь к файлу")
+            } else {
+                crate::t("Вставь ссылку, введи запрос или выбери файл.")
+            }),
             Entry::Invalid(msg) => self.video.error = Some(msg),
             Entry::File(file) => {
                 let path = Path::new(&file);
@@ -257,6 +304,8 @@ impl App {
                 if Path::new(text).is_file() {
                     self.video.entry = Entry::File(text.into());
                     self.submit_video(ctx);
+                } else if cfg!(fc_creator) {
+                    self.video.error = Some(crate::t("Вставь прямую ссылку с поддерживаемой площадки или выбери файл с компьютера."));
                 } else if !self.youtube.loading {
                     self.video.results = true;
                     self.youtube.lookup(text, ctx);
@@ -265,35 +314,44 @@ impl App {
         }
     }
 
-    fn video_input(&mut self, ui: &mut Ui, p: &Pal) {
+    fn video_input(&mut self, ui: &mut Ui, p: &Pal, prompt: bool) {
         let (mut go, mut file, mut clear) = (false, false, false);
         let mut pick = std::mem::take(&mut self.desk.pick);
         let text = !self.video.input.is_empty();
-        let action = if crate::cinema::catalog::title_link(&self.video.input).is_some() { crate::t("Открыть в кинотеке") } else { match &self.video.entry {
-            Entry::Empty | Entry::Query if self.youtube.loading => crate::t("Ищу…"),
-            Entry::Empty => crate::t("Открыть"),
-            Entry::Query => crate::t("Найти на YouTube"),
-            Entry::YouTube(_) if self.youtube.loading => crate::t("Проверяю…"),
-            Entry::YouTube(_) if self.youtube.error.is_some() => crate::t("Повторить"),
-            Entry::YouTube(_) if self.youtube.selected().is_some_and(|v| v.live) => {
-                crate::t("Следить за эфиром")
+        let action = if crate::cinema::catalog::title_link(&self.video.input).is_some() {
+            "Открыть в кинотеке"
+        } else {
+            match &self.video.entry {
+                Entry::Empty | Entry::Query if self.youtube.loading => "Ищу…",
+                Entry::Empty | Entry::Query if cfg!(fc_creator) => "Открыть",
+                Entry::Empty => "Открыть",
+                Entry::Query => "Найти на YouTube",
+                Entry::YouTube(_) if self.youtube.loading => "Проверяю…",
+                Entry::YouTube(_) if self.youtube.error.is_some() => "Повторить",
+                Entry::YouTube(_) if self.youtube.selected().is_some_and(|v| v.live) => "Следить за эфиром",
+                _ => "Разобрать видео",
             }
-            _ => crate::t("Разобрать видео"),
-        }};
+        };
         let enabled =
             !self.youtube.loading && !matches!(self.video.entry, Entry::Empty | Entry::Invalid(_));
-        let hint = if ui.available_width() < 740. {
+        let hint = if cfg!(fc_creator) {
+            crate::t("Ссылка на видео или путь к файлу")
+        } else if ui.available_width() < 740. {
             crate::t("Ссылка, название или путь к файлу")
         } else {
             crate::t("Ссылка на видео, название или путь к файлу")
         };
-        let r = w::input_row(ui, p, &mut self.video.input, hint, |ui| {
-            if text {go = w::button_dim(ui, p, action, Kind::Accent, enabled, false).clicked() && enabled;}
-            file = w::button(ui, p, "Выбрать файл", if text {Kind::Soft}else{Kind::Accent})
+        let compact_file = text && ui.available_width() < w::button_width(ui, action)
+            + w::button_width(ui, "Выбрать файл") + w::CTL_H + 3. * ui.spacing().item_spacing.x + 168.;
+        let r = video_input_row(ui, p, &mut self.video.input, hint, |ui| {
+            if text {
+                go = w::button_dim(ui, p, action, Kind::Accent, enabled, false).clicked() && enabled;
+            }
+            file = w::button_compact(ui, p, "Выбрать файл", if text { Kind::Soft } else { Kind::Accent }, compact_file)
                 .on_hover_text(crate::t("Открыть видео с компьютера"))
                 .clicked();
             if text {
-                clear = w::clear_button(ui, p, "Очистить поле и закрыть результаты").clicked();
+                clear = w::clear_button(ui, p, crate::t("Очистить поле и закрыть результаты")).clicked();
             }
         });
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -324,19 +382,18 @@ impl App {
         if go || enter {
             self.submit_video(ui.ctx());
         }
-        if let Some(msg) = self.video.error.or(match &self.video.entry {
-            Entry::Invalid(reason) => Some(*reason),
-            _ => None,
-        }) {
-            ui.label(
-                egui::RichText::new(msg)
-                    .font(w::f(w::T_HINT))
-                    .color(p.danger),
-            );
+        let (message, error) = self.video.feedback();
+        if prompt || error {
+            let text = egui::RichText::new(message)
+                .font(w::f(w::T_HINT))
+                .color(if error { p.danger } else { p.muted });
+            let align = if prompt { egui::Align::Center } else { egui::Align::Min };
+            ui.add(egui::Label::new(text).wrap().halign(align));
         }
     }
 
     pub(super) fn tab_video(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
+        let page = ui.available_rect_before_wrap();
         let mut mode = usize::from(self.cinema.visible);
         if w::seg(ui,p,"video_modes",&["Видео и файлы", "Фильмы и сериалы"],&mut mode) {
             self.cinema.visible = mode==1;
@@ -361,57 +418,36 @@ impl App {
             .any(|c| Filter::All.includes(c));
         let start = !self.video.results && !has_videos;
         if start {
-            let frame = ui.available_rect_before_wrap();
-            let size = vec2((frame.width() - 24.).min(820.), 200.);
+            // The input needs more width than a regular empty-state button.
+            // Match the editor's icon, title and spacing while keeping the
+            // prompt centred on the page even with the mode selector above it.
+            let room = ui.available_rect_before_wrap();
+            let width = (room.width() - 24.).clamp(1., 820.);
+            let title = crate::t("Из какого видео сделать клип?");
+            let measure = |s: &str, font| ui.painter().layout(s.into(), font, p.text, width).size().y;
+            let fields = measure(title, w::fb(w::T_TITLE)) + 14. + w::CTL_H
+                + 6. + measure(self.video.feedback().0, w::f(w::T_HINT));
+            let (bounds, art) = video_prompt_bounds(page, room, width, fields);
             let mut input = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("video_start")
-                    .max_rect(Rect::from_center_size(frame.center(), size))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                    .max_rect(bounds)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
             );
-            input.vertical_centered(|ui| {
-                let (r, mark) = ui.allocate_exact_size(vec2(44., 44.), Sense::hover());
-                if p.glass {
-                    w::icon_hover_for(ui, r.center(), '\u{e8c2}', 34., p.muted, mark.id, mark.hovered());
-                } else {
-                    ui.painter().circle_filled(r.center(), 22., p.accent);
-                    let tint = w::accent_glyph_ink(p, p.on_accent, p.accent, true);
-                    let c=r.center();
-                    let paint=ui.painter();
-                    let stroke=egui::Stroke::new(1.7,tint);
-                    let body=Rect::from_center_size(c+vec2(0.,3.5),vec2(18.,11.));
-                    paint.rect_stroke(body,2,stroke,egui::StrokeKind::Middle);
-                    let t = w::symbol_phase(ui, mark.id.with("slate"), mark.hovered());
-                    let arm = egui::emath::Rot2::from_angle(-0.41 * (4. * t * (1. - t)).powi(2));
-                    let hinge = c + vec2(-8.3, -1.7);
-                    let offset = arm * vec2(0.7, 3.3);
-                    let a = hinge - offset;
-                    let b = a + arm * vec2(17., -4.);
-                    paint.add(egui::Shape::closed_line(vec![a,b,b+offset,a+offset],stroke));
-                    for x in [0.2,0.5,0.8] {
-                        let top=a+(b-a)*x;
-                        paint.line_segment([top,top+offset+arm*vec2(2.,-0.45)],stroke);
-                    }
-                }
-                w::title(ui, p, crate::t("Из какого видео сделать клип?"), w::T_TITLE);
-            });
-            input.add_space(w::GAP_S);
-            self.video_input(&mut input, p);
-            if self.video.error.is_none() && !matches!(self.video.entry, Entry::Invalid(_)) {
-                input.vertical_centered(|ui| {
-                    w::label(ui,p,match self.video.entry {
-                        Entry::Query => crate::t("По названию найдём ролики на YouTube."),
-                        Entry::File(_) | Entry::Web(_) => crate::t("Видео можно открыть целиком, найти в нём фразу или нарезать на клипы."),
-                        Entry::Vod(_) => crate::t("Клипы из записи эфира появятся в разделе «Клипы»."),
-                        _ => crate::t("Подойдут ссылки на YouTube, VK Видео, Rutube и другие сайты."),
-                    },w::T_HINT,true);
-                });
+            input.spacing_mut().item_spacing.y = 6.;
+            if art {
+                let (r, _) = input.allocate_exact_size(vec2(40., 40.), Sense::hover());
+                w::icon(&input, r.center(), '\u{e8c2}', 40., p.muted);
+                input.add_space(6.);
             }
-            ui.allocate_rect(frame, Sense::hover());
+            w::title(&mut input, p, title, w::T_TITLE);
+            input.add_space(w::GAP_S);
+            self.video_input(&mut input, p, true);
+            ui.allocate_rect(room, Sense::hover());
             return;
         }
 
-        self.video_input(ui, p);
+        self.video_input(ui, p, false);
         if self.video.results {
             ui.horizontal(|ui| {
                 if w::button(
@@ -484,6 +520,63 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_input_keeps_focus_when_results_open_and_close() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        let mut text = String::new();
+        for (frame, prompt) in [true, false, true].into_iter().enumerate() {
+            ctx.run_ui(Default::default(), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().id_salt(("video", prompt)), |ui| {
+                    if prompt { ui.label("Video"); }
+                    let field = video_input_row(ui, &p, &mut text, "", |ui| {
+                        if !prompt { ui.label("Clear"); }
+                    });
+                    if frame == 0 { field.request_focus(); } else { assert!(field.has_focus()); }
+                });
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn prompt_is_centred_on_the_page_and_clears_the_mode_selector() {
+        for (size, fields) in [
+            (vec2(1036., 534.), 82.),
+            (vec2(590., 386.), 104.),
+            (vec2(476., 190.), 82.),
+            (vec2(476., 156.), 102.),
+        ] {
+            let page = Rect::from_min_size(pos2(32., 78.), size);
+            let mut room = page;
+            room.min.y += w::CTL_H + 2. * w::GAP_S;
+            let (prompt, art) = video_prompt_bounds(page, room, (size.x - 24.).min(820.), fields);
+            assert!(room.contains_rect(prompt));
+            assert_eq!(prompt.center().x, page.center().x);
+            assert_eq!(art, room.height() >= fields + 52.);
+            if size.y >= 386. {
+                assert_eq!(prompt.center(), page.center());
+            }
+        }
+    }
+
+    #[cfg(fc_creator)]
+    #[test]
+    fn creator_paste_never_starts_preview_but_local_and_supported_imports_remain() {
+        let mut state = State::default();
+        for value in ["youtu.be/DemoTest_01", "https://youtube.com/shorts/DemoTest_01",
+            "https://r1.googlevideo.com/videoplayback", "https://example.org/embed"] {
+            state.set_input(value.to_string());
+            assert!(matches!(state.entry, Entry::Invalid(_)) && !state.results, "{value}");
+        }
+        state.set_input(r"C:\Videos\youtube.com\demo.mp4".into());
+        assert!(matches!(state.entry, Entry::File(_)));
+        state.set_input("vkvideo.ru/video-99_8".into());
+        assert!(matches!(state.entry, Entry::Web(_)));
+        state.set_input("https://twitch.tv/videos/123456".into());
+        assert!(matches!(state.entry, Entry::Vod(_)));
+    }
     #[test]
     fn typed_names_paths_and_links_have_distinct_routes() {
         assert_eq!(classify("   "), Entry::Empty);

@@ -6,6 +6,8 @@ use egui::{Event, Key, Modifiers, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod reset;
+
 const CTRL:u8=2;
 const SHIFT:u8=4;
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -130,10 +132,43 @@ impl Bindings{
         Ok(())
     }
 }
+// A literal key and the same key with modifiers must share the same glyph.
+// Normal arrow buttons are navigation actions and get a different icon/ink.
+fn key_button(ui: &mut Ui, p: &Pal, title: &str, width: f32, listening: bool) -> egui::Response {
+    let Some(arrow @ ('←' | '→' | '↑' | '↓')) = title.chars().last() else {
+        return w::button_exact(ui, p, title, if listening { Kind::Accent } else { Kind::Soft }, width);
+    };
+    let (prefix, symbol) = title.split_at(title.len() - arrow.len_utf8());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, w::CTL_H), egui::Sense::click());
+    w::paint_named_button_frame(ui, p, rect, &response, title, Kind::Soft, true);
+    if ui.is_rect_visible(rect) {
+        let center = w::painted_rect(ui, p, &response, rect).center();
+        let line = ui.painter().layout_no_wrap(prefix.into(), w::fb(w::T_TEXT), p.text);
+        let icon_size = 16.;
+        let text_width = line.size().x + if prefix.is_empty() { 0. } else { 2. };
+        let x = center.x - (text_width + icon_size) * 0.5;
+        if !prefix.is_empty() {
+            let y = w::label_top(ui.painter(), &line, center.y);
+            ui.painter().galley(egui::pos2(x, y), line, p.text);
+        }
+        let at = egui::pos2(center.x + text_width * 0.5, center.y);
+        w::icon(ui, at, w::icon_parts(symbol).0.unwrap_or(arrow), icon_size, p.text);
+    }
+    response
+}
+
 #[derive(Default)]
-pub(crate) struct Picker {listen:Option<Action>,warning:String}
+pub(crate) struct Picker {
+    listen: Option<Action>,
+    warning: String,
+    reset: reset::Reset,
+}
 impl Picker{
-    pub fn cancel(&mut self){ self.listen=None; }
+    pub fn cancel(&mut self) {
+        self.listen = None;
+        self.warning.clear();
+        self.reset = reset::Reset::default();
+    }
     pub fn render(&mut self,ui:&mut Ui,p:&Pal,b:&mut Bindings,global:Option<(u32,u32)>,obs_tip:Option<String>)->bool {
         let mut obs=false;
         if let Some(act)=self.listen {
@@ -156,17 +191,31 @@ impl Picker{
                 }}
             }
         }
+        self.sync_reset(ui, b);
         ui.horizontal_wrapped(|ui|{
-            if w::button(ui,p,"По умолчанию",Kind::Soft).on_hover_text(crate::t("Сбросить все сочетания редактора")).clicked(){
-                self.listen=None;
-                if let Some(c)=global.and_then(|(k,m)|Bindings::default().global_conflict(k,m)){
-                    self.warning=crate::tf!("Глобальная клавиша OBS занята командой «{c}». Измени её в настройках OBS.");
-                }else{*b=Bindings::default();self.warning.clear();}
-            }
+            self.reset_button(ui, p, b);
             if w::button(ui,p,"Глобальная клавиша OBS",Kind::Soft).clicked(){obs=true;}
             w::label(ui,p,obs_tip.as_deref().unwrap_or(crate::t("Отключена")),w::T_HINT,true);
         });
+        self.reset_details(ui, p, b, global);
+        if self.listen.is_none()&&!self.warning.is_empty(){w::wrap(ui,p,&self.warning,w::T_HINT,false);}
         w::wrap(ui,p,crate::t("Остальные сочетания работают только в редакторе. Нажми на клавишу и введи новое сочетание. Esc отменяет ввод."),w::T_HINT,true);
+        // All three groups share their column edges. Reserve room for Clear
+        // even on unassigned rows and for the listening prompt before capture.
+        let gap = w::GAP_L;
+        let widest = Action::ALL.iter().map(|act| {
+            ui.painter().layout_no_wrap(act.title().into(), w::f(w::T_TEXT), p.text).size().x.ceil()
+        }).fold(0., f32::max);
+        let key_width = Action::ALL.iter()
+            .filter_map(|&act| b.chord(act))
+            .map(|chord| w::button_width(ui, &chord.text()))
+            .fold(148., f32::max)
+            .max(w::button_width(ui, crate::t("Нажми клавиши…")))
+            .max(w::button_width(ui, crate::t("Не назначено")));
+        let clear_width = w::button_width(ui, "Снять");
+        let room = ui.available_width() - key_width - clear_width - gap * 2.;
+        let stacked = room < widest;
+        let label_width = room.min(w::FORM_LABEL.max(widest));
         for &act in Action::ALL {
             if act==Action::Play || act==Action::In || act==Action::Save {
                 ui.add_space(7.);
@@ -175,25 +224,62 @@ impl Picker{
             }
             let listening=self.listen==Some(act);
             let current=b.chord(act);
+            if stacked {
+                w::wrap(ui, p, act.title(), w::T_TEXT, false);
+            }
             ui.horizontal_wrapped(|ui|{
-                let width=(ui.available_width()-222.).clamp(150.,348.);
-                ui.allocate_ui(egui::vec2(width,w::CTL_H),|ui|{ui.horizontal_centered(|ui|{w::label(ui,p,act.title(),w::T_TEXT,false);});});
+                ui.spacing_mut().item_spacing.x = gap;
+                if !stacked {
+                    w::form_label(ui, p, act.title(), label_width, false);
+                }
                 let title=if listening{crate::t("Нажми клавиши…").to_string()}else{current.as_ref().map_or_else(||crate::t("Не назначено").into(),Chord::text)};
-                if w::button_exact(ui,p,&title,if listening{Kind::Accent}else{Kind::Soft},147.).clicked(){
-                    self.listen=if listening{None}else{Some(act)};self.warning.clear();
+                if key_button(ui, p, &title, key_width, listening).clicked(){
+                    self.cancel();
+                    self.listen=if listening{None}else{Some(act)};
                 }
                 if current.is_some() && w::button(ui,p,"Снять",Kind::Ghost).on_hover_text(crate::t("Отключить сочетание")).clicked(){
-                    b.0.insert(act.id().into(),None);self.listen=None;self.warning.clear();
+                    self.cancel();
+                    b.0.insert(act.id().into(),None);
                 }
             });
             if listening && !self.warning.is_empty(){w::wrap(ui,p,&self.warning,w::T_HINT,false);}
         }
-        if self.listen.is_none()&&!self.warning.is_empty(){w::wrap(ui,p,&self.warning,w::T_HINT,false);}
         obs
     }
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn shortcut_buttons_share_columns_across_groups_and_locales() {
+        for language in [crate::i18n::Language::En, crate::i18n::Language::Ru] {
+            crate::i18n::set(language);
+            let ctx = egui::Context::default();
+            w::setup_fonts(&ctx);
+            let p = w::palette("dark");
+            let mut shortcuts = Bindings::default();
+            let mut picker = Picker::default();
+            for width in [760., 548., 324.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2200.))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    picker.render(ui, &p, &mut shortcuts, None, None);
+                });
+                out.textures_delta.clear();
+                let clear = w::test_button_rects(&ctx, "Снять");
+                assert_eq!(clear.len(), Action::ALL.len());
+                for r in &clear {
+                    assert!((r.left() - clear[0].left()).abs() < 0.6 && r.right() <= width + 1.);
+                }
+                let first = w::test_button_rect(&ctx, "I").unwrap();
+                for key in ["O", "Ctrl+S", "F11"] {
+                    let r = w::test_button_rect(&ctx, key).unwrap();
+                    assert!((first.left() - r.left()).abs() < 0.6 && first.width() == r.width());
+                }
+            }
+        }
+    }
     #[test]fn no_conflicts_default_and_remaps_persist(){
         let mut b=Bindings::default();
         for &a in Action::ALL{let(k,m)=a.initial();assert_eq!(b.matching(k,m),Some(a));}

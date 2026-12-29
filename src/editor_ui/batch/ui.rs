@@ -54,7 +54,7 @@ fn settings_ui(ui:&mut Ui,p:&Pal,settings:&mut Settings) {
         let (name,_,mb,_)=subs::MODELS[settings.model];
         w::wrap(ui,p,crate::tf!("Речь · {name} ({mb} МБ) · {}. Используются установленные модели.",crate::t(subs::LANGS[settings.language].0)),w::T_HINT,true);
     }
-    if f.visual {w::wrap(ui,p,crate::tf!("Проверка 18+ · {}. Перед публикацией проверь готовые области в черновике.",settings.depth.label()),w::T_HINT,true);}
+    if f.visual {w::wrap(ui,p,crate::tf!("Проверка 18+ · {}. Перед экспортом проверь готовые области в черновике.",settings.depth.label()),w::T_HINT,true);}
     w::title(ui,p,crate::t("Параметры экспорта"),w::T_TEXT);
     ui.horizontal_wrapped(|ui|{
         field(ui,p,&mut f.resolution,crate::t("Разрешение"));
@@ -180,7 +180,7 @@ impl Batch {
                 } else if self.configured {
                     w::modal_footer_space(ui,&[crate::t("Подготовить и проверить"),crate::t("Отмена")])
                 } else {
-                    w::modal_footer_space(ui,&[crate::t("Сохранить черновики"),crate::t("Повторить отправку"),crate::t("Изменить параметры"),crate::t("Закрыть")])
+                    w::modal_footer_space(ui,&[crate::t("Сохранить черновики"),crate::t("Повторить экспорт"),crate::t("Изменить параметры"),crate::t("Закрыть")])
                 };
                 w::modal_scroll((bounds.y-70.-footer).max(90.)).id_salt(("batch_body",self.configured))
                     .auto_shrink([false,true]).show(ui,|ui|{
@@ -228,7 +228,7 @@ impl Batch {
                             let send=!self.pending_mask_review() && self.list.iter().any(|r|r.include && r.output.as_ref().is_some_and(|x|!x.sent));
                             if ui.add_enabled_ui(save,|ui|w::button(ui,p,"Сохранить черновики",Kind::Soft)).inner.clicked(){self.save(ctx);}
                             let retry=self.list.iter().any(|r|r.include && r.output.as_ref().is_some_and(|x|!x.queue_error.is_empty()));
-                            let label=if retry {crate::t("Повторить отправку")} else {crate::t("В очередь экспорта")};
+                            let label=if retry {crate::t("Повторить экспорт")} else {crate::t("В очередь экспорта")};
                             if ui.add_enabled_ui(send,|ui|w::button(ui,p,label,Kind::Accent)).inner.clicked(){self.submit(editor);}
                             if w::button(ui,p,"Изменить параметры",Kind::Soft).clicked(){self.clear();self.configured=true;}
                         }

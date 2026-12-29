@@ -22,6 +22,7 @@ pub(crate) fn network_report() -> String {
             "GitHub (ffmpeg, yt-dlp, обновления)",
             "https://github.com/".into(),
         ),
+        #[cfg(not(fc_creator))]
         ("YouTube (фоновые видео)", "https://www.youtube.com/".into()),
         ("Kick", "https://kick.com/".into()),
     ];

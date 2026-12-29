@@ -46,6 +46,11 @@ pub(crate) fn t(key: &str) -> &str {
     if !english() || key.is_ascii() {
         return key;
     }
+    english_label(key)
+}
+
+/// Read a known application's catalog entry, independent of the UI locale.
+pub(crate) fn english_label(key: &str) -> &str {
     CATALOG.get(key).map_or(key, String::as_str)
 }
 

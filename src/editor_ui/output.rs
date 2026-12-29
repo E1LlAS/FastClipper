@@ -1,4 +1,4 @@
-//! Настройки экспорта, постановка в очередь и результат публикации.
+//! Настройки экспорта, постановка в очередь и результат сохранения.
 use super::*;
 
 impl EditorUi {
@@ -99,7 +99,7 @@ impl EditorUi {
 
     /// The queue has already performed the single catalog write off the UI
     /// thread. Never retry that write here or duplicate a committed clip.
-    pub(crate) fn finish_publication(
+    pub(crate) fn finish_export_result(
         &mut self,
         result: Result<RenderedClip, String>,
         error: Option<std::io::Error>,
@@ -225,7 +225,6 @@ impl EditorUi {
     }
 
     pub(super) fn output_controls_inner(&mut self, ui: &mut Ui, p: &Pal, include_director: bool) {
-        ui.add_space(4.0);
         if self.exporting.is_none() {
             if include_director && !self.director.running() {
                 self.director_row(ui, p);
@@ -265,7 +264,7 @@ impl EditorUi {
             let clip_id = self.clip.as_ref().map(|c| c.id.as_str()).unwrap_or_default();
             let (copy, queued) = ui
                 .push_id(("editor_copy_clip", clip_id), |ui| {
-                    w::clipboard_button(ui, p, crate::t("Скопировать"), !desc.is_empty(), false, || {
+                    w::clipboard_button(ui, p, "Скопировать", !desc.is_empty(), false, || {
                         Some(desc.to_owned())
                     })
                 })
@@ -446,10 +445,13 @@ impl EditorUi {
         } else {
             w::lerp(p.field, w::lerp(p.field, p.ok, 0.22), k)
         };
+        let back = if self.from_desktop { "К проекту" } else { "К списку клипов" };
+        let pair = w::button_width(ui, "В папке") + w::button_width(ui, back);
+        let pad = if ui.available_width() < pair + 3. * w::GAP_S { w::GAP_XS } else { w::GAP_S };
         egui::Frame::new()
             .fill(result_color)
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(8)
+            .inner_margin(egui::Margin::symmetric(pad as i8, w::GAP_S as i8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let saved;
@@ -459,13 +461,18 @@ impl EditorUi {
                 } else if let Some(state) = problem_title {
                     state
                 } else if file.is_some() {
-                    (crate::t("Есть несохранённые правки"), p.muted)
+                    (crate::t("После экспорта были правки"), p.muted)
                 } else {
-                    (crate::t("Клип ещё не сохранён"), p.muted)
+                    (crate::t("Клип ещё не экспортирован"), p.muted)
                 };
                 ui.label(egui::RichText::new(text).font(w::fb(w::T_TEXT)).color(col));
                 ui.horizontal_wrapped(|ui| {
-                    if btn_if(ui, p, crate::t("В папке"), Kind::Soft, file.is_some())
+                    let spare = ui.available_width() - pair;
+                    let compact = spare < w::GAP_XS;
+                    if !compact {
+                        ui.spacing_mut().item_spacing.x = spare.min(w::GAP_S);
+                    }
+                    if btn_if(ui, p, "В папке", Kind::Soft, file.is_some())
                         .on_hover_text(crate::t("Открыть папку с сохранённым клипом"))
                         .clicked()
                     {
@@ -474,16 +481,7 @@ impl EditorUi {
                             None => self.say(crate::t("Сначала экспортируй клип.")),
                         }
                     }
-                    if w::button(
-                        ui,
-                        p,
-                        if self.from_desktop {
-                            "К проекту"
-                        } else {
-                            "К списку клипов"
-                        },
-                        Kind::Soft,
-                    )
+                    if w::button_compact(ui, p, back, Kind::Soft, compact)
                     .on_hover_text(crate::t("Вернуться к клипам и сохранить незавершённые правки"))
                     .clicked()
                     {
@@ -567,8 +565,8 @@ impl EditorUi {
         }
     }
 
-    /// Keep a receipt for each export. A single MP4 has exactly one ticket.
-    pub(super) fn submit_export(&mut self, req: crate::export_queue::Request) -> Result<Option<u64>, String> {
+    /// Retain the queue receipt for each output until it is acknowledged.
+    fn submit_export(&mut self, req: crate::export_queue::Request) -> Result<(), String> {
         if self.pending_exports.iter().any(|(id, stamp, _)| id == &req.clip.id && stamp == &req.stamp) {
             return Err(crate::t("Передаю этот клип в очередь…").into());
         }
@@ -577,10 +575,6 @@ impl EditorUi {
         let (id, stamp) = (req.clip.id.clone(), req.stamp.clone());
         let paired = req.paired;
         let tickets = self.eng.exports.submit(req.jobs())?;
-        let single = match tickets.as_slice() {
-            [ticket] => Some(ticket.id),
-            _ => None,
-        };
         for ticket in tickets {
             self.pending_exports.push((id.clone(), stamp.clone(), ticket));
         }
@@ -589,7 +583,7 @@ impl EditorUi {
         } else {
             crate::t("Передаю клип в очередь…")
         });
-        Ok(single)
+        Ok(())
     }
 
     pub(crate) fn export_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
@@ -620,7 +614,6 @@ impl EditorUi {
                 }
                 Ok(()) => {} // A faster completion/error event takes precedence.
                 Err(error) => {
-                    self.share_failed(job, error.clone());
                     self.eng.emit(Event::Notice(Notice::Error(error)));
                 }
             }

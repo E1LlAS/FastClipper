@@ -181,7 +181,7 @@ impl EditorUi {
         ui.horizontal_wrapped(|ui| {
             let model = subs::MODELS[self.sub_quality].0;
             let (action, hint) = if self.sub_busy {
-                (crate::t("Остановить"), crate::t("Прервать распознавание"))
+                ("Остановить", crate::t("Прервать распознавание"))
             } else if !store::neural() {
                 (crate::t("Включить нейросети"), crate::t("Открыть настройки нейросетей"))
             } else if !w::speech_ready(ui, model) {
@@ -191,7 +191,7 @@ impl EditorUi {
                     (crate::t("Настроить TinyASR"), crate::t("Открыть настройки и установить TinyASR"))
                 }
             } else {
-                (crate::t("Распознать речь"), crate::t("Распознать речь в выбранном отрезке и расставить фразы по времени"))
+                ("Распознать речь", crate::t("Распознать речь в выбранном отрезке и расставить фразы по времени"))
             };
             if w::button(ui, p, action, Kind::Accent).on_hover_text(hint).clicked() {
                 // Recheck on click in case an external runtime changed since the UI probe.
@@ -319,49 +319,10 @@ impl EditorUi {
     /// Вид субтитров: шрифт, цвет, размер, анимация. Стоит в панели «Субтитры» между распознаванием и списком фраз,
     /// сворачивается кликом по заголовку, чтобы список фраз был ближе.
     pub(super) fn sub_style(&mut self, ui: &mut Ui, p: &Pal) {
-        let total = ui.available_width();
-        // Reserve the original glyph's advance so the caption and its hit target stay put.
-        let arrow = if self.sub_style_open {
-            '\u{e136}'
-        } else {
-            '\u{e13a}'
-        };
-        let format = egui::TextFormat {
-            font_id: w::fb(w::T_TEXT),
-            color: p.muted,
-            ..Default::default()
-        };
-        let width = ui
-            .painter()
-            .layout_no_wrap(arrow.to_string(), format.font_id.clone(), p.muted)
-            .size()
-            .x;
-        let mut head = egui::text::LayoutJob::default();
-        head.append(
-            &arrow.to_string(),
-            0.,
-            egui::TextFormat {
-                color: Color32::TRANSPARENT,
-                ..format.clone()
-            },
-        );
-        head.append(crate::t("  Вид субтитров"), 0., format);
-        let hr = ui
-            .add(egui::Label::new(head).sense(Sense::click()))
-            .on_hover_text(crate::t("Шрифт, цвет, размер и анимация субтитров. Клик сворачивает блок"));
-        w::icon_hover_for(
-            ui,
-            hr.rect.left_center() + vec2(width * 0.5, 0.),
-            arrow,
-            w::T_TEXT,
-            p.muted,
-            hr.id,
-            hr.enabled() && (hr.hovered() || hr.has_focus()),
-        );
-        if hr.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if hr.clicked() {
+        if frame_ui::section(ui, p, crate::t("  Вид субтитров").trim(), "", self.sub_style_open)
+            .on_hover_text(crate::t("Шрифт, цвет, размер и анимация субтитров. Клик сворачивает блок"))
+            .clicked()
+        {
             self.sub_style_open = !self.sub_style_open;
         }
         if !self.sub_style_open {
@@ -375,16 +336,12 @@ impl EditorUi {
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(10),
             |ui| {
-                let inner = total - 20.0;
+                let inner = ui.available_width();
                 ui.set_width(inner);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let lw = 82.0;
-                let cw = (inner - lw - 8.0).max(90.0);
-                let lab = |ui: &mut Ui, t: &str| {
-                    let (r, _) = ui.allocate_exact_size(vec2(lw, 28.0), Sense::hover());
-                    ui.painter()
-                        .text(r.left_center(), Align2::LEFT_CENTER, t, w::f(w::T_TEXT), p.muted);
-                };
+                let cw = (inner - lw - ui.spacing().item_spacing.x).max(60.);
+                let lab = |ui: &mut Ui, t: &str| w::form_label(ui, p, t, lw, true);
                 ui.horizontal(|ui| {
                     lab(ui, crate::t("Шрифт"));
                     font_picker(ui, p, "subfont", &mut self.e.sub.font, cw);
@@ -394,7 +351,7 @@ impl EditorUi {
                     lab(ui, crate::t("Цвет"));
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                            tools::swatch_grid(ui, paint::COLORS.len() + 1);
                             for c in paint::COLORS {
                                 if swatch(ui, p, c.1, self.e.sub.color == c.0, c.0).clicked() {
                                     self.e.sub.color = c.0.into();
@@ -409,7 +366,7 @@ impl EditorUi {
                 });
                 ui.horizontal(|ui| {
                     lab(ui, crate::t("Размер"));
-                    ui.spacing_mut().slider_width = (cw - 52.0).max(60.0);
+                    tools::fit_value_slider(ui, 0.);
                     crate::w::number(
                         ui,
                         egui::Slider::new(&mut self.e.sub.size, 14.0..=220.0).max_decimals(0),
@@ -420,6 +377,7 @@ impl EditorUi {
                     egui::ComboBox::from_id_salt("subanim")
                         .selected_text(crate::t(&self.e.sub.anim))
                         .width(cw)
+                        .truncate()
                         .show_combo(ui, |ui| {
                             for a in SUB_ANIMS {
                                 ui.fc_value(&mut self.e.sub.anim, a.to_string(), crate::t(a));
@@ -430,7 +388,7 @@ impl EditorUi {
                     lab(ui, crate::t("Подсветка"));
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                            tools::swatch_grid(ui, paint::COLORS.len());
                             for c in paint::COLORS.iter().filter(|c| c.0 != "Чёрный") {
                                 if swatch(ui, p, c.1, self.e.sub.hi == c.0, c.0).clicked() {
                                     self.e.sub.hi = c.0.into();
@@ -468,7 +426,7 @@ impl EditorUi {
                         lab(ui, crate::t("Фон"));
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(2., 2.);
+                                tools::swatch_grid(ui, paint::COLORS.len() + 1);
                                 for &(name, color) in paint::COLORS {
                                     if swatch(ui, p, color, s.plate_color == name, name).clicked() {
                                         s.plate_color = name.into();
@@ -482,14 +440,14 @@ impl EditorUi {
                         });
                     });
                     for (title, v, max) in [
-                        (crate::t("Плотность"), &mut s.plate_alpha, 100),
-                        (crate::t("По ширине"), &mut s.pad_x, 120),
-                        (crate::t("По высоте"), &mut s.pad_y, 90),
-                        (crate::t("Углы"), &mut s.radius, 100),
+                        ("Плотность", &mut s.plate_alpha, 100),
+                        ("По ширине", &mut s.pad_x, 120),
+                        ("По высоте", &mut s.pad_y, 90),
+                        ("Углы", &mut s.radius, 100),
                     ] {
                         ui.horizontal(|ui| {
                             lab(ui, title);
-                            ui.spacing_mut().slider_width = (cw - 58.).max(60.);
+                            tools::fit_value_slider(ui, 0.);
                             crate::w::number(
                                 ui,
                                 egui::Slider::new(v, 0..=max).suffix(if title == "Плотность" {

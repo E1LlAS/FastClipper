@@ -396,13 +396,9 @@ impl Board {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
-            let play = if self.player.playing {
-                crate::t("Пауза")
-            } else {
-                crate::t("Смотреть")
-            };
+            let play = if self.player.playing { "Пауза" } else { "Смотреть" };
             if w::button_compact(ui, p, play, Kind::Accent, true)
-                .on_hover_text(keys.hint(KeyAction::Play, play))
+                .on_hover_text(keys.hint(KeyAction::Play, crate::t(play)))
                 .clicked()
             {
                 *cmd = Some(Cmd::Play);

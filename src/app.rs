@@ -44,13 +44,14 @@ const HISTORY_TAB: usize = 6;
 pub(crate) const VIDEO_LIST: usize = 2;
 pub const TABS: &[&str] = &["Клипы", "Редактор", "Записи", "Видео", "Рабочий стол", "Настройки", "История"];
 const TAB_ORDER: &[usize] = &[0, 2, DESKTOP_TAB, VIDEO_TAB, 1, HISTORY_TAB];
+const WORKSPACE_TOP_GAP: f32 = 8.;
 
 pub(crate) fn library_tab(home: &str) -> usize {
     if matches!(home, "YouTube" | "Фильмы") { VIDEO_TAB } else { 0 }
 }
 
-/// Страницы настроек в переключателе. Журнал (страница 2) открывается кнопкой внизу настроек.
-const PAGES: &[&str] = &["Сохранение", "Эфир", "Внешний вид", "Нейросети", "Программа", "Нагрузка", "Хранилище", "OBS Studio", "Горячие клавиши"];
+/// Labels indexed by stable page ID. The visible order lives in settings::NAV.
+const PAGES: [&str; 9] = ["Сохранение", "Эфир", "Внешний вид", "Программа", "Нейросети", "Нагрузка", "Хранилище", "OBS Studio", "Горячие клавиши"];
 
 #[test]
 fn settings_tabs_have_distinct_bundled_icons() {
@@ -58,7 +59,7 @@ fn settings_tabs_have_distinct_bundled_icons() {
 
     let font = FontRef::try_from_slice(include_bytes!("../assets/Phosphor.ttf")).unwrap();
     let mut matched = HashSet::new();
-    for &title in PAGES {
+    for &title in &PAGES {
         let icon = w::icon_for(title).expect(title);
         assert!(matched.insert(icon) && font.glyph_id(icon).0 != 0, "{title}: {icon}");
     }
@@ -392,6 +393,9 @@ fn friendly(t: String) -> String {
         return t;
     }
     let pct = t.rsplit_once("… ").map(|x| x.1).filter(|s| s.ends_with('%')).map(|s| format!(" {s}")).unwrap_or_default();
+    if cfg!(fc_creator) && t.contains("yt-dlp") {
+        return t;
+    }
     if t.starts_with("Скачиваю yt-dlp") {
         return crate::tf!("Готовлю работу с YouTube, один раз…{pct}");
     }
@@ -508,6 +512,7 @@ mod qa;
 mod components;
 mod settings;
 mod dialogs;
+mod uninstall;
 mod review_ui;
 mod clip_thumb;
 
@@ -583,8 +588,8 @@ pub struct App {
     transcript_dlg: Option<crate::transcript::Dialog>,
     activity: crate::transcript::Studio,
     extend_dlg: Option<crate::extend::Dialog>,
-    /// Открыто окно удаления программы; внутри галочки: настройки, инструменты, клипы.
-    confirm_uninstall: Option<[bool; 3]>,
+    /// Cleanup choices and any pending cover backup belong to one dialog only.
+    confirm_uninstall: Option<uninstall::Dialog>,
     vod_login: String,
     vods: Vec<Vod>,
     vod_covers: recordings::Covers,
@@ -754,7 +759,7 @@ impl App {
             transcript_dlg: None,
             activity: Default::default(),
             extend_dlg: None,
-            confirm_uninstall: std::env::var("FC_UNINSTALL").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| [true, true, false]),
+            confirm_uninstall: std::env::var("FC_UNINSTALL").ok().filter(|_| std::env::var("FC_TEST").is_ok()).map(|_| uninstall::Dialog::default()),
             vod_login: first,
             vods: vec![],
             vod_covers: Default::default(),
@@ -812,7 +817,6 @@ impl App {
         app.token_state.0 = app.token_text();
         // обновления проверяются один раз при запуске, в фоне; в режиме самопроверки сеть не трогаем
         if std::env::var("FC_TEST").is_err() {
-            app.editor.start_publications();
             if let Some(message)=crate::update::previous_attempt(){app.say_hint(message);}
             app.check_for_update(false);
         }
@@ -994,43 +998,61 @@ impl App {
         }
         let hide = minimal || streamer_overlay || TABS[self.tab] == "Редактор";
         let compactness=w::glide(ui,Id::unique("side_hide"),f32::from(hide),0.17);
-        // Reserve the header before laying out the streamer drawer.
+        // The weather starts at the root of the native window. Reserve the
+        // workspace fill here, then set its geometry after the panels lay out.
+        // This leaves a single continuous field behind all the actual controls.
+        let snow = !editing_full && p.festive && self.cfg(|c| c.winter_snow && !c.logo_calm);
+        let winter_background = if snow {
+            let painter = ui.ctx().layer_painter(ui.layer_id());
+            let window = ui.ctx().content_rect();
+            painter.rect_filled(window, 0, p.bg);
+            let slot = painter.add(egui::Shape::Noop);
+            w::winter::page(ui, now, p.dark);
+            Some((painter, slot))
+        } else {
+            w::winter::suspend(ui.ctx());
+            None
+        };
+        let chrome = if snow { egui::Color32::TRANSPARENT } else { p.bg };
+        // Both workspace cards use the space left by this frame's header and footer.
         if !editing_full {
-            self.main_navigation(ui,&p,now,streamer_overlay);
-            if !p.festive { self.sidebar(ui,&p,now,compactness); }
+            self.main_navigation(ui,&p,now,streamer_overlay,chrome);
             if self.editor.stale_layout_status(&self.status) { self.status.clear(); }
-            self.statusbar(ui, &p, minimal || self.tab==1);
+            self.statusbar(ui, &p, minimal || self.tab==1, snow);
         } else {
             // The hidden header must not hold an old clip, decoder or cursor gesture.
             self.last_clip_at = None;
             crate::logo::suspend_main(ui.ctx());
         }
         let margin=if editing_full {egui::Margin::ZERO}else{egui::Margin { left: 16, right: 16, top: 0, bottom: 6 }};
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(margin)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(chrome).inner_margin(margin)).show(ui, |ui| {
             if p.glass {
                 w::paint_glass_backdrop(ui.painter(), ui.max_rect().expand2(vec2(16.,12.)), &p);
             }
-            let snow=!editing_full && p.festive && self.cfg(|c|c.winter_snow && !c.logo_calm);
-            if !editing_full {
-                let top = if snow { w::winter::space(ui) } else { 8. };
-                ui.add_space(top);
-            }
-            // One continuous sill across both columns. The snow, the first
-            // streamer and the content all use this frame's geometry.
+            if !editing_full { ui.add_space(WORKSPACE_TOP_GAP); }
             let surface = ui.available_rect_before_wrap();
-            w::paint_main_surface(ui.painter(), surface, &p, 16);
-            if snow { w::winter::ledge(ui, surface, now, p.dark); }
-            let mut rect = surface;
-            if p.festive && !editing_full
-                && let Some((streamers, content)) = winter_columns(surface, compactness)
-            {
-                let mut side = ui.new_child(egui::UiBuilder::new().id_salt("winter-streamers")
-                    .max_rect(streamers).layout(egui::Layout::top_down(egui::Align::Min)));
-                let clip = Rect::from_min_max(surface.min + vec2(1., 9.),
-                    pos2(content.left().min(surface.right()),surface.bottom() - 3.));
-                side.set_clip_rect(ui.clip_rect().intersect(clip));
-                self.streamer_pane(&mut side,&p,now);
-                rect = content;
+            let columns = if editing_full { None } else { workspace_columns(surface, compactness, p.festive) };
+            let rect = columns.map_or(surface, |(_, content)| content);
+            if let Some((painter, slot)) = winter_background {
+                w::winter::ledge(ui, Id::unique("winter_workspace"), surface, 16., 11.);
+                painter.set(slot, egui::epaint::RectShape::new(
+                    surface, 16, p.card, egui::Stroke::new(1., p.border), egui::StrokeKind::Inside,
+                ));
+            } else {
+                // Winter keeps a single ledge across the whole window, even with snow off.
+                w::paint_main_surface(ui.painter(), if p.festive { surface } else { rect }, &p, 16);
+            }
+            if let Some((pane, _)) = columns {
+                let clip = ui.clip_rect().intersect(surface).intersect(pane);
+                if clip.width() > 2. && clip.height() > 6. {
+                    if !p.festive {
+                        w::paint_main_surface(&ui.painter().with_clip_rect(clip), pane, &p, 16);
+                    }
+                    let mut side = ui.new_child(egui::UiBuilder::new().id_salt("workspace-streamers")
+                        .max_rect(pane.shrink(w::GAP_L)).layout(egui::Layout::top_down(egui::Align::Min)));
+                    side.set_clip_rect(clip.shrink2(vec2(1., 3.)));
+                    self.streamer_pane(&mut side,&p,now);
+                }
             }
             self.card_y = (rect.top(), rect.bottom());
             self.card_x = (rect.left(), rect.right());
@@ -1052,18 +1074,21 @@ impl App {
                         self.queue_strip(child, &p);
                     }
                     if self.editor.e.path.is_empty() {
-                        child.add_space(44.);
-                        child.vertical_centered(|ui| {
-                            w::title(ui, &p, crate::t("Открой видео для монтажа"), w::T_TITLE);
-                            ui.add_space(w::GAP_S);
-                            if w::button(ui, &p, "Выбрать видео…", Kind::Accent).clicked()
+                        let button_width = w::button_width(child, "Выбрать видео…")
+                            .max(w::button_width(child, "К списку клипов"))
+                            .max(178.)
+                            .min(child.available_width());
+                        catalog_ui::blank(
+                            child, &p, catalog_ui::Empty::Draft,
+                            crate::t("Открой видео для монтажа"), "", 2. * w::CTL_H + 6., |ui| {
+                            if w::button_exact(ui, &p, "Выбрать видео…", Kind::Accent, button_width).clicked()
                                 && let Some(path) = rfd::FileDialog::new()
                                 .add_filter(crate::t("Видео"), crate::edit::VID_EXT).pick_file()
                                 {
                                 if let Some(file)=path.to_str() { self.open_local_video(file.to_owned()); }
                                 else { self.say_err(crate::t("Имя выбранного файла не удалось прочитать.")); }
                                 }
-                            if w::button(ui, &p, "К списку клипов", Kind::Soft).clicked()
+                            if w::button_exact(ui, &p, "К списку клипов", Kind::Soft, button_width).clicked()
                                 && let Some(clips) = TABS.iter().position(|tab| *tab == "Клипы") { self.go_tab(clips, now); }
                         });
                     } else {
@@ -1108,9 +1133,6 @@ impl App {
         if self.compact_streamers_open { self.compact_streamers(ui,&p,now); }
         self.modals(ui, &p);
         self.editor.export_dialog(ui.ctx(),&p);
-        if let Some(clip) = self.editor.share_dialog(ui.ctx(), &p) {
-            self.open_editor(Some(clip), now);
-        }
         self.editor.batch_dialog(ui.ctx(),&p);
         self.desktop_dialog(ui,&p);
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
@@ -1120,7 +1142,7 @@ impl App {
         if self.export_panel.guard_shutdown(&self.eng.exports,blocked) {
             self.say_hint(crate::t("Выключение отменено. Проверь активные задачи, записи и черновики."));
         }
-        if self.export_panel.show_with_posts(ui.ctx(),&p,&self.eng.exports,Some(&mut self.editor)) {
+        if self.export_panel.show(ui.ctx(), &p, &self.eng.exports) {
             if self.export_shutdown_blocked() || !self.editor.prepare_close() || self.export_shutdown_blocked() {
                 self.say_hint(crate::t("Выключение отменено. Проверь активные задачи, записи и черновики."));
             } else if let Err(message)=crate::export_queue::request_shutdown() {
@@ -1153,32 +1175,11 @@ impl App {
         let recording=!self.eng.recs.lock().unwrap().is_empty();
         self.busy || self.eng.is_busy() || self.eng.exports.blocks_shutdown()
             || self.preferences.state()!=store::PreferenceState::Clean
-            || recording || self.editor.background_jobs_active() || self.editor.has_pending_posts()
+            || recording || self.editor.background_jobs_active()
             || self.update_state==UpdateState::Installing || self.external_jobs_active()
     }
 
     // ---------- левая панель ----------
-
-    fn sidebar(&mut self, ui: &mut Ui, p: &Pal, now: f64, k: f32) {
-        let width = 300.0 * (1.0 - k);
-        if width < 1.0 {
-            return;
-        }
-        egui::Panel::left("side").exact_size(width).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(p.side)).show(ui, |ui| {
-            w::paint_glass_backdrop(ui.painter(), ui.max_rect(), p);
-            // содержимое не сжимается, а уезжает влево вместе с краем панели
-            let full = ui.max_rect();
-            // низ панели стоит на одной линии с низом карточки вкладки, верх кнопки канала — с её верхом
-            let (card_top, card_bottom) = self.card_y;
-            let bottom = if card_bottom > 0.0 { card_bottom } else { full.bottom() - 16.0 };
-            let inner = Rect::from_min_max(pos2(full.right()-284.,full.top()+12.),pos2(full.right()-16.,bottom));
-            let mut side = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-            side.set_clip_rect(full);
-            let gap = card_top - side.cursor().top();
-            side.add_space(if card_top > 0. { gap.max(8.) } else { 8. });
-            self.streamer_pane(&mut side, p, now);
-        });
-    }
 
     fn streamer_pane(&mut self, ui:&mut Ui, p:&Pal, now:f64) {
             // обновление из GitHub: кнопка появляется, только когда вышла версия новее
@@ -1186,7 +1187,7 @@ impl App {
                 self.update_action(ui, p, 268.0);
                 ui.add_space(6.0);
             }
-            let count=self.cfg(|c|c.streamers.len());
+            let count=self.cfg(|c| c.streamers.iter().filter(|s| crate::youtube_live::can_watch(&s.login)).count());
             if count > 1 {
                 self.streamer_header(ui, p);
             } else {
@@ -1200,7 +1201,7 @@ impl App {
         let response=egui::Modal::new(Id::unique("compact_streamers"))
             .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(16))
             .show(ui.ctx(),|ui| {
-                let count=self.cfg(|c|c.streamers.len());
+                let count=self.cfg(|c| c.streamers.iter().filter(|s| crate::youtube_live::can_watch(&s.login)).count());
                 ui.set_width((viewport.x-42.0).clamp(200.0,398.0));
                 ui.set_height((viewport.y-54.0).clamp(210.0, if count == 0 { 350. } else { 524. }));
                 let close=ui.horizontal(|ui|{
@@ -1245,6 +1246,10 @@ impl App {
     }
 
     fn add_streamer(&mut self, login: String) {
+        if !crate::youtube_live::can_watch(&login) {
+            self.say_hint(crate::youtube_live::import_disabled());
+            return;
+        }
         if self.cfg(|c| c.streamers.iter().any(|s| live_options::same_login(&s.login, &login))) {
             self.say_hint(crate::tf!("{login} уже в списке."));
             return;
@@ -1263,7 +1268,7 @@ impl App {
     }
 
     fn watch_all(&mut self, on: bool) {
-        self.set_cfg(|c| c.streamers.iter_mut().for_each(|s| s.watch = on));
+        self.set_cfg(|c| c.streamers.iter_mut().filter(|s| crate::youtube_live::can_watch(&s.login)).for_each(|s| s.watch = on));
         self.eng.sync_watchers();
         if self.cfg(|c| c.streamers.is_empty()) {
             self.say_hint(crate::t("В списке пока нет стримеров."));
@@ -1341,19 +1346,10 @@ impl App {
             }
         };
         let requested: HashSet<String> = ids.into_iter().collect();
-        let publishing = self.editor.post_paths().iter()
-            .map(|path|store::path_key(Path::new(path))).collect::<HashSet<_>>();
-        if !publishing.is_empty() && self.store.lock().unwrap().clips.iter().any(|clip|
-            requested.contains(&clip.id) && clip.files.iter().any(|file|
-                publishing.contains(&store::path_key(Path::new(file))))) {
-            self.say_hint(crate::t("Клип нужен для публикации. Сначала отмени её или убери из раздела «Очередь → Публикации»."));
-            return;
-        }
         let mut keep = self.history.entries.iter().flat_map(|entry| entry.clip.media_references())
             .chain(self.editor.queue.iter().flat_map(Clip::media_references))
             .map(|path| store::path_key(Path::new(path))).collect::<HashSet<_>>();
         keep.extend(protected.iter().map(|p|store::path_key(Path::new(p))));
-        keep.extend(publishing);
         // A selected draft can survive if a different file cannot be deleted.
         // Leave its active assets alone as well as assets of unselected drafts.
         keep.extend(self.editor.retained_media_paths(&HashSet::new()).iter()
@@ -1415,14 +1411,10 @@ impl App {
         else { self.say_hint(format!("{summary} {}", notes.join(" "))); }
     }
 
-    /// Удаляет отмеченное (настройки, инструменты, клипы) и закрывает программу. Вызывается только после подтверждения.
-    fn uninstall(&mut self, pick: [bool; 3]) {
+    /// Only a reviewed, non-empty choice may start cleanup.
+    fn uninstall(&mut self, pick: uninstall::Plan) {
         if let Some(reason)=self.eng.exports.protection_error(){
             self.say_hint(crate::tf!("Очистка отменена. {reason}"));
-            return;
-        }
-        if self.editor.has_pending_posts() || self.editor.share_busy() {
-            self.say_hint(crate::t("Сначала заверши или отмени публикации в очереди."));
             return;
         }
         if self.editor.is_exporting() || self.eng.exports.active_count()>0 || self.eng.exports.is_busy() || self.eng.is_busy() {
@@ -1450,8 +1442,9 @@ impl App {
         self.studio_link.resume();
     }
 
-    fn cleanup_after_save(&mut self, [settings, tools, clips_too]: [bool;3]) {
-        if (settings || tools || clips_too) && let Err(reason) = self.check_media_references() {
+    fn cleanup_after_save(&mut self, pick: uninstall::Plan) {
+        let uninstall::Selection { settings, tools, clips_too } = pick.selection();
+        if let Err(reason) = self.check_media_references() {
             self.say_hint(crate::tf!("Файлы сохранены. {reason}"));
             return;
         }
@@ -1475,6 +1468,12 @@ impl App {
         for clip in referenced_elsewhere { originals.protect_clip_media(clip); }
         for path in self.editor.retained_media_paths(&HashSet::new()) { originals.protect_file(Path::new(&path)); }
         for path in shared_catalog_media(&clips) { originals.protect_file(&path); }
+        // Check the whole selection before processing any clip. Outputs and
+        // catalog paths protect the profile but not their own selected media.
+        let mut profile_only = UninstallOriginals::from_clips(std::iter::empty());
+        for clip in &clips { profile_only.protect_clip_media(clip); }
+        if !out.trim().is_empty() { profile_only.protect_tree(Path::new(&out)); }
+        if !edited.as_os_str().is_empty() { profile_only.protect_tree(&edited); }
         if clips_too {
             let checked = self.store.lock().unwrap().ensure_catalog_removal();
             if let Err(error) = checked {
@@ -1502,24 +1501,11 @@ impl App {
                 return;
             }
         }
-        // These protections apply to settings/tools cleanup even when the
-        // user selected clip removal; that option removed only proven outputs.
-        for clip in &clips { originals.protect_clip_media(clip); }
-        if !out.trim().is_empty() { originals.protect_tree(Path::new(&out)); }
-        if !edited.as_os_str().is_empty() { originals.protect_tree(&edited); }
+        originals.paths.extend(profile_only.paths);
+        originals.roots.extend(profile_only.roots);
         if settings && !originals.protects(&app.join("obs-connection.dat")) &&
             let Err(error)=crate::studio_link::remove_saved_connection(){
             self.say_err(crate::tf!("Настройки OBS не удалены. {} Чтобы сбросить их вручную, открой «OBS Studio» в настройках.",store::disk_hint(&error)));
-            return;
-        }
-        if settings && !originals.protects(&crate::editor_ui::share::history_path()) &&
-            let Err(error)=crate::editor_ui::share::remove_post_history(){
-            self.say_err(crate::tf!("Очередь публикаций не удалена. {}",store::disk_hint(&error)));
-            return;
-        }
-        if settings && !originals.protects(&crate::editor_ui::share::account_path()) &&
-            let Err(error)=crate::editor_ui::share::remove_accounts(){
-            self.say_err(crate::tf!("Аккаунты для публикации не удалены. {}",store::disk_hint(&error)));
             return;
         }
         let cleanup = uninstall_profile_entries(&app, settings, tools, &originals, crate::subs::verified_cached_model);
@@ -1562,6 +1548,10 @@ impl App {
     }
 
     fn start_youtube(&mut self, url: String) {
+        if cfg!(fc_creator) {
+            self.say_hint(crate::youtube_live::import_disabled());
+            return;
+        }
         if self.youtube.selected().is_some_and(|v| v.url == url && v.live) {
             if let Some(login)=crate::youtube_live::parse_login(&url) { self.add_streamer(login); }
             else { self.say_hint(crate::t("Вставь ссылку на эфир в поле «Стримеры».")); }
@@ -1670,16 +1660,38 @@ pub(crate) fn fit_text(pnt: &egui::Painter, text: &str, font: egui::FontId, max_
     "…".into()
 }
 
-// Both columns share a single winter surface. Animate the left content
-// behind a clip, never the snow's floor or its horizontal coordinates.
-fn winter_columns(surface: Rect, hidden: f32) -> Option<(Rect, Rect)> {
-    let width = (300. * (1. - hidden.clamp(0.,1.))).min(surface.width() - 240.);
+const STREAMER_WIDTH: f32 = 300.;
+
+// Keep the controls at their natural width while the entire card slides away.
+// The winter themes share a single surface and a continuous snow ledge.
+fn workspace_columns(surface: Rect, hidden: f32, festive: bool) -> Option<(Rect, Rect)> {
+    let gap = if festive { 0. } else { w::GAP_L };
+    let width = ((STREAMER_WIDTH + gap) * (1. - hidden.clamp(0.,1.))).min(surface.width() - 240.);
     if width < 1. || surface.height() <= 2. * w::GAP_L { return None; }
     let split = surface.left() + width;
     let pane = Rect::from_min_max(
-        pos2(split - 300. + w::GAP_L,surface.top() + w::GAP_L),
-        pos2(split - w::GAP_L,surface.bottom() - w::GAP_L));
+        pos2(split - gap - STREAMER_WIDTH,surface.top()),
+        pos2(split - gap,surface.bottom()));
     Some((pane,Rect::from_min_max(pos2(split,surface.top()),surface.max)))
+}
+
+#[test]
+fn streamer_card_and_library_share_edges_at_every_window_size() {
+    for (width, height) in [(1000., 590.), (1100., 687.5), (1360., 820.), (1920., 1080.)] {
+        let surface=Rect::from_min_max(pos2(16.,62.),pos2(width-16.,height-48.));
+        for hide in [0., 0.25, 0.5, 0.875] {
+            let (pane, content)=workspace_columns(surface,hide,false).unwrap();
+            assert_eq!(pane.y_range(),content.y_range());
+            assert_eq!(pane.shrink(w::GAP_L).width(),268.);
+            assert_eq!(content.left()-pane.right(),w::GAP_L);
+            assert_eq!(content.right(),surface.right());
+            if hide==0. {
+                assert_eq!(pane.left(),surface.left());
+                assert!(content.shrink(w::GAP_L).width() >= 620.);
+            }
+        }
+        assert!(workspace_columns(surface,1.,false).is_none());
+    }
 }
 
 #[test]
@@ -1687,7 +1699,8 @@ fn winter_uses_one_continuous_edge_and_current_frame_alignment() {
     for h in [59.,75.5,124.,208.] {
         let surface=Rect::from_min_max(pos2(16.,54.+h),pos2(1250.,720.));
         for hide in [0.,0.4,0.9] {
-            let (side, content)=winter_columns(surface,hide).unwrap();
+            let (pane, content)=workspace_columns(surface,hide,true).unwrap();
+            let side=pane.shrink(w::GAP_L);
             let inner=content.shrink(w::GAP_L);
             assert_eq!(side.top(),inner.top());
             assert_eq!(side.bottom(),inner.bottom());
@@ -1695,12 +1708,12 @@ fn winter_uses_one_continuous_edge_and_current_frame_alignment() {
             assert_eq!(inner.left()-side.right(),2.*w::GAP_L);
             assert_eq!(surface.right(),content.right());
         }
-        assert!(winter_columns(surface,1.).is_none());
+        assert!(workspace_columns(surface,1.,true).is_none());
     }
 }
 
 fn streamers_use_overlay(width: f32) -> bool {
-    width < 300.0 + 620.0 + 32.0 + 2.0 * w::GAP_L
+    width < STREAMER_WIDTH + w::GAP_L + 620.0 + 32.0 + 2.0 * w::GAP_L
 }
 
 #[test]
@@ -1725,7 +1738,10 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
     let mut activated = false;
     let full = ui.available_width();
     let fixed: f32 = cols.iter().map(|c| c.1).sum();
-    let (gutter, margin) = if p.glass { (20., 43.) } else { (10., 24.) };
+    // Include both outer insets and the text padding so the first date
+    // and the last duration have equal clearance from the row edges.
+    let gutter = if p.glass { 20. } else { 10. };
+    let margin = 12. + 2. * gutter + 4. - 8.;
     let flex = (full - fixed - margin).max(120.);
     let cw = |c: &(&str, f32)| if c.1 == 0.0 { flex } else { c.1 };
     let (outer, _) = ui.allocate_exact_size(vec2(full, h.max(100.0)), Sense::hover());
@@ -1735,11 +1751,14 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
         w::empty(&mut inner,p,if id=="vods" {'\u{e792}'}else{'\u{e2f2}'},empty,"");
         return false;
     }
+    if p.festive && id == "vods" {
+        w::winter::ledge(ui, ui.scope_id().with(("table", id)), outer, 14., 5.);
+    }
     let (hr, _) = inner.allocate_exact_size(vec2(outer.width() - 12.0, 32.0), Sense::hover());
     cards::table_heading(&mut inner, p, hr);
     let mut x = hr.left() + gutter;
     for (k, c) in cols.iter().enumerate() {
-        let (tx, align) = if p.glass && k + 1 == cols.len() {
+        let (tx, align) = if k + 1 == cols.len() {
             (x + cw(c) - 8., Align2::RIGHT_CENTER)
         } else { (x + 4., Align2::LEFT_CENTER) };
         inner.painter().text(pos2(tx, hr.center().y), align, c.0, w::fb(w::T_HINT), p.muted);
@@ -1748,6 +1767,7 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show_rows(&mut inner, 38.0, rows.len(), |ui, range| {
         for i in range {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let on = sel.as_deref() == Some(ids[i].as_str());
             let secondary = if p.glass {
                 cards::table_row(ui, p, &resp, on, i + 1 == rows.len()).secondary
@@ -1765,12 +1785,16 @@ fn simple_table(ui: &mut Ui, p: &Pal, id: &str, cols: &[(&str, f32)], rows: &[Ve
                 let title = p.glass && c.1 == 0.;
                 let font = if title { w::fb(w::T_TEXT) } else { w::f(w::T_TEXT) };
                 let ink = if title { p.text } else { secondary };
-                let text = fit_text(ui.painter(), raw, font.clone(), cell.width()-4.0, false);
+                let text = if c.1 == 0. {
+                    cards::clip_title(ui.painter(), raw, font.clone(), cell.width() - 4.)
+                } else {
+                    fit_text(ui.painter(), raw, font.clone(), cell.width() - 4., false)
+                };
                 if text != *raw && ui.rect_contains_pointer(cell) {
                     resp.clone().on_hover_text(raw);
                 }
                 let g = ui.painter().layout_no_wrap(text, font, ink);
-                let tx = if p.glass && k + 1 == cols.len() { cell.right() - g.size().x } else { cell.left() + 4. };
+                let tx = if k + 1 == cols.len() { cell.right() - g.size().x } else { cell.left() + 4. };
                 ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).galley(pos2(tx, cell.center().y - g.size().y / 2.), g, ink);
                 x += cw(c);
             }

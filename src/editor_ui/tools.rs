@@ -1,6 +1,32 @@
 //! Инструменты выделения, надписей, внешнего вида и времени.
 use super::*;
 
+/// Reserve a stable value column, including the sign or percent suffix.
+/// Call inside the row so the minimum field width stays local to the slider.
+pub(super) fn fit_value_slider(ui: &mut Ui, after: f32) {
+    let room = ui.available_rect_before_wrap().width() - after;
+    let spacing = ui.spacing_mut();
+    spacing.interact_size.x = spacing.interact_size.x.max(60.);
+    spacing.slider_width = (room - spacing.interact_size.x - spacing.item_spacing.x).max(36.);
+}
+
+/// A separate stepper already shows the number. Wrap the rail if it gets too short.
+pub(super) fn fit_plain_slider(ui: &mut Ui) {
+    if ui.available_rect_before_wrap().width() < 48. {
+        ui.end_row();
+    }
+    ui.spacing_mut().slider_width = ui.available_rect_before_wrap().width().max(48.);
+}
+
+/// Balance wrapped rows so the custom colour wheel isn't stranded on its own.
+pub(super) fn swatch_grid(ui: &mut Ui, count: usize) {
+    let room = (ui.available_width() - 1.).max(28.);
+    let capacity = (room / 28.).floor() as usize;
+    let columns = count.div_ceil(count.div_ceil(capacity)).max(2);
+    let gap = ((room - 28. * columns as f32) / (columns - 1) as f32).clamp(0., 8.);
+    ui.spacing_mut().item_spacing = vec2(gap, 2.);
+}
+
 impl EditorUi {
     pub(super) fn tool_rects(&mut self, ui: &mut Ui, p: &Pal) {
         if ui
@@ -91,7 +117,7 @@ impl EditorUi {
             crate::tf!("Сверху вниз: {}.{sd}", parts.join(", "))
         };
         if self.e.rects.len() > 1 {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let top = ui.next_widget_position();
                 w::form_label(ui, p, "Доля в клипе", TOOL_LABEL, true);
                 ui.interact(
@@ -105,13 +131,13 @@ impl EditorUi {
                     self.e.set_share(self.e.active, v);
                 }
                 let mut s = v as f32;
-                ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
+                fit_plain_slider(ui);
                 if crate::w::number(ui, egui::Slider::new(&mut s, 10.0..=90.0).show_value(false)).changed() {
                     self.e.set_share(self.e.active, s as f64);
                 }
             });
         }
-        ui.horizontal(|ui| {
+        {
             let a = self.e.active.min(self.e.rects.len() - 1);
             let mut free = self.e.rects[a].free;
             if w::check(ui, p, &mut free, "Менять ширину и высоту отдельно").on_hover_text(crate::t("Потяни за сторону рамки на исходнике. Уголки меняют оба размера. По краям можно оставить чёрные поля или размыть фон.")).changed() {
@@ -123,7 +149,7 @@ impl EditorUi {
                     self.make_blur();
                 }
             }
-        });
+        }
     }
 
     pub(super) fn tool_texts(&mut self, ui: &mut Ui, p: &Pal) {
@@ -152,7 +178,7 @@ impl EditorUi {
         let mut clicked = false;
         let editing = sel_text.is_some();
         let r = w::input_row(ui, p, &mut self.text_input, "Текст надписи", |ui| {
-            let label = if editing { crate::t("Новая") } else { crate::t("Добавить") };
+            let label = if editing { "Новая" } else { "Добавить" };
             clicked = w::button(ui, p, label, Kind::Accent)
                 .on_hover_text(if editing {
                     crate::t("Начать другую надпись. Текущая уже в клипе.")
@@ -187,9 +213,10 @@ impl EditorUi {
         if sel_text.is_some() {
             w::line(ui, p);
         }
+        let label_w = 64.;
         ui.horizontal(|ui| {
-            w::form_label(ui, p, "Шрифт", 72., true);
-            let width = (ui.available_width() - 2. * (w::CTL_H + 4. + ui.spacing().item_spacing.x)).max(88.);
+            w::form_label(ui, p, "Шрифт", label_w, true);
+            let width = (ui.available_width() - 2. * (w::CTL_H + 4. + ui.spacing().item_spacing.x)).max(48.);
             if font_picker(ui, p, "tfont", &mut self.text_font, width)
                 && let Some(i) = sel_text {
                 self.e.texts[i].font = self.text_font.clone();
@@ -199,12 +226,12 @@ impl EditorUi {
             }
         });
         ui.horizontal(|ui| {
-            w::form_label(ui, p, "Цвет", 72., true);
+            w::form_label(ui, p, "Цвет", label_w, true);
             // кружки, как у субтитров: двенадцать названий в ряд не помещались и уходили за край.
             // В узкой колонке кружки переносятся на вторую строку под первой, а не под подписью
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    swatch_grid(ui, paint::COLORS.len() + 1);
                     for (k, c) in paint::COLORS.iter().enumerate() {
                         if swatch(ui, p, c.1, self.text_hex.is_none() && self.text_color == k, c.0).clicked()
                         {
@@ -232,8 +259,8 @@ impl EditorUi {
             });
         });
         ui.horizontal(|ui| {
-            w::form_label(ui, p, "Размер", 72., true);
-            ui.spacing_mut().slider_width = (ui.available_width()-65.).clamp(50.,210.);
+            w::form_label(ui, p, "Размер", label_w, true);
+            fit_value_slider(ui, 0.);
             if crate::w::number(ui,egui::Slider::new(&mut self.text_size, 30.0..=180.0).max_decimals(0))
                 .on_hover_text(crate::t("Длинные надписи переносятся по словам. Если места мало, шрифт временно уменьшается. Сократи текст, чтобы вернуть выбранный размер."))
                 .changed()
@@ -242,10 +269,11 @@ impl EditorUi {
                 }
         });
         ui.horizontal(|ui| {
-            w::form_label(ui, p, "Начало", 72., true);
+            w::form_label(ui, p, "Начало", label_w, true);
             egui::ComboBox::from_id_salt("tanim")
                 .selected_text(crate::t(TEXT_ANIMS[self.text_anim]))
-                .width(170.0)
+                .width(ui.available_width())
+                .truncate()
                 .show_combo(ui, |ui| {
                     for (k, a) in TEXT_ANIMS.iter().enumerate() {
                         if ui.fc_value(&mut self.text_anim, k, crate::t(a)).changed()
@@ -256,10 +284,11 @@ impl EditorUi {
                 });
         });
         ui.horizontal(|ui| {
-            w::form_label(ui, p, "Уход", 72., true);
+            w::form_label(ui, p, "Уход", label_w, true);
             egui::ComboBox::from_id_salt("text_out")
                 .selected_text(crate::t(edit::TEXT_OUTS[self.text_out]))
-                .width(170.0)
+                .width(ui.available_width())
+                .truncate()
                 .show_combo(ui, |ui| {
                     for (k, a) in edit::TEXT_OUTS.iter().enumerate() {
                         if ui.fc_value(&mut self.text_out, k, crate::t(a)).changed()
@@ -424,8 +453,15 @@ impl EditorUi {
         match self.time_sel {
             Some(TimeSel::Range(i)) if i < self.e.ranges.len() => {
                 let mut r = self.e.ranges[i].clone();
+                let mut gone = false;
                 if r.cut {
-                    w::label(ui, p, crate::t("Вырезано"), w::T_TEXT, false);
+                    // In the narrow layout the inspector replaces the transport after a cut.
+                    ui.horizontal_wrapped(|ui| {
+                        w::label(ui, p, crate::t("Вырезано"), w::T_TEXT, false);
+                        gone = w::button(ui, p, "Вернуть кусок", Kind::Soft)
+                            .on_hover_text(crate::t("Вернуть этот кусок как в исходнике: клавиша Delete"))
+                            .clicked();
+                    });
                     w::wrap(ui, p, crate::t("Этот участок исчезнет вместе со звуком."), w::T_HINT, true);
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -471,8 +507,9 @@ impl EditorUi {
                     let hi = (r.t1 - gap).max(r.t0);
                     w::stepper(ui, p, &mut r.t0, 0.1, lo, hi, 2, crate::t(" с"));
                     let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
-                    if w::button_compact(ui, p, "Здесь", Kind::Soft, compact)
+                    if w::button_dim(ui, p, "Здесь", Kind::Soft, here <= hi, compact)
                         .on_hover_text(crate::t("Кусок начнётся там, где сейчас стоит просмотр"))
+                        .on_disabled_hover_text(crate::t("Перемести курсор воспроизведения ближе к началу фрагмента."))
                         .clicked()
                         && here <= hi
                     {
@@ -486,15 +523,15 @@ impl EditorUi {
                     let hi = (self.e.dur - self.e.a).max(span).max(r.t1);
                     w::stepper(ui, p, &mut r.t1, 0.1, lo, hi, 2, crate::t(" с"));
                     let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
-                    if w::button_compact(ui, p, "Здесь", Kind::Soft, compact)
+                    if w::button_dim(ui, p, "Здесь", Kind::Soft, here >= lo, compact)
                         .on_hover_text(crate::t("Кусок закончится там, где сейчас стоит просмотр"))
+                        .on_disabled_hover_text(crate::t("Перемести курсор воспроизведения ближе к концу фрагмента."))
                         .clicked()
                         && here >= lo
                     {
                         r.t1 = here;
                     }
                 });
-                let mut gone = false;
                 ui.horizontal_wrapped(|ui| {
                     if w::button(
                         ui,
@@ -515,7 +552,7 @@ impl EditorUi {
                         }
                         self.audition_end = Some((self.e.a + r.t1 + 1.5).min(self.e.b));
                     }
-                    if w::button(ui, p, "Удалить", Kind::Danger)
+                    if !r.cut && w::button(ui, p, "Удалить", Kind::Danger)
                         .on_hover_text(crate::t("Вернуть этот кусок как в исходнике: клавиша Delete"))
                         .clicked()
                     {
@@ -559,7 +596,7 @@ impl EditorUi {
                 ui.horizontal_wrapped(|ui| {
                     w::form_label(ui, p, "Громкость", TOOL_LABEL, true);
                     let mut v = (m.vol * 100.0).round();
-                    ui.spacing_mut().slider_width = (ui.available_width() - 8.0).clamp(50.0, 160.0);
+                    fit_value_slider(ui, 0.);
                     if crate::w::number(
                         ui,
                         egui::Slider::new(&mut v, 0.0..=200.0)
@@ -658,11 +695,10 @@ impl EditorUi {
     /// «Картинка»: цвет всего клипа и сглаживание кожи на вебке. Видно сразу в «Что получится».
     pub(super) fn tool_look(&mut self, ui: &mut Ui, p: &Pal) {
         let lw = (ui.available_width() * 0.39).clamp(102., 118.);
-        ui.spacing_mut().slider_width = (ui.available_width() - lw - 74.).clamp(48., 260.);
         ui.horizontal(|ui| {
             w::title(ui, p, crate::t("Цвет"), w::T_HEAD);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if btn_if(ui, p, crate::t("Сбросить"), Kind::Soft, self.e.look.color_on())
+                if btn_if(ui, p, "Сбросить", Kind::Soft, self.e.look.color_on())
                     .on_hover_text(crate::t("Вернуть цвет как в исходнике"))
                     .clicked()
                 {
@@ -688,6 +724,7 @@ impl EditorUi {
         ] {
             ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, name, lw, false);
+                fit_value_slider(ui, 0.);
                 crate::w::number(
                     ui,
                     egui::Slider::new(v, -100..=100).custom_formatter(|x, _| {
@@ -719,12 +756,14 @@ impl EditorUi {
         ui.add_enabled_ui(on, |ui| {
             ui.horizontal(|ui| {
                 w::form_label(ui, p, "Сила", lw, !on);
+                fit_value_slider(ui, 0.);
                 crate::w::number(ui, egui::Slider::new(&mut self.e.look.skin_k, 0..=100));
             });
         });
     }
 
     pub(super) fn tool_sdvg(&mut self, ui: &mut Ui, p: &Pal) {
+        let field_w = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             w::label(ui, p, crate::t("Фоновое видео"), w::T_TEXT, false);
             let mut on = self.e.sdvg;
@@ -749,10 +788,10 @@ impl EditorUi {
                 .map(|s| media_label(Path::new(s), true))
                 .unwrap_or(crate::t("видео пока нет").into());
             let mut pick = None;
-            let cw = (ui.available_width() - 16.0).clamp(140.0, 220.0);
             egui::ComboBox::from_id_salt("stock")
                 .selected_text(cur)
-                .width(cw)
+                .width(field_w)
+                .truncate()
                 .show_combo(ui, |ui| {
                     for f in &self.stock_files {
                         if ui
@@ -805,7 +844,7 @@ impl EditorUi {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("stockdl").selected_text(crate::t(extra::STOCK_TOPICS[self.stock_dl])).width(190.0).show_combo(ui, |ui| {
+            egui::ComboBox::from_id_salt("stockdl").selected_text(crate::t(extra::STOCK_TOPICS[self.stock_dl])).width(field_w).truncate().show_combo(ui, |ui| {
                 for (i, &topic) in extra::STOCK_TOPICS.iter().enumerate() {
                     ui.fc_value(&mut self.stock_dl, i, crate::t(topic));
                 }
@@ -867,14 +906,16 @@ impl EditorUi {
                 crate::app::open_path(&folder(&self.store, "стоки").to_string_lossy());
             }
         });
+        let label_w = 64.;
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, crate::t("Где"), w::T_TEXT, true);
+            w::form_label(ui, p, "Где", label_w, true);
             let mut i = self.e.sdvg_top as usize;
-            if w::seg(ui, p, "sdvgpos", &["Снизу", "Сверху"], &mut i) {
+            if w::seg_padded(ui, p, "sdvgpos", &["Снизу", "Сверху"], &mut i, 8.) {
                 self.e.sdvg_top = i == 1;
                 self.e.refit();
             }
-            if w::button(ui, p, "По центру", Kind::Soft)
+            let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "По центру");
+            if w::button_compact(ui, p, "По центру", Kind::Soft, compact)
                 .on_hover_text(crate::t("Показать середину фонового видео"))
                 .clicked()
             {
@@ -882,9 +923,9 @@ impl EditorUi {
             }
         });
         ui.horizontal(|ui| {
-            w::label(ui, p, crate::t("Высота"), w::T_TEXT, true);
+            w::form_label(ui, p, "Высота", label_w, true);
             let mut h = self.e.stock_height() as f32 * 100.0 / 1920.0;
-            ui.spacing_mut().slider_width = (ui.available_width() - 76.0).clamp(60.0, 180.0);
+            fit_value_slider(ui, 0.);
             if crate::w::number(
                 ui,
                 egui::Slider::new(&mut h, 25.0..=50.0).suffix("%").max_decimals(0),
@@ -899,7 +940,11 @@ impl EditorUi {
             ui,
             p,
             crate::t("Снизу или сверху клипа идёт залипательное видео: паркур, чистка ковров и т. п."),
-            crate::t("Видео можно двигать мышью в окне «Что получится»: тяни, чтобы выбрать, какая его часть видна. Если перетащить на другую половину клипа, оно переедет наверх или вниз. Видео крутится по кругу, звук остаётся от стрима. «Скачать видео» берёт ролик без авторских прав с YouTube (первые 4 минуты, за 15–45 секунд), каждый раз новый. «Набор» скачивает по ролику каждой темы, три сразу."),
+            if cfg!(fc_creator) {
+                crate::t("Тяни видео в окне «Что получится», чтобы выбрать видимую область. Видео повторяется, звук остаётся от стрима. Автор и лицензия сохраняются рядом с файлом.")
+            } else {
+                crate::t("Видео можно двигать мышью в окне «Что получится»: тяни, чтобы выбрать, какая его часть видна. Если перетащить на другую половину клипа, оно переедет наверх или вниз. Видео крутится по кругу, звук остаётся от стрима. «Скачать видео» берёт ролик без авторских прав с YouTube (первые 4 минуты, за 15–45 секунд), каждый раз новый. «Набор» скачивает по ролику каждой темы, три сразу.")
+            },
         );
     }
 }

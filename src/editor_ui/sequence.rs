@@ -556,22 +556,21 @@ impl Board {
                         paint.rect_filled(b, 5, bg);
                         paint.rect_stroke(b, 5, Stroke::new(1., p.card), StrokeKind::Inside);
                     }
-                    if b.width() > 32. {
-                        let text = paint.with_clip_rect(b.shrink(7.).intersect(ui.clip_rect()));
-                        text.text(
-                            b.left_center() + vec2(11., -8.),
-                            Align2::LEFT_CENTER,
-                            part.name(),
-                            w::fb(13.),
-                            fg,
-                        );
-                        text.text(
-                            b.left_center() + vec2(11., 9.),
-                            Align2::LEFT_CENTER,
-                            crate::tf!("{:.2} с", sec(part.len)),
-                            w::f(11.),
-                            fg,
-                        );
+                    let visible = b.intersect(ui.clip_rect());
+                    if visible.width() > 32. {
+                        let area = visible.shrink2(vec2(11., 5.));
+                        let text = paint.with_clip_rect(area);
+                        let mut name = egui::text::LayoutJob::simple_singleline(part.name(), w::fb(13.), fg);
+                        name.wrap = egui::text::TextWrapping::truncate_at_width(area.width());
+                        let name = text.layout_job(name);
+                        let duration = text.layout_no_wrap(crate::tf!("{:.2} с", sec(part.len)), w::f(11.), fg);
+                        let two_lines = duration.size().x <= area.width();
+                        let y = b.center().y - if two_lines { 8. } else { 0. };
+                        text.galley(pos2(area.left(), w::label_top(&text, &name, y)), name, fg);
+                        if two_lines {
+                            let y = w::label_top(&text, &duration, b.center().y + 9.);
+                            text.galley(pos2(area.left(), y), duration, fg);
+                        }
                     }
                     if selected && b.width() > 19. {
                         for left in [true, false] {
@@ -588,11 +587,12 @@ impl Board {
                     }
                 }
                 let cx = x(self.line.cursor).clamp(r.left() + 1., r.right() - 1.);
+                let pin = pos2(cx, r.top() + 16.);
                 paint.line_segment(
-                    [pos2(cx, r.top()), pos2(cx, r.bottom())],
+                    [pin, pos2(cx, r.bottom())],
                     Stroke::new(2., p.danger),
                 );
-                paint.circle_filled(pos2(cx, r.top() + 4.), 4., p.danger);
+                paint.circle_filled(pin, 3., p.danger);
                 if edge.is_some() || self.grab.is_some() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }

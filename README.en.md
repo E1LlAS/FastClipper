@@ -10,8 +10,14 @@
   <a href="README.md"><img src="docs/img/111/ru.svg" width="82" height="44" alt="Рус — Читать на русском"></a>
 </p>
 <p align="center">
-  <a href="docs/guide.en.md">Get started</a> · <a href="docs/CHANGELOG.md#1112">Version 1.1.1.2 (RU)</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
+  <a href="docs/guide.en.md">Get started</a> · <a href="docs/CHANGELOG.md#1113">Version 1.1.1.3 (RU)</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
+
+<p>If you do not have FFmpeg, select <b>Download video tools</b> during setup or under <b>Settings → App</b>. FastClipper installs FFmpeg, FFprobe, FFplay and yt-dlp in its own profile. Basic editing works without AI models.</p>
+
+<p>Try a video from your PC first. Click <b>Open file</b>, then choose <b>Full recording → Open in editor</b>. Trim the video and click <b>Export MP4</b>. To find the finished file, open <b>Queue</b> and click <b>Show in folder</b>.</p>
+
+<p>For a YouTube video, paste the link in <b>Video → Videos and files</b>. For a past Twitch or Kick stream, open <b>Recordings</b>.</p>
 
 <p>
   <a href="docs/img/live-clips.webp">

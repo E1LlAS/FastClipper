@@ -21,7 +21,7 @@ pub const T_TITLE: f32 = 18.0;
 const ICON: f32 = 16.0;
 const ICON_GAP: f32 = 7.0;
 /// Поля кнопки слева и справа.
-const PAD_X: f32 = 13.0;
+pub(crate) const PAD_X: f32 = 13.0;
 /// Ширина колонки подписей в формах настроек.
 pub const FORM_LABEL: f32 = 280.0;
 
@@ -33,7 +33,7 @@ pub(crate) use ui_icons::label_top;
 mod icon_transition;
 mod symbols;
 mod icon_ink;
-pub(crate) use glass::{tinted_group, glass_motion_picker, glass_card_mark, glass_progress, glass_interval, glass_pan, glass_piece};
+pub(crate) use glass::{glass_motion_picker, glass_card_mark, glass_progress, glass_interval, glass_pan, glass_piece};
 pub(crate) use glass::{paint_glass_mascot, paint_overlay_surfaces, glass_nav, shutdown_glass, wall_picker, number, glass_group, input_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
 
 #[derive(Clone, Copy)]
@@ -292,6 +292,9 @@ pub(crate) fn theme_picker(ui: &mut Ui, p: &Pal, current: &str) -> Option<&'stat
     for row in 0..rows {
       ui.horizontal(|ui|{
         ui.spacing_mut().item_spacing.x=gap;
+        let count = (options.len() - row * columns).min(columns);
+        let used = (width + gap) * count as f32 - gap;
+        ui.add_space(((ui.available_width() - used) * 0.5).max(0.));
         for &(key, name) in options.iter().skip(row * columns).take(columns) {
             let name = crate::t(name);
             let on = key == selected;
@@ -496,7 +499,7 @@ fn relative_luminance(c: Color32) -> f32 {
     0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
 }
 
-fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     let (a, b) = (relative_luminance(a), relative_luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -796,8 +799,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Не следить" | "Скрыть кнопку OBS" => return Some('\u{e224}'),
         "Собрать клипы зрителей" | "Клипы зрителей у всех" => return Some('\u{e4d6}'),
         "Разобрать запись стрима" => return Some('\u{e792}'),
-        "Вставить ссылку на клип" => return Some('\u{e2e2}'),
-        "Скопировать описание" => return Some('\u{e1ca}'),
+        "Вставить ссылку на клип" | "Клип по ссылке Twitch или Kick" => return Some('\u{e2e2}'),
         "Журнал работы" => return Some('\u{e34e}'),
         name if name.strip_prefix("Сохранить ").and_then(|v|v.strip_suffix(" с"))
             .or_else(|| name.strip_prefix("Save ").and_then(|v| v.strip_suffix(" s")))
@@ -805,7 +807,9 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Показать клипы" => return Some('\u{eae0}'),
         "Скачать клип" => return Some('\u{e20c}'),
         "Назад" | "К монтажу" | "К моим клипам" | "Назад к настройкам" => return Some('\u{e058}'),
-        "Дополнительно" => return Some('\u{e136}'),
+        "Вперёд" => return Some('\u{e06c}'),
+        "К дорожкам" => return Some('\u{e466}'),
+        "Дополнительно" | "Развернуть" => return Some('\u{e136}'),
         "Свернуть" => return Some('\u{e13c}'),
         _ => {}
     }
@@ -821,7 +825,7 @@ pub fn icon_for(text: &str) -> Option<char> {
     let c = match text {
         // вкладки и разделы
         "Клипы" => '\u{eae0}',
-        "Редактор" | "Монтаж файла" | "Продолжить монтаж" => '\u{e3b4}',
+        "Редактор" | "В редактор" | "Открыть редактор" | "Монтаж файла" | "Продолжить монтаж" => '\u{e3b4}',
         "Все" => '\u{e466}',
         "Записи" | "Из записей" | "Показать записи" => '\u{e792}',
         "YouTube" => '\u{e4fc}',
@@ -833,7 +837,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Нейросети" => '\u{e74e}',
         "По ссылке" => '\u{e2e2}',
         "Метки чата" => '\u{e178}',
-        "Индекс" | "Расшифровки" => '\u{eb50}',
+        "Индекс" | "Расшифровки" | "Добавить в индекс" => '\u{eb50}',
         "Вид" => '\u{e6d6}',
         "В окно" => '\u{e09e}',
         "Очередь" => '\u{e6ac}',
@@ -852,9 +856,18 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Рамки" => '\u{e1d4}',
         "Надписи" => '\u{e48a}',
         "Субтитры" => '\u{e1a4}',
-        "Вырезать кусок" => '\u{eae0}',
+        "Вырезать кусок" | "Создать клип" => '\u{eae0}',
         "Вернуть кусок" => '\u{e08a}',
-        "Баннер" | "Медиа" => '\u{e2ca}',
+        "Баннер" | "Медиа" | "Библиотека" | "Своя обложка" | "Обложка" | "Готовлю обложку" => '\u{e2ca}',
+        "Кадр" => '\u{e1d4}',
+        "Выбрать видео" => '\u{e8c2}',
+        "Добавить аккаунт" => '\u{e3d4}',
+        "Убрать из набора" => '\u{e32a}',
+        "Корзина" => '\u{e4a6}',
+        "Подборка" => '\u{e466}',
+        "Сбросить правки" => '\u{e038}',
+        "Изменить границы" | "Границы" => '\u{e1d4}',
+        "Тепловая карта" | "Построить карту" => '\u{e802}',
         "СДВГ-видео" | "Фоновое видео" | "Фон" => '\u{e5a2}',
         "Звук" => '\u{e44a}',
         "Убрать звук" => '\u{e456}', // SpeakerSimpleSlash
@@ -863,7 +876,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Добавить аудио" => '\u{e33c}',
         "Настроить аудио" => '\u{e432}',
         "Режиссёр" => '\u{e8c0}', // FilmReel
-        "Развернуть дорожки" | "К проекту" | "Продолжить проект" => '\u{e466}',
+        "Развернуть дорожки" | "К проекту" | "Продолжить проект" | "Проект" => '\u{e466}',
         "Обычный вид" => '\u{e462}',
         "Картинка" => '\u{e432}',
         "Размытие" => '\u{e210}',
@@ -874,13 +887,14 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Исходные" | "Обычные" => '\u{e792}',
         "В работе" => '\u{e19a}',
         "История" => '\u{e19a}',
-        "Продолжить" => '\u{e3d0}',
+        "Продолжить" | "Продолжить отсюда" | "С начала отрезка" | "Воспроизвести" => '\u{e3d0}',
         "Готовые" | "Отредактированные" => '\u{e182}',
         "Все вместе" => '\u{e466}',
         "Найти ролик" | "Найти на YouTube" => '\u{e30c}',
         "Клипы зрителей" => '\u{e4d6}',
         // действия
-        "Стоп" | "Остановить" => '\u{e46c}',
+        "Стоп" | "Остановить" | "Стоп звука" | "Остановить поиск пауз" => '\u{e46c}',
+        "Найти паузы" => '\u{e30c}',
         "Добавить" | "Добавить в слежение" | "Добавить клип" | "Добавить фразу на текущем кадре" | "Вшить" | "Добавить в клип" | "Добавить фразу" => '\u{e3d4}',
         "Включить все" => '\u{e220}',
         "Выключить все" => '\u{e224}',
@@ -903,14 +917,14 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Показать в папке сохранённый клип" | "Показать в папке" => '\u{e256}',
         "Добавить стримеров в онлайне" => '\u{e0f2}',
         "Пауза" => '\u{e39e}',
-        "В проводнике" | "В папке" | "Открыть папку" => '\u{e256}',
+        "В проводнике" | "В папке" | "Открыть папку" | "Показать JPG" | "Показать файл" => '\u{e256}',
         "Рабочий стол" | "На стол" => '\u{e560}',
         "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
         "Описание" => '\u{e23a}',
         "Удалить" | "Убрать рамку" | "Удалить выбранное" | "Удалить FastClipper" => '\u{e4a6}',
         "Отмена" => '\u{e4f6}',
-        "Сохранить" => '\u{e248}',
+        "Сохранить" | "Сохранить JPG" | "Сохранить обложку" => '\u{e248}',
         "Поставить" | "Применить" => '\u{e182}',
         "Выбрать" => '\u{e24a}',
         "Разобрать по ссылке" => '\u{e2e2}',
@@ -920,14 +934,15 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Вставить" => '\u{e196}',
         "Подключить" => '\u{e946}',
         "Отключить" => '\u{eb56}',
-        "Обновить" => '\u{e094}',
+        "Обновить" | "Обновить превью" | "Пересчитать" | "Проверить индекс" => '\u{e094}',
         "Начало здесь" => '\u{e062}',
         "Конец здесь" => '\u{e064}',
         "В начало" => '\u{e5a4}', // SkipBack
         "В конец" => '\u{e5a6}',  // SkipForward
         "Сбросить рамки" => '\u{e038}',
         "Новая папка" => '\u{e25e}',
-        "Вставить видео" | "Добавить видео" => '\u{e3d4}',
+        "Вставить видео" => '\u{e8c2}',
+        "Добавить видео" => '\u{e3d4}',
         "Разделить" => '\u{eae0}',
         "Дублировать" => '\u{e1ca}',
         "Монтаж" => '\u{e792}',
@@ -936,7 +951,8 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Здесь" | "Там, где сейчас кадр" => '\u{e1d6}',
         "Показать" => '\u{e220}',
         "Склеить со следующей" => '\u{e2e6}',
-        "Скопировать" | "Скопировать диагностику" => '\u{e1ca}',
+        "Скопировать" | "Скопировать диагностику" | "Скопировать название"
+        | "Скопировать описание" | "Скопировать подпись целиком" => '\u{e1ca}',
         "Добавить шрифт" => '\u{e6ee}',
         "Добавить картинку" => '\u{e2ca}',
         "Telegram-канал" => '\u{e398}',
@@ -1299,6 +1315,10 @@ pub fn apply_style(ctx: &egui::Context, p: &Pal) {
         v.extreme_bg_color = p.field;
         v.faint_bg_color = p.stripe;
         v.override_text_color = Some(p.text);
+        // TextEdit takes its hint from the theme, even for coloured RichText.
+        if p.festive && !p.dark {
+            v.weak_text_color = Some(p.muted);
+        }
         v.selection.bg_fill = p.accent.gamma_multiply(0.55);
         v.selection.stroke = Stroke::new(1.0, p.on_accent);
         v.hyperlink_color = link_ink(p);
@@ -1596,7 +1616,7 @@ fn inset(ui: &Ui, p: &Pal, rect: Rect, radius: u8, depth: f32) {
 // UI tests address the actual interactive rect by its stable action label.
 // This is independent of text shaping, the current animation and theme.
 #[cfg(test)]
-fn remember_button(ui:&Ui,label:&str,rect:Rect) {
+pub(crate) fn remember_button(ui:&Ui,label:&str,rect:Rect) {
     let pass=ui.ctx().cumulative_pass_nr();
     let bounds=rect.intersect(ui.clip_rect());
     if !bounds.is_positive(){return;}
@@ -2021,6 +2041,85 @@ mod focus_tests {
     }
 }
 
+pub(crate) fn field_stroke(p: &Pal, focused: bool, hovered: bool) -> Stroke {
+    // Platform cards supply their own paper and ink, independent of the
+    // surrounding theme. Ordinary glass can sit on any part of the wallpaper.
+    let backdrop = match (p.glass, p.glass_tint) {
+        // The concave lip in liquid.frag is brighter than the black pigment.
+        // Its brightest resting edge still lies in the dark room's range.
+        (true, Some(Color32::BLACK)) => glass::room_bounds(true)[1],
+        (true, Some(color)) => lerp(color, p.text, 0.04),
+        (true, None) => lerp(glass_text_limit(p), p.text, 0.10),
+        (false, Some(_)) => p.card,
+        (false, None) => p.side,
+    };
+    let surfaces = [p.field, p.card, p.bg, backdrop].map(relative_luminance);
+    let enough = |ink| {
+        let l = relative_luminance(ink);
+        surfaces.iter().all(|&bg| (l.max(bg) + 0.05) >= 3.15 * (l.min(bg) + 0.05))
+    };
+    if focused {
+        let ink = if enough(p.accent) { p.accent } else { p.text };
+        return Stroke::new(1.5, ink);
+    }
+    // Start from the field's own tint. Stop at the first neutral that
+    // separates it from both adjacent surfaces, even with an OLED theme.
+    let idle = (1..=24).map(|i| lerp(p.field, p.muted, i as f32 / 24.))
+        .find(|&ink| enough(ink)).unwrap_or(p.text);
+    Stroke::new(1., if hovered { lerp(idle, p.text, 0.36) } else { idle })
+}
+
+fn field_edge(ui: &Ui, p: &Pal, field: &Response, rect: Rect) {
+    if field.enabled() && ui.is_enabled() && ui.is_rect_visible(rect) {
+        let edge = field_stroke(p, field.has_focus(), field.hovered());
+        ui.painter().rect_stroke(rect, if p.glass { 10 } else { 8 }, edge, StrokeKind::Inside);
+    }
+}
+
+#[test]
+fn idle_field_edges_contrast_with_both_surfaces() {
+    for theme in ["dark", "light", "oled", "ny", "ny_dark", "glass_dark", "glass_light"] {
+        for accent in ["", "000000", "ffffff", "959595"] {
+            let p = palette_with(theme, accent, "");
+            let idle = field_stroke(&p, false, false);
+            let hover = field_stroke(&p, false, true);
+            let focus = field_stroke(&p, true, false);
+            assert_ne!(idle.color, hover.color, "{theme}");
+            assert!(focus.width > idle.width);
+            for stroke in [idle, hover, focus] {
+                for surface in [p.field, p.card, p.side, p.bg, glass_text_limit(&p)] {
+                    assert!(contrast_ratio(stroke.color, surface) >= 3., "{theme} {accent} {surface:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn snow_fields_keep_a_legible_hint_and_idle_edge() {
+    for theme in ["ny", "ny_dark"] {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let p = palette(theme);
+        let edge = field_stroke(&p, false, false).color;
+        apply_style(&ctx, &p);
+        let mut field = Rect::NOTHING;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            assert!(contrast_ratio(ui.visuals().weak_text_color(), p.field) >= 4.5);
+            assert!(contrast_ratio(edge, p.field) >= 3.);
+            assert!(contrast_ratio(edge, p.card) >= 3.);
+            field = input_row(ui, &p, &mut String::new(), "Фраза во всех записях", |ui| {
+                button(ui, &p, "Поиск", Kind::Accent);
+            }).rect;
+        });
+        out.textures_delta.clear();
+        assert_eq!(field.height(), CTL_H);
+        let edges = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == field && r.stroke == Stroke::new(1., edge) && r.stroke_kind == StrokeKind::Inside));
+        assert_eq!(edges.count(), 1, "{theme}");
+    }
+}
+
 /// Поле ввода высотой как кнопка. width — полная ширина поля вместе с полями внутри.
 pub fn input(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32) -> Response {
     input_ex(ui, p, text, hint, width, false, true)
@@ -2028,23 +2127,36 @@ pub fn input(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32) ->
 
 pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32, password: bool, enabled: bool) -> Response {
     let hint = crate::t(hint);
-    let input=egui::TextEdit::singleline(text)
-            .hint_text(egui::RichText::new(hint).font(f(T_TEXT)).color(p.muted))
-            .password(password)
-            .desired_width(width.max(40.0))
-            .min_size(vec2(0.0, CTL_H))
-            .align(egui::Align2::LEFT_CENTER)
-            .margin(vec2(10.0, 6.0))
-            .font(f(T_TEXT));
-    edit_field(ui,p,enabled,input.background_color(p.field))
+    let input = egui::TextEdit::singleline(text)
+        .hint_text(egui::RichText::new(hint).font(f(T_TEXT)).color(p.muted))
+        .password(password)
+        .desired_width(width.max(40.0))
+        .font(f(T_TEXT));
+    singleline_field(ui, p, enabled, input)
 }
 
-pub(crate) fn edit_field(ui:&mut Ui,p:&Pal,enabled:bool,input:egui::TextEdit<'_>)->Response {
-    let slot=p.glass.then(||ui.painter().add(egui::Shape::Noop));
-    let field=ui.add_enabled(enabled, if slot.is_some() {
-        input.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10,6)))
-    }else{input});
-    if let Some(slot)=slot {glass::behind_input(ui,p,&field,slot);}
+pub(crate) fn singleline_field(ui: &mut Ui, p: &Pal, enabled: bool, input: egui::TextEdit<'_>) -> Response {
+    // Match adjacent button captions without changing the line's height or hit area.
+    let margin = egui::Margin { left: 10, right: 10, top: 4, bottom: 8 };
+    let input = input.min_size(vec2(0., CTL_H)).align(egui::Align2::LEFT_CENTER);
+    add_edit_field(ui, p, enabled, input, margin)
+}
+
+pub(crate) fn edit_field(ui: &mut Ui, p: &Pal, enabled: bool, input: egui::TextEdit<'_>) -> Response {
+    add_edit_field(ui, p, enabled, input, egui::Margin::symmetric(10, 6))
+}
+
+fn add_edit_field(
+    ui: &mut Ui, p: &Pal, enabled: bool, input: egui::TextEdit<'_>, margin: egui::Margin,
+) -> Response {
+    let slot = p.glass.then(|| ui.painter().add(egui::Shape::Noop));
+    // Keep the frame geometry constant. The focus stroke is painted inward
+    // so the text, caret and neighbouring actions never move on focus.
+    let mut frame = egui::Frame::NONE.inner_margin(margin);
+    if !p.glass { frame = frame.fill(p.field).corner_radius(8); }
+    let field = ui.add_enabled(enabled, input.frame(frame));
+    if let Some(slot) = slot { glass::behind_input(ui, p, &field, slot); }
+    field_edge(ui, p, &field, field.rect);
     field
 }
 
@@ -2084,7 +2196,11 @@ pub fn path_row(ui: &mut Ui, p: &Pal, path: &str, buttons: impl FnOnce(&mut Ui))
 pub fn form_label(ui: &mut Ui, p: &Pal, text: &str, width: f32, muted: bool) {
     let text = crate::t(text);
     let (r, _) = ui.allocate_exact_size(vec2(width, CTL_H), Sense::hover());
-    ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(r.left_center(), Align2::LEFT_CENTER, text, f(T_TEXT), if muted { p.muted } else { p.text });
+    let ink = if muted { p.muted } else { p.text };
+    let paint = ui.painter_at(r);
+    let line = paint.layout_no_wrap(text.into(), f(T_TEXT), ink);
+    let y = label_top(&paint, &line, r.center().y);
+    paint.galley(pos2(r.left(), y), line, ink);
 }
 
 /// Пустое состояние списка: иконка, строка и подсказка по центру свободного места.
@@ -2189,7 +2305,8 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
         let hid = id.with("hex");
         let focused = ui.memory(|m| m.has_focus(hid));
         let mut txt = if focused { ui.data(|d| d.get_temp::<String>(hid)).unwrap_or_default() } else { format!("#{}", to_hex(*col)) };
-        let r = edit_field(ui,p,true,egui::TextEdit::singleline(&mut txt).id(hid).desired_width(110.0).min_size(vec2(0.0, CTL_H)).align(egui::Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)).font(FontId::monospace(13.0)).background_color(p.field));
+        let r = singleline_field(ui, p, true, egui::TextEdit::singleline(&mut txt)
+            .id(hid).desired_width(110.0).font(FontId::monospace(13.0)));
         if r.changed()
             && let Some(c) = parse_hex(&txt) {
             *col = c;
@@ -2199,6 +2316,56 @@ pub fn color_picker(ui: &mut Ui, p: &Pal, col: &mut Color32, width: f32, height:
         label(ui, p, crate::t("код цвета, например #9146ff"), T_HINT, true);
     });
     changed
+}
+
+/// Keep function names at the leading edge and the exact model names at
+/// the trailing edge. Only stack when both labels would no longer fit.
+pub(crate) fn model_heading(ui:&mut Ui,p:&Pal,feature:&str,model:&str)->(egui::Rect,egui::Rect) {
+    let a=ui.painter().layout_no_wrap(feature.to_owned(),fb(T_TEXT),p.text).size().x.ceil();
+    let b=ui.painter().layout_no_wrap(model.to_owned(),f(T_TEXT),p.muted).size().x.ceil();
+    let left=|ui:&mut Ui|ui.add(egui::Label::new(egui::RichText::new(feature).font(fb(T_TEXT)).color(p.text)).wrap()).rect;
+    let right=|ui:&mut Ui|ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+        ui.add(egui::Label::new(egui::RichText::new(model).font(f(T_TEXT)).color(p.muted)).wrap()).rect
+    }).inner;
+    if ui.available_width() < a+b+GAP_L {
+        let first=left(ui);
+        let second=ui.horizontal(|ui|right(ui)).inner;
+        (first, second)
+    } else {
+        ui.horizontal(|ui|{let first=left(ui);(first,right(ui))}).inner
+    }
+}
+
+/// Keep the action under its model, including on narrow first-run panels.
+/// Move actions to the next line when status and buttons would collide.
+pub(crate) fn model_details(
+    ui: &mut Ui, p: &Pal, status: &str, speech: bool, buttons: &[&str],
+    action: impl FnOnce(&mut Ui),
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let actions = buttons.iter().map(|name| button_width(ui, name)).sum::<f32>()
+        + buttons.len().saturating_sub(1) as f32 * gap;
+    let message = |ui: &mut Ui| {
+        ui.set_min_height(CTL_H);
+        wrap(ui, p, status, T_HINT, true);
+        if speech { speech_help(ui, p); }
+    };
+    let trailing = |ui: &mut Ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), action);
+    };
+    let room = ui.available_width() - actions - GAP_L;
+    let min_status = ui.painter().layout_no_wrap(status.into(), f(T_HINT), p.muted).size().x
+        + if speech { 22. + gap } else { 0. };
+    if room < min_status.min(170.) {
+        ui.horizontal_wrapped(message);
+        ui.horizontal(trailing);
+    } else {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(room, CTL_H),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), message);
+            trailing(ui);
+        });
+    }
 }
 
 pub fn label(ui: &mut Ui, p: &Pal, text: impl Into<String>, size: f32, muted: bool) -> Response {
@@ -2338,7 +2505,7 @@ pub fn stepper(ui: &mut Ui, p: &Pal, v: &mut f64, step: f64, lo: f64, hi: f64, d
         *v = (*v - step).clamp(lo, hi);
         changed = true;
     }
-    let field = if unit == " с" {
+    let field = if matches!(unit, " с" | " s") {
         time_field(v, dec)
     } else {
         egui::DragValue::new(v).fixed_decimals(dec).suffix(unit)
@@ -2383,6 +2550,16 @@ pub fn button_dim(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, enabled: bool, c
 pub fn button_exact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, CTL_H), Sense::click());
     paint_button(ui, p, rect, &resp, text, kind, true);
+    resp
+}
+
+/// Keep the action's accessible name and stable test key when only its
+/// compact caption or icon fits. The same painter handles every theme.
+pub(crate) fn compact_action(
+    ui: &mut Ui, p: &Pal, action: &str, display: &str, width: f32,
+) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, CTL_H), Sense::click());
+    paint_button_glyph(ui, p, r, &resp, (display, action), Kind::Soft, true, None);
     resp
 }
 
@@ -2493,7 +2670,7 @@ fn disabled_editor_scope_restores_the_parent_motion_policy() {
 }
 
 mod speech;
-pub(crate) use speech::{speech_help, speech_picker, speech_ready};
+pub(crate) use speech::{speech_choices, speech_help, speech_picker, speech_ready};
 
 /// Маленький значок подсказки: длинное пояснение живёт в его тултипе.
 pub fn help(ui: &mut Ui, p: &Pal, text: &str) -> Response {
@@ -2866,6 +3043,27 @@ mod feature_controls_tests {
         let mut found = Vec::new();
         out.shapes.iter().for_each(|s| find(&s.shape, candidate, &mut found));
         found
+    }
+
+    #[test]
+    fn winter_search_hint_and_value_align_with_button_ink() {
+        for theme in ["ny", "ny_dark"] {
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx);
+            let p = palette(theme);
+            apply_style(&ctx, &p);
+            // Identical capitals let us compare visible ink without descenders.
+            for mut value in [String::new(), "HH".to_owned()] {
+                let out = frame(&ctx, vec![], |ui| {
+                    input_row(ui, &p, &mut value, "HH", |ui| {
+                        button(ui, &p, "HH", Kind::Accent);
+                    });
+                });
+                let ink = labels(&out, "HH");
+                assert_eq!(ink.len(), 2, "{theme} {value:?}");
+                assert!((ink[0].y - ink[1].y).abs() <= 1., "{theme} {value:?} {ink:?}");
+            }
+        }
     }
 
     #[test]

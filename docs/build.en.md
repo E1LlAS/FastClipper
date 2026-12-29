@@ -8,10 +8,27 @@ Install [stable Rust](https://rustup.rs) with Rust 2024 edition support and Visu
 
 ```powershell
 $env:CARGO_TARGET_DIR = "C:\fc-target"
-cargo build --release
+cargo build --release --locked
 ```
 
 The executable is at `C:\fc-target\release\fastclipper.exe`. The short target path helps avoid linker error LNK1104 on Windows.
+
+## Building for distribution
+
+Rust diagnostics can include your username and local source paths. To remap them, open a fresh PowerShell session in the project root. Add your Cargo cache to the list if it lives outside your home directory.
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\fc-target"
+$paths = @($env:USERPROFILE, $env:CARGO_TARGET_DIR, $PWD.Path)
+$flags = foreach ($path in $paths) {
+    "--remap-path-prefix=$path=/build"
+    "--remap-path-prefix=$($path.Replace('\','/'))=/build"
+}
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+cargo build --release --locked
+```
+
+These flags affect paths recorded by the compiler. Check the finished executable and archive contents separately before distributing them.
 
 ## Local speech recognition
 

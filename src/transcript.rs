@@ -454,7 +454,7 @@ impl Dialog {
                     } else if let Some(elapsed) = self.processing_time {
                         w::label(ui, p, crate::tf!("{} · подготовка текста за {}", MODELS[self.model].0, subs::elapsed(elapsed)), w::T_HINT, true);
                     }
-                    if crate::w::edit_field(ui,p,!working, egui::TextEdit::singleline(&mut self.query).hint_text(crate::t("Слово или фраза")).desired_width(f32::INFINITY)).changed() {
+                    if w::input_ex(ui, p, &mut self.query, "Слово или фраза", f32::INFINITY, false, !working).changed() {
                         self.refresh_query();
                     }
                     let summary = if tokens(&self.query).is_empty() {

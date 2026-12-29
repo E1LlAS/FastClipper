@@ -113,9 +113,6 @@ impl eframe::App for Root {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if !closing {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if !self.app.editor.seal_publications() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.app.notice_post_before_exit();
             } else {
                 self.app.editor.seal_exit();
                 // Do not process another click, a periodic write or a new job

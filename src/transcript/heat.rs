@@ -298,7 +298,8 @@ impl Playback {
             } else {
                 crate::t("Не удалось прочитать кадр")
             };
-            ui.painter().text(
+            w::icon_label(
+                ui.painter(),
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
@@ -341,6 +342,15 @@ pub struct Map {
     anchor: Option<f64>,
     cached: bool,
 }
+// A scoped control (e.g. button_dim's add_enabled_ui) starts at the current
+// cursor even if the remaining space is too narrow. Wrap the whole unit first.
+fn room_for(ui: &mut Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width && ui.cursor().left() > ui.max_rect().left() {
+        ui.end_row();
+        ui.set_row_height(w::CTL_H);
+    }
+}
+
 impl Map {
     pub fn from_analysis(data: Analysis, at: f64, before: u32, after: u32) -> Self {
         let mut view = Self::empty(
@@ -549,7 +559,8 @@ impl Map {
         for (row, &(title, _, _)) in lanes.iter().enumerate() {
             let y = graph.top() + row as f32 * 18.;
             if pad_left > 0. {
-                painter.text(
+                w::icon_label(
+                    painter,
                     pos2(outer.left(), y + 8.),
                     Align2::LEFT_CENTER,
                     title,
@@ -707,7 +718,7 @@ impl Map {
                         && view.player.ended
                         && self.pos >= boundary - 0.75;
                     if enabled
-                        && (ended || w::button(ui, p, "Продолжить отсюда", Kind::Ghost).clicked())
+                        && (ended || w::button(ui, p, "Продолжить отсюда", Kind::Soft).clicked())
                     {
                         action = Some(Action::Seek(boundary, true));
                     }
@@ -716,36 +727,33 @@ impl Map {
         }
         ui.horizontal_wrapped(|ui| {
             let playing = self.playback.as_ref().is_some_and(|v| v.player.playing);
-            if w::button_dim(
-                ui,
-                p,
-                if playing {
-                    "Пауза"
-                } else {
-                    "Воспроизвести"
-                },
-                Kind::Soft,
-                enabled,
-                false,
-            )
-            .clicked()
-                && enabled
-            {
+            // The clock and peak navigation stay put when playback toggles.
+            let play = if playing { "Пауза" } else { "Воспроизвести" };
+            let slot = w::button_width(ui, "Воспроизвести").max(w::button_width(ui, "Пауза"));
+            let total = timestamp(self.duration);
+            let sample = format!("{total} / {total}").replace(|c: char| c.is_ascii_digit(), "8");
+            let clock_w = ui.painter().layout_no_wrap(sample, w::f(w::T_TEXT), p.text).size().x.ceil();
+            let compact = ui.available_width() < slot + clock_w + ui.spacing().item_spacing.x;
+            let button = if compact {
+                w::button_dim(ui, p, play, Kind::Soft, enabled, true)
+            } else {
+                ui.add_enabled_ui(enabled, |ui| w::button_exact(ui, p, play, Kind::Soft, slot)).inner
+            };
+            if button.clicked() && enabled {
                 if playing {
                     self.stop();
                 } else {
                     action = Some(Action::Seek(self.pos, true));
                 }
             }
-            w::label(
-                ui,
-                p,
-                format!("{} / {}", timestamp(self.pos), timestamp(self.duration)),
-                w::T_TEXT,
-                false,
-            );
+            let clock = format!("{} / {total}", timestamp(self.pos));
+            let (r, response) = ui.allocate_exact_size(vec2(clock_w, w::CTL_H), Sense::hover());
+            w::icon_label(ui.painter(), r.center(), Align2::CENTER_CENTER, &clock, w::f(w::T_TEXT), p.text);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, response.enabled(), &clock));
             if !self.peak.is_empty() {
-                for (next, label) in [(false, crate::t("‹ Пик")), (true, crate::t("Пик ›"))] {
+                let pair = w::button_width(ui, "‹ Пик") + w::button_width(ui, "Пик ›") + ui.spacing().item_spacing.x;
+                room_for(ui, pair);
+                for (next, label) in [(false, "‹ Пик"), (true, "Пик ›")] {
                     if w::button_dim(ui, p, label, Kind::Soft, enabled, false).clicked()
                         && enabled
                         && let Some(t) = self.peak_step(next)
@@ -756,20 +764,12 @@ impl Map {
                     }
                 }
             }
-            if w::button_dim(
-                ui,
-                p,
-                if self.analyzed {
-                    "Пересчитать"
-                } else {
-                    "Построить карту"
-                },
-                Kind::Ghost,
-                enabled,
-                false,
-            )
-            .on_hover_text(crate::t("Для онлайн-записи нужен звук. Анализ использует настройки записей."))
-            .clicked()
+            let analyze = if self.analyzed { "Пересчитать" } else { "Построить карту" };
+            let analyze_w = w::button_width(ui, analyze);
+            room_for(ui, analyze_w);
+            if w::button_dim(ui, p, analyze, Kind::Soft, enabled, false)
+                .on_hover_text(crate::t("Для онлайн-записи нужен звук. Анализ использует настройки записей."))
+                .clicked()
                 && enabled
             {
                 action = Some(Action::Analyze);
@@ -792,11 +792,17 @@ impl Map {
                     self.refresh();
                 }
                 let max_zoom = (self.duration / 10.).max(1.);
+                let zoom_w = ui.painter().layout_no_wrap(format!("×{max_zoom:.0}"), w::f(w::T_HINT), p.muted)
+                    .size().x.ceil().max(20.);
+                let controls_w = 2. * (w::CTL_H + 4. + ui.spacing().item_spacing.x) + zoom_w;
+                room_for(ui, controls_w);
                 if w::button_dim(ui, p, "−", Kind::Soft, self.zoom > 1., true).clicked() {
                     self.zoom = (self.zoom / 2.).max(1.);
                     self.center(self.pos);
                 }
-                w::label(ui, p, format!("×{:.0}", self.zoom), w::T_HINT, true);
+                ui.add_sized(vec2(zoom_w, w::CTL_H), egui::Label::new(
+                    egui::RichText::new(format!("×{:.0}", self.zoom)).font(w::f(w::T_HINT)).color(p.muted)
+                ));
                 if w::button_dim(ui, p, "+", Kind::Soft, self.zoom < max_zoom, true).clicked() {
                     self.zoom = (self.zoom * 2.).min(max_zoom);
                     self.center(self.pos);
@@ -804,7 +810,7 @@ impl Map {
             });
             if self.zoom > 1. {
                 let max = self.duration - self.span();
-                ui.spacing_mut().slider_width = ui.available_width().max(60.) - 10.;
+                ui.spacing_mut().slider_width = ui.available_width().max(60.);
                 w::number(ui,egui::Slider::new(&mut self.left, 0.0..=max).show_value(false));
             }
             if let Some(a) = self.timeline(ui, p, pad, enabled) {
@@ -843,28 +849,31 @@ impl Map {
             );
         }
         ui.horizontal_wrapped(|ui| {
-            w::label(ui, p, crate::t("От"), w::T_TEXT, false);
+            let sample = w::time_label(self.duration, 2).replace(|c: char| c.is_ascii_digit(), "8");
+            let field_font = ui.style().drag_value_text_style.resolve(ui.style());
+            let field_w = (ui.painter().layout_no_wrap(sample, field_font, p.text).size().x
+                + 2. * ui.spacing().button_padding.x).ceil().max(68.);
+            let field = vec2(field_w, w::CTL_H);
+            w::label(ui, p, crate::t("С"), w::T_TEXT, false);
             w::number(
                 ui,
-                w::time_field(&mut self.start, 2).range(0.0..=(self.end - 0.05).max(0.)),
+                w::time_field(&mut self.start, 2).min_size(field).range(0.0..=(self.end - 0.05).max(0.)),
             );
-            w::label(ui, p, crate::t("До"), w::T_TEXT, false);
+            let until = crate::t("По");
+            let label_w = ui.painter().layout_no_wrap(until.into(), w::f(w::T_TEXT), p.text).size().x;
+            let until_w = field_w + label_w.ceil() + ui.spacing().item_spacing.x;
+            room_for(ui, until_w);
+            w::label(ui, p, until, w::T_TEXT, false);
             w::number(
                 ui,
-                w::time_field(&mut self.end, 2)
+                w::time_field(&mut self.end, 2).min_size(field)
                     .range((self.start + 0.05).min(self.duration)..=self.duration),
             );
-            w::label(
-                ui,
-                p,
-                crate::tf!(
-                    "Длина {}",
-                    w::time_label((self.end - self.start).max(0.), 2)
-                ),
-                w::T_HINT,
-                true,
-            );
-            if w::button_dim(ui, p, "С начала отрезка", Kind::Ghost, enabled, false).clicked()
+            let length = crate::tf!("Длина {}", w::time_label((self.end - self.start).max(0.), 2));
+            ui.add(egui::Label::new(egui::RichText::new(length).font(w::f(w::T_HINT)).color(p.muted)).extend());
+            let start_w = w::button_width(ui, "С начала отрезка");
+            room_for(ui, start_w);
+            if w::button_dim(ui, p, "С начала отрезка", Kind::Soft, enabled, false).clicked()
                 && enabled
             {
                 action = Some(Action::Seek(self.start, true));
@@ -876,7 +885,11 @@ impl Map {
             {
                 action = Some(Action::Export(false));
             }
-            if w::button_dim(ui, p, "В редактор", Kind::Soft, ok, false)
+            let compact = ui.available_size_before_wrap().x < w::button_width(ui, "В редактор");
+            if compact {
+                room_for(ui, w::CTL_H + 4.);
+            }
+            if w::button_dim(ui, p, "В редактор", Kind::Soft, ok, compact)
                 .on_hover_text(crate::t("Сохранить отрезок и открыть его для монтажа"))
                 .clicked()
                 && ok
@@ -885,7 +898,8 @@ impl Map {
             }
             if self.analyzed {
                 let (score, why, _) = self.rating();
-                w::label(ui, p, crate::tf!("Пик {score}/100"), w::T_TEXT, false).on_hover_text(why);
+                let peak = egui::RichText::new(crate::tf!("Пик {score}/100")).font(w::f(w::T_TEXT)).color(p.text);
+                ui.add(egui::Label::new(peak).extend()).on_hover_text(why);
             }
         });
         action
@@ -1089,6 +1103,40 @@ mod tests {
             "YAMNet · речь {speech} · эффекты {loud} · клип {:.2} секунд",
             clip.duration
         );
+    }
+
+    #[test]
+    fn heat_controls_fit_narrow_and_wide_panels_without_changing_the_selection() {
+        let ctx = egui::Context::default();
+        let p = w::palette("dark");
+        w::setup_fonts(&ctx);
+        w::apply_style(&ctx, &p);
+        let info = Info::new(Source::Twitch("123".into()), "test".into());
+        let version = SourceVersion::capture(&info.source).unwrap();
+        let mut map = Map::empty(info, version, 21600., 3600., 3599.25, 3601.50);
+        for language in [crate::i18n::Language::Ru, crate::i18n::Language::En] {
+            crate::i18n::set(language);
+            for width in [240., 260., 280., 320., 360., 400., 430., 460., 520., 600., 850.] {
+                for analyzed in [false, true] {
+                    map.analyzed = analyzed;
+                    map.peak = if analyzed { vec![(3600, 80)] } else { vec![] };
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 1200.))),
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        ui.set_width(width);
+                        assert!(map.ui(ui, &p, (10, 10), true).is_none());
+                        assert!(
+                            ui.min_rect().width() <= width + 1.,
+                            "{language:?} width {width}, analyzed {analyzed}, {:?}", ui.min_rect()
+                        );
+                    }).textures_delta.clear();
+                    assert_eq!((map.start, map.end), (3599.25, 3601.50));
+                }
+            }
+        }
+        crate::i18n::set(crate::i18n::Language::Ru);
     }
 
     #[test]

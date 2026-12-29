@@ -20,6 +20,17 @@ impl App {
     }
 
     #[cfg(debug_assertions)]
+    pub(crate) fn test_reset_prompt(&mut self, phase: u8) {
+        let Some(dir) = std::env::var_os("FC_TEST") else { return };
+        let Some(profile) = std::env::var_os("FC_PROFILE_DIR") else { return };
+        if std::path::Path::new(&profile) != std::path::Path::new(&dir).join("FastClipperProfile") {
+            return;
+        }
+        let mut data = self.store.lock().unwrap();
+        self.key_picker.demo_reset(&mut data.cfg.shortcuts, phase);
+    }
+
+    #[cfg(debug_assertions)]
     pub(crate) fn test_language(&mut self, english: bool, tab: usize) {
         let language = if english { crate::i18n::Language::En } else { crate::i18n::Language::Ru };
         self.set_cfg(|cfg| cfg.ui_language = language);
@@ -101,7 +112,103 @@ impl App {
         )
     }
 
-    pub fn test_clip_thumbs(&self) -> String {
+    /// Opt in only on the dedicated, empty screenshot profile. The recording
+    /// tour reuses these textures and never needs a remote cover or real video.
+    #[cfg(debug_assertions)]
+    fn test_library_mode() -> Option<bool> {
+        if std::env::var_os("FC_TEST_LIBRARY").is_none()
+            || std::env::var_os("FC_PROFILE_DIR").is_some()
+            || !std::env::var_os("FC_TEST").is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        match std::env::var("FC_TEST_LIBRARY_CARDS").as_deref() {
+            Ok("1") => Some(false),
+            Ok("ready") => Some(true),
+            _ => None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn test_library_cards(&mut self) {
+        if Self::test_library_mode().is_none() { return; }
+        let mut data = self.store.lock().unwrap();
+        if !data.clips.is_empty() || !data.cfg.streamers.is_empty() {
+            return;
+        }
+        let login = "studio_fixture";
+        data.cfg.streamers.push(store::Streamer {
+            login: login.into(), id: "000000000".into(), name: "Studio Fixture".into(),
+            watch: false, ..Default::default()
+        });
+        for (i, title) in [
+            "Skyline · The last lap",
+            "Большая гонка — решающие секунды финиша и повтор с другой камеры",
+            "One more turn",
+            "Первые минуты эфира",
+            "A very long title with a late reveal · the crowd reacts",
+            "Двойная победа",
+            "After hours",
+            "История одного кадра",
+            "Night shift",
+        ].into_iter().enumerate() {
+            let id = format!("library-fixture-{i}");
+            let score = 97 - i as i32 * 8;
+            let mut clip = Clip {
+                id: id.clone(), title: title.into(), login: login.into(),
+                created: format!("2026-12-{}T20:20:00Z", 24 - i), duration: 13. + i as f64 * 8.,
+                url: format!("https://example.invalid/{id}"), desc: title.into(),
+                score, grade: crate::score::grade(score).into(),
+                ..Default::default()
+            };
+            if i == 1 {
+                clip.rest.insert("viewer_mark".into(), true.into());
+            }
+            data.clips.push(clip);
+            let tint = [Color32::from_rgb(112, 80, 212), Color32::from_rgb(10, 178, 162),
+                Color32::from_rgb(222, 90, 65)][i % 3];
+            let pixels = (0..160 * 90).map(|k| {
+                let x = k % 160;
+                let y = k / 160;
+                let horizon = 42 + (x / 8 + i * 5) * 13 % 25;
+                if y > horizon { w::lerp(tint, Color32::BLACK, 0.65) }
+                else { w::lerp(tint, Color32::WHITE, y as f32 / 130.) }
+            }).collect();
+            let texture = self.editor.ctx().load_texture(
+                &id, egui::ColorImage::new([160, 90], pixels), egui::TextureOptions::LINEAR,
+            );
+            self.thumbs.insert(id, Thumb::Ready(texture, None));
+        }
+        drop(data);
+        self.test_library_renders(false);
+    }
+
+    /// Alternate only the in-memory fixture's render metadata. Keep the two
+    /// real pointer selections, thumbnails and chat mark identical in both shots.
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_library_renders(&mut self, show_renders: bool) {
+        let Some(initially_ready) = Self::test_library_mode() else { return };
+        let mut data = self.store.lock().unwrap();
+        if data.clips.len() != 9 || !data.clips.iter().enumerate().all(|(i, c)| {
+            c.login == "studio_fixture" && c.id == format!("library-fixture-{i}")
+        }) {
+            return;
+        }
+        let ready = show_renders || initially_ready;
+        for (i, c) in data.clips.iter_mut().enumerate() {
+            c.source = if ready { "Редактор" } else { ["Эфир", "Клип зрителей", "Запись стрима"][i % 3] }.into();
+            c.files.clear();
+            if ready {
+                let path = store::home().join(format!("{}.mp4", c.id));
+                c.files.push(path.to_string_lossy().into_owned());
+            }
+        }
+        self.lists[0].kind = if ready { EDITED } else { ORIGINAL };
+    }
+
+    pub fn test_clip_thumbs(&mut self) -> String {
+        #[cfg(debug_assertions)]
+        self.test_library_cards();
         let clips = self.visible(0);
         let mut ready = 0;
         let mut failed = 0;
@@ -224,6 +331,11 @@ impl App {
     pub fn test_recording(&mut self, mode: usize, online: bool, advanced: bool) {
         let (source, tab) = if online {
             (
+                // The creator build only accepts supported recording sources.
+                // Transfer size and duration are supplied below by this fixture.
+                #[cfg(fc_creator)]
+                RecordingSource::Twitch("offline-fixture".into()),
+                #[cfg(not(fc_creator))]
                 RecordingSource::YouTube("https://www.youtube.com/watch?v=example".into()),
                 3,
             )
@@ -323,15 +435,8 @@ impl App {
         self.status.clone()
     }
 
-    pub(crate) fn test_snow_line(&self) -> f32 {
-        self.card_y.0
-    }
-
     pub(crate) fn test_export_panel(&mut self, open: bool) {
         self.export_panel.open = open;
-        if open && std::env::var_os("FC_TEST_PUBLISH").is_some(){
-            self.export_panel.open_publications();
-        }
     }
 
     pub fn test_edited_file(&self) -> Option<String> {

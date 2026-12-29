@@ -26,7 +26,13 @@ Local adaptation for Windows ML: ONNX IR header changed from 10 to 9.
 
 2. Programs and models obtained separately at run time
 
-- ffmpeg: downloaded from its publishers' builds; GPL/LGPL, https://ffmpeg.org/legal.html
+- FFmpeg, FFprobe and FFplay are downloaded on request from Gyan's
+  Windows 9.1 Essentials build. The archive includes the GPLv3 licence.
+  https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+  https://ffmpeg.org/legal.html
+- BAAI BGE-M3 and local Ollama v0.40.25 are downloaded for semantic search.
+  https://ollama.com/library/bge-m3
+  https://github.com/ollama/ollama/tree/v0.40.25
 - yt-dlp: source under the Unlicense. The PyInstaller executable includes
   GPLv3+ components and is distributed under GPLv3+.
   https://github.com/yt-dlp/yt-dlp#licensing

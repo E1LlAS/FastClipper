@@ -28,6 +28,8 @@ impl App {
         let stopped = self.components.stopping();
         let finished = self.components.model_poll();
         if finished {
+            self.editor.semantic_probe.retry();
+            crate::upscale::refresh_capability();
             self.model_check.cancel();
         }
         // Keep the legacy setup marker for profiles opened by older builds.
@@ -52,15 +54,10 @@ impl App {
 
     pub(super) fn review_settings(&mut self, ui: &mut Ui, p: &Pal, cfg: &mut store::Config) {
         use review::install::{self, QWEN};
-        if self.settings_anchor == Some(SettingsAnchor::Review) {
-            self.settings_anchor = None;
-            ui.scroll_to_cursor(Some(egui::Align::Center));
-        }
         let current = self.eng.reviews.snapshot();
         let bundled = install::installed(&store::tools_dir(), QWEN).is_some();
         let external = self.model_check.state == Availability::Ready;
         let active = bundled || external;
-        let busy = self.components.model_active();
         let rating_on = review::enabled(cfg);
         ui.horizontal_wrapped(|ui| {
             if cfg.neural_enabled
@@ -91,43 +88,9 @@ impl App {
                 self.start_rating(ids);
             }
         });
-        let state = if !cfg.neural_enabled {
-            crate::t("Включи нейросети выше")
-        } else if bundled {
-            crate::t("На диске")
-        } else if external {
-            crate::t("Через Ollama")
-        } else if busy {
-            crate::t("Идёт установка моделей")
-        } else if self.model_check.state == Availability::Checking {
-            crate::t("Проверяю Ollama…")
-        } else {
-            crate::t("Не установлена")
-        };
-        w::wrap(
-            ui,
-            p,
-            crate::tf!("{} · 1,93 ГБ · {state}", review::NAME),
-            w::T_HINT,
-            true,
-        );
-        if cfg.neural_enabled && !active && !busy && self.model_check.state == Availability::Offline
-        {
-            ui.horizontal_wrapped(|ui| {
-                if w::button(ui, p, "Установить для оценки", Kind::Accent)
-                    .on_hover_text(crate::t("1,93 ГБ модель и 1,43 ГБ локальная Ollama."))
-                    .clicked()
-                {
-                    self.components.model_install(ui, Some(QWEN));
-                }
-                if w::button(ui, p, "Проверить Ollama", Kind::Soft).clicked() {
-                    self.model_check.start();
-                }
-            });
-        }
         if cfg.neural_enabled {
             let info = if !active {
-                crate::t("После сохранения клипа до 3 минут. Видео остаётся на компьютере.")
+                crate::t("Оценка заработает после установки модели. Подходят клипы до 3 минут.")
             } else if crate::subs::available_model().is_some() {
                 crate::t("Кадры и речь · после сохранения клипа до 3 минут · на этом ПК")
             } else {

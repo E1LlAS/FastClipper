@@ -394,12 +394,14 @@ impl EditorUi {
         let top = y + monitor + gap;
         let lanes = Rect::from_min_max(pos2(stage.left(), top), stage.max);
         let mut timeline = draw_child(&mut frame, "timeline", lanes);
+        // Keep the ruler and zoom controls flush with the output monitor.
+        // Egui reserves a gutter only while the whole timeline scrolls.
+        timeline.spacing_mut().scroll.floating = false;
         let old_sel = self.time_sel;
         egui::ScrollArea::vertical()
             .id_salt("edvid")
             .auto_shrink([false, false])
             .show(&mut timeline, |ui| {
-                ui.set_width(width - 10.);
                 ui.spacing_mut().item_spacing.y = gap;
                 self.studio_tracks(ui, p, track_h, gap, summary, combined);
             });
@@ -407,6 +409,9 @@ impl EditorUi {
             self.output_options = false;
         }
         let mut tool = draw_child(&mut frame, "tool", tools);
+        // Align the inspector card with both monitors, even at short heights.
+        let panel_gap = tool.spacing().item_spacing.y;
+        tool.spacing_mut().item_spacing.y = gap;
         let mut page = usize::from(self.output_options);
         if w::seg_fit(
             &mut tool,
@@ -417,7 +422,8 @@ impl EditorUi {
         ) {
             self.output_options = page == 1;
         }
-        tool.add_space(4.);
+        tool.spacing_mut().item_spacing.y = panel_gap;
+        tool.add_space((y - tool.next_widget_position().y).max(0.));
         let section = if self.output_options {
             TOOLS.len()
         } else {
@@ -437,7 +443,7 @@ impl EditorUi {
             .auto_shrink([false, false])
             .show(&mut tool, |ui| {
                 w::glass_group(ui, p, w::panel(p), |ui| {
-                    ui.set_width((tools.width() - 34.).max(200.));
+                    ui.set_width(ui.available_width());
                     if self.output_options {
                         self.output_controls_inner(ui, p, !show_director);
                     } else {
@@ -759,7 +765,6 @@ impl EditorUi {
             if narrow {
                 picker(ui, &mut self.e.output.format);
             }
-            self.editor_share_button(ui, p);
             if self.exporting.is_none()
                 && let Some(file) = self.exported_file()
                 && w::button(ui, p, "В папке", Kind::Soft)
@@ -908,7 +913,7 @@ impl EditorUi {
                         } else {
                             self.result_cell(ui, p, width, fit, true);
                         }
-                        self.tool_panel(ui, p, (width - 24.).max(0.), now);
+                        self.tool_panel(ui, p, now);
                     }
                     _ => {
                         w::title(ui, p, crate::t("Что получится"), w::T_HEAD);
@@ -1001,15 +1006,23 @@ impl EditorUi {
         });
     }
 
-    fn tool_panel(&mut self, ui: &mut Ui, p: &Pal, inner: f32, now: f64) {
+    fn tool_panel(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         w::glass_group(ui, p, w::panel(p), |ui| {
-            ui.set_width(inner);
+            ui.set_width(ui.available_width());
             if self.time_sel.is_none() {
+                // In short panels the extra header padding used to create
+                // a full-height scrollbar for just a few pixels of content.
+                let gap = ui.spacing().item_spacing.y;
+                let short = ui.clip_rect().height() < 475.;
+                if short {
+                    ui.spacing_mut().item_spacing.y = w::GAP_XS;
+                }
                 ui.horizontal(|ui| {
                     w::form_label(ui, p, "Инструмент", TOOL_LABEL, true);
                     egui::ComboBox::from_id_salt("expanded_tool")
                         .selected_text(crate::t(TOOLS[self.tool]))
-                        .width(165.0)
+                        .width(ui.available_width())
+                        .truncate()
                         .show_combo(ui, |ui| {
                             for (index, label) in TOOLS.iter().enumerate() {
                                 if ui.fc_choice(self.tool == index, crate::t(label)).clicked() {
@@ -1024,7 +1037,10 @@ impl EditorUi {
                             }
                         });
                 });
-                ui.add_space(w::GAP_XS);
+                ui.spacing_mut().item_spacing.y = gap;
+                if !short {
+                    ui.add_space(w::GAP_XS);
+                }
             }
             self.editor_tool(ui, p);
         });
@@ -1053,11 +1069,18 @@ impl EditorUi {
         );
         screen.set_clip_rect(main.intersect(ui.clip_rect()));
         screen.horizontal(|ui| {
-            if w::seg(ui, p, "big_view", &["Исходник", "Результат"], &mut view) {
+            let items = ["Исходник", "Результат"];
+            let segments = w::seg_width(ui, &items);
+            let room = ui.available_width() - ui.spacing().item_spacing.x;
+            let back = w::button_width(ui, "К дорожкам");
+            let compact = room < segments - 24. + back;
+            let reserve = if compact { w::CTL_H + 4. } else { back };
+            let padding = (12. + (room - reserve - segments) * 0.25).clamp(4., 12.);
+            if w::seg_padded(ui, p, "big_view", &items, &mut view, padding) {
                 self.preview_mode(Some(view));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w::button(ui, p, "К дорожкам", Kind::Soft)
+                if w::button_compact(ui, p, "К дорожкам", Kind::Soft, compact)
                     .on_hover_text(crate::t("Вернуться в редактор · Esc"))
                     .clicked()
                 {
@@ -1072,26 +1095,22 @@ impl EditorUi {
             self.result_cell(&mut screen, p, main.width(), height, true);
         }
         screen.horizontal(|ui| {
-            let play = if self.watching() {
-                crate::t("Пауза")
+            let play = if self.watching() { "Пауза" } else { "Смотреть" };
+            let length = self.timeline_length();
+            let clock_width = Self::transport_clock_width(ui, p, length);
+            let play_width = w::button_width(ui, "Смотреть").max(w::button_width(ui, "Пауза")).max(110.);
+            let gap = ui.spacing().item_spacing.x;
+            let button = if ui.available_width() < play_width + clock_width + 2. * gap + 84. {
+                w::button_compact(ui, p, play, Kind::Accent, true)
             } else {
-                crate::t("Смотреть")
+                w::button_exact(ui, p, play, Kind::Accent, play_width)
             };
-            if w::button_sized(ui, p, play, Kind::Accent, 110.)
-                .on_hover_text(self.keys.hint(KeyAction::Play, crate::t("Смотреть или приостановить")))
-                .clicked()
+            if button.on_hover_text(self.keys.hint(KeyAction::Play, crate::t("Смотреть или приостановить"))).clicked()
             {
                 self.toggle_play();
             }
-            let length = self.timeline_length();
             let mut pos = self.timeline_position();
-            let clock = format!("{}  /  {}", clock_time(pos, length), clock_time(length, length));
-            let clock_width = ui
-                .painter()
-                .layout_no_wrap(clock.clone(), w::fb(w::T_HINT), p.text)
-                .size()
-                .x;
-            ui.spacing_mut().slider_width = (ui.available_width() - clock_width - 16.).max(60.);
+            ui.spacing_mut().slider_width = (ui.available_width() - clock_width - gap).max(36.);
             let seek = crate::w::number(
                 ui,
                 egui::Slider::new(&mut pos, 0.0..=length)
@@ -1105,7 +1124,7 @@ impl EditorUi {
             if !seek.dragged() {
                 self.scrub = None;
             }
-            ui.label(egui::RichText::new(clock).font(w::fb(w::T_HINT)).color(p.text));
+            Self::transport_clock(ui, p, pos, length);
         });
         if !spacious {
             return;
@@ -1122,7 +1141,7 @@ impl EditorUi {
             .id_salt(("big_tool", self.tool, self.time_sel.is_some()))
             .auto_shrink([false, false])
             .show(&mut tools, |ui| {
-                self.tool_panel(ui, p, w - 34., ui.input(|i| i.time));
+                self.tool_panel(ui, p, ui.input(|i| i.time));
             });
     }
 
@@ -1250,6 +1269,10 @@ impl EditorUi {
                     .layout(layout),
             );
             tools.set_clip_rect(side.intersect(frame.clip_rect()));
+            let panel_gap = tools.spacing().item_spacing.y;
+            if main.height() < 560.0 {
+                tools.spacing_mut().item_spacing.y = w::GAP_XS;
+            }
             let switched = w::seg(
                 &mut tools,
                 p,
@@ -1257,6 +1280,7 @@ impl EditorUi {
                 &["Инструменты", "Клип"],
                 &mut self.tracks_sidebar_tab,
             );
+            tools.spacing_mut().item_spacing.y = panel_gap;
             if switched && self.tracks_sidebar_tab == 1 {
                 self.tracks_preview = 1;
             }
@@ -1271,8 +1295,7 @@ impl EditorUi {
                 .auto_shrink([false, false])
                 .show(&mut tools, |ui| {
                     if self.tracks_sidebar_tab == 0 {
-                        let inner = ui.available_width() - 24.0;
-                        self.tool_panel(ui, p, inner, now);
+                        self.tool_panel(ui, p, now);
                     } else {
                         self.output_controls(ui, p);
                     }

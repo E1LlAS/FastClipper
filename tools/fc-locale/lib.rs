@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static EN: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../src/i18n/en.json")).expect("invalid UI catalog")
+    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/en.json")))
+        .expect("invalid UI catalog")
 });
 
 fn formatted(fmt: Literal, args: TokenStream) -> TokenTree {

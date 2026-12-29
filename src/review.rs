@@ -16,6 +16,7 @@ pub(crate) use media::spoken_text;
 mod tests;
 
 pub(crate) use ollama::{Availability, Installer};
+pub(crate) use portable::EmbeddingSession;
 pub(crate) use queue::{Queue, Snapshot};
 pub(crate) const MODEL: &str = "qwen3-vl:2b-instruct";
 pub(crate) const NAME: &str = "Qwen3‑VL 2B Instruct";

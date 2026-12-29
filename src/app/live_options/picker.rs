@@ -23,9 +23,9 @@ pub(super) fn buttons(
 ) -> Option<usize> {
     let width = ui.available_width().min(330.);
     let (area, _) = ui.allocate_exact_size(vec2(width, w::CTL_H), Sense::hover());
-    let step = (width + 4.) / 3.;
+    let step = (width + 4.) / visible_sites().len() as f32;
     let mut click = None;
-    for (i, &site) in SITES.iter().enumerate() {
+    for (i, &site) in visible_sites().iter().enumerate() {
         let r = Rect::from_min_size(
             area.min + vec2(step * i as f32, 0.),
             vec2(step - 4., w::CTL_H),
@@ -179,7 +179,6 @@ impl Picker {
             submit = ready && !busy && b.clicked();
             b.on_hover_text(crate::t("Выбери одну или несколько площадок для этого ника"));
         });
-        crate::app::catalog_ui::winter_field_edge(ui, p, &r);
         if r.changed() {
             self.pending = None;
             self.errors = [None; 3];
@@ -280,6 +279,10 @@ impl App {
     pub(in crate::app) fn pick_channels(&mut self, ui: &mut Ui, p: &Pal, onboarding: bool) {
         if self.picker.show(ui, p, &mut self.add_text, onboarding) {
             if explicit_site(&self.add_text) {
+                if cfg!(fc_creator) && crate::youtube_live::parse_login(&self.add_text).is_some() {
+                    self.say_hint(crate::youtube_live::import_disabled());
+                    return;
+                }
                 match twitch::parse_login(&self.add_text) {
                     Some(login) => self.add_streamer(login),
                     None => self.say_hint(crate::t("Проверь ссылку на канал или эфир.")),
@@ -356,7 +359,8 @@ impl App {
             crate::t("Сначала YouTube"),
         ];
         let (old, first) = self.cfg(|c| (c.streamer_sort, c.live_first));
-        let (mut mode, mut live) = (old.min(9), first);
+        let current = visible_sort(old);
+        let (mut mode, mut live) = (current, first);
         ui.horizontal(|ui|{
             if self.compact_streamers_open {
                 w::label(ui, p, crate::t("Сортировка"), w::T_TEXT, true);
@@ -369,6 +373,7 @@ impl App {
                     ui.spacing_mut().interact_size.y = 27.;
                     ui.spacing_mut().item_spacing.y = 3.;
                     for i in [0,1,2,3,4,6,5,7,8,9] {
+                        if cfg!(fc_creator) && i == 9 { continue; }
                         if i==4 || i==7 {ui.separator();}
                         ui.fc_value(&mut mode,i as u8,names[i]);
                     }
@@ -377,9 +382,9 @@ impl App {
                 }).response.on_hover_text(crate::t("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир."));
             });
         });
-        if (mode, live) != (old, first) {
+        if (mode, live) != (current, first) {
             self.set_cfg(|c| {
-                c.streamer_sort = mode;
+                if current != mode { c.streamer_sort = mode; }
                 c.live_first = live;
             });
         }
@@ -392,8 +397,12 @@ impl App {
         status: &HashMap<String, LiveStatus>,
     ) {
         let (mode, live) = self.cfg(|c| (c.streamer_sort, c.live_first));
-        sort(rows, linked, status, mode, live);
+        sort(rows, linked, status, visible_sort(mode), live);
     }
+}
+
+fn visible_sort(mode: u8) -> u8 {
+    if cfg!(fc_creator) && mode >= 9 { 0 } else { mode.min(9) }
 }
 
 fn sort(
@@ -451,6 +460,18 @@ mod tests {
             ..Default::default()
         }
     }
+    #[cfg(fc_creator)]
+    #[test]
+    fn creator_preserves_site_indices_and_handles_saved_youtube_sort() {
+        assert_eq!(visible_sites(), &["Twitch", "Kick"]);
+        assert_eq!(visible_sort(9), 0);
+        assert_eq!(visible_sort(8), 8);
+        let mut picker = Picker::default();
+        picker.toggle(0);
+        picker.toggle(1);
+        assert_eq!(picker.requests("Alex"), vec![(0, Some("alex".into())), (1, Some("alex@kick".into()))]);
+    }
+    #[cfg(not(fc_creator))]
     #[test]
     fn nick_on_three_sites_and_per_site_override() {
         let mut picker = Picker::default();

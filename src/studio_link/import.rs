@@ -231,7 +231,7 @@ impl Imports {
                 w::T_HINT,
                 true,
             );
-            if w::button(ui, p, "Скрыть сообщение", Kind::Ghost).clicked() {
+            if w::button(ui, p, "Скрыть сообщение", Kind::Soft).clicked() {
                 self.overflow = 0;
             }
         }

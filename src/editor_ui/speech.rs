@@ -198,18 +198,22 @@ impl EditorUi {
         self.select_beep(self.e.ranges.len() - 1);
     }
 
-    /// Новый кусок на месте просмотра: 2 секунды, сразу выбран.
-    pub(super) fn add_range(&mut self, cut: bool) {
-        let span = self.e.span();
-        let here = ((self.player.now_pos() - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
+    /// Предпросмотр и применение используют одни и те же границы исходника.
+    pub(super) fn range_at(&self, at: f64, cut: bool) -> edit::Range {
+        let span = self.e.span().max(0.0);
+        let here = ((at - self.e.a).clamp(0.0, span) * 10.0).round() / 10.0;
         let t0 = here.min((span - 0.5).max(0.0));
-        self.e.ranges.push(edit::Range {
+        edit::Range {
             t0,
             t1: (t0 + 2.0).min(span),
             cut,
             beep: 0.0,
             sound: Default::default(),
-        });
+        }
+    }
+
+    pub(super) fn add_range(&mut self, range: edit::Range) {
+        self.e.ranges.push(range);
         self.time_sel = Some(TimeSel::Range(self.e.ranges.len() - 1));
     }
 

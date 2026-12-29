@@ -40,6 +40,7 @@ impl App {
     pub(in crate::app) fn remove_dialog(&mut self, ui: &mut Ui, p: &Pal) {
         let Some((owner, mut selected)) = self.remove_group.take() else { return };
         let rows = self.cfg(|c| c.streamers.iter()
+            .filter(|s| crate::youtube_live::can_watch(&s.login))
             .filter(|s| s.login == owner || s.linked_to.as_ref() == Some(&owner))
             .map(|s| s.login.clone()).collect::<Vec<_>>());
         selected.retain(|id| rows.contains(id));

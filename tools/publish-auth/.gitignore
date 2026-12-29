@@ -1,5 +1,0 @@
-.env*
-*.json
-*.pem
-*.key
-*secret*

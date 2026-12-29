@@ -70,21 +70,6 @@ fn pasted_url(ui: &Ui, parse: impl Fn(&str) -> Option<String>) -> Option<(String
     })
 }
 
-/// The two compact library inputs sit on separate, nearly matching winter
-/// surfaces. Give the idle field a single edge and keep egui's hover and focus.
-pub(super) fn winter_field_edge(ui: &Ui, p: &Pal, field: &egui::Response) {
-    if !p.festive || !field.enabled() || field.has_focus() || field.hovered() {
-        return;
-    }
-    let ink = w::lerp(p.border, p.muted, if p.dark { 0.4 } else { 0.68 });
-    ui.painter().rect_stroke(
-        field.rect,
-        ui.visuals().widgets.inactive.corner_radius,
-        Stroke::new(1., ink),
-        StrokeKind::Inside,
-    );
-}
-
 // A stable text field keeps its caret when clearing becomes available, when
 // the number of clips changes, and when the window crosses a breakpoint.
 /// The transparent lead reserves the exact original hint width. The magnifier
@@ -99,13 +84,9 @@ pub(super) fn search_field(
     let input = egui::TextEdit::singleline(text)
         .hint_text(label)
         .desired_width(width.max(40.))
-        .min_size(vec2(0., w::CTL_H))
-        .align(Align2::LEFT_CENTER)
-        .margin(vec2(10., 6.))
-        .font(w::f(w::T_TEXT))
-        .background_color(p.field);
+        .font(w::f(w::T_TEXT));
     let input = if let Some(id) = id { input.id(id) } else { input };
-    let response = w::edit_field(ui, p, true, input);
+    let response = w::singleline_field(ui, p, true, input);
     if text.is_empty() {
         let advance = ui.painter().layout_no_wrap("\u{e30c}".into(), w::f(w::T_TEXT), p.muted).size().x;
         w::icon_hover_for(ui, response.rect.left_center() + vec2(10. + advance * 0.5, 0.),
@@ -133,7 +114,6 @@ fn search(ui: &mut Ui, p: &Pal, mode: usize, text: &mut String) {
         crate::t("  Стример или название")
     };
     let response = search_field(ui, p, text, hint, width, Some(Id::unique(("library_search", mode))));
-    winter_field_edge(ui, p, &response);
     if clear && w::clear_button(ui, p, "Очистить поиск").clicked() {
         text.clear();
         response.request_focus();
@@ -385,7 +365,7 @@ impl App {
 }
 
 #[derive(Clone, Copy)]
-enum Empty {
+pub(super) enum Empty {
     Clips,
     Recording,
     Search,
@@ -393,6 +373,7 @@ enum Empty {
     Ready,
     Loading,
     Unavailable,
+    History,
 }
 
 // Original vector artwork lives at the app's logical scale. No textures or
@@ -414,6 +395,7 @@ fn illustration(ui: &Ui, p: &Pal, area: Rect, kind: Empty) {
             Empty::Draft => '\u{e3b4}',
             Empty::Ready => '\u{e182}',
             Empty::Unavailable => '\u{e094}',
+            Empty::History => '\u{e19a}',
             _ => '\u{e792}',
         };
         w::icon(ui, c, icon, 40., p.muted);
@@ -452,15 +434,15 @@ fn illustration(ui: &Ui, p: &Pal, area: Rect, kind: Empty) {
     let sc = if matches!(kind, Empty::Recording) { 0. } else { 1. };
     let dy = 6. * sc;
     let a = c - vec2(0., dy);
-    let heights: [f32; 21] = [
-        2., 4., 7., 4., 11., 18., 9., 5., 8., 13., 7., 4., 5., 10., 19., 13., 8., 5., 8., 4., 2.,
+    // Ten bars on each side of the cut, with matching distances and fade.
+    let heights: [f32; 20] = [
+        2., 4., 7., 4., 11., 18., 9., 5., 8., 13., 7., 4., 10., 19., 13., 8., 5., 8., 4., 2.,
     ];
     for (i, half) in heights.iter().copied().enumerate() {
-        let x = i as f32 - 10.;
-        let xx = x * 5. + if x >= 0. { 6. } else { -1. };
-        let at = a + vec2(xx, 0.);
+        let x = i as f32 - 9.5;
+        let at = a + vec2(x * 5. + x.signum() * 3.5, 0.);
         let col = if i < 10 { ink } else { p.muted };
-        let opacity = 0.9 - 0.65 * (x.abs() / 10.).powf(1.7);
+        let opacity = 0.9 - 0.65 * (x.abs() / 9.5).powf(1.7);
         paint.rect_filled(
             Rect::from_center_size(at, vec2(3.2, 2. * half)),
             2,
@@ -501,13 +483,34 @@ fn illustration(ui: &Ui, p: &Pal, area: Rect, kind: Empty) {
     }
 }
 
-fn blank(ui: &mut Ui, p: &Pal, kind: Empty, title: &str, description: &str, actions: impl FnOnce(&mut Ui)) {
+pub(super) fn blank(
+    ui: &mut Ui, p: &Pal, kind: Empty, title: &str, description: &str,
+    actions_height: f32, actions: impl FnOnce(&mut Ui),
+) {
     let area = ui.available_rect_before_wrap();
-    let art = if area.height() > 227. { 84. } else { 0. };
-    let detail = area.height() > 110. && !description.is_empty();
-    let height = art + 86. + if detail { 24. } else { 0. };
-    let top = area.top() + ((area.height() - height) * 0.46).max(0.);
-    let width = (area.width() - 12.).clamp(180., 550.);
+    let width = (area.width() - 12.).clamp(1., 550.);
+    // Measure both translated lines with the same width as the panel. Keep
+    // the whole group centred when a hint wraps or a secondary action appears.
+    let line_height = |s: &str, font| ui.painter().layout(s.into(), font, p.text, width).size().y;
+    let mut height = line_height(title, w::fb(w::T_TITLE));
+    if actions_height > 0. {
+        height += 14. + actions_height;
+    }
+    let hint = if description.is_empty() { 0. } else { 6. + line_height(description, w::f(w::T_TEXT)) };
+    let detail = hint > 0. && height + hint <= area.height();
+    if detail {
+        height += hint;
+    }
+    let art = match kind {
+        Empty::Clips | Empty::Recording => 68.,
+        Empty::Loading => 32.,
+        _ => 40.,
+    };
+    let show_art = height + art + 24. <= area.height();
+    if show_art {
+        height += art + 12.;
+    }
+    let top = area.top() + ((area.height() - height) * 0.5).max(0.);
     let bounds = Rect::from_min_size(
         pos2(area.center().x - width / 2., top),
         vec2(width, area.bottom() - top),
@@ -519,9 +522,10 @@ fn blank(ui: &mut Ui, p: &Pal, kind: Empty, title: &str, description: &str, acti
     );
     panel.set_clip_rect(area.intersect(ui.clip_rect()));
     panel.spacing_mut().item_spacing.y = 6.;
-    if art > 0. {
-        let (r, _) = panel.allocate_exact_size(vec2(164., art), Sense::hover());
+    if show_art {
+        let (r, _) = panel.allocate_exact_size(vec2(width.min(164.), art), Sense::hover());
         illustration(&panel, p, r, kind);
+        panel.add_space(6.);
     }
     w::title(&mut panel, p, title, w::T_TITLE);
     if detail {
@@ -535,7 +539,9 @@ fn blank(ui: &mut Ui, p: &Pal, kind: Empty, title: &str, description: &str, acti
             .halign(egui::Align::Center),
         );
     }
-    panel.add_space(8.);
+    if actions_height > 0. {
+        panel.add_space(w::GAP_S);
+    }
     actions(&mut panel);
 }
 
@@ -557,7 +563,7 @@ impl App {
     pub(super) fn empty_library(&mut self, ui: &mut Ui, p: &Pal, mode: usize) {
         let kind = self.lists[mode].kind;
         if mode == 1 {
-            blank(ui, p, Empty::Clips, crate::t("Клипов из эфира пока нет"), "", |_| {});
+            blank(ui, p, Empty::Clips, crate::t("Клипов из эфира пока нет"), "", 0., |_| {});
         } else if !self.lists[mode].search.trim().is_empty() {
             blank(
                 ui,
@@ -565,6 +571,7 @@ impl App {
                 Empty::Search,
                 crate::t("Нет совпадений"),
                 crate::t("Попробуй другое название или ник."),
+                w::CTL_H,
                 |ui| {
                     if w::button(ui, p, "Очистить поиск", Kind::Soft).clicked() {
                         self.lists[mode].search.clear();
@@ -577,7 +584,7 @@ impl App {
                 EDITED => (Empty::Ready, crate::t("Готовых клипов пока нет"), crate::t("Нажми «Экспорт» в редакторе, чтобы сохранить результат.")),
                 _ => (Empty::Clips, crate::t("Исходных клипов пока нет"), crate::t("Открой «Все», чтобы увидеть черновики и готовые клипы.")),
             };
-            blank(ui, p, symbol, title, description, |ui| {
+            blank(ui, p, symbol, title, description, w::CTL_H, |ui| {
                 if w::button(ui, p, "Показать все", Kind::Soft).clicked() {
                     self.lists[mode].kind = ALL;
                 }
@@ -596,7 +603,7 @@ impl App {
                     crate::t("Нажми «Экспорт» в редакторе, чтобы добавить результат."),
                 )
             };
-            blank(ui, p, symbol, title, description, |ui| {
+            blank(ui, p, symbol, title, description, w::CTL_H, |ui| {
                 if w::button(ui, p, "Исходные", Kind::Soft)
                     .on_hover_text(crate::t("Перейти к исходным клипам"))
                     .clicked()
@@ -611,6 +618,7 @@ impl App {
                 Empty::Clips,
                 crate::t("Клипов пока нет"),
                 crate::t("Выбери другой источник или открой новое видео."),
+                0.,
                 |_| {},
             );
         } else {
@@ -625,11 +633,14 @@ impl App {
                 Empty::Clips,
                 title,
                 crate::t("Перетащи видео сюда или вставь ссылку на клип через Ctrl+V."),
+                w::CTL_H,
                 |ui| {
-                    if w::button(ui, p, "Разобрать запись стрима", Kind::Soft)
-                        .on_hover_text(crate::t("Найти моменты в прошедшем эфире Twitch или Kick"))
-                        .clicked()
-                    {
+                    let source = w::button(ui, p, "Разобрать запись стрима", Kind::Soft)
+                        .on_hover_text(crate::t("Найти моменты в прошедшем эфире Twitch или Kick"));
+                    if p.festive {
+                        w::winter::ledge(ui, ui.scope_id().with(("empty-library", mode)), source.rect, 10., 4.);
+                    }
+                    if source.clicked() {
                         self.go_tab(2, self.now());
                     }
                 },
@@ -784,15 +795,26 @@ impl App {
                 crate::t("Выбери другого стримера или вставь ссылку на запись через Ctrl+V."),
             )
         };
-        blank(ui, p, kind, title, description, |ui| {
+        let ready = self.vod_job.is_none();
+        let button = ready && (self.vod_login.is_empty() || self.vods_failed);
+        let link = ready && !cfg!(fc_creator) && !self.busy;
+        let mut actions_height = if button { w::CTL_H } else { 0. };
+        if link {
+            let text = crate::t("Найти запись на YouTube");
+            actions_height += ui.painter().layout_no_wrap(text.into(), w::f(w::T_TEXT), p.text).size().y
+                + if button { 6. } else { 0. };
+        }
+        blank(ui, p, kind, title, description, actions_height, |ui| {
             if self.vod_job.is_some() {
                 return;
             }
             if self.vod_login.is_empty() {
-                if w::button(ui, p, "Добавить стримера", Kind::Soft)
-                    .on_hover_text(crate::t("Ввести ник или ссылку на канал"))
-                    .clicked()
-                {
+                let add_streamer = w::button(ui, p, "Добавить стримера", Kind::Soft)
+                    .on_hover_text(crate::t("Ввести ник или ссылку на канал"));
+                if p.festive {
+                    w::winter::ledge(ui, ui.scope_id().with("empty-recordings"), add_streamer.rect, 10., 4.);
+                }
+                if add_streamer.clicked() {
                     self.desk.focus = true;
                     if streamers_use_overlay(ui.ctx().content_rect().width()) {
                         self.compact_streamers_open = true;
@@ -802,7 +824,7 @@ impl App {
             } else if self.vods_failed && w::button(ui, p, "Повторить", Kind::Soft).clicked() {
                 self.load_vods();
             }
-            if !self.busy
+            if link
                 && ui
                     .link(crate::t("Найти запись на YouTube"))
                     .on_hover_text(crate::t("Открыть поиск по названию во вкладке «Видео»"))
@@ -855,14 +877,17 @@ impl App {
                 .map(|v| {
                     vec![
                         date_label(&v.date),
-                        v.title.clone(),
+                        recording_title(&v.title).to_owned(),
                         v.game.clone(),
                         fmt_len(v.length as f64),
                     ]
                 })
                 .collect::<Vec<_>>();
             let ids = self.vods.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
-            let cols = [(crate::t("Дата"), 100.), (crate::t("Название"), 0.), (crate::t("Игра"), 170.), (crate::t("Длина"), 80.)];
+            // Leave room for the title and duration on a narrow panel. The
+            // game column can already reveal its full text on hover.
+            let game = (ui.available_width() - 355.).clamp(72., 170.);
+            let cols = [(crate::t("Дата"), 100.), (crate::t("Название"), 0.), (crate::t("Игра"), game), (crate::t("Длина"), 80.)];
             simple_table(ui, p, "vods", &cols, &rows, &ids, &mut self.vod_sel, height, "")
         };
         if let Some(id) = self
@@ -892,11 +917,19 @@ impl App {
                     {
                         self.activity.open_vod(&self.eng, v);
                     }
-                    ui.add(egui::Label::new(egui::RichText::new(v.title.as_str()).font(w::f(w::T_TEXT)).color(p.muted)).truncate())
-                        .on_hover_text(&v.title);
+                    let title = recording_title(&v.title);
+                    ui.add(egui::Label::new(egui::RichText::new(title).font(w::f(w::T_TEXT)).color(p.muted)).truncate())
+                        .on_hover_text(title);
                 }
             });
         }
+    }
+}
+
+pub(super) fn recording_title(raw: &str) -> &str {
+    match raw.trim() {
+        "" => crate::t("Запись эфира"),
+        title => title,
     }
 }
 
@@ -937,6 +970,12 @@ mod tests {
         ] {
             assert!(!source_url(text), "{text}");
         }
+    }
+
+    #[test]
+    fn unnamed_recordings_keep_a_label_in_every_view() {
+        assert_eq!(recording_title("  "), crate::t("Запись эфира"));
+        assert_eq!(recording_title("  Final lap  "), "Final lap");
     }
 
     #[test]

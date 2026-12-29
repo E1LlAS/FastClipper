@@ -225,13 +225,16 @@ impl EditorUi {
         let mut remove = false;
         let mut merge = false;
         ui.horizontal_wrapped(|ui| {
-            if btn_if(ui, p, crate::t("Назад"), Kind::Soft, idx > 0).clicked() {
+            let required = ["Назад", "Показать", "Вперёд"].iter()
+                .map(|s| w::button_width(ui, s)).sum::<f32>() + 2. * ui.spacing().item_spacing.x;
+            let compact = required > ui.available_width();
+            if w::button_dim(ui, p, "Назад", Kind::Soft, idx > 0, compact).clicked() {
                 self.select_private(idx.saturating_sub(1));
             }
             if w::button(ui, p, "Показать", Kind::Soft).clicked() {
                 self.select_private(idx);
             }
-            if btn_if(ui, p, crate::t("Вперёд"), Kind::Soft, idx + 1 < count).clicked() {
+            if w::button_dim(ui, p, "Вперёд", Kind::Soft, idx + 1 < count, compact).clicked() {
                 self.select_private(idx + 1);
             }
         });
@@ -245,7 +248,8 @@ impl EditorUi {
             ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, title, 28., true);
                 w::stepper(ui, p, v, 0.1, start, end, 2, crate::t(" с"));
-                if w::button(ui, p, "Здесь", Kind::Soft).clicked() {
+                let compact = ui.available_rect_before_wrap().width() < w::button_width(ui, "Здесь");
+                if w::button_compact(ui, p, "Здесь", Kind::Soft, compact).clicked() {
                     *v = self.player.now_pos().clamp(start, end);
                 }
             });

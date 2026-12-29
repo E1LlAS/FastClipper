@@ -87,16 +87,42 @@ impl Studio {
             });
             submit|=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
             ui.horizontal_wrapped(|ui|{
-                w::seg(ui,p,"phrase-mode",&["Точно","Частично","По смыслу"],&mut self.query.mode);
-                choice(ui,"phrase-source",&catalog::SOURCES,&mut self.query.site,130.);
-                choice(ui,"phrase-lang",&[crate::t("Все языки"),"Русский","English",crate::t("Не определён")],&mut self.query.language,121.);
+                let modes = ["Точно", "Частично", "По смыслу"];
+                let width = ui.available_width();
+                if w::seg_width(ui, &modes) <= width {
+                    w::seg(ui, p, "phrase-mode", &modes, &mut self.query.mode);
+                } else {
+                    choice(ui, "phrase-mode-list", &modes, &mut self.query.mode, width);
+                }
+                let gap = ui.spacing().item_spacing.x;
+                if ui.available_rect_before_wrap().width() < 2. * 132. + gap {
+                    ui.end_row();
+                }
+                let slot = ((ui.available_rect_before_wrap().width() - gap) * 0.5).floor();
+                choice(ui,"phrase-source",&catalog::SOURCES,&mut self.query.site,slot);
+                choice(ui,"phrase-lang",&["Все языки","Русский","English","Не определён"],&mut self.query.language,slot);
             });
             ui.horizontal_wrapped(|ui|{
-                w::input(ui,p,&mut self.query.streamer,"Стример",152.);
-                w::label(ui,p,crate::t("С"),w::T_HINT,true);
-                w::input(ui,p,&mut self.query.since,"ГГГГ-ММ-ДД",128.);
-                w::label(ui,p,crate::t("по"),w::T_HINT,true);
-                w::input(ui,p,&mut self.query.until,"ГГГГ-ММ-ДД",128.);
+                let gap = ui.spacing().item_spacing.x;
+                let label_w = |s: &str| ui.painter().layout_no_wrap(
+                    crate::t(s).into(), w::f(w::T_HINT), p.muted
+                ).size().x.ceil();
+                let from = label_w("С");
+                let until = label_w("по");
+                let date = 128.;
+                let fixed = from + until + date * 2. + w::button_width(ui, "Сбросить фильтры") + gap * 5.;
+                let channel = (ui.available_width() - fixed).max(152.);
+                w::input(ui,p,&mut self.query.streamer,"Стример",channel);
+                for (title, label, value) in [
+                    ("С", from, &mut self.query.since),
+                    ("по", until, &mut self.query.until),
+                ] {
+                    if ui.available_rect_before_wrap().width() < label + gap + date {
+                        ui.end_row();
+                    }
+                    w::label(ui,p,crate::t(title),w::T_HINT,true);
+                    w::input(ui,p,value,"ГГГГ-ММ-ДД",date);
+                }
                 if w::button(ui,p,"Сбросить фильтры",Kind::Soft).clicked(){
                     self.query=Query{text:self.query.text.clone(),..Default::default()};
                     self.error.clear();
@@ -105,13 +131,19 @@ impl Studio {
                 }
             });
             if self.query.mode==2 {
-                w::wrap(ui,p,crate::t("Для поиска по смыслу нужны Ollama и модель BGE-M3. Первое сравнение займёт больше времени. В результатах до 40 фрагментов из каждой записи."),w::T_HINT,true);
+                w::wrap(ui,p,crate::t("BGE-M3 для поиска по смыслу можно скачать в «Нейросетях». Первое сравнение займёт больше времени. В результатах до 40 фрагментов из каждой записи."),w::T_HINT,true);
             }
             ui.horizontal_wrapped(|ui|{
-                w::label(ui,p,crate::t("В клип до фразы"),w::T_HINT,true);
-                w::number(ui,egui::DragValue::new(&mut settings.0).range(0..=180).suffix(crate::t(" с")));
-                w::label(ui,p,crate::t("после"),w::T_HINT,true);
-                w::number(ui,egui::DragValue::new(&mut settings.1).range(0..=180).suffix(crate::t(" с")));
+                for (title, seconds) in [("В клип до фразы", &mut settings.0), ("после", &mut settings.1)] {
+                    let label = crate::t(title);
+                    let label_w = ui.painter().layout_no_wrap(label.into(), w::f(w::T_HINT), p.muted).size().x.ceil();
+                    if ui.available_rect_before_wrap().width() < label_w + ui.spacing().item_spacing.x + 60. {
+                        ui.end_row();
+                    }
+                    w::label(ui, p, label, w::T_HINT, true);
+                    w::number(ui, egui::DragValue::new(seconds).range(0..=180)
+                        .min_size(egui::vec2(60., w::CTL_H)).suffix(crate::t(" с")));
+                }
                 if w::button(ui,p,"Добавить записи",Kind::Soft).clicked(){index=true;}
             });
             if self.results.stale>0{
@@ -178,7 +210,7 @@ impl Studio {
                 if w::button(ui,p,"Добавить файлы",Kind::Soft).clicked(){add=pick_files();}
                 if !self.known.is_empty() && w::button(ui,p,"Добавить из списка",Kind::Soft)
                     .on_hover_text(crate::t("Добавить показанные записи канала в очередь. Загрузка начнётся только после запуска индексации.")).clicked(){add=self.known.clone();}
-                if w::button(ui,p,"Проверить индекс",Kind::Ghost).clicked(){reload=true;}
+                if w::button(ui,p,"Проверить индекс",Kind::Soft).clicked(){reload=true;}
             });
             ui.horizontal_wrapped(|ui|{
                 w::label(ui,p,crate::t("Речь"),w::T_TEXT,false);
@@ -217,7 +249,7 @@ impl Studio {
                         if w::check(ui,p,&mut entry.enabled,"В поиске").changed(){edit=Some(entry.clone());}
                         if entry.state==State::Ready && w::button(ui,p,"Карта",Kind::Soft).clicked(){map=Some(entry.info.clone());}
                         if matches!(entry.state,State::Changed|State::Damaged) && w::button(ui,p,"Обновить",Kind::Soft).clicked(){run=Some(vec![entry.info.clone()]);}
-                        if w::button(ui,p,"Данные",Kind::Ghost).clicked(){self.index_meta=if self.index_meta==Some(i){None}else{Some(i)};}
+                        if w::button(ui,p,"Данные",Kind::Soft).clicked(){self.index_meta=if self.index_meta==Some(i){None}else{Some(i)};}
                     });
                     if self.index_meta==Some(i){
                         ui.horizontal_wrapped(|ui|{

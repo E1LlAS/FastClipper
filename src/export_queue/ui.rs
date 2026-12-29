@@ -44,12 +44,8 @@ fn modal(ctx:&Context,p:&Pal,id:&'static str,width:f32,contents:impl FnOnce(&mut
 
 type Precheck=Result<(forecast::Spec,forecast::Estimate,forecast::Space),String>;
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum SharePhase { Auto, Rendering, Ready, Failed }
-
 pub(crate) struct Preflight {
     pub request:Request,
-    share_started:Option<Options>,
     receiver:Receiver<Precheck>,
     checked:Option<Precheck>,
     privacy_review:bool,
@@ -60,7 +56,7 @@ impl Preflight {
     pub fn new(request:Request,queue:&Queue)->Self {
         let receiver=Self::check(&request,queue);
         let privacy_review=request.edit.privacy_needs_review();
-        Self{request,receiver,checked:None,privacy_review,privacy_checked:false,share_started:None}
+        Self{request,receiver,checked:None,privacy_review,privacy_checked:false}
     }
 
     fn check(request:&Request,queue:&Queue)->Receiver<Precheck>{
@@ -122,7 +118,6 @@ impl Preflight {
         }
     }
 
-    /// Keep mandatory notices outside any disclosure in the sharing panel.
     fn checks_passed(&self,ui:&mut Ui,p:&Pal)->bool {
         match &self.checked {
             Some(Ok((_,_,space)))=>match &space.issue {
@@ -135,58 +130,8 @@ impl Preflight {
         false
     }
 
-    /// Only accepted jobs update this snapshot. Choosing a different preset
-    /// never mutates the MP4 that is already rendering or ready to send.
-    pub(crate) fn mark_share_started(&mut self) {
-        self.share_started=Some(self.request.edit.output);
-    }
-
-    pub(crate) fn share_changed(&self)->bool {
-        self.share_started.is_some_and(|output| output!=self.request.edit.output)
-    }
-
-    /// Returns a request to render locally. This is never permission to upload.
-    pub(crate) fn share_settings(&mut self,ui:&mut Ui,p:&Pal,queue:&Queue,phase:SharePhase)->bool {
-        let before=self.request.edit.output;
-        let pair_changed=std::mem::take(&mut self.request.paired);
-        if pair_changed {
-            self.privacy_review=self.request.edit.privacy_needs_review();
-            self.privacy_checked=false;
-        }
-        self.request.edit.output.format=ExportFormat::Mp4;
-
-        let expanded=egui::CollapsingHeader::new(
-            RichText::new(crate::t("Параметры экспорта")).font(w::fb(w::T_TEXT)).color(p.text))
-            .id_salt(("share_export_settings",&self.request.clip.id))
-            .show_unindented(ui,|ui|share_options(ui,p,&mut self.request.edit.output));
-        if expanded.fully_closed() {
-            let output=self.request.edit.output;
-            let (x,y)=output.size(self.request.edit.out_size());
-            let index=QUALITIES.iter().position(|v|*v==output.quality).unwrap_or(1);
-            w::wrap(ui,p,format!("MP4 · {x}×{y} · {}",crate::t(QUALITY_NAMES[index])),w::T_HINT,true);
-        }
-        if pair_changed || before!=self.request.edit.output {
-            self.recheck(ui.ctx(),queue);
-        }
-        self.poll_check(ui.ctx());
-        if matches!(phase,SharePhase::Rendering|SharePhase::Ready) && !self.share_changed() {
-            return false;
-        }
-
-        self.review_masks(ui,p);
-        if !self.checks_passed(ui,p) {
-            if self.checked.is_some() && w::button(ui,p,"Проверить заново",Kind::Soft).clicked() {
-                self.recheck(ui.ctx(),queue);
-            }
-            return false;
-        }
-        let valid=!self.privacy_review || self.privacy_checked;
-        let label=match phase {
-            SharePhase::Auto=>return valid && self.share_started.is_none() && ui.is_enabled(),
-            SharePhase::Failed=>"Повторить экспорт",
-            SharePhase::Rendering|SharePhase::Ready=>"Применить",
-        };
-        ui.add_enabled_ui(valid,|ui|w::button(ui,p,label,Kind::Accent)).inner.clicked()
+    fn can_enqueue(&self, checks_passed: bool) -> bool {
+        checks_passed && (!self.privacy_review || self.privacy_checked)
     }
 
     pub fn show(&mut self,ctx:&Context,p:&Pal,queue:&Queue)->Option<bool>{
@@ -245,7 +190,7 @@ impl Preflight {
             }).inner;
             ui.add_space(w::GAP_S);
             ui.horizontal_wrapped(|ui|{
-                if ui.add_enabled_ui(can_start && (!self.privacy_review || self.privacy_checked),|ui|w::button(ui,p,"В очередь экспорта",Kind::Accent)).inner.clicked(){answer=Some(true);}
+                if ui.add_enabled_ui(self.can_enqueue(can_start),|ui|w::button(ui,p,"В очередь экспорта",Kind::Accent)).inner.clicked(){answer=Some(true);}
                 if !can_start && self.checked.is_some() && w::button(ui,p,"Проверить заново",Kind::Soft).clicked(){
                     self.recheck(ctx,queue);
                 }
@@ -254,47 +199,6 @@ impl Preflight {
         });
         answer.or_else(||close.then_some(false))
     }
-}
-
-/// Dropdowns keep every option reachable without a horizontal scrollbar in
-/// the narrow preview column. Move labels above the controls for wide fonts.
-fn share_options(ui:&mut Ui,p:&Pal,output:&mut Options) {
-    use crate::w::{GlassCombo as _,GlassUi as _};
-    let labels=[crate::t("Разрешение"),crate::t("Качество")];
-    let measure=|s:&str|ui.painter().layout_no_wrap(s.to_owned(),w::f(w::T_TEXT),p.text).size().x.ceil();
-    let label_width=labels.iter().map(|s|measure(s)).fold(0.,f32::max)+2.;
-    let field_width=RESOLUTION_NAMES.iter().chain(&QUALITY_NAMES)
-        .map(|s|measure(crate::t(s))).fold(0.,f32::max)+42.;
-    let stacked=label_width+field_width+ui.spacing().item_spacing.x>ui.available_width();
-    let mut field=|index:usize,names:&[&str],selected:&mut usize| {
-        let mut picker=|ui:&mut Ui,label:egui::Id| {
-            egui::ComboBox::from_id_salt(("share_mp4",index))
-                .selected_text(crate::t(names[*selected]))
-                .width(ui.available_width()).show_combo(ui,|ui|{
-                    for (i,name) in names.iter().enumerate() {
-                        ui.fc_value(selected,i,crate::t(name));
-                    }
-                }).response.labelled_by(label);
-        };
-        if stacked {
-            let caption=if index==0 {crate::t("Разрешение по короткой стороне")} else {labels[index]};
-            let label=ui.add(egui::Label::new(RichText::new(caption).font(w::f(w::T_HINT)).color(p.muted)).wrap());
-            picker(ui,label.id);
-        } else {
-            ui.horizontal(|ui|{
-                let label=ui.add_sized([label_width,w::CTL_H],
-                    egui::Label::new(RichText::new(labels[index]).font(w::f(w::T_TEXT)).color(p.muted))
-                        .halign(egui::Align::Min));
-                picker(ui,label.id);
-            });
-        }
-    };
-    let mut resolution=RESOLUTIONS.iter().position(|v|*v==output.resolution).unwrap_or_default();
-    let mut quality=QUALITIES.iter().position(|v|*v==output.quality).unwrap_or(1);
-    field(0,&RESOLUTION_NAMES,&mut resolution);
-    field(1,&QUALITY_NAMES,&mut quality);
-    output.resolution=RESOLUTIONS[resolution];
-    output.quality=QUALITIES[quality];
 }
 
 /// A zero frame count after a crash does not prove that the fragment
@@ -368,7 +272,6 @@ impl DiscardCheck {
 #[derive(Default)]
 pub(crate) struct Panel {
     pub open:bool,
-    posts:bool,
     recovery_shown:bool,
     confirm_cancel:bool,
     discard:Option<DiscardCheck>,
@@ -381,11 +284,6 @@ pub(crate) struct Panel {
 
 impl Panel {
     pub const NAV_WIDTH:f32=66.;
-
-    pub(crate) fn open_publications(&mut self) {
-        self.open=true;
-        self.posts=true;
-    }
 
     // Reserve room for the counter before a task starts. The controls beside
     // it and the active tab stay in place as the number of tasks changes.
@@ -456,14 +354,9 @@ impl Panel {
         false
     }
 
-    #[cfg(test)]
     pub fn show(&mut self,ctx:&Context,p:&Pal,queue:&Queue)->bool {
-        self.show_with_posts(ctx,p,queue,None)
-    }
-
-    pub fn show_with_posts(&mut self,ctx:&Context,p:&Pal,queue:&Queue,mut editor:Option<&mut crate::editor_ui::EditorUi>)->bool {
         let data=queue.dashboard();
-        if data.recovery && !self.recovery_shown {self.open=true;self.posts=false;}
+        if data.recovery && !self.recovery_shown {self.open=true;}
         self.recovery_shown=data.recovery;
         if let Some(start)=self.countdown {
             let mut cancel=queue.blocks_shutdown() || self.epoch!=queue.view.shutdown_epoch.load(Ordering::Acquire);
@@ -478,7 +371,7 @@ impl Panel {
             else {ctx.request_repaint_after(Duration::from_millis(250));}
             return false;
         }
-        if !self.open { self.discard=None; return false; }
+        if !self.open { self.discard=None; self.confirm_cancel=false; return false; }
         if let Some(check)=self.discard {
             if let Some(row)=check.record(&data) {
                 if let Some(confirmed)=check.confirm(ctx,p,row) {
@@ -498,24 +391,16 @@ impl Panel {
         let close=modal(ctx,p,"export_queue",740.,|ui|{
             // Keep the header and first row stationary as meters and actions
             // appear and disappear between render stages.
-            if !self.posts && !data.rows.is_empty() {
+            if !data.rows.is_empty() {
                 let height = 172. + 142. * data.rows.len().min(5) as f32;
                 ui.set_min_height(height.min((ctx.content_rect().height()-74.).max(100.)));
             }
             ui.horizontal_wrapped(|ui|{
-                if editor.is_some() {
-                    let mut tab=usize::from(self.posts);
-                    w::seg_fit(ui,p,"queue-tabs",&["Экспорт","Публикации"],&mut tab);
-                    self.posts=tab==1;
-                }else{w::title(ui,p,crate::t("Очередь экспорта"),w::T_TITLE);}
+                w::title(ui,p,crate::t("Очередь экспорта"),w::T_TITLE);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if w::button(ui,p,"Закрыть",Kind::Soft).clicked(){self.open=false;}
                 });
             });
-            if self.posts && let Some(ed)=editor.as_deref_mut() {
-                ed.publications_panel(ui,p);
-                return;
-            }
             w::wrap(ui,p,data.summary(),w::T_TEXT,false);
             if !data.warning.is_empty() {
                 warning(ui,p,&data.warning);
@@ -802,72 +687,34 @@ mod tests {
     }
 
     #[test]
-    fn share_pickers_fit_the_preview_column_in_both_languages() {
-        use crate::i18n::{self,Language};
-        let ctx=Context::default();
-        w::setup_fonts(&ctx);
-        for language in [Language::En,Language::Ru] {
-            i18n::set(language);
-            for (width,theme) in [(211.,"dark"),(240.,"glass_light"),(320.,"glass_dark")] {
-                let p=w::palette(theme);
-                w::apply_style(&ctx,&p);
-                let mut options=Options::default();
-                let mut used=0.;
-                let mut out=ctx.run_ui(Default::default(),|ui|{
-                    ui.set_width(width);
-                    share_options(ui,&p,&mut options);
-                    used=ui.min_rect().width();
-                });
-                out.textures_delta.clear();
-                assert!(used<=width+1.,"{language:?} / {theme} used {used} of {width}");
-                assert_eq!(options,Options::default());
-            }
-        }
-    }
-
-    #[test]
-    fn share_preflight_keeps_automatic_rendering_behind_both_checks() {
-        let queue=Queue::default();
-        let request=testkit::request(Path::new("share"),"auto");
+    fn local_export_requires_disk_space_and_reviewed_masks() {
+        let request=testkit::request(Path::new("local"),"preflight");
         let spec=forecast::Spec::from(&request);
         let estimate=forecast::History::default().estimate(&spec);
         let (sender,receiver)=crossbeam_channel::bounded(1);
-        let mut pre=Preflight{request,receiver,checked:None,privacy_review:true,
-            privacy_checked:false,share_started:None};
+        let mut pre=Preflight{request,receiver,checked:None,privacy_review:true,privacy_checked:false};
         let ctx=Context::default();
-        w::setup_fonts(&ctx);
         let p=w::palette("dark");
-        let render=|pre:&mut Preflight,phase| {
-            let mut start=false;
+        let ready=|pre:&mut Preflight| {
+            let mut can_enqueue=false;
             let mut out=ctx.run_ui(Default::default(),|ui|{
-                ui.set_width(211.);
-                start|=pre.share_settings(ui,&p,&queue,phase);
+                pre.poll_check(ui.ctx());
+                can_enqueue=pre.can_enqueue(pre.checks_passed(ui,&p));
             });
             out.textures_delta.clear();
-            start
+            can_enqueue
         };
-        assert!(!render(&mut pre,SharePhase::Auto));
+        assert!(!ready(&mut pre));
         let space=forecast::Space{output:Some(0),temp:None,fragments:None,issue:Some("Disk full".into())};
-        assert!(sender.send(Ok((spec,estimate,space))).is_ok());
+        sender.send(Ok((spec,estimate,space))).unwrap();
         pre.privacy_checked=true;
-        assert!(!render(&mut pre,SharePhase::Auto));
+        assert!(!ready(&mut pre));
         let Some(Ok((_,_,space)))=pre.checked.as_mut() else { panic!("missing precheck") };
         space.issue=None;
         pre.privacy_checked=false;
-        assert!(!render(&mut pre,SharePhase::Auto));
+        assert!(!ready(&mut pre));
         pre.privacy_checked=true;
-        assert!(render(&mut pre,SharePhase::Auto));
-        pre.mark_share_started();
-        assert!(!render(&mut pre,SharePhase::Auto));
-        assert!(!render(&mut pre,SharePhase::Rendering));
-        let saved=pre.request.edit.output;
-        pre.request.edit.output.quality=Quality::High;
-        assert!(pre.share_changed());
-        for phase in [SharePhase::Rendering,SharePhase::Ready,SharePhase::Failed] {
-            assert!(!render(&mut pre,phase),"applying new settings requires a click");
-        }
-        pre.request.edit.output=saved;
-        assert!(!pre.share_changed());
+        assert!(ready(&mut pre));
     }
 
     #[test]
@@ -880,7 +727,7 @@ mod tests {
         let mut request=testkit::request(&dir.0,"preflight");
         request.clip.title="Проверка экспорта".into();
         let (sender,receiver)=crossbeam_channel::bounded(1);
-        let mut check=Preflight{request,receiver,checked:None,privacy_review:false,privacy_checked:false,share_started:None};
+        let mut check=Preflight{request,receiver,checked:None,privacy_review:false,privacy_checked:false};
         for (i,(width,height,theme)) in [(920.,610.,"glass_dark"),(1100.,680.,"ny_dark"),(1480.,900.,"glass_light")].into_iter().enumerate() {
             let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height));
             let p=w::palette(theme);
@@ -927,7 +774,7 @@ mod tests {
             }
             for _ in 0..2 {frame(&mut list);}
             let out=frame(&mut list);
-            for label in ["Продолжить очередь","№1 · Первая задача","№2 · Вторая задача"] {visible(&out,label);}
+            for label in ["Очередь экспорта","Продолжить очередь","№1 · Первая задача","№2 · Вторая задача"] {visible(&out,label);}
         }
         drop(queue);
         worker.join().unwrap();

@@ -445,9 +445,9 @@ impl SemanticAvailability {
     pub(crate) fn reason(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
-            Self::Offline => Some(crate::t("Ollama не отвечает. Запусти его и проверь снова.")),
+            Self::Offline => Some(crate::t("Скачай BGE-M3 в разделе «Настройки → Нейросети» или запусти свою Ollama.")),
             Self::OfflineInstalled => Some(crate::t("bge-m3 найдена на диске. Запусти Ollama и проверь снова.")),
-            Self::Missing => Some(crate::t("Ollama работает, но модель bge-m3 не установлена.")),
+            Self::Missing => Some(crate::t("Для поиска по смыслу скачай BGE-M3 в разделе «Настройки → Нейросети».")),
             Self::Unregistered => Some(crate::t("bge-m3 найдена на диске, но запущенный Ollama её не видит. Проверь папку моделей Ollama.")),
         }
     }
@@ -491,14 +491,15 @@ impl SemanticProbe {
         if enabled { ctx.request_repaint_after(Duration::from_secs(20)); }
         status
     }
-    pub(crate) fn retry(&mut self) { self.available=None; }
+    pub(crate) fn retry(&mut self) { self.pending=None; self.available=None; }
 }
 
 fn bge_available(tags: &str) -> Option<bool> {
     let data: serde_json::Value = serde_json::from_str(tags).ok()?;
     let models = data.get("models")?.as_array()?;
     Some(models.iter().any(|entry| {
-        ["name", "model"].iter().any(|key| matches!(entry.get(key).and_then(|x| x.as_str()), Some("bge-m3" | "bge-m3:latest")))
+        ["remote_host", "remote_model"].iter().all(|key| entry[*key].is_null() || entry[*key].as_str() == Some(""))
+            && ["name", "model"].iter().any(|key| matches!(entry.get(key).and_then(|x| x.as_str()), Some("bge-m3" | "bge-m3:latest")))
     }))
 }
 
@@ -513,13 +514,17 @@ fn semantic_state(catalog: Option<bool>, installed: bool) -> SemanticAvailabilit
     }
 }
 
-pub(crate) fn semantic_availability() -> SemanticAvailability {
+pub(crate) fn bge_at(port:u16)->Option<bool> {
     let http: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None).max_redirects(0).timeout_global(Some(Duration::from_secs(2))).build().into();
-    let catalog = http.get("http://127.0.0.1:11434/api/tags").call().ok().and_then(|mut response| {
+    http.get(format!("http://127.0.0.1:{port}/api/tags")).call().ok().and_then(|mut response| {
         let tags=response.body_mut().with_config().limit(512 * 1024).read_to_string().ok()?;
         bge_available(&tags)
-    });
+    })
+}
+pub(crate) fn semantic_availability() -> SemanticAvailability {
+    if crate::review::EmbeddingSession::installed() {return SemanticAvailability::Ready}
+    let catalog=bge_at(11434);
     let installed = catalog != Some(true) && ollama_store::bge_installed();
     semantic_state(catalog,installed)
 }
@@ -529,6 +534,7 @@ fn ollama_tags_require_exact_local_model() {
     assert_eq!(bge_available(r#"{"models":[{"model":"bge-m3:latest"}]}"#),Some(true));
     assert_eq!(bge_available(r#"{"models":[{"name":"bge-m3"}]}"#),Some(true));
     assert_eq!(bge_available(r#"{"models":[{"name":"bge-m3-other:latest"},{"name":"bge-m3:custom"}]}"#),Some(false));
+    assert_eq!(bge_available(r#"{"models":[{"name":"bge-m3:latest","remote_host":"cloud"}]}"#),Some(false));
     assert_eq!(bge_available("malformed"),None);
     assert_eq!(bge_available(r#"{"unrelated":[]}"#),None);
 }
@@ -552,6 +558,7 @@ pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<
     }
     let http: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None).max_redirects(0).timeout_global(Some(Duration::from_secs(60))).build().into();
+    let runtime=crate::review::EmbeddingSession::open(&std::sync::atomic::AtomicBool::new(false))?;
     let mut input: Vec<String> = vec![query.chars().take(400).collect()];
     input.extend(phrases.iter().map(|p| p.chars().take(500).collect::<String>()));
     let mut vectors = Vec::with_capacity(input.len());
@@ -561,7 +568,7 @@ pub(crate) fn semantic_subtitles(query: &str, phrases: &[String]) -> Result<Vec<
             return Err(crate::t("Локальная модель не успела проверить все фразы.").into());
         }
         let _ai = crate::performance::acquire_ai_while(&||began.elapsed()<Duration::from_secs(120))?;
-        let mut response = http.post("http://127.0.0.1:11434/api/embed")
+        let mut response = http.post(runtime.url("embed"))
             .send_json(serde_json::json!({"model":"bge-m3:latest", "input":batch, "keep_alive":0, "options":crate::performance::ollama_options()}))
             .map_err(|_| crate::t("Локальный поиск не ответил. Проверь Ollama и bge-m3. Поиск по словам доступен."))?;
         let text = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()

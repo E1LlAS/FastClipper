@@ -8,6 +8,7 @@ fn single_video(login: &str) -> bool {
 }
 
 pub(super) fn parse(site: &str, text: &str) -> Option<String> {
+    if !visible_sites().contains(&site) { return None; }
     let value = text.trim();
     let login = if value.contains('/') {
         twitch::parse_login(value)?
@@ -107,6 +108,10 @@ impl Links {
         self.site = None;
     }
     pub(super) fn show(&mut self, ui: &mut Ui, p: &Pal, owner: &mut Streamer, all: &[Streamer]) {
+        if owner.linked_to.as_deref().is_some_and(|id| !youtube_live::can_watch(id)) {
+            w::wrap(ui, p, crate::t("У площадок общие настройки эфира. Слежение можно включать отдельно."), w::T_HINT, true);
+            return;
+        }
         if let Some(rx) = &self.pending {
             use crossbeam_channel::TryRecvError;
             match rx.try_recv() {
@@ -127,6 +132,8 @@ impl Links {
                     .request_repaint_after(std::time::Duration::from_millis(150)),
             }
         }
+        // Keep hidden rows in the dialog model so saving cannot erase links.
+        let first = self.rows.iter().position(|row| youtube_live::can_watch(&row.login));
         let mut drop_first = false;
         ui.horizontal(|ui| {
             w::platform_icon(ui, &owner.login);
@@ -137,13 +144,13 @@ impl Links {
             ui.allocate_ui_with_layout(vec2(width, w::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
             });
-            if !self.rows.is_empty() {
+            if first.is_some() {
                 drop_first = w::button(ui,p,action,Kind::Soft)
                     .on_hover_text(if existing { crate::t("Канал останется отдельной карточкой") } else { crate::t("Не добавлять этот канал") }).clicked();
             }
         });
-        if drop_first {
-            *owner = self.rows.remove(0);
+        if drop_first && let Some(i) = first {
+            *owner = self.rows.remove(i);
             ui.ctx().request_repaint();
             return;
         }
@@ -160,6 +167,7 @@ impl Links {
         }
         let mut remove = None;
         for (i, s) in self.rows.iter().enumerate() {
+            if !youtube_live::can_watch(&s.login) { continue; }
             ui.horizontal(|ui| {
                 let existing = all.iter().any(|v| same_login(&v.login, &s.login));
                 let action = if existing {
@@ -184,7 +192,7 @@ impl Links {
         if let Some(i) = remove {
             self.rows.remove(i);
         }
-        if !self.rows.is_empty() {
+        if self.rows.iter().any(|r| youtube_live::can_watch(&r.login)) {
             w::wrap(
                 ui,
                 p,
@@ -199,7 +207,7 @@ impl Links {
             let mut cancel = false;
             let hint = crate::tf!("{selected} · ник или ссылка на канал");
             let r = w::input_row(ui, p, &mut self.input, &hint, |ui| {
-                cancel = w::button(ui, p, "Отмена", Kind::Ghost).clicked();
+                cancel = w::button(ui, p, "Отмена", Kind::Soft).clicked();
                 ui.add_enabled_ui(!busy, |ui| {
                     check = w::button(ui, p, "Привязать", Kind::Soft).clicked();
                 });
@@ -281,6 +289,28 @@ mod tests {
             ..Default::default()
         }
     }
+    #[cfg(fc_creator)]
+    #[test]
+    fn creator_keeps_legacy_channel_groups_when_updating_stream_settings() {
+        assert!(parse("YouTube", "@third_name").is_none());
+        assert!(parse("Twitch", "https://youtube.com/@third_name").is_none());
+        assert_eq!(parse("Kick", "another").as_deref(), Some("another@kick"));
+        for (root, child) in [("yt:@third", "alex@kick"), ("alex", "yt:@third")] {
+            let mut cfg = store::Config::default();
+            cfg.shared_live = false;
+            cfg.streamers.push(channel(root));
+            cfg.streamers.push(Streamer { linked_to: Some(root.into()), watch: true, ..channel(child) });
+            let visible = cfg.streamers.iter().find(|s| youtube_live::can_watch(&s.login)).unwrap().clone();
+            let mut d = Dialog::new(vec![visible.clone()], true, &cfg);
+            d.inherit = false;
+            d.live.command_pre = 73;
+            assert_eq!(d.apply(&mut cfg), 1);
+            assert_eq!(cfg.streamers[1].linked_to.as_deref(), Some(root));
+            assert!(cfg.streamers[1].watch);
+            assert_eq!(cfg.live_for(&visible.login).command_pre, 73);
+        }
+    }
+    #[cfg(not(fc_creator))]
     #[test]
     fn resolves_platform_and_rejects_mismatches() {
         assert_eq!(parse("Kick", "another").as_deref(), Some("another@kick"));
