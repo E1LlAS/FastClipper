@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="648 16 432 150">
+  <path d="M644 91H1080" stroke="#484056" stroke-dasharray="2 6" stroke-width="2"/>
+  <path d="M658 88v6 M668 85v12 M678 81v20 M688 85v12 M698 76v30 M708 69v44 M718 78v26 M728 82v18 M738 86v10 M748 84v14 M758 87v8 M768 83v16 M1008 84v14 M1018 79v24 M1028 68v46 M1038 74v34 M1048 82v18 M1058 86v10 M1068 84v14 M1078 79v24" stroke="#595266" stroke-width="5" stroke-linecap="round"/>
+  <rect x="778" y="31" width="220" height="120" rx="9" stroke="#a56bff" stroke-width="2.5" fill="#361f59"/>
+  <path d="M798 81v20 M808 74v34 M818 63v56 M828 53v76 M838 69v44 M848 79v24 M858 82v18 M868 73v36 M878 66v50 M888 75v32 M898 81v20 M908 76v30 M918 68v46 M928 55v72 M938 45v92 M948 61v60 M958 73v36 M968 79v24 M978 84v14" stroke="#b285ff" stroke-width="5" stroke-linecap="round"/>
+  <path d="M778 40V142 M998 40V142" stroke="#9146ff" stroke-width="14" stroke-linecap="round"/>
+  <path d="M778 80V102 M998 80V102" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+  <path d="M913 28V157" stroke="#f8f6ff" stroke-width="2"/>
+  <path d="M905 21H921V30L913 38L905 30Z" fill="#f8f6ff"/>
+</svg>

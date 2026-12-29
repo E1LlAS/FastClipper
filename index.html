@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#141416">
+    <title>FastClipper for Windows — Automatic stream highlights</title>
+    <meta name="description" content="Create clips from Twitch, Kick and YouTube streams. Edit, caption and export highlights on your Windows PC.">
+    <link rel="alternate" hreflang="en" href="./">
+    <link rel="alternate" hreflang="ru" href="./ru/">
+    <link rel="stylesheet" href="./styles.css">
+    <link rel="icon" type="image/svg+xml" href="./assets/fastik.svg">
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top wrap">
+      <a class="brand" href="./"><img src="./assets/fastik.svg" width="34" height="34" alt="">FastClipper</a>
+      <nav aria-label="Main">
+        <a href="./guide/">Get started</a>
+        <a href="./publishing/">Publishing</a>
+        <a href="./privacy/">Privacy</a>
+        <a href="./terms/">Terms</a>
+      </nav>
+      <a class="language" lang="ru" hreflang="ru" href="./ru/">
+        <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+          <circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/>
+        </svg>
+        Русский
+      </a>
+    </header>
+    <main id="main" class="wrap home">
+      <section class="intro" aria-labelledby="headline">
+        <h1 id="headline">Automatic clips<img class="wave" src="assets/selection.svg" width="144" height="50" alt=""><br>from live streams</h1>
+        <div>
+          <p>When chat takes off or the audio peaks, FastClipper saves a clip of your stream to your PC.</p>
+          <a class="download" href="https://github.com/E1LlAS/FastClipper/releases/latest">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="currentColor">
+              <path d="M0 0h9.2v9.2H0zM10.8 0H20v9.2h-9.2zM0 10.8h9.2V20H0zm10.8 0H20V20h-9.2z"/>
+            </svg>
+            Download for Windows
+          </a>
+        </div>
+      </section>
+      <fieldset class="tour">
+        <legend class="sr-only">FastClipper screenshots</legend>
+        <div class="stages">
+          <input type="radio" name="view" id="library" class="sr-only" aria-controls="shot-library" checked>
+          <label for="library">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2-2h4v6H3zm12-2h4a2 2 0 0 1 2 2v4h-6zM3 15h6v6H5a2 2 0 0 1-2-2zm12 0h6v4a2 2 0 0 1-2 2h-4z"/></svg>
+            Library
+          </label>
+          <input type="radio" name="view" id="heatmap" class="sr-only" aria-controls="shot-heatmap">
+          <label for="heatmap">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14v4m4-8v8m5-14v14m5-11v11m4-6v6"/></svg>
+            Heatmap
+          </label>
+          <input type="radio" name="view" id="editor" class="sr-only" aria-controls="shot-editor">
+          <label for="editor">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v13a2 2 0 0 0 2 2h13M3 6h13a2 2 0 0 1 2 2v13"/></svg>
+            Editor
+          </label>
+          <input type="radio" name="view" id="captions" class="sr-only" aria-controls="shot-captions">
+          <label for="captions">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 10a2.5 2.5 0 1 0 0 4m7-4a2.5 2.5 0 1 0 0 4"/></svg>
+            Captions
+          </label>
+          <figure id="shot-library">
+            <a class="screenshot" href="./assets/live-clips.webp" aria-label="View full-size screenshot of Library">
+              <img src="./assets/live-clips.webp" width="1100" height="680" alt="Clips from three streams in the FastClipper library, with one clip selected." fetchpriority="high">
+            </a>
+            <figcaption>Find your latest highlights in Clips. Double-click one to open it in the editor.</figcaption>
+          </figure>
+          <figure id="shot-heatmap">
+            <a class="screenshot" href="./assets/activity-map.webp" aria-label="View full-size screenshot of Heatmap">
+              <img src="./assets/activity-map.webp" width="1100" height="760" alt="Heatmap of a recording showing the selected time range below the video." loading="lazy">
+            </a>
+            <figcaption>Click a peak in a recording to preview the reaction. Drag across the heatmap to select a clip.</figcaption>
+          </figure>
+          <figure id="shot-editor">
+            <a class="screenshot" href="./assets/vertical-editor.webp" aria-label="View full-size screenshot of Editor">
+              <img src="./assets/vertical-editor.webp" width="1480" height="900" alt="Two rectangles frame the webcam and game. The vertical preview stacks the webcam above the game." loading="lazy">
+            </a>
+            <figcaption>Place the webcam above the game and switch to a close-up for the reaction. Export both 9:16 and 16:9.</figcaption>
+          </figure>
+          <figure id="shot-captions">
+            <a class="screenshot" href="./assets/auto-captions.webp" aria-label="View full-size screenshot of Captions">
+              <img src="./assets/auto-captions.webp" width="1480" height="900" alt="Text and timing controls next to a vertical video with captions." loading="lazy">
+            </a>
+            <figcaption>Generate captions on your PC, correct the wording and check the timing against the preview.</figcaption>
+          </figure>
+        </div>
+      </fieldset>
+      <section class="workflow" aria-labelledby="source">
+        <h2 id="source">Keep the lead-up and the reaction</h2>
+        <div class="directions">
+          <div>
+            <h3>During a stream</h3>
+            <p>Add your channel and choose how many seconds to save before and after each event. FastClipper can react to chat activity, a jump in volume or a Russian voice command.</p>
+            <a href="guide/#live">Set up automatic clips</a>
+          </div>
+          <div>
+            <h3>After a stream</h3>
+            <p>Open a recording and use its heatmap to find the peaks. Compare versions of the same moment, then trim the one you want to keep.</p>
+            <a href="guide/#recording">Find a moment in a recording</a>
+          </div>
+        </div>
+      </section>
+      <section class="chapter" aria-labelledby="files">
+        <h2 id="files">Edit and export on your PC</h2>
+        <div>
+          <p>Drag in a video or open a clip from the library. Reframe each scene, generate captions locally with TinyASR and export a vertical video alongside a widescreen version.</p>
+          <a href="guide/#export">Make your first MP4</a>
+        </div>
+      </section>
+      <section class="chapter" aria-labelledby="publish">
+        <h2 id="publish">Publishing in the test build</h2>
+        <div>
+          <p>The creator test build lets you set up TikTok and YouTube publishing for your own videos. You choose the account, preview the result and confirm each post. The public download exports to your PC.</p>
+          <a href="publishing/">How publishing works</a>
+        </div>
+      </section>
+    </main>
+    <footer class="bottom wrap">
+      <a class="brand" href="./"><img src="./assets/fastik.svg" width="28" height="28" alt="">FastClipper</a>
+      <nav aria-label="Footer">
+        <a href="./guide/">Get started</a>
+        <a href="./publishing/">Publishing</a>
+        <a href="./privacy/">Privacy Policy</a>
+        <a href="./terms/">Terms of Service</a>
+        <a href="mailto:fastclipperapp@gmail.com">fastclipperapp@gmail.com</a>
+      </nav>
+    </footer>
+  </body>
+</html>

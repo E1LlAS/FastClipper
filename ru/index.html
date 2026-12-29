@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#141416">
+    <title>FastClipper для Windows — автоклипы с прямых эфиров</title>
+    <meta name="description" content="Сохраняй моменты со стримов Twitch, Kick и YouTube. Монтируй клипы, добавляй субтитры и экспортируй видео на компьютере.">
+    <link rel="alternate" hreflang="en" href="../">
+    <link rel="alternate" hreflang="ru" href="../ru/">
+    <link rel="stylesheet" href="../styles.css">
+    <link rel="icon" type="image/svg+xml" href="../assets/fastik.svg">
+  </head>
+  <body>
+    <a class="skip" href="#main">К содержанию</a>
+    <header class="top wrap">
+      <a class="brand" href="../ru/"><img src="../assets/fastik.svg" width="34" height="34" alt="">FastClipper</a>
+      <nav aria-label="Основное меню">
+        <a href="../ru/guide/">Как начать</a>
+        <a href="../publishing/" hreflang="en">Публикация</a>
+        <a href="../privacy/" hreflang="en">Приватность</a>
+        <a href="../terms/" hreflang="en">Условия</a>
+      </nav>
+      <a class="language" lang="en" hreflang="en" href="../">
+        <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+          <circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/>
+        </svg>
+        English
+      </a>
+    </header>
+    <main id="main" class="wrap home">
+      <section class="intro" aria-labelledby="headline">
+        <h1 id="headline">Автоклипы<img class="wave" src="../assets/selection.svg" width="144" height="50" alt=""><br>с прямых эфиров</h1>
+        <div>
+          <p>Когда чат оживляется или звук становится громче, FastClipper сохраняет момент твоего эфира на компьютер.</p>
+          <a class="download" href="https://github.com/E1LlAS/FastClipper/releases/latest">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="currentColor">
+              <path d="M0 0h9.2v9.2H0zM10.8 0H20v9.2h-9.2zM0 10.8h9.2V20H0zm10.8 0H20V20h-9.2z"/>
+            </svg>
+            Скачать для Windows
+          </a>
+        </div>
+      </section>
+      <fieldset class="tour">
+        <legend class="sr-only">Снимки интерфейса FastClipper</legend>
+        <div class="stages">
+          <input type="radio" name="view" id="library" class="sr-only" aria-controls="shot-library" checked>
+          <label for="library">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2-2h4v6H3zm12-2h4a2 2 0 0 1 2 2v4h-6zM3 15h6v6H5a2 2 0 0 1-2-2zm12 0h6v4a2 2 0 0 1-2 2h-4z"/></svg>
+            Клипы
+          </label>
+          <input type="radio" name="view" id="heatmap" class="sr-only" aria-controls="shot-heatmap">
+          <label for="heatmap">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14v4m4-8v8m5-14v14m5-11v11m4-6v6"/></svg>
+            Тепловая карта
+          </label>
+          <input type="radio" name="view" id="editor" class="sr-only" aria-controls="shot-editor">
+          <label for="editor">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v13a2 2 0 0 0 2 2h13M3 6h13a2 2 0 0 1 2 2v13"/></svg>
+            Редактор
+          </label>
+          <input type="radio" name="view" id="captions" class="sr-only" aria-controls="shot-captions">
+          <label for="captions">
+            <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 10a2.5 2.5 0 1 0 0 4m7-4a2.5 2.5 0 1 0 0 4"/></svg>
+            Субтитры
+          </label>
+          <figure id="shot-library">
+            <a class="screenshot" href="../assets/live-clips.webp" aria-label="Увеличить снимок «Клипы»">
+              <img src="../assets/live-clips.webp" width="1100" height="680" alt="Клипы с трёх эфиров в библиотеке FastClipper. Выбран первый ролик." fetchpriority="high">
+            </a>
+            <figcaption>Свежие моменты попадают в «Клипы». Дважды нажми на карточку, чтобы открыть редактор.</figcaption>
+          </figure>
+          <figure id="shot-heatmap">
+            <a class="screenshot" href="../assets/activity-map.webp" aria-label="Увеличить снимок «Тепловая карта»">
+              <img src="../assets/activity-map.webp" width="1100" height="760" alt="Тепловая карта записи с выбранным фрагментом под видео." loading="lazy">
+            </a>
+            <figcaption>Нажми на пик, чтобы посмотреть реакцию. Проведи мышью по тепловой карте и выдели нужный фрагмент.</figcaption>
+          </figure>
+          <figure id="shot-editor">
+            <a class="screenshot" href="../assets/vertical-editor.webp" aria-label="Увеличить снимок «Редактор»">
+              <img src="../assets/vertical-editor.webp" width="1480" height="900" alt="На исходнике выделены вебка и игра. Справа виден вертикальный ролик с вебкой над игрой." loading="lazy">
+            </a>
+            <figcaption>Поставь вебку над игрой, а в момент реакции переключись на крупный план. Сохрани ролик в 9:16 и 16:9.</figcaption>
+          </figure>
+          <figure id="shot-captions">
+            <a class="screenshot" href="../assets/auto-captions.webp" aria-label="Увеличить снимок «Субтитры»">
+              <img src="../assets/auto-captions.webp" width="1480" height="900" alt="Настройки текста и времени рядом с вертикальным роликом с субтитрами." loading="lazy">
+            </a>
+            <figcaption>Создай субтитры на компьютере, поправь текст и проверь в превью, когда появляются слова.</figcaption>
+          </figure>
+        </div>
+      </fieldset>
+      <section class="workflow" aria-labelledby="source">
+        <h2 id="source">Захвати и момент, и реакцию</h2>
+        <div class="directions">
+          <div>
+            <h3>Во время эфира</h3>
+            <p>Добавь свой канал и укажи, сколько секунд оставить до и после события. Выбери, когда сохранять клип — при всплеске в чате, скачке громкости или по команде «Клип!».</p>
+            <a href="guide/#live">Настроить автоклипы</a>
+          </div>
+          <div>
+            <h3>После эфира</h3>
+            <p>Открой запись и найди пики на тепловой карте. Если на один момент пришлось несколько клипов, сравни их и подрежь лучший.</p>
+            <a href="guide/#recording">Найти момент в записи</a>
+          </div>
+        </div>
+      </section>
+      <section class="chapter" aria-labelledby="files">
+        <h2 id="files">Монтаж и экспорт на компьютере</h2>
+        <div>
+          <p>Перетащи видео в окно или открой клип из библиотеки. Настрой кадр для каждой сцены, создай субтитры локально с TinyASR и сохрани сразу две версии — вертикальную и широкоформатную.</p>
+          <a href="guide/#export">Сохранить первый MP4</a>
+        </div>
+      </section>
+      <section class="chapter" aria-labelledby="publish">
+        <h2 id="publish">Публикация в тестовой версии</h2>
+        <div>
+          <p>В тестовой сборке авторы могут настроить публикацию своих роликов в TikTok и YouTube, выбрать аккаунты и проверить видео перед отправкой. Версия для скачивания сохраняет клип на компьютер.</p>
+          <a href="../publishing/" hreflang="en">Как устроена публикация (на английском)</a>
+        </div>
+      </section>
+    </main>
+    <footer class="bottom wrap">
+      <a class="brand" href="../ru/"><img src="../assets/fastik.svg" width="28" height="28" alt="">FastClipper</a>
+      <nav aria-label="Ссылки внизу страницы">
+        <a href="../ru/guide/">Как начать</a>
+        <a href="../publishing/" hreflang="en">Публикация</a>
+        <a href="../privacy/" hreflang="en">Политика конфиденциальности</a>
+        <a href="../terms/" hreflang="en">Условия использования</a>
+        <a href="mailto:fastclipperapp@gmail.com">fastclipperapp@gmail.com</a>
+      </nav>
+    </footer>
+  </body>
+</html>
