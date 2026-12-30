@@ -129,7 +129,7 @@ impl Watcher {
         if !installed && self.retry.installed != Some(false) {
             self.worker = None;
             self.recent.clear();
-            engine.log(crate::tf!("{login} · YAMNet не установлена. Слежу за громкостью, анализ реакций начнётся после установки."));
+            engine.log(crate::tf!("{login} · Пока доступен анализ громкости. Установи YAMNet, чтобы находить реакции."));
         }
         let ready = self.retry.available(installed, now);
         if let Some(msg) = self.fault.take()
@@ -261,12 +261,13 @@ pub fn evaluate(
         },
         ..Default::default()
     };
-    let rating = signal.rate(&opts.weights);
-    let mut why = signal.reason();
+    let (rating, mut why) = signal.rated(&opts.weights);
     if !opts.use_chat || !chat.iter().any(|(t, _)| (t - m.event).abs() <= 180.) {
         why.push_str(crate::t(" · нет данных чата"));
     }
-    if m.by == "звук" && users == 0 && signal.events.labels().is_empty() {
+    if m.by == "звук" && users == 0 && signal.marks == 0 && !signal.command
+        && signal.events.labels().is_empty()
+    {
         why = crate::score::sound_only_reason(why);
     }
     (rating, why)

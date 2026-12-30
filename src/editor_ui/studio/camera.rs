@@ -13,10 +13,13 @@ impl EditorUi {
         ui.push_id(("studio-frame", slot), |ui| {
             self.animate_controls(ui, p, Target::Frame(slot));
             let tracked = self.e.studio.follows.iter().any(|t| t.slot == slot);
+            if self.reveal_favorite(ui, Favorite::Follow) {
+                self.studio.open_follow = true;
+            }
             if disclosure(
                 ui,
                 p,
-                crate::t("Следить за человеком"),
+                crate::t("Автокадрирование"),
                 &mut self.studio.open_follow,
                 tracked,
             ) {
@@ -38,13 +41,8 @@ impl EditorUi {
     }
 
     fn follow_controls(&mut self, ui: &mut Ui, p: &Pal, slot: usize) {
-        w::wrap(
-            ui,
-            p,
-            crate::t("Останови видео на кадре, где хорошо виден человек."),
-            w::T_HINT,
-            true,
-        );
+        self.favorite_detail(ui, Favorite::Follow);
+        self.first_tip(ui, p, "follow", crate::t("Остановись на чётком кадре, нажми «Найти людей» и выбери, кого оставить в кадре."));
         let at = self.player.now_pos();
         let s = &mut self.studio.settings;
         let mode = combo(
@@ -149,7 +147,7 @@ impl EditorUi {
                 });
             }
             if let Some(c) = found
-                && btn_if(ui, p, crate::t("Начать слежение"), Kind::Accent, ready).clicked()
+                && btn_if(ui, p, crate::t("Кадрировать"), Kind::Accent, ready).clicked()
             {
                 let i = self.studio.candidate;
                 let settings = self.studio.settings.clone();
@@ -189,7 +187,7 @@ impl EditorUi {
                 {
                     self.e.studio.follows.remove(i);
                 }
-                if w::button(ui, p, "Сбросить слежение", Kind::Ghost).clicked() {
+                if w::button(ui, p, "Сбросить автокадрирование", Kind::Ghost).clicked() {
                     self.e.studio.follows.retain(|t| t.slot != slot);
                     self.studio.current = None;
                     self.studio.candidate_tex = None;
@@ -270,6 +268,7 @@ impl EditorUi {
     }
 
     fn portrait_controls(&mut self, ui: &mut Ui, p: &Pal, slot: usize) {
+        self.first_tip(ui, p, "portrait", crate::t("Выбери фон и задай границы отрезка. После обработки проверь края силуэта в движении."));
         let at = self.player.now_pos();
         let hit = self
             .e

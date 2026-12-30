@@ -4,6 +4,10 @@ use crate::app::App;
 
 #[cfg(debug_assertions)]
 mod designer;
+#[cfg(debug_assertions)]
+pub(crate) mod hover;
+#[cfg(debug_assertions)]
+pub(crate) mod usability;
 #[cfg(all(debug_assertions, test))]
 mod mascot;
 #[cfg(debug_assertions)]
@@ -72,6 +76,7 @@ enum S {
     WaitBatch,
     WaitSubmission,
     Pointer(f32,f32,Option<bool>),
+    CtrlPointer(f32,f32,Option<bool>),
     Tracked(&'static str, Option<bool>),
     SnowTap,
     WaitForLanding,
@@ -82,6 +87,7 @@ enum S {
     WaitCam,
     WaitCinema,
     WaitEditor,
+    WaitCovers,
 }
 
 // Реальный путь открытия и применения фонового результата. Фиксированная
@@ -188,13 +194,80 @@ const WINTER_IMPACTS:&[S]=&[
     S::Shot("landed"),
     S::Do(|_,ctx,log| log.push(format!("high drop: {:?}",crate::w::winter::test_figure(ctx)))),
 ];
+// A 1024 × 640 profile with one channel, six cards and no recent work.
+// Keep the sixth card in view for every selection path and verify that
+// a double-click on its image can still open that same clip.
+const LOWER_CARD_PLAN:&[S]=&[
+    S::Wait(0.65), S::WaitCovers, S::Wait(0.15), S::Shot("before"),
+    S::Pointer(885.,134.,None), S::Pointer(885.,134.,Some(true)), S::Pointer(885.,134.,Some(false)),
+    S::Pointer(24.,24.,None), S::Wait(0.5), S::Shot("sorted"),
+    S::Pointer(885.,134.,None), S::Pointer(885.,134.,Some(true)), S::Pointer(885.,134.,Some(false)),
+    S::Pointer(24.,24.,None), S::Wait(0.5), S::Shot("restored"),
+    S::Pointer(900.,512.,None), S::Pointer(900.,512.,Some(true)), S::Pointer(900.,512.,Some(false)),
+    S::Wait(1.05), S::Shot("single"),
+    #[cfg(debug_assertions)]
+    S::Do(|a,_,log| log.push(a.test_home_actions("state"))),
+    S::Pointer(509.,604.,None), S::Wait(2.40), S::Shot("watch"),
+    #[cfg(debug_assertions)]
+    S::Do(|a,_,log| log.push(a.test_clip_hover_state())),
+    S::Pointer(509.,585.5,None), S::Wait(0.35), S::Shot("watch-gap"),
+    #[cfg(debug_assertions)]
+    S::Do(|a,_,log| log.push(a.test_clip_hover_state())),
+    S::Pointer(509.,569.,None), S::Wait(0.55), S::Shot("watch-controls"),
+    #[cfg(debug_assertions)]
+    S::Do(|a,_,log| log.push(a.test_clip_hover_state())),
+    S::Pointer(24.,24.,None), S::Do(|a,_,_| a.test_library_selection(0,false)), S::Wait(0.55), S::Shot("reset"),
+    S::Pointer(859.,385.,None), S::Wait(0.14), S::Pointer(859.,385.,Some(true)), S::Pointer(859.,385.,Some(false)),
+    S::Pointer(24.,24.,None), S::Wait(0.7), S::Shot("check"),
+    S::Do(|a,_,_| a.test_library_selection(0,false)), S::Wait(0.55),
+    S::CtrlPointer(900.,512.,None), S::CtrlPointer(900.,512.,Some(true)), S::CtrlPointer(900.,512.,Some(false)),
+    S::Pointer(24.,24.,None), S::Wait(0.7), S::Shot("ctrl"),
+    S::CtrlPointer(440.,235.,None), S::CtrlPointer(440.,235.,Some(true)), S::CtrlPointer(440.,235.,Some(false)),
+    S::Pointer(24.,24.,None), S::Wait(0.7), S::Shot("ctrl-add"),
+    S::CtrlPointer(440.,235.,None), S::CtrlPointer(440.,235.,Some(true)), S::CtrlPointer(440.,235.,Some(false)),
+    S::Pointer(24.,24.,None), S::Wait(0.7), S::Shot("ctrl-remove"),
+    S::Do(|a,_,_| a.test_library_selection(0,false)), S::Wait(0.55),
+    S::Pointer(900.,512.,None), S::Pointer(900.,512.,Some(true)), S::Pointer(900.,512.,Some(false)),
+    S::Pointer(900.,512.,Some(true)), S::Pointer(900.,512.,Some(false)),
+    S::Wait(1.20), S::WaitEditor, S::Shot("double"),
+    #[cfg(debug_assertions)]
+    S::Do(|a,_,log| log.push(a.test_home_actions("state"))),
+    S::Wait(0.2),
+];
+// Four-column laptop fixture. A truncated channel must expose its full
+// name without starting playback, opening the clip or changing selection.
+const CAPTION_PLAN:&[S]=&[
+    S::Wait(0.65), S::WaitCovers, S::Wait(0.2), S::Shot("cards"),
+    S::Do(|a,_,log| log.push(a.test_clip_thumbs())),
+    S::Pointer(597.,321.,None), S::Wait(1.35), S::Shot("nickname"),
+    S::Pointer(612.,301.,None), S::Wait(1.15), S::Shot("headline"),
+    S::Pointer(597.,321.,None), S::Wait(0.85), S::Shot("nickname-again"),
+    S::Pointer(766.,321.,None), S::Wait(1.15), S::Shot("score"),
+    S::Pointer(24.,24.,None), S::Wait(0.45), S::Shot("rest"),
+    S::Do(|a,_,_|a.test_library_selection(0,true)), S::Wait(0.4), S::Shot("table"),
+    S::Pointer(790.,279.,None), S::Wait(0.85), S::Shot("table-channel"),
+    S::Pointer(996.,279.,None), S::Wait(1.15), S::Shot("table-score"),
+    S::Pointer(996.,279.,Some(true)), S::Pointer(996.,279.,Some(false)),
+    S::Wait(0.75), S::Shot("table-details"),
+];
 const METRICS_PLAN:&[S]=&[
+    #[cfg(debug_assertions)]
+    S::Do(|a,_,_| {
+        if std::env::var_os("FC_TEST_METRICS_OBS").is_some() { a.test_obs_dock(true, false); }
+    }),
+    S::Shot("loading"),
     S::Wait(0.65),
+    S::WaitCovers, S::Wait(0.15),
     S::Do(|a,c,log| {
         let v=c.content_rect().size();
         let k=c.pixels_per_point();
         log.push(format!("px={}x{} logical={:.1}x{:.1} scale={:.4} clips={}",(v.x*k).round(),(v.y*k).round(),v.x,v.y,k,a.test_visible()));
+        log.push(a.test_clip_thumbs());
     }), S::Shot("clips"),
+    S::Do(|a,_,_|a.test_select_first()), S::Wait(0.65), S::Shot("selected"),
+    S::Do(|a,_,_|a.test_library_selection(2,false)), S::Wait(0.35), S::Shot("batch"),
+    S::Do(|a,_,_|a.test_library_selection(0,true)), S::Wait(0.35), S::Shot("rows"),
+    S::Do(|a,_,_|a.test_library_selection(0,false)),
     S::Do(|a,_,_|a.test_preferences(2)), S::Wait(0.42), S::Shot("appearance"),
     S::Do(|a,_,_|a.test_open_first(a.now())), S::Wait(0.92), S::WaitEditor, S::Shot("editor"),S::Wait(0.22),
 ];
@@ -1150,7 +1223,9 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     if now < t.wait_until {
         return false;
     }
-    let plan = if t.viewport.is_some(){METRICS_PLAN}
+    let plan = if t.viewport.is_some() && std::env::var_os("FC_TEST_CAPTION").is_some(){CAPTION_PLAN}
+        else if t.viewport.is_some() && std::env::var_os("FC_TEST_LOWER_CARD").is_some(){LOWER_CARD_PLAN}
+        else if t.viewport.is_some(){METRICS_PLAN}
         else if std::env::var_os("FC_TEST_ACTIVITY").is_some(){ACTIVITY_PLAN}
         else if std::env::var_os("FC_TEST_WINTER").is_some(){WINTER_PLAN}
         else if std::env::var_os("FC_TEST_LIBRARY").is_some() { LIBRARY }
@@ -1194,6 +1269,10 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     let plan = if std::env::var_os("FC_TEST_OBS_FIRST").is_some() { designer::OBS_FIRST } else { plan };
     #[cfg(debug_assertions)]
     let plan = if std::env::var_os("FC_TEST_OBS_DOCK").is_some() { designer::OBS_DOCK } else { plan };
+    #[cfg(debug_assertions)]
+    let plan = if hover::active() { hover::PLAN } else { plan };
+    #[cfg(debug_assertions)]
+    let plan = usability::plan().unwrap_or(plan);
     let action = plan.get(t.step);
     #[cfg(debug_assertions)]
     let action = if std::env::var_os("FC_TEST_LOCALE").is_some() {
@@ -1219,17 +1298,20 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
             if app.test_io_pending() && now<145. {t.wait_until=now+0.07;return false;}
         }
         S::Do(f) => f(app, ctx, &mut t.log),
-        S::Pointer(_,_,button) | S::Tracked(_, button) => {
-            let pos=if let S::Pointer(x,y,_) = s {egui::pos2(*x,*y)}else{
+        S::Pointer(_,_,button) | S::CtrlPointer(_,_,button) | S::Tracked(_, button) => {
+            let pos=if let S::Pointer(x,y,_) | S::CtrlPointer(x,y,_) = s {egui::pos2(*x,*y)}else{
                 let S::Tracked(target, _) = s else { unreachable!() };
                 ctx.data(|d|d.get_temp::<egui::Pos2>(egui::Id::unique(*target))).unwrap_or_else(||{
                     t.log.push(format!("{target} not laid out"));
                     egui::pos2(-200.,-200.)
                 })
             };
+            let ctrl = matches!(s, S::CtrlPointer(..));
+            let modifiers = egui::Modifiers { ctrl, command: ctrl, ..Default::default() };
+            t.input.push(egui::Event::ModifiersChanged(modifiers));
             t.input.push(egui::Event::PointerMoved(pos));
             if let Some(pressed) = *button {
-                t.input.push(egui::Event::PointerButton { pos, button:egui::PointerButton::Primary, pressed, modifiers:Default::default() });
+                t.input.push(egui::Event::PointerButton { pos, button:egui::PointerButton::Primary, pressed, modifiers });
             }
         }
         S::SnowMove(offset, button) => {
@@ -1284,6 +1366,15 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
             t.log.push("Автопоиск не завершился за отведённое время".into());
         }
         S::WaitCam => {}
+        S::WaitCovers => {
+            let elapsed = now - *t.editor_wait_started.get_or_insert(now);
+            if app.test_covers_pending() && elapsed < 8. {
+                t.wait_until = now + 0.05;
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return false;
+            }
+            t.editor_wait_started = None;
+        }
         S::WaitEditor => {
             let elapsed = now - *t.editor_wait_started.get_or_insert(now);
             let (ready, pending) = app.editor.preview_test_state();

@@ -711,7 +711,7 @@ fn extra_peaks(candidates: &mut Vec<Candidate>, track: &Track, w: &Weights, min_
                 score,
                 second,
                 strength: p.events.vocal() as f64 + p.marks as f64,
-                why: signal.reason(),
+                why: signal.rated(w).1,
                 audio_check: None,
             });
         }
@@ -772,23 +772,33 @@ pub(crate) fn movie_rank(
         let mut detail = String::new();
         if let Some((track, w)) = activity {
             let evidence = track.recorded(t);
-            let sound = evidence.rate(w);
             if has_audio {
-                score = sound
-                    .max((cut_points + bonus.min(sound as f64 / 2.0)).round() as i32)
-                    .saturating_add(if cut_hit && sound > 20 { 10 } else { 0 })
-                    .min(100);
-                detail = evidence.reason();
+                let (sound, observed) = evidence.rated(w);
+                let edits = (cut_points + bonus.min(sound as f64 / 2.0)).round() as i32;
+                let extra = if cut_hit && sound > 20 { 10 } else { 0 };
+                score = sound.max(edits).saturating_add(extra).min(100);
+                detail = crate::tf!(
+                    "Монтаж {edits}, другие сигналы {sound}. Взята большая оценка · {}",
+                    sound.max(edits)
+                );
+                if extra > 0 {
+                    detail.push_str(&crate::tf!(" + {extra} за совпадение с частыми склейками"));
+                }
+                if sound.max(edits) + extra > 100 {
+                    detail.push_str(crate::t(" · максимум 100"));
+                }
+                detail.push_str(&crate::tf!("; частота склеек ×{pace:.1}; {observed}"));
             }
         }
         if score >= min_score {
-            let why = format!(
-                "звук громче обычного на {db:.0} дБ: {audio_points:.0} из 60; склейки чаще обычного в {pace:.1} раза: {cut_points:.0} из 40; звук и монтаж совпали: {bonus:.0} из 20"
-            );
-            let why = if detail.is_empty() {
-                why
+            let why = if !detail.is_empty() {
+                detail
+            } else if !has_audio && has_cuts {
+                crate::tf!("Частота склеек ×{pace:.1} · {score} из 100. Учитывался только монтаж.")
             } else {
-                format!("{detail} · частота склеек ×{pace:.1}")
+                format!(
+                    "звук громче обычного на {db:.0} дБ: {audio_points:.0} из 60; склейки чаще обычного в {pace:.1} раза: {cut_points:.0} из 40; звук и монтаж совпали: {bonus:.0} из 20"
+                )
             };
             candidates.push(Candidate {
                 score,
@@ -1001,22 +1011,22 @@ pub(crate) fn rank_recording(
             {
                 // A region of moving pixels carries no viewer identities.
                 let visual = (score as f64 * w.chat as f64 / 100.).round().min(85.) as i32;
-                let audio = evidence.rate(w);
+                let (audio, observed) = evidence.rated(w);
                 (
                     visual.max(audio),
-                    format!(
-                        "Движение в области чата ×{chat_strength:.1} · {}",
-                        evidence.reason()
+                    crate::tf!(
+                        "Движение в области чата ×{chat_strength:.1} · {visual}, другие сигналы {audio}. Взята большая оценка; {observed}"
                     ),
                 )
             } else {
-                let reason = evidence.reason();
+                let (rating, reason) = evidence.rated(w);
                 let only_sound = evidence.users == 0
                     && evidence.events.labels().is_empty()
                     && evidence.marks == 0
-                    && evidence.clips == 0;
+                    && evidence.clips == 0
+                    && !evidence.command;
                 (
-                    evidence.rate(w),
+                    rating,
                     if only_sound {
                         sound_only_reason(reason)
                     } else {

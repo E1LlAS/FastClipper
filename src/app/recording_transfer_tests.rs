@@ -175,7 +175,21 @@ fn recording_estimate_never_probes_local_files_or_confuses_analysis_sources() {
         bytes: 2_500_000_000,
         duration: Some(500.),
     };
-    assert!(d.transfer_message(remote).contains("1,0 ГБ"));
+    assert!(d.transfer_message(remote).contains("1 ГБ"));
     d.mode = 2;
     assert_eq!(d.transfer_key(), None);
+}
+
+#[test]
+fn large_download_estimates_agree_with_the_live_counter() {
+    for (language, text) in [
+        (crate::i18n::Language::Ru, "4,25 ГБ"),
+        (crate::i18n::Language::En, "4.25 GB"),
+    ] {
+        crate::i18n::set(language);
+        assert_eq!(download_size(4_250_000_000), text);
+        assert_eq!(crate::history::bytes(4_250_000_000), text);
+        assert_eq!(crate::transfer::size(4_250_000_000), text);
+    }
+    crate::i18n::set(crate::i18n::Language::Ru);
 }

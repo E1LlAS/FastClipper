@@ -629,10 +629,7 @@ impl App {
                 } else if let Some(note) = msg {
                     self.say(note);
                 } else if grouped && self.editor.queue.len() > 1 {
-                    self.say(crate::tf!(
-                        "Клипов в очереди: {}. Переключай вкладки стрелками ‹ › или клавишами Alt+← и Alt+→.",
-                        self.editor.queue.len()
-                    ));
+                    self.say(self.opened_tabs_hint());
                 } else if self.status == "Проверяю исходник…" {
                     self.status.clear();
                 }

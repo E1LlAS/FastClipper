@@ -1,4 +1,4 @@
-//! Слежение за эфирами, разбор записей, YouTube и готовых клипов. Всё в фоновых потоках, окну шлются события.
+//! Автоклипы из эфиров, разбор записей, YouTube и готовых клипов. Всё в фоновых потоках, окну шлются события.
 use crate::extra;
 use crate::ff;
 use crate::live::{self, Pending};
@@ -61,7 +61,7 @@ pub enum Event {
     Say(String),
     Notice(Notice),
     Log(String),
-    Progress(String, f32),
+    Progress(crate::transfer::Progress),
     Busy(bool),
     ClipAdded,
     Clips,
@@ -116,10 +116,10 @@ pub struct Engine {
     finishing:Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub watchers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub status: Arc<Mutex<HashMap<String, LiveStatus>>>,
-    /// разбудить опрос статусов раньше минуты (добавили стримера или выключили слежение)
+    /// разбудить опрос статусов раньше минуты (добавили стримера или выключили автоклипы)
     pub poke: Arc<AtomicBool>,
     /// Процессы записи эфира (кто пишется → номер процесса): при выходе их завершаем сразу, не дожидаясь,
-    /// пока поток слежения сам дойдёт до остановки. Иначе запись могла остаться работать без программы.
+    /// пока поток обработки эфира сам дойдёт до остановки. Иначе запись могла остаться работать без программы.
     pub recs: Arc<Mutex<HashMap<String, u32>>>,
 }
 
@@ -256,7 +256,11 @@ impl Engine {
     }
 
     pub fn progress(&self, text: impl Into<String>, v: f64) {
-        self.emit(Event::Progress(text.into(), v as f32));
+        self.emit(Event::Progress(crate::transfer::Progress::stage(text, v)));
+    }
+
+    pub(crate) fn downloading(&self, label: &str, data: crate::transfer::Download, start: f64, span: f64) {
+        self.emit(Event::Progress(crate::transfer::Progress::downloading(label, data, start, span)));
     }
 
     pub fn cfg(&self) -> store::Config {
@@ -311,7 +315,7 @@ impl Engine {
         });
     }
 
-    /// Останавливает разбор записей, YouTube и сбор клипов. Слежение за эфиром не трогает.
+    /// Останавливает разбор записей, YouTube и сбор клипов. Автоклипы не затрагивает.
     pub fn cancel(&self) {
         if self.is_busy() {
             self.stop.store(true, Ordering::SeqCst);
@@ -426,7 +430,7 @@ impl Engine {
         }
     }
 
-    /// Раз в минуту узнаёт, кто в эфире, у стримеров без слежения: точка и зрители в списке видны всегда.
+    /// Раз в минуту узнаёт, кто в эфире, на каналах с выключенными автоклипами: точка и зрители в списке видны всегда.
     pub fn status_poller(&self) {
         let e = self.clone();
         std::thread::spawn(move || loop {
@@ -487,7 +491,7 @@ impl Engine {
 
 }
 
-// ---------- слежение за одним стримером ----------
+// ---------- автоклипы одного канала ----------
 
 pub fn slice_count(duration: f64, seconds: u32) -> usize {
     // У контейнера бывает хвост короче одного вертикального кадра без отдельного кадра видео.
@@ -545,9 +549,9 @@ const STALL: f64 = 40.0;
 /// Сессия короче этого не считается удачной: паузы между попытками после неё не сбрасываются.
 const SETTLED: f64 = 60.0;
 
-/// Чем закончилась сессия слежения.
+/// Чем закончилась обработка эфира.
 enum End {
-    /// слежение выключили или программа закрывается
+    /// автоклипы выключили или программа закрывается
     Stopped,
     /// стример закончил эфир
     Offline,
@@ -813,7 +817,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
         }
         if !said && first_seg.is_some_and(|f|!quiet || t-f>=SETTLED) {
             said=true;
-            e.log(crate::tf!("{login}: видео эфира пошло, слежу"));
+            e.log(crate::tf!("{login} · Эфир подключён. Автоклипы работают."));
         }
         let (log_engine,log_login)=(e.clone(),login.clone());
         let heard=voice.tick(&segs,&dir,opts.command,opts.accurate,end.is_some(),flag,
@@ -822,7 +826,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
         for (at,word) in heard {
             if live::enqueue_command(&mut pending,&mut last_command,at,word,&opts) {
                 last_moment=at.max(last_moment);
-                e.log(crate::tf!("{login}: услышал «{}» в эфире, сохраняю момент",pending.last().and_then(|p|p.word.as_deref()).unwrap_or("клип")));
+                e.log(crate::tf!("{login} · Команда «{}» распознана. Сохраняю момент.",pending.last().and_then(|p|p.word.as_deref()).unwrap_or("клип")));
             }
         }
         if opts.use_audio {
@@ -1134,7 +1138,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     let want_tw = if no_twitch || !cfg.twitch_clips || crate::kick::is(login) || yt {
         false
     } else if ended {
-        e.log(crate::tf!("{login}: отслеживание эфира завершено, запрос на Twitch не отправлен"));
+        e.log(crate::tf!("{login} · Обработка эфира завершена. Запрос на Twitch не отправлен."));
         false
     } else if cfg.token.is_empty() || cfg.token_client.is_empty() {
         e.log(crate::tf!("{login}: для создания клипов подключи аккаунт Twitch в настройках эфира"));
@@ -1156,7 +1160,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     };
     let publish = |speech: Option<&str>| {
         if !allowed() {
-            e.log(crate::tf!("{login}: отслеживание остановлено или изменились настройки Twitch, запрос отменён"));
+            e.log(crate::tf!("{login} · Запрос отменён. Автоклипы остановлены или настройки Twitch изменились."));
             return None;
         }
         let duration=(m.pre+m.post).min(60);

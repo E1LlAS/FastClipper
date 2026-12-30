@@ -666,10 +666,10 @@ pub(crate) fn analyze(
             cut,
             base: base(e, slot, at),
         });
-        work.progress(&crate::tf!("Слежение · {}", engine.device()), i + 1, total)?;
+        work.progress(&crate::tf!("Автокадрирование · {}", engine.device()), i + 1, total)?;
     }
     if frames.is_empty() || frames.len() + 1 < total {
-        return Err(crate::t("Видео оборвалось во время слежения.").into());
+        return Err(crate::t("Видео прервалось во время автокадрирования.").into());
     }
     let split = frames.partition_point(|f| f.at < selection.at);
     let frame_height_over_width = h as f64 / w as f64;

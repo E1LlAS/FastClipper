@@ -25,6 +25,7 @@ pub(super) enum Input {
 
 impl Test {
     pub(crate) fn send_input(&mut self, raw: &mut RawInput) {
+        if super::hover::active() { raw.focused = true; }
         let Some(root) = std::env::var_os("FC_TEST_INTERACTION") else {
             return;
         };

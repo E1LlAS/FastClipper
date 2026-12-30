@@ -31,6 +31,9 @@ impl EditorUi {
 
 impl EditorUi {
     pub(in crate::editor_ui) fn studio_privacy(&mut self, ui: &mut Ui, p: &Pal) {
+        if self.reveal_favorite(ui, Favorite::Privacy) {
+            self.studio.open_privacy = true;
+        }
         let count = self.e.studio.privacy.areas.len();
         let open = ui
             .horizontal_wrapped(|ui| {
@@ -54,7 +57,9 @@ impl EditorUi {
             self.studio.private_drag = None;
             return;
         }
+        self.favorite_detail(ui, Favorite::Privacy);
         w::wrap(ui, p, privacy::WARNING, w::T_HINT, true);
+        self.first_tip(ui, p, "privacy", crate::t("Отметь, что скрыть, и нажми «Найти данные». Пропущенный участок можно закрыть своей маской."));
         let options = &mut self.studio.privacy;
         ui.horizontal_wrapped(|ui| {
             for (enabled, kind) in options.enabled.iter_mut().zip(privacy::CATEGORIES) {

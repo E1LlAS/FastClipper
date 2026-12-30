@@ -113,6 +113,9 @@ impl EditorUi {
             }
         }
         let busy = self.grab.is_some();
+        // The image underneath is independent of the wallpaper. Glass can
+        // have a near-black accent, so pair the dark backing with white.
+        let frame_color = if p.glass { Color32::WHITE } else { p.accent };
         for (i, r, tag, on, by_corner, by_edge) in &frames {
             let (i, r) = (*i, *r);
             let mine = hot.filter(|h| h.0 == i).map(|h| h.1);
@@ -123,7 +126,7 @@ impl EditorUi {
                     r,
                     shape,
                     if *on {
-                        p.accent
+                        frame_color
                     } else {
                         Color32::from_white_alpha(205)
                     },
@@ -144,7 +147,7 @@ impl EditorUi {
                     ));
                 }
             } else if *on {
-                frame_stroke(&pnt, r, p.accent, 2.0);
+                frame_stroke(&pnt, r, frame_color, 2.0);
             } else {
                 // невыбранные рамки тихие: тонкая светлая линия, под мышью ярче
                 frame_stroke(

@@ -46,10 +46,12 @@ impl App {
             if c.tracked_video().is_some() && c.video_revision().is_some() && revision.as_deref() != c.video_revision());
         match self.thumbs.get(&c.id) {
             Some(Thumb::Loading | Thumb::Ready(..)) if !changed => return,
-            Some(Thumb::Failed(at))
-                if at.elapsed() < Duration::from_secs(if c.tracked_video().is_some() { 4 } else { 15 }) =>
-            {
-                return;
+            Some(Thumb::Failed(at)) => {
+                let retry = Duration::from_secs(if c.tracked_video().is_some() { 4 } else { 15 });
+                if let Some(wait) = retry.checked_sub(at.elapsed()) {
+                    self.editor.ctx().request_repaint_after(wait);
+                    return;
+                }
             }
             _ => {}
         }

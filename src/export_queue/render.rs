@@ -193,7 +193,7 @@ impl Stored {
             store::app_dir()
         };
         progress.check()?;
-        let capacity=forecast::Space::check(&request.directory,&root,estimate)?;
+        let capacity=forecast::Space::check(&request.output_folder()?,&root,estimate)?;
         if let Some(reason)=capacity.issue {return Err(reason);}
         if work.is_some() {progress.begin(Stage::Analyze);}
         let _source=editor_ui::lock_source_tracked(Path::new(&e.path),Some(&request.source),&progress.stop,&|part|progress.fraction(part))?;

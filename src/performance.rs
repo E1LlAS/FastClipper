@@ -445,7 +445,7 @@ pub(crate) fn panel(ui:&mut egui::Ui,p:&w::Pal,cfg:&mut store::Config) {
 pub(crate) fn game_panel(ui:&mut egui::Ui,p:&w::Pal,s:&mut Settings){
     w::seg_fit(ui,p,"game_mode",&["Выключен","Автоматически","Включён"],&mut s.game);
     if s.game==0{return}
-    w::wrap(ui,p,if gaming(){crate::t("Игровой режим активен. Слежение за эфирами работает.")}else{crate::t("Ожидание полноэкранной Direct3D-игры. Для оконных игр включи режим вручную.")},w::T_HINT,true);
+    w::wrap(ui,p,if gaming(){crate::t("Игровой режим включён. Автоклипы работают и во время игры.")}else{crate::t("Ожидание полноэкранной Direct3D-игры. Для оконных игр включи режим вручную.")},w::T_HINT,true);
     w::seg_fit(ui,p,"game_export",&["Снизить нагрузку","Приостановить очередь","Оставить экспорт"],&mut s.game_export);
     if s.game==1{
         w::label(ui,p,crate::t("Исключения"),w::T_TEXT,false);

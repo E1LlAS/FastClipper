@@ -39,8 +39,7 @@ impl Media {
 }
 
 pub fn bytes(n: u64) -> String {
-    if n >= 1_000_000_000 { crate::tf!("{:.2} ГБ", n as f64 / 1e9) }
-    else if n >= 1_000_000 { crate::tf!("{:.1} МБ", n as f64 / 1e6) }
+    if n >= 1_000_000 { crate::transfer::size(n) }
     else { crate::tf!("{} КБ", n.div_ceil(1000)) }
 }
 

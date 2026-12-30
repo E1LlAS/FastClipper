@@ -21,14 +21,15 @@ pub(super) fn buttons(
     locked: &[usize],
     errors: &Errors,
 ) -> Option<usize> {
-    let width = ui.available_width().min(330.);
+    let width = ui.available_width().min(486.);
+    let gap = if width >= 360. { w::GAP_S } else { 4. };
     let (area, _) = ui.allocate_exact_size(vec2(width, w::CTL_H), Sense::hover());
-    let step = (width + 4.) / visible_sites().len() as f32;
+    let step = (width + gap) / visible_sites().len() as f32;
     let mut click = None;
     for (i, &site) in visible_sites().iter().enumerate() {
         let r = Rect::from_min_size(
             area.min + vec2(step * i as f32, 0.),
-            vec2(step - 4., w::CTL_H),
+            vec2(step - gap, w::CTL_H),
         );
         let active = on.contains(&i);
         let lock = locked.contains(&i);
@@ -200,6 +201,11 @@ impl Picker {
         if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("focus_first_login"))).unwrap_or(false){r.request_focus();}
         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if !explicit_site(text) && (onboarding || !text.trim().is_empty()) {
+            // Keep the choices under the pointer while the hint changes.
+            let needs_site = !text.trim().is_empty() && self.sites.is_empty();
+            let hint = if needs_site { crate::t("Теперь выбери площадку") }
+                else { crate::t("Можно выбрать несколько площадок") };
+            w::wrap(ui, p, hint, w::T_HINT, !needs_site);
             if let Some(i) = buttons(ui, p, &self.sites, &[], &self.errors) {
                 self.pending = None;
                 self.toggle(i);
@@ -347,12 +353,12 @@ impl App {
 
     pub(in crate::app) fn streamer_header(&self, ui: &mut Ui, p: &Pal) {
         let names = [
-            crate::t("По добавлению"),
+            crate::t("Сначала старые"),
             crate::t("Сначала новые"),
             crate::t("Имя А–Я"),
             crate::t("Имя Я–А"),
             crate::t("Больше зрителей"),
-            crate::t("Сначала слежу"),
+            crate::t("Сначала с автоклипами"),
             crate::t("Меньше зрителей"),
             crate::t("Сначала Twitch"),
             crate::t("Сначала Kick"),
@@ -368,8 +374,29 @@ impl App {
                 w::title(ui, p, crate::t("Стримеры"), w::T_TITLE);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                let width = ui.available_width().clamp(118., 166.);
-                egui::ComboBox::from_id_salt("sort_streamers").width(width).height(480.).selected_text(names[mode as usize]).show_combo(ui,|ui|{
+                if !self.compact_streamers_open {
+                    self.collapse_streamers(ui, p);
+                }
+                let width = ui.available_width().clamp(72., 166.);
+                let full = names[mode as usize];
+                let needed = ui.painter().layout_no_wrap(full.into(), w::f(w::T_TEXT), p.text).size().x;
+                let compact = match mode {
+                    0 => crate::t("Старые выше"),
+                    1 => crate::t("Новые выше"),
+                    4 => crate::t("Зрители ↓"),
+                    5 => crate::t("Автоклипы"),
+                    6 => crate::t("Зрители ↑"),
+                    7 => "Twitch",
+                    8 => "Kick",
+                    9 => "YouTube",
+                    _ => full,
+                };
+                let caption = if needed + 46. <= width { full } else { compact };
+                let font = if ui.painter().layout_no_wrap(caption.into(), w::f(w::T_TEXT), p.text).size().x + 46. > width {
+                    w::f(w::T_HINT)
+                } else { w::f(w::T_TEXT) };
+                egui::ComboBox::from_id_salt("sort_streamers").width(width).truncate().height(480.)
+                    .selected_text(egui::RichText::new(caption).font(font)).show_combo(ui,|ui|{
                     ui.spacing_mut().interact_size.y = 27.;
                     ui.spacing_mut().item_spacing.y = 3.;
                     for i in [0,1,2,3,4,6,5,7,8,9] {
@@ -379,7 +406,7 @@ impl App {
                     }
                     ui.separator();
                     w::check(ui,p,&mut live,"В эфире первыми");
-                }).response.on_hover_text(crate::t("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир."));
+                }).response.on_hover_text(format!("{full}\n{}", crate::t("Сортировка стримеров. Учитывается вся карточка. Для зрителей берётся самый крупный эфир.")));
             });
         });
         if (mode, live) != (current, first) {
@@ -453,6 +480,41 @@ fn sort(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nickname_prompts_for_a_platform_without_moving_the_choices() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        let mut picker = Picker::default();
+        let draw = |picker: &mut Picker, input: &str, onboarding: bool, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480., 270.))),
+                events, ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(!picker.show(ui, &p, &mut input.to_owned(), onboarding));
+            });
+            out.textures_delta.clear();
+            let text = |s: &str| out.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else { return None };
+                (t.galley.job.text == s).then_some(t.pos + t.galley.rect.center().to_vec2())
+            });
+            (text(crate::t("Теперь выбери площадку")).is_some(), text(SITES[0]))
+        };
+        let (hint, site) = draw(&mut picker, "", true, vec![]);
+        assert!(!hint);
+        let pos = site.expect("platform shown on first launch");
+        assert_eq!(draw(&mut picker, "studio", true, vec![]), (true, site));
+        assert_eq!(draw(&mut picker, "studio", false, vec![]), (true, site));
+        for pressed in [true, false] {
+            draw(&mut picker, "studio", true, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(picker.sites, [0]);
+        assert_eq!(draw(&mut picker, "studio", true, vec![]), (false, site));
+        assert_eq!(draw(&mut Picker::default(), "https://twitch.tv/studio", true, vec![]), (false, None));
+    }
+
     fn row(id: &str) -> Streamer {
         Streamer {
             login: id.into(),

@@ -14,7 +14,7 @@ pub(crate) fn yt_frame(url: &str, stop: &AtomicBool) -> R<egui::ColorImage> {
             url.into(),
         ],
         Some(stop),
-        |_| {},
+        None,
     )?;
     let (src, at) = location(&output)?;
     capture(src, at, stop)

@@ -129,32 +129,38 @@ impl Audio<'_> {
     }
 }
 struct VodStream {
-    resolve: Box<dyn FnMut() -> twitch::R<(Option<String>, Option<String>)>>,
+    resolve: Box<dyn FnMut() -> twitch::R<twitch::VodStreams>>,
     video: String,
     audio: Option<String>,
+    video_bps: u64,
+    playlist: Option<String>,
 }
 impl VodStream {
     fn open(id: &str, quality: u32) -> Result<Self, String> {
         let id = id.to_owned();
-        Self::from_provider(move || twitch::vod_urls(&id, quality))
+        Self::from_provider(move || twitch::vod_streams(&id, quality))
     }
     fn from_provider(
-        mut resolve: impl FnMut() -> twitch::R<(Option<String>, Option<String>)> + 'static,
+        mut resolve: impl FnMut() -> twitch::R<twitch::VodStreams> + 'static,
     ) -> Result<Self, String> {
-        let (video, audio) = resolve()?;
+        let streams = resolve()?;
         Ok(Self {
             resolve: Box::new(resolve),
-            video: video.ok_or(NO_VIDEO)?,
-            audio,
+            video: streams.video.ok_or(NO_VIDEO)?,
+            audio: streams.audio,
+            video_bps: streams.video_bps,
+            playlist: None,
         })
     }
     fn audio(&self) -> &str {
         self.audio.as_deref().unwrap_or(&self.video)
     }
     fn renew(&mut self) -> Result<(), String> {
-        let (video, audio) = (self.resolve)()?;
-        self.video = video.ok_or(NO_VIDEO)?;
-        self.audio = audio;
+        let streams = (self.resolve)()?;
+        self.video = streams.video.ok_or(NO_VIDEO)?;
+        self.audio = streams.audio;
+        self.video_bps = streams.video_bps;
+        self.playlist = None;
         Ok(())
     }
     // Both URLs belong to the same issuance, and the provider closure fixes
@@ -209,20 +215,22 @@ impl VodStream {
     ) -> Result<(), String> {
         let seconds = length.max(1.);
         let hours = if editor { 8 } else { 4 };
-        let mut displayed = 0.0_f64;
         self.read(e, crate::t("Загрузка записи"), |stream| {
+            let mut meter = crate::transfer::hls::Meter::new(
+                Some(length), stream.video_bps, stream.playlist.take().as_deref(), true,
+            );
             let mut received = 0.0_f64;
-            let mut progress = |fraction: f64| {
-                received = received.max(fraction * seconds);
-                displayed = displayed.max(fraction);
+            let mut progress = |elapsed: f64, output: Option<u64>| {
+                received = received.max(elapsed.min(seconds));
+                let data = meter.sample(elapsed, output);
                 if editor {
-                    e.progress(crate::t("Скачиваю полную запись…"), 0.05 + 0.88 * displayed);
+                    e.downloading(crate::t("Скачиваю полную запись…"), data, 0.05, 0.88);
                 } else {
-                    e.progress(crate::t("Нарезка: скачиваю запись…"), 0.05 + 0.3 * displayed);
+                    e.downloading(crate::t("Нарезка: скачиваю запись…"), data, 0.05, 0.3);
                 }
             };
-            progress(0.);
-            let result = ff::run_monitored(
+            progress(0., None);
+            let result = ff::run_transfer(
                 &[
                     "-loglevel",
                     "warning",
@@ -242,7 +250,7 @@ impl VodStream {
                 ],
                 &e.stop,
                 Duration::from_secs(hours * 60 * 60),
-                Some((seconds, &mut progress)),
+                &mut progress,
             );
             // Whole-VOD remuxing has no safe append point. Never silently
             // start over after a substantial transfer, even on an expired URL.
@@ -323,6 +331,7 @@ pub(crate) fn download_for_editor(
         })
         .map_err(download_error)?;
     let expected = crate::full_recording::closed_hls_duration(&body)?;
+    stream.playlist = Some(body);
     stream
         .download(e, file, expected, true)
         .map_err(download_error)?;
@@ -895,7 +904,7 @@ pub(super) fn youtube(
         } else {
             let low = retry(e, crate::t("YouTube · видео для чата"), |_| {
                 extra::yt_video_low(url, work, &e.stop, |p| {
-                    e.progress(crate::t("Загружаю видео для чата"), p)
+                    e.downloading(crate::t("Загружаю видео для чата"), p, 0., 1.)
                 })
             })?;
             let motion = ff::chat_motion(&low.to_string_lossy(), rect, Some(&e.stop), |s| {
@@ -922,7 +931,7 @@ pub(super) fn youtube(
         && crate::subs::available_model().is_some();
     if (!plan && (cfg.use_audio || chat.is_none())) || need_voice {
         let download = retry(e, crate::t("YouTube · загрузка звука"), |_| {
-            extra::yt_audio(url, work, &e.stop, |p| e.progress(crate::t("Загружаю звук"), p))
+            extra::yt_audio(url, work, &e.stop, |p| e.downloading(crate::t("Загружаю звук"), p, 0., 1.))
         });
         match download {
             Ok(path) => local = Some(path.to_string_lossy().to_string()),
@@ -1026,7 +1035,7 @@ pub(super) fn movie(
         })?;
         let path = retry(e, crate::t("Видео для анализа"), |_| {
             extra::movie_low(input, work, &e.stop, |f| {
-                e.progress(crate::t("Скачиваю видео для разбора"), f)
+                e.downloading(crate::t("Скачиваю видео для разбора"), f, 0., 1.)
             })
         })?;
         (info.title, safe_page(&info.url), path)

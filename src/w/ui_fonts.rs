@@ -178,6 +178,7 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
         .unwrap_or_else(|| OPTIONS.iter().find(|x| x.0 == cfg.ui_font).map_or(crate::t("Авто"),|x|crate::t(x.1)).into());
     let combo_width = (ui.available_width() - 140. - 2. * ui.spacing().item_spacing.x
         - super::button_width(ui, "Сбросить")).clamp(115., 225.);
+    let mut reload = false;
     ui.horizontal_wrapped(|ui| {
         super::form_label(ui,p,"Шрифт интерфейса",140.,false);
         let combo=ui.scope(|ui| {
@@ -211,9 +212,6 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
             next="auto".into();
             error=None;
         }
-    });
-    let mut reload = false;
-    ui.horizontal_wrapped(|ui| {
         if super::button(ui,p,"Добавить файл…",super::Kind::Soft).on_hover_text(crate::t("Локальный .TTF или .OTF, до 16 МБ")).clicked()
             && let Some(path)=pick() {
             match imported::import(owned,&path,&cfg.imported_ui_fonts) {
@@ -226,7 +224,6 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
                 Err(message) => error=Some(message.into()),
             }
         }
-        super::label(ui,p,crate::t("TTF / OTF · до 16 МБ"),super::T_HINT,true);
         if let Some(font)=imported::selected(&cfg.imported_ui_fonts,&cfg.ui_font).cloned()
             && super::button(ui,p,"Удалить копию",super::Kind::Soft)
                 .on_hover_text(crate::t("Удалить только копию этого шрифта в FastClipper. Исходный файл останется.")).clicked() {
@@ -238,6 +235,13 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
                 }
                 Err(message) => error=Some(message.into()),
             }
+        }
+        // The size limit is also part of the import button's tooltip. Never
+        // wrap it onto a line of its own ahead of the specimen.
+        let formats = crate::t("TTF / OTF · до 16 МБ");
+        let needed = ui.painter().layout_no_wrap(formats.into(), super::f(super::T_HINT), p.muted).size().x;
+        if ui.available_width() >= needed + 4. {
+            super::label(ui, p, formats, super::T_HINT, true);
         }
     });
     if next != cfg.ui_font || reload {
@@ -252,7 +256,6 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
     }
     let active=active_font(ui.ctx());
     let display = if active.name == "Встроенный" { crate::t("Встроенный") } else { &active.name };
-    super::wrap(ui,p,crate::tf!("Сейчас: {}",display),super::T_HINT,true);
     if active.unavailable_file {
         super::wrap(ui,p,crate::t("Файл шрифта недоступен. Используется стандартный шрифт."),super::T_HINT,true);
     } else if active.partial_cyrillic {
@@ -262,7 +265,11 @@ fn settings_at(ui: &mut egui::Ui, p: &super::Pal, cfg: &mut crate::store::Config
     let sample_id=egui::Id::unique("ui_font_sample_text");
     let mut sample=ui.ctx().data(|d| d.get_temp::<String>(sample_id))
         .unwrap_or_else(||crate::t("Прямой эфир · Лучшие моменты · 01:24:05").into());
-    let sample_label=super::label(ui,p,crate::t("Введите текст для проверки"),super::T_TEXT,false);
+    let sample_label = ui.horizontal_wrapped(|ui| {
+        let label = super::label(ui, p, crate::t("Введите текст для проверки"), super::T_TEXT, false);
+        super::label(ui, p, crate::tf!("Сейчас: {}",display), super::T_HINT, true);
+        label
+    }).inner;
     let specimen = super::edit_field(ui,p,true,egui::TextEdit::multiline(&mut sample).id(sample_id).char_limit(240)
         .desired_rows(2).desired_width(ui.available_width())
         .font(super::f(super::T_TEXT))
@@ -362,6 +369,31 @@ mod import_tests {
             ui.label("Ёж · FastClipper · 24");
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn winter_font_preview_fits_the_visible_panel_at_125_percent() {
+        let absent = Path::new("__nonexistent_font_directory__");
+        let sample = egui::Id::unique("ui_font_sample_text");
+        for language in [crate::i18n::Language::Ru, crate::i18n::Language::En] {
+            crate::i18n::set(language);
+            let ctx = egui::Context::default();
+            apply_at(&ctx, absent, absent, "builtin", &[]);
+            let p = super::super::palette("ny");
+            super::super::apply_style(&ctx, &p);
+            let mut cfg = crate::store::Config { ui_font: "builtin".into(), ..Default::default() };
+            // Logical space from the top of the font controls to the bottom
+            // of Settings in a 1360 × 820 winter window at 125 percent.
+            let area = Rect::from_min_size(Pos2::ZERO, vec2(778., 122.));
+            let raw = RawInput { screen_rect: Some(area), focused: true, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| settings_at(ui, &p, &mut cfg, absent, absent, || None));
+            out.textures_delta.clear();
+            let label = locate(&out, crate::t("Введите текст для проверки"));
+            let field = ctx.read_response(sample).expect("sample text field").rect;
+            assert!(field.top() > label.y && field.height() >= 32., "{field:?} {label:?}");
+            assert!(area.expand(0.5).contains_rect(field), "{language:?}: {field:?}");
+        }
+        crate::i18n::set(crate::i18n::Language::Ru);
     }
 
     #[test]

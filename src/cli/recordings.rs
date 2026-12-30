@@ -100,7 +100,7 @@ pub(super) fn cut(command: &str, input: &str, report: &str, length: Option<&str>
     while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(900)) {
         match ev {
             engine::Event::Log(t) => lines.push(t),
-            engine::Event::Progress(t, p) if seconds.is_some() => lines.push(format!("{p:.4} {t}")),
+            engine::Event::Progress(stage) if seconds.is_some() => lines.push(format!("{:.4} {}", stage.overall, stage.line())),
             engine::Event::Busy(b) => {
                 if b {
                     seen_busy = true;

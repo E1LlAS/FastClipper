@@ -270,7 +270,9 @@ pub struct Signals {
     pub command: bool,
 }
 impl Signals {
-    pub fn rate(self, w: &Weights) -> i32 {
+    // Keep signal names with the three contributions actually used. This is
+    // also the hot path for finding peaks, so only format text when saving.
+    fn contributions(self, w: &Weights) -> [(&'static str, f64); 3] {
         let ev = self.events;
         let scale = |x: u32| x.min(200) as f64 / 100.;
         let unit = |x: f64| x.clamp(0., 1.);
@@ -305,19 +307,64 @@ impl Signals {
             0.
         };
         let direct = if self.command { 80. } else { 0. };
-        let mut parts = [chat, human, volume, audience, direct];
-        parts.sort_by(|a, b| b.total_cmp(a));
-        (parts[0] + parts[1].min(65.) * 0.26 + parts[2] * 0.1)
-            .round()
-            .clamp(0., 100.) as i32
+        let voice_label = match (vocal > 0. || speech * level > 0., applause > 0.) {
+            (_, false) => "Голос",
+            (false, true) if ev.cheer > ev.applause => "возгласы зрителей",
+            (false, true) => "аплодисменты",
+            (true, true) if ev.cheer > ev.applause => "Голос и возгласы",
+            (true, true) => "Голос и аплодисменты",
+        };
+        let audience_label = match (self.marks, self.clips) {
+            (0, _) => "Клипы зрителей",
+            (_, 0) => "Метки чата",
+            _ => "Метки и клипы зрителей",
+        };
+        let mut parts = [
+            (if reaction * rise > 0. { "Чат и реакции" } else { "Чат" }, chat),
+            (voice_label, human),
+            ("Громкость", volume),
+            (audience_label, audience),
+            ("Голосовая команда", direct),
+        ];
+        parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        parts[1].1 = parts[1].1.min(65.) * 0.26;
+        parts[2].1 *= 0.1;
+        [parts[0], parts[1], parts[2]]
+    }
+
+    fn total(parts: &[(&str, f64); 3]) -> i32 {
+        (parts[0].1 + parts[1].1 + parts[2].1).round().clamp(0., 100.) as i32
+    }
+
+    pub fn rate(self, w: &Weights) -> i32 {
+        Self::total(&self.contributions(w))
+    }
+
+    /// Save the original weights' result alongside the raw observations.
+    /// Re-evaluating old clips with today's settings would give a different answer.
+    pub(crate) fn rated(self, w: &Weights) -> (i32, String) {
+        let parts = self.contributions(w);
+        let score = Self::total(&parts);
+        let mut lines = parts.iter()
+            .filter(|(_, points)| *points > 0.)
+            .map(|&(name, points)| format!("{} {points:.1}", crate::t(name)))
+            .collect::<Vec<_>>().join(" + ");
+        if lines.is_empty() {
+            lines.push_str(crate::t("Сигналы не добавили баллов.").trim_end_matches('.'));
+        } else if parts.iter().map(|p| p.1).sum::<f64>() > 100. {
+            lines.push_str(crate::t(" · максимум 100"));
+        } else {
+            lines.push_str(&format!(" ≈ {score}"));
+        }
+        (score, format!("{lines}; {}", self.reason()))
     }
     pub fn reason(self) -> String {
         let mut details = vec![];
         if self.command {
-            details.push("голосовая команда".into());
+            details.push(crate::t("голосовая команда").into());
         }
         if self.users > 0 {
-            details.push(format!(
+            details.push(crate::tf!(
                 "участников чата {} · активность ×{:.1} · реакции {:.0} %",
                 self.users,
                 self.ratio,
@@ -325,29 +372,30 @@ impl Signals {
             ));
         }
         if self.marks > 0 {
-            details.push(format!("голосов зрителей {}", self.marks));
+            details.push(crate::tf!("голосов зрителей {}", self.marks));
         }
         if self.clips > 0 {
-            details.push(format!("клипов зрителей {}", self.clips));
+            details.push(crate::tf!("клипов зрителей {}", self.clips));
         }
         if self.db >= 1. {
-            details.push(format!(
+            details.push(crate::tf!(
                 "громкость +{:.0} дБ · активных секунд {}",
                 self.db, self.density
             ));
         }
         let labels = self.events.labels();
         if !labels.is_empty() {
+            let labels = labels.into_iter().map(crate::t).collect::<Vec<_>>();
             details.push(format!("YAMNet · {}", labels.join(", ")));
         }
         if self.repeats > 0 {
-            details.push(format!("повторов звука рядом {}", self.repeats));
+            details.push(crate::tf!("повторов звука рядом {}", self.repeats));
         }
         if self.events.background() >= 20 {
-            details.push("возможен фоновый звук".into());
+            details.push(crate::t("возможен фоновый звук").into());
         }
         if details.is_empty() {
-            details.push("выраженных сигналов нет".into());
+            details.push(crate::t("выраженных сигналов нет").into());
         }
         details.join(" · ")
     }

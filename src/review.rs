@@ -3,6 +3,7 @@ use crate::store::{Clip, Config};
 use serde::{Deserialize, Serialize};
 
 mod context;
+mod explanation;
 pub(crate) mod install;
 mod media;
 mod ollama;
@@ -208,16 +209,15 @@ impl Review {
     pub(crate) fn evidence(&self) -> &str {
         &self.evidence
     }
-    pub(crate) fn breakdown(&self) -> String {
-        let [a, b, c, d, e] = self.marks;
+    fn inputs(&self) -> String {
         let scale = self.scale;
         let main = if self.from_speech {
             crate::t("Речь")
         } else {
             crate::t("Кадры")
         };
-        let inputs = if self.legacy() {
-            crate::t("Прежняя оценка по старой шкале.").to_owned()
+        if self.legacy() {
+            crate::t("Оценка ИИ по прежней шкале").to_owned()
         } else if let Some(other) = self.other_marks {
             let second = if self.from_speech {
                 crate::t("Кадры")
@@ -232,16 +232,7 @@ impl Review {
             )
         } else {
             crate::tf!("Только {} · {} из 100", main.to_lowercase(), self.points())
-        };
-        crate::tf!(
-            "{inputs}\n\n{main} · Событие {a}/{scale} · Развязка {b}/{scale}\nКонтекст {c}/{scale} · Завершённость {d}/{scale} · Темп {e}/{scale}"
-        )
-    }
-    pub(crate) fn detail(&self, first: i32) -> String {
-        crate::tf!(
-            "{NAME}\n{}\n{}\n\n{RULES}\nПервичная оценка — {first} из 100.",
-            self.evidence, self.breakdown()
-        )
+        }
     }
 }
 impl Clip {
@@ -254,7 +245,7 @@ impl Clip {
         self.neural_review
             .as_ref()
             .and_then(Review::checked_points)
-            .or_else(|| (self.score > 0 || !self.why.trim().is_empty()).then_some(self.score))
+            .or_else(|| self.primary_rating())
     }
 
     pub(crate) fn rating(&self) -> i32 {
@@ -268,21 +259,6 @@ impl Clip {
             &self.grade
         } else {
             crate::score::grade(self.rating())
-        }
-    }
-    pub(crate) fn rating_hint(&self) -> String {
-        if let Some(r) = &self.neural_review {
-            return r.detail(self.score);
-        }
-        if self.score > 0
-            && let Some(details) = crate::score::sound_only_details(&self.why)
-        {
-            return format!("{}\n{details}", crate::score::AUDIO_ONLY_EXPLANATION);
-        }
-        if self.why.is_empty() {
-            crate::t("Нейросеть ещё не оценивала этот клип.").into()
-        } else {
-            crate::tf!("Первичная оценка\n{}", self.why)
         }
     }
 }

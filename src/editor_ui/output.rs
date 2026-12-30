@@ -533,6 +533,7 @@ impl EditorUi {
             edit: self.e.clone(),
             description: self.desc.trim().into(),
             directory: cfg.cfg.edited_root(),
+            exact_directory: false,
             stamp: draft_stamp(&self.e, &self.desc),
             gpu: cfg.cfg.gpu_encode,
             paired: false,

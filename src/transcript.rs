@@ -10,6 +10,7 @@ pub(crate) use catalog::voice_commands;
 use crate::w::{GlassCombo as _, GlassUi as _};
 use crate::audio::{Audio, Pos};
 use crate::engine::{Engine, Event};
+use crate::transfer::Progress;
 use crate::store::{self, Clip, Config};
 use crate::subs::{self, LANGS, MODELS};
 use crate::w::{self, Kind, Pal};
@@ -193,7 +194,7 @@ pub struct Dialog {
     page: usize,
     selected: Option<Hit>,
     job: Option<mpsc::Receiver<Finished>>,
-    progress: Arc<Mutex<(String, f32)>>,
+    progress: Arc<Mutex<Progress>>,
     version: u64,
     before: u32,
     after: u32,
@@ -223,7 +224,7 @@ impl Dialog {
             page: 0,
             selected: None,
             job: None,
-            progress: Arc::new(Mutex::new((String::new(), 0.0))),
+            progress: Default::default(),
             version: 0,
             before: cfg.pre,
             after: cfg.post,
@@ -319,11 +320,11 @@ impl Dialog {
         self.error.clear();
         self.saved = None;
         self.job = Some(rx);
-        *progress.lock().unwrap() = (crate::t("Проверяю, готова ли расшифровка…").into(), 0.0);
+        *progress.lock().unwrap() = Progress::stage(crate::t("Проверяю, готова ли расшифровка…"), 0.0);
         eng.start(move |e| {
-            let report = |name: String, ratio: f64| {
-                *progress.lock().unwrap() = (name.clone(), ratio as f32);
-                e.progress(name, ratio);
+            let report = |step: Progress| {
+                *progress.lock().unwrap() = step.clone();
+                e.emit(Event::Progress(step));
             };
             let result=SourceVersion::capture(&source).and_then(|version| {
                 let path=cache_path_for_id(&crate::storage::transcripts(),&version.key,model,lang);
@@ -362,10 +363,10 @@ impl Dialog {
         self.error.clear();
         self.saved = None;
         self.job = Some(rx);
-        *progress.lock().unwrap() = (crate::t("Открываю исходную запись…").into(), 0.0);
+        *progress.lock().unwrap() = Progress::stage(crate::t("Открываю исходную запись…"), 0.0);
         eng.start(move |e| {
             let report = |name: String, ratio: f64| {
-                *progress.lock().unwrap() = (name.clone(), ratio as f32);
+                *progress.lock().unwrap() = Progress::stage(&name, ratio);
                 e.progress(name, ratio);
             };
             let result = save_search_clip(&e, &source, &version, &cfg, window, t0, &title, &report).and_then(|mut c| {
@@ -558,9 +559,11 @@ impl Dialog {
                 if !self.error.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&self.error).color(p.danger)).wrap());
                 }
+                let mut downloading = false;
                 if working {
-                    let (label, fraction) = self.progress.lock().unwrap().clone();
-                    ui.add(egui::ProgressBar::new(fraction).text(label));
+                    let step = self.progress.lock().unwrap().clone();
+                    downloading = step.download.is_some();
+                    crate::transfer::ui::panel(ui, p, &step);
                     ctx.request_repaint_after(Duration::from_millis(120));
                 } else if eng.is_busy() {
                     w::label(ui, p, crate::t("Дождись завершения текущей задачи."), w::T_HINT, true);
@@ -574,7 +577,12 @@ impl Dialog {
                 ui.add_space(w::GAP_S);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if working {
-                        if w::button(ui, p, "Остановить", Kind::Soft).clicked() {
+                        let stop = if downloading {
+                            crate::transfer::ui::cancel(ui, p, eng.stopped())
+                        } else {
+                            w::button(ui, p, "Остановить", Kind::Soft).clicked()
+                        };
+                        if stop {
                             eng.cancel();
                         }
                         return;
@@ -607,7 +615,7 @@ impl Dialog {
         if retry && let Some(item)=self.retry.clone() {
             let (tx,rx)=mpsc::channel();
             self.job=Some(rx);
-            *self.progress.lock().unwrap()=(crate::t("Обновляю библиотеку").into(),0.);
+            *self.progress.lock().unwrap()=Progress::stage(crate::t("Обновляю библиотеку"),0.);
             eng.start(move |e|{let _=tx.send(Finished::Clip(Ok(Box::new(item.register(&e)))));});
         }
         !(close || (!working && modal.should_close()))
@@ -667,41 +675,66 @@ fn valid_cache(text: &Transcript) -> bool {
         .all(|w| w.t0.is_finite() && w.t1.is_finite() && w.t0 >= 0.0 && w.t1 >= w.t0 && w.t1 <= text.duration + 0.1)
 }
 
-fn audio_source(eng: &Engine, source: &Source, work: &Path, report: &dyn Fn(String, f64)) -> Result<PathBuf, String> {
+fn audio_source(eng: &Engine, source: &Source, work: &Path, known_duration: Option<f64>, report: &dyn Fn(Progress)) -> Result<PathBuf, String> {
     if let Some(path) = source.local_file() {
         return Ok(path.into());
     }
+    let update = |data| report(Progress::downloading(crate::t("Скачиваю звук записи…"), data, 0.05, 0.15));
     let path = match source {
         Source::Twitch(id) => {
-            let (video, audio) = crate::twitch::vod_urls(id, 480)?;
-            let url = audio.or(video).ok_or(crate::t("У записи нет доступного потока."))?;
+            update(Default::default());
+            let streams = crate::twitch::vod_streams(id, 480)?;
+            let (url, rate, audio_only) = match streams.audio {
+                Some(url) => (url, streams.audio_bps, true),
+                None => (streams.video.ok_or(crate::t("У записи нет доступного потока."))?, streams.video_bps, false),
+            };
+            if eng.stopped() { return Err(crate::t("Распознавание остановлено.").into()); }
+            // A missing hint must not prevent FFmpeg from opening a usable source.
+            let known = known_duration.filter(|s| s.is_finite() && *s > 0.);
+            let playlist = if known.is_some() && rate > 0 {
+                None
+            } else if crate::kick::is_vod(id) {
+                crate::kick::playlist(&url).ok()
+            } else {
+                crate::twitch::read_playlist(&crate::twitch::agent(), &url).ok()
+                    .and_then(|(code, text)| (code == 200).then_some(text))
+            };
+            if eng.stopped() { return Err(crate::t("Распознавание остановлено.").into()); }
+            let seconds = playlist.as_deref().and_then(|text| crate::full_recording::closed_hls_duration(text).ok()).or(known);
+            let meter = crate::transfer::hls::Meter::new(seconds, rate, playlist.as_deref(), audio_only);
             let path = work.join("audio.mka");
-            report(crate::t("Скачиваю звук записи…").into(), 0.05);
-            let args = ["-rw_timeout", crate::ff::RW_TIMEOUT, "-user_agent", crate::ff::UA,
-                "-i", &url, "-map", "0:a:0", "-vn", "-c:a", "copy", &path.to_string_lossy()];
-            let result = crate::ff::run_stoppable(&args, &eng.stop, Duration::from_secs(8 * 60 * 60));
-            if !crate::ff::ok(&result) {
-                return Err(crate::ff::err_text(&result));
-            }
+            copy_audio(eng, &url, &path, meter, &update)?;
             path
         }
         Source::YouTube(url) | Source::FileOrUrl(url) => {
-            crate::extra::ensure_ytdlp(&|label| report(label, 0.03))?;
-            report(crate::t("Скачиваю звук записи…").into(), 0.05);
-            crate::extra::yt_audio(url, work, &eng.stop, |fraction| {
-                report(crate::t("Скачиваю звук записи…").into(), 0.05 + fraction * 0.15);
-            })?
+            crate::extra::ensure_ytdlp(&|label| report(Progress::stage(label, 0.03)))?;
+            crate::extra::yt_audio(url, work, &eng.stop, update)?
         }
     };
+    report(Progress::stage(crate::t("Проверяю звуковую дорожку…"), 0.2));
     Ok(path)
+}
+
+pub(crate) fn copy_audio(eng: &Engine, url: &str, path: &Path, mut meter: crate::transfer::hls::Meter,
+              update: &dyn Fn(crate::transfer::Download)) -> Result<(), String> {
+    update(meter.sample(0., None));
+    let args = ["-rw_timeout", crate::ff::RW_TIMEOUT, "-user_agent", crate::ff::UA,
+        "-i", url, "-map", "0:a:0", "-vn", "-c:a", "copy", &path.to_string_lossy()];
+    let result = crate::ff::run_transfer(&args, &eng.stop, Duration::from_secs(8 * 60 * 60),
+        &mut |seconds, size| update(meter.sample(seconds, size)));
+    if !crate::ff::ok(&result) {
+        return Err(crate::ff::err_text(&result));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 fn prepare(eng: &Engine, source: &Source, quality: &str, lang: &str, cache: &Path, report: &dyn Fn(String, f64)) -> Result<(Transcript, bool), String> {
-    prepare_verified(eng, source, &SourceVersion::capture(source)?, quality, lang, cache, report)
+    prepare_verified(eng, source, &SourceVersion::capture(source)?, quality, lang, cache, &|step| report(step.line(), step.overall.into()))
 }
 
-fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quality: &str, lang: &str, cache: &Path, report: &dyn Fn(String, f64)) -> Result<(Transcript, bool), String> {
+fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quality: &str, lang: &str, cache: &Path, update: &dyn Fn(Progress)) -> Result<(Transcript, bool), String> {
+    let report = |label:String, f| update(Progress::stage(label, f));
     version.verify(source)?;
     if let Some(text) = store::read_json::<Transcript>(cache).filter(valid_cache) {
         report(crate::t("Расшифровка найдена").into(), 1.0);
@@ -712,7 +745,7 @@ fn prepare_verified(eng: &Engine, source: &Source, version:&SourceVersion, quali
     }
     crate::ff::ensure_ffmpeg(&|label| report(label, 0.02))?;
     let work = Temporary::new()?;
-    let path = audio_source(eng, source, &work.0, report)?;
+    let path = audio_source(eng, source, &work.0, None, update)?;
     let path = path.to_string_lossy();
     let (duration, _, has_audio) = crate::ff::probe(&path);
     if !has_audio {

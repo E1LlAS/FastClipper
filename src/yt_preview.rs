@@ -229,7 +229,7 @@ impl Preview {
             ui.add_space(4.0);
             if found.is_empty() {
                 if video.live {
-                    w::wrap(ui,p,crate::t("Нажми «Следить за эфиром». Моменты появятся в разделе «Клипы»."), w::T_HINT,true);
+                    w::wrap(ui,p,crate::t("Нажми «Добавить канал» и подтверди настройки. Моменты из эфира появятся в разделе «Клипы»."), w::T_HINT,true);
                 } else if !self.loading && self.error.is_none() {
                     w::label(ui, p, crate::t("Открой видео, чтобы найти моменты, фразу или нарезать его на части."), w::T_HINT, true);
                 }

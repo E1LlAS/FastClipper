@@ -311,7 +311,8 @@ pub fn segment(src: &str, ss: f64, t: f64, work: &Path, step: &dyn Fn(String), p
         let (v,hardware)=crate::ff::video_args(14,true,true);
     let mut a: Vec<String> = ["-framerate", "30", "-i", pat_out.as_str(), "-ss", sss.as_str(), "-t", ts.as_str(), "-i", src, "-map", "0:v", "-map", "1:a?"].map(String::from).to_vec();
         let start=a.len();a.extend(v);let end=a.len();
-    a.extend(["-c:a", "aac", "-b:a", "192k", "-shortest", &up.to_string_lossy()].map(String::from));
+    a.extend(crate::ff::EXPORT_AAC.map(String::from));
+    a.extend(["-shortest", &up.to_string_lossy()].map(String::from));
         let mut r=progress.ffmpeg(Stage::Assemble,t,&a);
         progress.check()?;
         if hardware && (!crate::ff::ok(&r) || !up.is_file()) && !crate::ff::memory_error(r.status.code(),&r.stderr){

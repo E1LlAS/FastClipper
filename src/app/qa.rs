@@ -3,6 +3,37 @@ use super::*;
 
 impl App {
     #[cfg(debug_assertions)]
+    pub(crate) fn test_home_actions(&mut self, step: &str) -> String {
+        let current = self.now();
+        match step {
+            "clear" => {
+                self.clip_link.clear();
+                self.clip_target = None;
+                self.focus_clip_link = false;
+                self.editor.ctx().memory_mut(|m| m.stop_text_input());
+            }
+            "two" => {
+                self.lists[0].sel = self.visible(0).into_iter().take(2).map(|c| c.id).collect();
+            }
+            "edit" => {
+                if self.tab == 1 && !self.editor.e.path.is_empty() {
+                    self.editor.e.speed = 1.25;
+                    self.go_tab(0, current);
+                    self.lists[0].sel.clear();
+                }
+            }
+            "home" => {
+                self.go_tab(0, current);
+                self.lists[0].sel.clear();
+            }
+            _ => {}
+        }
+        format!("step={step} tab={} group={} speed={} history={} draft={} selected={} collapsed={} loaded={} target={:?} modal={} busy={}",
+            self.tab, self.editor.queue.len(), self.editor.e.speed, self.history.entries.len(), self.editor.current_draft(),
+            self.lists[0].sel.len(), self.cfg(|c| c.streamers_collapsed), !self.editor.e.path.is_empty(),
+            self.clip_target.as_ref().map(|t| t.label()), self.recording_dlg.is_some(), self.eng.is_busy())
+    }
+    #[cfg(debug_assertions)]
     pub(crate) fn test_obs_dock(&mut self, ready: bool, open: bool) {
         self.obs_quick.test_state(&mut self.studio_link, ready, open);
     }
@@ -164,6 +195,15 @@ impl App {
             if i == 1 {
                 clip.rest.insert("viewer_mark".into(), true.into());
             }
+            if i == 2 {
+                // A fresh explanation beside two legacy clips without one.
+                let signal = crate::moments::Signals {
+                    users: 10, ratio: 5., reactions: 0.55, db: 14., density: 4,
+                    ..Default::default()
+                };
+                (clip.score, clip.why) = signal.rated(&crate::moments::Weights::default());
+                clip.grade = crate::score::grade(clip.score).into();
+            }
             data.clips.push(clip);
             let tint = [Color32::from_rgb(112, 80, 212), Color32::from_rgb(10, 178, 162),
                 Color32::from_rgb(222, 90, 65)][i % 3];
@@ -230,6 +270,16 @@ impl App {
         )
     }
 
+    pub fn test_covers_pending(&self) -> bool {
+        !self.thumb_pending.is_empty()
+    }
+
+    pub fn test_library_selection(&mut self, count: usize, rows: bool) {
+        let selection = self.visible(0).iter().take(count).map(|c| c.id.clone()).collect();
+        self.lists[0].sel = selection;
+        self.lists[0].rows = rows;
+    }
+
     pub fn test_visible(&self) -> usize {
         self.visible(0).len()
     }
@@ -259,6 +309,16 @@ impl App {
     pub fn test_activity(&mut self, page: usize) {
         let file = std::env::var("FC_TEST_ACTIVITY").unwrap_or_default();
         self.activity.test_page(&self.eng, page, file);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_transfer(&mut self, step: Option<crate::transfer::Progress>, panel:bool) {
+        self.go_tab(2,self.now());
+        self.activity.test_transfer(if panel { step.clone() } else { None });
+        self.eng.emit(Event::Busy(!panel && step.is_some()));
+        if !panel && let Some(step)=step {
+            self.eng.emit(Event::Progress(step));
+        }
     }
 
     pub fn test_features(&mut self, step: u8) {

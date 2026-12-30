@@ -297,7 +297,8 @@ impl Edit {
             };
             let mut t = ["-map", video].map(String::from).to_vec();
             if fragment.is_none() {
-                t.extend(["-map", &amap, "-c:a", "aac", "-b:a", "192k"].map(String::from));
+                t.extend(["-map", &amap].map(String::from));
+                t.extend(ff::EXPORT_AAC.map(String::from));
             } else {
                 t.push("-an".into());
             }

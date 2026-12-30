@@ -1,6 +1,74 @@
 //! Верхняя панель, уведомления и состояние главного окна.
 use super::*;
 
+const NAV_CLEARANCE: f32 = 12.;
+const MIN_TAB_PAD: f32 = 6.;
+
+#[derive(Debug)]
+struct HeaderLayout {
+    settings_compact: bool,
+    queue_width: f32,
+    pad: f32,
+    start: f32,
+    room: f32,
+}
+
+// Measure from the window centre in both directions. Neither the active
+// route nor the live number of exports participates in these calculations.
+fn header_layout(width: f32, left: f32, native: f32, settings: f32, queue: (f32, f32), gap: f32) -> HeaderLayout {
+    let mid = width / 2.;
+    let sides = (2 * TAB_ORDER.len()) as f32;
+    let min_row = native - (12. - MIN_TAB_PAD) * sides;
+    let limit = mid - min_row / 2.;
+    let (label, full) = queue;
+    let settings_compact = settings + gap + NAV_CLEARANCE + label > limit;
+    let fixed = (if settings_compact { w::CTL_H + 4. } else { settings }) + gap + NAV_CLEARANCE;
+    let queue_width = if limit < fixed + label {
+        crate::export_queue::Panel::NAV_WIDTH
+    } else {
+        // Keep 10 pt around tab labels when possible, then grow the queue.
+        (mid - (native - 2. * sides) / 2. - fixed).floor().clamp(label, full)
+    };
+    let right = fixed + queue_width;
+    let room = (width - left - right).max(0.);
+    let symmetric = width - 2. * left.max(right);
+    let pad = (12. - (native - symmetric).max(0.) / sides).floor();
+    let row_width = native - (12. - pad) * sides;
+    HeaderLayout { settings_compact, queue_width, pad, start: mid - row_width / 2., room }
+}
+
+#[test]
+fn navigation_remains_centered_with_translated_labels_and_full_counters() {
+    use crate::i18n::{self, Language};
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    for language in [Language::En, Language::Ru] {
+        i18n::set(language);
+        for scale in [0.9309, 1., 1.2059, 1.25, 1.5, 1.75, 2.] {
+            ctx.set_pixels_per_point(scale);
+            ctx.run_ui(Default::default(), |ui| {
+                let row = TAB_ORDER.iter().map(|&i| TABS[i]).collect::<Vec<_>>();
+                let native = w::seg_width(ui, &row);
+                let settings = w::button_width(ui, "Настройки");
+                let queue = crate::export_queue::Panel::nav_widths(ui);
+                for width in [1100., 1127.8, 1189., 1216., 1360., 1920., 2560., 3840.] {
+                    let width = width - 32.;
+                    for left in [108., 224., 248.] {
+                        let nav = header_layout(width, left, native, settings, queue, 8.);
+                        assert!(nav.pad >= MIN_TAB_PAD, "{width} {scale} {left} {nav:?} native={native}");
+                        let end = nav.start + native - 2. * row.len() as f32 * (12. - nav.pad);
+                        assert!(((nav.start + end - width) * scale).abs() <= 0.1);
+                        assert!(nav.start >= left - 0.1);
+                        assert!(!nav.settings_compact, "{width} {scale} {nav:?}");
+                        assert!(nav.queue_width >= queue.0);
+                        assert!(end + NAV_CLEARANCE + nav.queue_width + 8. + settings <= width + 0.1);
+                    }
+                }
+            }).textures_delta.clear();
+        }
+    }
+}
+
 impl App {
     /// One global navigation row; its rectangle, slot order and presentation
     /// are functions of viewport and font only, never of the chosen route.
@@ -48,26 +116,14 @@ impl App {
                         // Configured OBS controls keep the same width when the buffer starts.
                         let row: Vec<&str> = TAB_ORDER.iter().map(|&i| TABS[i]).collect();
                         let native = w::seg_width(ui, &row);
-                        let stream_overlay = streamers_use_overlay(ui.ctx().content_rect().width());
-                        let stream_width = if stream_overlay {
-                            w::button_width(ui, "Стримеры").max(87.)
-                        } else {
-                            0.
-                        };
-                        // Preserve action verbs in the OBS control. Collapse the settings
-                        // label and reduce tab margins before shortening the action.
-                        let free = ui.available_width()
-                            - stream_width
-                            - crate::export_queue::Panel::NAV_WIDTH
-                            - (w::CTL_H + 4.)
-                            - ui.spacing().item_spacing.x * 4.
-                            - 14.;
-                        let min_tabs = (native - 14. * row.len() as f32).max(0.);
-                        let slack = if free - min_tabs >= 158. {
-                            free - min_tabs
-                        } else {
-                            free - 84.
-                        };
+                        let narrow_streamers = self.streamers_in_drawer(ui.ctx().content_rect().width());
+                        let stream_overlay = narrow_streamers || self.cfg(|c| c.streamers_collapsed);
+                        let gap = ui.spacing().item_spacing.x;
+                        let full_stream = w::button_width(ui, "Стримеры");
+                        let min_tabs = native - (12. - MIN_TAB_PAD) * 2. * row.len() as f32;
+                        let left_budget = (width - min_tabs) / 2.;
+                        let slack = left_budget - (ui.next_widget_position().x - origin.x)
+                            - if stream_overlay { full_stream + gap } else { 0. } - gap - NAV_CLEARANCE;
                         if self.cfg(|c| c.show_obs_button)
                             && let Some(cmd) =
                                 self.obs_quick.nav(ui, p, &mut self.studio_link, &self.eng, slack)
@@ -81,8 +137,11 @@ impl App {
                                 }
                             }
                         }
-                        // Keep the streamer slot even on pages that don't use it,
-                        // but only when this window needs the drawer at all.
+                        // Keep the same slot on routes without the drawer button.
+                        let compact_stream = ui.next_widget_position().x - origin.x + full_stream + gap
+                            + NAV_CLEARANCE > left_budget;
+                        let stream_width = if !stream_overlay { 0. }
+                            else if compact_stream { w::CTL_H + 4. } else { full_stream };
                         let (stream_slot, _) =
                             ui.allocate_exact_size(vec2(stream_width, w::CTL_H), Sense::hover());
                         if streams {
@@ -92,55 +151,48 @@ impl App {
                                     .max_rect(stream_slot)
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            let r = w::button_exact(&mut stream, p, "Стримеры", Kind::Soft, stream_width)
-                                .on_hover_text(crate::t("Открыть список стримеров, не сжимая рабочую область"));
+                            let r = w::button_compact(&mut stream, p, "Стримеры", Kind::Soft, compact_stream)
+                                .on_hover_text(if narrow_streamers {
+                                    crate::t("Открыть список стримеров, не сжимая рабочую область")
+                                } else {
+                                    crate::t("Развернуть панель стримеров")
+                                });
                             if std::mem::take(&mut self.compact_streamers_refocus) {
                                 r.request_focus();
                             }
                             if r.clicked() {
-                                self.compact_streamers_open = true;
+                                if narrow_streamers {
+                                    self.compact_streamers_open = true;
+                                } else {
+                                    self.set_cfg(|cfg| cfg.streamers_collapsed = false);
+                                    ui.ctx().request_repaint();
+                                }
                             }
                         }
                         let begin = ui.next_widget_position().x;
-                        let space = (origin.x + width - begin).max(0.);
-                        let settings_width = w::button_width(ui, "Настройки");
-                        let queue_width = crate::export_queue::Panel::nav_width(
-                            ui,
-                            space - native - settings_width - ui.spacing().item_spacing.x - 14.,
-                        );
-                        let export_width = queue_width + ui.spacing().item_spacing.x;
-                        let settings_compact = space < native + settings_width + export_width + 12.;
-                        let settings_width = if settings_compact {
-                            w::CTL_H + 4.
-                        } else {
-                            settings_width
-                        };
-                        let room = (space - settings_width - export_width - 12.).max(0.);
-                        // Keep the tabs centred while an 8 pt side inset is possible.
-                        // Below that, shift the group before squeezing any label further.
-                        let mid = origin.x + width / 2.;
-                        let centered = 2. * (mid - begin).min(begin + room - mid);
-                        let sides = (2 * row.len()) as f32;
-                        let tab_room = centered.max(native - 4. * sides).min(room);
-                        let pad = (12. - (native - tab_room).max(0.) / sides).floor();
+                        let HeaderLayout { settings_compact, queue_width, pad, start, room } =
+                            header_layout(width, begin - origin.x + NAV_CLEARANCE - gap, native,
+                                w::button_width(ui, "Настройки"), crate::export_queue::Panel::nav_widths(ui), gap);
                         let mut next = TAB_ORDER
                             .iter()
                             .position(|&i| i == self.tab)
                             .unwrap_or(TAB_ORDER.len());
-                        if pad >= 5. {
-                            let row_width = native - (12. - pad) * sides;
-                            let start = (mid - row_width / 2.).min(begin + room - row_width);
-                            ui.add_space((start - begin).max(0.));
+                        if pad >= MIN_TAB_PAD {
+                            ui.add_space((origin.x + start - begin).max(0.));
                             if w::seg_stationary(ui, p, "tabs", &row, &mut next, pad) {
                                 self.go_tab(TAB_ORDER[next], now);
                             }
                         } else {
                             let before = self.tab;
+                            let combo_width = (room - 7.).clamp(74., 230.);
+                            let centered = (origin.x + width / 2. - combo_width / 2. - begin)
+                                .clamp(0., (room - combo_width - 7.).max(0.));
+                            ui.add_space(centered);
                             let combo = egui::ComboBox::from_id_salt("narrow_tabs")
                                 .selected_text(crate::t(TABS[before]))
-                                .width((room - 7.).clamp(74., 230.))
+                                .width(combo_width)
                                 .show_combo(ui, |ui| {
-                                    for &tab in TAB_ORDER {
+                                    for tab in TAB_ORDER.iter().copied().chain([SETTINGS_TAB]) {
                                         if w::menu_icon_label(ui, p, before == tab, TABS[tab]).clicked() {
                                             self.go_tab(tab, now);
                                         }
@@ -214,10 +266,10 @@ impl App {
         };
         // плашка лежит на нижнем крае карточки, поверх строки состояния: кнопки и список она не закрывает
         // пока идёт работа, справа внизу стоят проценты и «Стоп»: плашка сдвигается левее и их не закрывает
-        let r = if self.busy { (r - 370.0).max(l + 320.0) } else { r };
+        let r = if self.busy && self.transfer.is_none() { (r - 370.0).max(l + 320.0) } else { r };
         let anchor = pos2(
             (l + r) / 2.0,
-            (bottom + 42.0).min(ctx.content_rect().bottom() - 6.0),
+            if self.busy && self.transfer.is_some() { bottom - 6. } else { (bottom + 42.0).min(ctx.content_rect().bottom() - 6.0) },
         );
         let (act, close) = w::toast(
             ctx,
@@ -302,6 +354,12 @@ impl App {
                 ui.horizontal(|ui| {
                     let busy = self.busy || (self.progress > 0.001 && self.progress < 0.999);
                     let t = ui.ctx().animate_bool_with_time(Id::unique("busy"), busy, 0.25);
+                    if self.busy && let Some((title,data)) = &self.transfer {
+                        if crate::transfer::ui::footer(ui, p, title, *data, self.eng.stopped(), snow) {
+                            self.eng.cancel();
+                        }
+                        return;
+                    }
                     let right = if t > 0.01 { 360.0 * t } else { 0.0 };
                     let mut status_width = ui.available_width() - right;
                     if snow {
@@ -339,10 +397,11 @@ impl App {
                                     (visible.clone().count(), visible.filter(|s| s.watch).count())
                                 });
                                 match (all, on) {
-                                    (0, _) => crate::t("Чтобы следить за эфиром, добавь канал в панели «Стримеры».")
+                                    (0, _) => crate::t("Чтобы включить автоклипы, добавь канал в разделе «Стримеры».")
                                         .to_string(),
-                                    (_, 0) => crate::t("Слежение отключено.").to_string(),
-                                    _ => crate::tf!("Слежу за каналами · {on}"),
+                                    (_, 0) => crate::t("Автоклипы выключены").to_string(),
+                                    (1, 1) => crate::t("Автоклипы включены").to_string(),
+                                    _ => crate::tf!("Каналы с автоклипами · {on} из {all}"),
                                 }
                             };
                             let show = |ui: &mut Ui, text: &str| {

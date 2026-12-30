@@ -27,25 +27,9 @@ fn layout_toggle(ui: &mut Ui, p: &Pal, id: usize, rows: &mut bool, compact: bool
 // Only take an explicit paste into the library. Text edits, popups and modal
 // dialogs retain both their focus and their original input. Never touch the
 // clipboard on hover, and never fetch anything until the user confirms.
-fn source_url(text: &str) -> bool {
-    let text = text.trim();
-    if text.len() > 4096 || text.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(text).or_else(|_| url::Url::parse(&format!("https://{text}"))) else {
-        return false;
-    };
-    matches!(url.scheme(), "https" | "http")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|host| {
-            ["twitch.tv", "kick.com"]
-                .iter()
-                .any(|site| host == *site || host.strip_suffix(*site).is_some_and(|s| s.ends_with('.')))
-        })
-}
+use super::link_input::source_url;
 
-fn pasted_url(ui: &Ui, parse: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+fn pasted_url<T>(ui: &Ui, parse: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
     let ctx = ui.ctx();
     if !ui.is_enabled()
         || ctx.egui_wants_keyboard_input()
@@ -120,37 +104,47 @@ fn search(ui: &mut Ui, p: &Pal, mode: usize, text: &mut String) {
     }
 }
 
+fn category_labels(counts: &[usize; 4]) -> [String; 4] {
+    std::array::from_fn(|i| format!("{}  {}", crate::t(KINDS[i]), counts[i]))
+}
+
+fn category_widths(ui: &Ui, p: &Pal, labels: &[String; 4], font: &egui::FontId, padding: f32) -> [f32; 4] {
+    labels.each_ref().map(|name| {
+        ui.painter().layout_no_wrap(name.clone(), font.clone(), p.text).size().x.ceil() + padding
+    })
+}
+
 fn category_tabs(ui: &mut Ui, p: &Pal, mode: usize, counts: &[usize; 4], current: &mut usize, room: f32) {
-    let labels: [String; 4] = std::array::from_fn(|i| format!("{}  {}", crate::t(KINDS[i]), counts[i]));
+    let full = category_labels(counts);
     let id = ui.make_persistent_id(("library_category", mode));
     if p.glass {
-        let names = labels.each_ref().map(String::as_str);
+        let names = full.each_ref().map(String::as_str);
         if room >= w::seg_width(ui, &names) {
             w::seg_stationary(ui, p, id, &names, current, 12.);
             return;
         }
     }
-    let font = w::fb(w::T_TEXT);
-    let widths = labels.each_ref().map(|name| {
-        ui.painter()
-            .layout_no_wrap(name.clone(), font.clone(), p.text)
-            .size()
-            .x
-            .ceil()
-            + 20.
-    });
-    let total: f32 = widths.iter().sum();
-    if p.glass || room < total {
-        egui::ComboBox::from_id_salt(id)
-            .width(room.clamp(126., 164.))
-            .selected_text(&labels[*current])
-            .show_combo(ui, |ui| {
-                for (i, label) in labels.iter().enumerate() {
-                    ui.fc_value(current, i, label.as_str());
-                }
-            });
-        return;
+    // Preserve all three stages and All. Only drop secondary counts when
+    // even a separate row cannot fit them. The draft count goes last.
+    let mut font = w::fb(w::T_TEXT);
+    let mut labels = full.clone();
+    let mut widths = category_widths(ui, p, &labels, &font, 20.);
+    for pass in 0..4 {
+        if widths.iter().sum::<f32>() <= room { break; }
+        if pass == 1 || pass == 2 {
+            for i in 0..4 {
+                if i != DRAFT || pass == 2 { labels[i] = crate::t(KINDS[i]).to_owned(); }
+            }
+        }
+        if pass == 3 { font = w::fb(w::T_HINT); }
+        widths = category_widths(ui, p, &labels, &font, if pass == 3 { 7. } else { 12. });
     }
+    // Let the first label and its underline start on the same axis as
+    // the heading and first cover. Keep the hit areas contiguous.
+    let first_width = ui.painter().layout_no_wrap(labels[0].clone(), font.clone(), p.text).size().x.ceil();
+    let margin = ((widths[0] - first_width) / 2.).max(0.);
+    widths[0] -= margin;
+    let total: f32 = widths.iter().sum();
     let (area, _) = ui.allocate_exact_size(vec2(total, w::CTL_H), Sense::hover());
     let mut x = area.left();
     let mut marker = area;
@@ -163,16 +157,16 @@ fn category_tabs(ui: &mut Ui, p: &Pal, mode: usize, counts: &[usize; 4], current
             *current = i;
         }
         let on = i == *current;
-        if on {
-            marker = slot;
-        }
+        let label_rect = Rect::from_min_max(pos2(slot.left() + if i == 0 { 0. } else { margin }, slot.top()),
+            pos2(slot.right() - margin, slot.bottom()));
+        if on { marker = label_rect; }
         resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), on, labels[i].as_str())
+            egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), on, full[i].as_str())
         });
         let hover = w::glide(ui, resp.id.with("ink"), f32::from(on || resp.hovered()), 0.11);
         let ink = w::lerp(p.muted, p.text, hover);
         ui.painter().text(
-            slot.center() - vec2(0., 1.),
+            label_rect.center() - vec2(0., 1.),
             Align2::CENTER_CENTER,
             &labels[i],
             font.clone(),
@@ -182,11 +176,12 @@ fn category_tabs(ui: &mut Ui, p: &Pal, mode: usize, counts: &[usize; 4], current
             ui.painter()
                 .rect_stroke(slot.shrink(1.), 7, Stroke::new(1.5, p.text), StrokeKind::Inside);
         }
+        if labels[i] != full[i] { resp.on_hover_text(&full[i]); }
         x += width;
     }
     let left = w::glide(ui, id.with("x"), marker.left() - area.left(), 0.15);
-    let width = w::glide(ui, id.with("width"), marker.width() - 18., 0.15);
-    let bar = Rect::from_min_size(area.left_bottom() + vec2(left + 9., -2.5), vec2(width, 2.5));
+    let width = w::glide(ui, id.with("width"), marker.width(), 0.15);
+    let bar = Rect::from_min_size(area.left_bottom() + vec2(left, -2.5), vec2(width, 2.5));
     let ink = w::accent_glyph_ink(p, p.text, p.card, false);
     ui.painter().rect_filled(bar, 2, ink);
 }
@@ -197,7 +192,7 @@ impl App {
         format!(
             "selected={} clip_link={} recordings={} recording_link={}",
             self.lists[0].sel.len(),
-            self.clip_slug.is_some(),
+            self.clip_target.is_some(),
             self.vods.len(),
             video::vod_id(&self.vod_url).is_some()
         )
@@ -213,13 +208,10 @@ impl App {
     }
 
     pub(super) fn clip_paste(&mut self, ui: &Ui) {
-        if let Some((link, key)) = pasted_url(ui, crate::twitch::parse_clip_slug) {
+        if let Some((link, key)) = pasted_url(ui, link_input::target) {
             self.clip_link = link;
-            self.clip_slug = Some(key);
+            self.clip_target = Some(key);
             self.focus_clip_link = true;
-            if self.first_home() {
-                self.first_link_step();
-            }
         }
     }
 
@@ -264,9 +256,9 @@ impl App {
                             Kind::Soft,
                         )
                         .on_hover_text(if show_link {
-                            crate::t("Скрыть поле ссылки на клип")
+                            crate::t("Скрыть поле ссылки")
                         } else {
-                            crate::t("Вставить ссылку на клип Twitch или Kick  ·  Ctrl+V")
+                            crate::t("Вставить ссылку на видео, клип, запись или канал  ·  Ctrl+V")
                         })
                         .clicked()
                         {
@@ -303,8 +295,9 @@ impl App {
             self.video.source.picker(ui);
         }
         if library {
+            self.recent_projects(ui, p);
             if show_link || !gallery {
-                let ready = self.clip_slug.is_some();
+                let ready = self.clip_target.is_some();
                 ui.push_id("clip_import_panel", |ui| self.clip_link_field(ui, p, true));
                 if ready && self.clip_link.is_empty() {
                     show_link = false;
@@ -313,39 +306,46 @@ impl App {
             ui.ctx().data_mut(|d| d.insert_temp(key, show_link));
         }
         let counts = self.library_counts(mode);
-        if library
-            && counts[ALL] == 0
-            && self.lists[mode].search.is_empty()
-            && self.lists[mode].kind == ORIGINAL
-        {
-            return;
+        let gap = ui.spacing().item_spacing.x;
+        let width = ui.available_width();
+        let labels = category_labels(&counts);
+        let narrow = category_widths(ui, p, &labels, &w::fb(w::T_TEXT), 12.).iter().sum::<f32>();
+        let icon = w::CTL_H + 4.;
+        let short_tools = icon + w::button_width(ui, "ИИ") + 2. * gap;
+        let best = w::button_width(ui, "По оценке");
+        let review = w::button_width(ui, "Оценить с ИИ");
+        let tools = best + review + 2. * gap;
+        // A shorter search hint and tighter stage tabs can keep real action
+        // names on screen, even with a channel panel beside the library.
+        let minimum = narrow + 118. + 2. * gap;
+        let compact_view = width < minimum + tools + w::seg_width(ui, &DISPLAY);
+        let split = width < minimum + if gallery { icon + short_tools } else { 0. };
+        let budget = width - icon - if split { 118. + gap } else { minimum };
+        let short_review = budget < tools;
+        let short_best = budget < short_tools + best - icon;
+        let tool_width = if !short_review { tools } else if !short_best {
+            short_tools + best - icon
+        } else { short_tools };
+        if split {
+            ui.horizontal(|ui| category_tabs(ui, p, mode, &counts, &mut self.lists[mode].kind, width));
         }
         ui.horizontal(|ui| {
             let right = if gallery {
-                let compact = ui.available_width() < 880.;
-                let display = if compact {
-                    w::CTL_H + 4.
-                } else {
-                    w::seg_width(ui, &DISPLAY)
-                };
-                let ai = w::button_width(ui, "Оценка ИИ").max(125.);
-                let tools = display + ai + w::button_width(ui, "Лучшие") + ui.spacing().item_spacing.x * 2.;
+                let display = if compact_view { icon } else { w::seg_width(ui, &DISPLAY) };
                 let right = ui.available_rect_before_wrap().right();
-                let room = (ui.available_width() - 255.).max(0.);
-                let width = tools.min(room);
                 let mut row = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("catalog_tools", mode))
                         .max_rect(Rect::from_min_size(
-                            pos2(right - width, ui.cursor().top()),
-                            vec2(width, w::CTL_H),
+                            pos2(right - display - tool_width, ui.cursor().top()),
+                            vec2(display + tool_width, w::CTL_H),
                         ))
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 );
-                layout_toggle(&mut row, p, mode, &mut self.lists[mode].rows, compact);
-                self.review_menu(&mut row, p, mode);
-                self.score_order(&mut row, p, mode);
-                row.min_rect().left() - ui.spacing().item_spacing.x
+                layout_toggle(&mut row, p, mode, &mut self.lists[mode].rows, compact_view);
+                self.review_menu(&mut row, p, mode, short_review);
+                self.score_order(&mut row, p, mode, short_best);
+                row.min_rect().left() - gap
             } else {
                 ui.available_rect_before_wrap().right()
             };
@@ -355,7 +355,9 @@ impl App {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
-                    category_tabs(ui, p, mode, &counts, &mut self.lists[mode].kind, width - 152.);
+                    if !split {
+                        category_tabs(ui, p, mode, &counts, &mut self.lists[mode].kind, width - 118. - gap);
+                    }
                     search(ui, p, mode, &mut self.lists[mode].search);
                 },
             );
@@ -676,8 +678,9 @@ impl App {
         let key = Id::unique("show_recording_import_url");
         let mut focus = false;
         let mut show = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-        if let Some((link, _)) = pasted_url(ui, video::vod_id) {
+        if let Some((link, target)) = pasted_url(ui, link_input::target) {
             self.vod_url = link;
+            self.vod_target = Some(target);
             focus = true;
             show = true;
         }
@@ -717,7 +720,7 @@ impl App {
                 .on_hover_text(if show {
                     crate::t("Скрыть поле ссылки на запись")
                 } else {
-                    crate::t("Разобрать запись Twitch или Kick  ·  Ctrl+V")
+                    crate::t(link_input::LINK_HINT)
                 })
                 .clicked()
                 {
@@ -732,16 +735,19 @@ impl App {
         }
         if show {
             let mut go = false;
+            let label = self.vod_target.as_ref().map_or("Открыть", link_input::Target::label);
             let response = ui
                 .push_id("vod_import_panel", |ui| {
+                    let placeholder = link_input::link_placeholder(ui, label);
                     w::input_row(
                         ui,
                         p,
                         &mut self.vod_url,
-                        "Ссылка на запись Twitch или Kick",
+                        placeholder,
                         |ui| {
-                            go = w::button(ui, p, "Открыть", Kind::Accent)
-                                .on_hover_text(crate::t("Открыть запись по ссылке для разбора"))
+                            go = ui.add_enabled_ui(self.vod_target.is_some(), |ui| {
+                                w::button(ui, p, label, Kind::Accent)
+                            }).inner
                                 .clicked();
                         },
                     )
@@ -750,16 +756,27 @@ impl App {
             if focus {
                 response.request_focus();
             }
+            if response.changed() {
+                self.vod_target = link_input::target(&self.vod_url).or_else(|| {
+                    // This field also accepts the bare ID of a recording.
+                    video::vod_id(&self.vod_url).map(link_input::Target::Recording)
+                });
+                ui.ctx().request_repaint();
+            }
+            if !self.vod_url.trim().is_empty() && self.vod_target.is_none() {
+                ui.label(egui::RichText::new(crate::t("Не распознал ссылку. Проверь адрес видео, клипа, записи или канала."))
+                    .font(w::f(w::T_HINT)).color(p.danger));
+            }
             if go || (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
-                match video::vod_id(&self.vod_url) {
-                    Some(id) => {
-                        self.start_vod(id);
-                        show = false;
+                match self.vod_target.clone() {
+                    Some(target) => {
+                        if self.submit_target(ui.ctx(), target, false) {
+                            self.vod_url.clear();
+                            self.vod_target = None;
+                            show = false;
+                        }
                     }
                     None => {
-                        self.say_err(
-                            crate::t("Нужна ссылка на запись с twitch.tv/videos/… или kick.com/канал/videos/…"),
-                        );
                         response.request_focus();
                     }
                 }
@@ -774,6 +791,15 @@ impl App {
     }
 
     fn recordings_blank(&mut self, ui: &mut Ui, p: &Pal) {
+        let activity = self.activity.download_title();
+        let current = self.transfer.as_ref().filter(|_| self.busy).map(|(title,_)|title);
+        if let Some(title) = current.or(activity.as_ref()) {
+            if !self.activity.open {
+                blank(ui, p, Empty::Loading, title,
+                    crate::t("Можно перейти в другую вкладку. Загрузка продолжится."), 0., |_| {});
+            }
+            return;
+        }
         let (kind, title, description) = if self.vod_login.is_empty() {
             (
                 Empty::Recording,
@@ -949,6 +975,70 @@ pub(super) fn date_label(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn universal_paste_belongs_to_a_focused_search_input() {
+        let ctx=egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p=w::palette("dark");
+        w::apply_style(&ctx,&p);
+        let address="https://youtube.com/shorts/DemoTest_01";
+        let mut query=String::new();
+        let id=Id::unique("focus-search-before-paste");
+        for events in [vec![],vec![egui::Event::Paste(address.into())]] {
+            ctx.run_ui(egui::RawInput {focused:true,events,..Default::default()},|ui|{
+                assert!(pasted_url(ui,link_input::target).is_none());
+                search_field(ui,&p,&mut query,"",270.,Some(id)).request_focus();
+            }).textures_delta.clear();
+        }
+        assert_eq!(query,address);
+    }
+
+    #[test]
+    fn library_paste_claims_only_recognized_links_once() {
+        let ctx=egui::Context::default();
+        let events=vec![egui::Event::Paste("unrelated".into()),egui::Event::Paste("kick.com/artist".into())];
+        let mut routes=Vec::new();
+        ctx.run_ui(egui::RawInput {focused:true,events,..Default::default()},|ui|{
+            if let Some((_,link))=pasted_url(ui,link_input::target){
+                routes.push(link);
+                assert!(pasted_url(ui,link_input::target).is_none());
+                assert!(ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Paste(s) if s=="unrelated"))));
+            }
+        }).textures_delta.clear();
+        assert_eq!(routes,[link_input::Target::Channel("artist@kick".into())]);
+    }
+
+    #[test]
+    fn library_stages_are_always_visible_even_with_large_counts() {
+        for language in [crate::i18n::Language::Ru,crate::i18n::Language::En] {
+            crate::i18n::set(language);
+            for theme in ["dark","ny_dark","glass_light"] {
+                let ctx=egui::Context::default();
+                let p=w::palette(theme);
+                w::setup_fonts(&ctx);
+                w::apply_style(&ctx,&p);
+                for width in [340.,400.,510.,620.,760.] {
+                    let mut current=DRAFT;
+                    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,74.));
+                    let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui|{
+                        ui.horizontal(|ui|category_tabs(ui,&p,0,&[10001,997,312,11310],&mut current,width));
+                        assert!(ui.min_rect().width()<=width+1.,"{language:?} {theme} {width}");
+                    });
+                    out.textures_delta.clear();
+                    let mut visible=[false;4];
+                    for row in &out.shapes {
+                        if let egui::Shape::Text(t)=&row.shape {
+                            let text=&t.galley.job.text;
+                            if let Some(i)=KINDS.iter().position(|name|text.starts_with(crate::t(name))) {
+                                visible[i]=screen.intersect(row.clip_rect).expand(1.).contains_rect(t.visual_bounding_rect());
+                            }
+                        }
+                    }
+                    assert_eq!(visible,[true;4],"{language:?} {theme} {width}");
+                }
+            }
+        }
+    }
     #[test]
     fn supported_link_paste_needs_a_real_source_host() {
         for url in [

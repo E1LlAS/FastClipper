@@ -3,50 +3,57 @@ pub(super) const WEIGHTS: [i32; 5] = [35, 25, 15, 15, 10];
 pub(super) const SCALE: u8 = 10;
 pub(super) const LEGACY: u8 = 4;
 
+// Both the score and its explanation start from the same unrounded sum.
+pub(super) fn weighted_sum(marks: [u8; 5]) -> i32 {
+    marks.into_iter().zip(WEIGHTS).map(|(v, w)| i32::from(v) * w).sum()
+}
+
 // A clip saved by 1.1.1 carries scores out of four. Keep exactly that
 // interpretation until a fresh review succeeds, including the old caps.
 pub(super) fn points(marks: [u8; 5], scale: u8) -> Option<i32> {
+    tally(marks, scale).map(|(_, points, _)| points)
+}
+
+/// The last field identifies the cap. Only show it if the total was reduced.
+pub(super) fn tally(marks: [u8; 5], scale: u8) -> Option<(i32, i32, &'static str)> {
     if !matches!(scale, LEGACY | SCALE) || marks.iter().any(|&v| v > scale) {
         return None;
     }
-    let weighted: i32 = marks
-        .iter()
-        .zip(WEIGHTS)
-        .map(|(&v, w)| i32::from(v) * w)
-        .sum();
+    let weighted = weighted_sum(marks);
     let [event, payoff, context, ending, pace] =
         marks.map(|v| i32::from(v) * 100 / i32::from(scale));
     // A neat cut of a loading screen still has no event. A real, quiet, self-contained
     // joke needs neither yelling nor a visible face to get all the points.
-    let ceiling = [
-        match event {
+    let (ceiling, criterion) = [
+        (match event {
             0 => 24,
             1..=25 => 44,
             26..=50 => 74,
             _ => 100,
-        },
-        match payoff {
+        }, "Событие"),
+        (match payoff {
             0 => 49,
             1..=25 => 64,
             _ => 100,
-        },
-        match context {
+        }, "Развязка"),
+        (match context {
             0 => 54,
             1..=25 => 69,
             _ => 100,
-        },
-        match ending {
+        }, "Контекст"),
+        (match ending {
             0 => 59,
             1..=25 => 74,
             _ => 100,
-        },
-        if event <= 25 && payoff == 0 { 34 } else { 100 },
-        if pace == 0 { 69 } else { 100 },
+        }, "Завершённость"),
+        (if event <= 25 && payoff == 0 { 34 } else { 100 }, "Событие и развязка"),
+        (if pace == 0 { 69 } else { 100 }, "Темп"),
     ]
     .into_iter()
-    .min()?;
+    .min_by_key(|&(limit, _)| limit)?;
     let scale = i32::from(scale);
-    Some(((weighted + scale / 2) / scale).min(ceiling))
+    let rounded = (weighted + scale / 2) / scale;
+    Some((rounded, rounded.min(ceiling), criterion))
 }
 
 // Keep a self-contained moment strong even if the other channel is quiet.

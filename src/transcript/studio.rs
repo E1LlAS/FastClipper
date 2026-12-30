@@ -123,6 +123,10 @@ impl Studio {
     pub(crate) fn active(&self) -> bool {
         self.work.is_some()
     }
+    pub(crate) fn download_title(&self) -> Option<String> {
+        let step = self.work.as_ref()?.control.progress.lock().unwrap();
+        step.download.map(|_|step.label.clone())
+    }
     /// Called repeatedly while closing. The completion message is sent after
     /// the worker has finished writing files, including cancellation cleanup.
     pub(crate) fn prepare_close(&mut self, ctx: &Context, eng: &Engine) -> bool {
@@ -503,10 +507,12 @@ impl Studio {
         if !self.open
             && let Some(work) = self.work.as_ref()
         {
-            let (label, pct) = work.control.progress.lock().unwrap().clone();
-            if ui.link(format!("{:.0} % · {label}", pct * 100.)).clicked() {
-                self.open = true;
-            }
+            let step = work.control.progress.lock().unwrap().clone();
+            self.open = if let Some(data) = step.download {
+                crate::transfer::ui::collapsed(ui, p, &step.label, data)
+            } else {
+                ui.link(format!("{:.0}% · {}", step.overall * 100., step.label)).clicked()
+            };
         }
         if !self.open
             && !self.retry.is_empty()
@@ -581,9 +587,8 @@ impl Studio {
                         ui.set_min_width(ui.available_width());
                         ui.add_space(w::GAP_S);
                         if let Some(job) = self.work.as_ref() {
-                            let (label, f) = job.control.progress.lock().unwrap().clone();
-                            w::wrap(ui, p, label, w::T_HINT, false);
-                            ui.add(egui::ProgressBar::new(f).fill(p.accent).show_percentage());
+                            let step = job.control.progress.lock().unwrap().clone();
+                            crate::transfer::ui::panel(ui, p, &step);
                             ui.horizontal_wrapped(|ui| {
                                 if job.pausable {
                                     let paused = job.control.pause.load(Ordering::Acquire);
@@ -611,7 +616,12 @@ impl Studio {
                                         );
                                     }
                                 }
-                                if w::button(ui, p, "Отменить", Kind::Soft).clicked() {
+                                let stop = if step.download.is_some() {
+                                    crate::transfer::ui::cancel(ui, p, job.control.stop.load(Ordering::Acquire))
+                                } else {
+                                    w::button(ui, p, "Отменить", Kind::Soft).clicked()
+                                };
+                                if stop {
                                     job.request_stop();
                                 }
                             });
@@ -648,6 +658,17 @@ impl Studio {
         }
         true
     }
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_transfer(&mut self, step: Option<super::Progress>) {
+        self.open = step.is_some();
+        self.tab = HEAT;
+        self.work = step.map(|step| {
+            let control = Arc::new(Control::default());
+            control.update(step);
+            Work { control, receiver:crossbeam_channel::never(), pausable: false }
+        });
+    }
+
     pub fn test_page(&mut self, eng: &Engine, page: usize, file: String) {
         if page == HEAT {
             self.analyze(eng, Info::file(file.into()), true, 0.);

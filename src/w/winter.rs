@@ -3,7 +3,7 @@
 use super::*;
 use egui::{Painter, Pos2};
 mod clearance;
-pub(crate) use clearance::{status_label, status_space};
+pub(crate) use clearance::{status_label, status_painter, status_space};
 mod composite;
 mod fall;
 mod figure;

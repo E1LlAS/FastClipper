@@ -250,11 +250,8 @@ fn download(engine: &Engine, source: &RecordingSource, quality: u32, directory: 
             extra::ensure_ytdlp(&|label| engine.progress(label, 0.02))?;
             check_stop(&engine.stop)?;
             let info = extra::yt_info_with_stop(url, &engine.stop)?;
-            let mut sent = 0.0_f64;
-            engine.progress(crate::t("Скачиваю полную запись…"), 0.05);
             let path = extra::download_video(url, &work.path, quality, &engine.stop, |progress| {
-                sent = sent.max(progress);
-                engine.progress(crate::t("Скачиваю полную запись…"), 0.05 + 0.88 * sent);
+                engine.downloading(crate::t("Скачиваю полную запись…"), progress, 0.05, 0.88);
             })?;
             (path, info.title, info.channel, info.length as f64)
         }

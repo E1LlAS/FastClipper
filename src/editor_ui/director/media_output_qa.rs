@@ -398,6 +398,54 @@ fn manual_cuts_draft_and_six_decoded_outputs() {
     assert_eq!(fs::read(file).unwrap(), original);
 }
 
+// The second track on this fixture used to stall the bundled native AAC
+// encoder after 384 ms of output. Fail quickly even if the encoder regresses.
+#[test]
+#[ignore = "isolated profile and local FFmpeg, two synthetic audio tracks"]
+fn normalized_aac_finishes_and_preserves_channel_layout() {
+    let dir = sandbox("aac");
+    let input = fixture(&dir.0, 7);
+    for channels in [1_usize, 2] {
+        let out = dir.0.join(format!("audio-{channels}.m4a"));
+        let mut args = vec!["-i", input.as_str(), "-vn"];
+        if channels == 1 {
+            args.extend(["-map", "0:a:1", "-af", "volume=2.51"]);
+        } else {
+            args.extend(["-filter_complex", "[0:a:0][0:a:1]join=inputs=2:channel_layout=stereo[a]", "-map", "[a]"]);
+        }
+        args.extend(ff::EXPORT_AAC);
+        args.extend(["-t", "7.0", out.to_str().unwrap()]);
+        let result = ff::run_stoppable(&args, &AtomicBool::new(false), Duration::from_secs(30));
+        assert!(ff::ok(&result), "AAC {channels}ch: {}", ff::err_text(&result));
+        // Decode without a resampler or channel override. Channel count, sample
+        // rate, duration and the selected tone all matter here.
+        let pcm = run(&["-i", out.to_str().unwrap(), "-f", "f32le", "-"]);
+        let frames = pcm.len() / (4 * channels);
+        assert!(frames.abs_diff(7 * 48_000) <= 1024, "{channels}ch: {frames}");
+        for ch in 0..channels {
+            let (hz, expected) = match (channels, ch) {
+                (1, _) => (907., 0.06 * 2.51),
+                (2, 0) => (433., 0.18),
+                _ => (907., 0.06),
+            };
+            for burst in 0..7 {
+                let mut re = 0.;
+                let mut im = 0.;
+                for n in 0..4800 {
+                    let frame = burst * 48_000 + 21_600 + n;
+                    let i = (frame * channels + ch) * 4;
+                    let sample = f32::from_le_bytes(pcm[i..i+4].try_into().unwrap()) as f64;
+                    let phase = std::f64::consts::TAU * hz * n as f64 / 48_000.;
+                    re += sample * phase.cos();
+                    im += sample * phase.sin();
+                }
+                let level = re.hypot(im) / 2400.;
+                assert!((level - expected).abs() < expected * 0.20, "{channels}ch, {ch}, {burst}: {level}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "isolated editor and local FFmpeg"]
 fn director_analyzes_selected_tone_then_undo_and_render() {

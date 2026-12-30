@@ -189,6 +189,7 @@ impl App {
                 }
             }
             if first
+                && self.setup_dir.is_none()
                 && !self.video_tools.waiting()
                 && let Some(notice) = startup_video_notice(result)
             {
@@ -267,7 +268,7 @@ impl App {
     }
 
     pub(super) fn video_tools_link(&mut self, ui: &mut Ui, p: &Pal, width: f32) -> bool {
-        if !self.video_tools.missing() || width < 115. {
+        if self.setup_dir.is_some() || !self.video_tools.missing() || width < 115. {
             return false;
         }
         let text = if width < 340. {
@@ -292,21 +293,6 @@ impl App {
         self.editor.semantic_probe.retry();
         crate::upscale::refresh_capability();
         self.video_tools.check(ui.ctx());
-    }
-
-    pub(super) fn setup_video_tools(&mut self, ui:&mut Ui, p:&Pal){
-        if !self.video_tools.missing() && !self.components.downloading(){return}
-        w::title(ui,p,crate::t("Открытие видео и импорт по ссылке"),w::T_HEAD);
-        if self.components.downloading() {
-            if self.components.basic_progress(ui,p){self.components_refreshed(ui);}
-        } else {
-            ui.horizontal_wrapped(|ui|{
-                self.components.basic_button(ui,p,false);
-                w::label(ui,p,crate::t("До 144 МБ · FFmpeg, FFprobe, FFplay и yt-dlp"),w::T_HINT,true);
-            });
-            self.components.download_result(ui,p);
-        }
-        ui.separator();
     }
 
     pub(super) fn video_tools_settings(&mut self, ui: &mut Ui, p: &Pal) {

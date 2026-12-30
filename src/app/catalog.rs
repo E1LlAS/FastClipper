@@ -1,5 +1,7 @@
 //! Фильтры и действия библиотеки. Таблица и карточки используют одну выборку.
 use super::*;
+mod hover;
+pub(super) use hover::HoverPreview;
 mod order;
 mod table;
 
@@ -66,72 +68,151 @@ fn library_shortcuts_follow_the_active_list_without_requiring_a_pointer() {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BatchAction {
+    Open,
+    Combine,
     Template,
+    Pin,
+    SelectAll,
     Clear,
     Remove,
 }
 
-// Measure only the actions actually present. Keep the primary action named
-// for as long as it fits, then use the same compact icons in either language.
-fn action_density(ui: &Ui, controls: &[(&str, usize)]) -> usize {
+const PIN: &str = "На стол FastClipper";
+
+// Reserve every hit target first, then restore one label at a time in
+// priority order. A long optional action must not collapse the entire row.
+fn compact_actions<const N: usize>(ui: &Ui, controls: [(&str, usize); N]) -> [bool; N] {
     let gap = ui.spacing().item_spacing.x;
-    let mut widths = [0.; 4];
-    for &(key, tier) in controls {
-        if key.is_empty() {
-            continue;
-        }
+    let mut budget = ui.available_width() + gap - 1.;
+    let extras = controls.map(|(key, _)| {
+        if key.is_empty() { return 0.; }
         let full = w::button_width(ui, key);
-        let small = if w::icon_for(key).is_some() { w::CTL_H + 4. } else { full };
-        for (level, width) in widths.iter_mut().enumerate() {
-            *width += gap + if level >= tier { small } else { full };
+        let small = if w::icon_for(key).is_some() { (w::CTL_H + 4.).min(full) } else { full };
+        budget -= small + gap;
+        full - small
+    });
+    let mut compact = [false; N];
+    let mut order: [usize; N] = std::array::from_fn(|i| i);
+    order.sort_by_key(|&i| std::cmp::Reverse(controls[i].1));
+    for i in order {
+        if extras[i] > 0. && extras[i] > budget {
+            compact[i] = true;
+        } else {
+            budget -= extras[i];
         }
     }
-    widths.iter().position(|width| *width <= ui.available_width() + gap - 1.).unwrap_or(3)
+    compact
 }
 
+// Keep all the labels if a little less horizontal padding is enough.
+// The gap before the two right-aligned controls should still read as a gap.
+fn single_actions<const N: usize>(ui: &Ui, controls: [(&str, usize); N]) -> ([bool; N], f32) {
+    let gap = ui.spacing().item_spacing.x;
+    let mut width = 0.;
+    let mut buttons = 0.;
+    for (key, _) in controls {
+        if key.is_empty() { continue; }
+        width += w::button_width(ui, key) + gap;
+        // The copy button paints its own confirmation with its usual inset.
+        if key != "Скопировать описание" { buttons += 1.; }
+    }
+    let trim = ((width + gap - ui.available_width()) / f32::max(buttons, 1.)).ceil().max(0.);
+    // Keep at least 8 pt of padding on each side of the text and icon.
+    if trim <= 2. * (w::PAD_X - w::GAP_S) {
+        ([false; N], trim)
+    } else {
+        (compact_actions(ui, controls), 0.)
+    }
+}
+
+fn with_folder_label<const N: usize>(
+    plan: impl Fn(&'static str) -> ([bool; N], f32),
+) -> (&'static str, ([bool; N], f32)) {
+    let full = plan("В проводнике");
+    if full.0.contains(&true) {
+        let short = plan("В папке");
+        if short.0.iter().filter(|&&b| b).count() < full.0.iter().filter(|&&b| b).count() {
+            return ("В папке", short);
+        }
+    }
+    ("В проводнике", full)
+}
+
+// A lower-row click must not put a different control under the second
+// click. Selection itself is immediate. Only defer a panel that would
+// actually cover the pointer before the double-click interval ends.
+pub(super) struct Reveal {
+    id: String,
+    until: f64,
+    pointer_y: Option<f32>,
+}
+
+impl Reveal {
+    fn hold(&self, now: f64, bottom: f32) -> bool {
+        now < self.until && self.pointer_y.is_some_and(|y| y >= bottom)
+    }
+}
+
+// Keep destructive controls away from the three actions that start editing.
+// Both rows stay in place when the size of the selection changes.
 fn batch_toolbar(ui: &mut Ui, p: &Pal, count: usize, remove: &str) -> Option<BatchAction> {
     let title = crate::tf!("Выбрано клипов · {}", count);
-    let heading_width = |text| ui.painter().layout_no_wrap(text, w::fb(w::T_HEAD), p.text).size().x.ceil();
-    let title_width = heading_width(title.clone());
-    let space = ui.available_width() - 3. * ui.spacing().item_spacing.x;
-    let template = "Применить шаблон";
-    let clear = "Снять выделение";
-    // Shrink the secondary actions first. Preserve the template label while
-    // the count, the two compact controls and the full label fit together.
-    let template_width = w::button_width(ui, template);
-    let compact = space < title_width + template_width + w::button_width(ui, clear) + w::button_width(ui, remove);
-    let remaining = space - (w::CTL_H + 4.) - w::CTL_H;
-    let number = count.to_string();
-    let number_width = heading_width(number.clone());
-    let short_title = compact && remaining < title_width + template_width;
-    let compact_template = short_title && remaining < number_width + template_width;
+    let room = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let heading = ui.painter().layout_no_wrap(title.clone(), w::fb(w::T_HEAD), p.text).size().x.ceil();
+    let full = heading + 3. * gap + w::button_width(ui, "Выбрать все")
+        + w::button_width(ui, "Снять выделение") + w::button_width(ui, remove);
+    let compact = room < full;
+    let short = compact && room < heading + 3. * (w::CTL_H + 4. + gap);
     let mut action = None;
     ui.horizontal(|ui| {
-        // Keep the full accessible name even when only the count fits.
-        let (heading, width_used) = if short_title { (&number, number_width) } else { (&title, title_width) };
-        let (slot, response) = ui.allocate_exact_size(vec2(width_used, w::CTL_H), Sense::hover());
+        let text = if short { count.to_string() } else { title.clone() };
+        let width = ui.painter().layout_no_wrap(text.clone(), w::fb(w::T_HEAD), p.text).size().x.ceil();
+        let (slot, response) = ui.allocate_exact_size(vec2(width, w::CTL_H), Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &title));
-        w::icon_label(ui.painter(), slot.left_center(), Align2::LEFT_CENTER, heading, w::fb(w::T_HEAD), p.text);
-        if short_title { response.on_hover_text(title); }
-        if w::button_compact(ui, p, remove, Kind::Danger, compact).clicked() {
-            action = Some(BatchAction::Remove);
+        w::icon_label(ui.painter(), slot.left_center(), Align2::LEFT_CENTER, &text, w::fb(w::T_HEAD), p.text);
+        if short { response.on_hover_text(title); }
+        let clear = if compact { w::clear_button(ui, p, crate::t("Снять выделение")) }
+            else { w::button(ui, p, "Снять выделение", Kind::Soft) };
+        if clear.on_hover_text("Esc").clicked() { action = Some(BatchAction::Clear); }
+        if w::button_compact(ui, p, "Выбрать все", Kind::Soft, compact)
+            .on_hover_text(crate::t("Выбрать все клипы в списке (Ctrl+A)")).clicked() {
+            action = Some(BatchAction::SelectAll);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if w::button_compact(ui, p, template, Kind::Soft, compact_template)
-                .on_hover_text(crate::t("Настроить перенос, проверить каждый клип и сохранить отдельные проекты"))
-                .clicked()
-            {
-                action = Some(BatchAction::Template);
-            }
-            let reset = if compact {
-                w::clear_button(ui, p, crate::t(clear))
-            } else {
-                w::button(ui, p, clear, Kind::Soft)
-            };
-            if reset.on_hover_text("Esc").clicked() {
-                action = Some(BatchAction::Clear);
+            if w::button_compact(ui, p, remove, Kind::Danger, compact).clicked() {
+                action = Some(BatchAction::Remove);
             }
         });
+    });
+    // Prefer a shorter verb before losing the destination of a shortcut.
+    let mut budget = room - 3. * gap - 1. - w::button_width(ui, PIN)
+        - ["Открыть", "Склеить", "Шаблон"].iter().map(|s| w::button_width(ui, s)).sum::<f32>();
+    let mut expand = |brief: &'static str, long: &'static str| {
+        let cost = w::button_width(ui, long) - w::button_width(ui, brief);
+        if cost <= budget { budget -= cost; long } else { brief }
+    };
+    let open = if count > 1 { expand("Открыть", "Открыть во вкладках") } else { "Открыть" };
+    let template = expand("Шаблон", "Применить шаблон");
+    let combine = expand("Склеить", "Собрать в один ролик");
+    let [short_open, short_join, short_template, short_pin] = compact_actions(ui, [(open, 3), (combine, 2), (template, 2), (PIN, 1)]);
+    ui.horizontal(|ui| {
+        if w::destination_button(ui, p, open, "Редактор", Kind::Accent, short_open)
+            .on_hover_text(crate::t("Открыть выбранные клипы в отдельных вкладках редактора")).clicked() {
+            action = Some(BatchAction::Open);
+        }
+        if w::button_compact(ui, p, combine, Kind::Soft, short_join)
+            .on_hover_text(crate::t("Выбрать порядок и собрать выделенные клипы в одно видео")).clicked() {
+            action = Some(BatchAction::Combine);
+        }
+        if w::button_compact(ui, p, template, Kind::Soft, short_template)
+            .on_hover_text(crate::t("Настроить перенос, проверить каждый клип и сохранить отдельные проекты")).clicked() {
+            action = Some(BatchAction::Template);
+        }
+        if w::button_compact(ui, p, PIN, Kind::Soft, short_pin)
+            .on_hover_text(crate::t("Добавить ярлыки на рабочий стол FastClipper")).clicked() {
+            action = Some(BatchAction::Pin);
+        }
     });
     action
 }
@@ -160,8 +241,11 @@ impl App {
     pub(super) fn tab_clips(&mut self, ui: &mut Ui, p: &Pal, now: f64, mode: usize) {
         let input_available = library_input_available(ui);
         if mode == 0 {
-            self.clip_paste(ui);
+            if !self.library_dialog_pending() {
+                self.clip_paste(ui);
+            }
             if self.first_home() {
+                self.recent_projects(ui, p);
                 self.simple_home(ui, p, now);
                 return;
             }
@@ -227,20 +311,35 @@ impl App {
         } else {
             w::GAP_S + w::CTL_H
         };
-        // The batch toolbar describes the whole selection. Showing a second,
-        // unrelated score for just its first clip displaced an entire row.
-        let pk = w::glide(ui, Id::unique(("preview", li)), f32::from(selected == 1), 0.16);
-        let strip_h = if ui.available_height() >= PREVIEW_H + w::GAP_S + actions_h + 168. {
-            ((PREVIEW_H + w::GAP_S) * pk).round()
-        } else {
-            0.
-        };
-        let list_h = ui.available_height() - if has_sel { actions_h + strip_h } else { 0. };
+        let grid = gallery && !self.lists[li].rows && !clips.is_empty();
+        let room = ui.available_height() - actions_h;
+        let detail = if grid {
+            cards::detail_height(ui.available_width(), room, clips.len())
+        } else if room >= PREVIEW_H + w::GAP_S + 168. { PREVIEW_H } else { 0. };
+        let strip = if detail > 0. { detail + w::GAP_S } else { 0. };
+        let current = ui.input(|i| i.time);
+        let pending = self.lists[li].reveal.take().filter(|v| selected == 1 && self.lists[li].sel.contains(&v.id));
+        let bottom = ui.available_rect_before_wrap().bottom() - actions_h - strip;
+        let hold = pending.as_ref().is_some_and(|v| v.hold(current, bottom));
+        let pk = w::glide(ui, Id::unique(("preview", li)), f32::from(selected == 1 && !hold), 0.16);
+        let strip_h = if batch_available { 0. } else { (strip * pk).round() };
+        let list_h = ui.available_height() - if has_sel && !hold { actions_h + strip_h } else { 0. };
+        let mut reveal_index = None;
+        if let Some(request) = pending {
+            if hold || strip_h < strip {
+                if hold {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(request.until - current));
+                }
+                self.lists[li].reveal = Some(request);
+            } else {
+                reveal_index = clips.iter().position(|c| c.id == request.id);
+            }
+        }
         let list_area = Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), list_h.max(0.)));
-        if gallery && !self.lists[li].rows && !clips.is_empty() {
-            self.clip_grid(ui, p, &clips, li, list_h, &projection.decoration, has_sel);
+        if grid {
+            self.clip_grid(ui, p, &clips, li, list_h, &projection.decoration, has_sel, reveal_index);
         } else {
-            self.table(ui, p, &clips, li, list_h, &projection.decoration, has_sel);
+            self.table(ui, p, &clips, li, list_h, &projection.decoration, has_sel, reveal_index);
         }
         let keys = input_available && !self.library_dialog_pending()
             && library_key_scope(ui, self.tab, mode, list_area);
@@ -259,13 +358,14 @@ impl App {
             .filter(|c| self.lists[li].sel.contains(&c.id))
             .cloned()
             .collect();
-        if strip_h >= 1.0 {
+        if strip_h > w::GAP_S {
             let (sr, _) = ui.allocate_exact_size(
                 vec2(ui.available_width(), (strip_h - w::GAP_S).max(0.0)),
                 Sense::hover(),
             );
-            if let Some(c) = sel.first() {
-                self.preview_strip(ui, p, sr, c, pk);
+            if let [c] = sel.as_slice() {
+                if detail == PREVIEW_H { self.preview_strip(ui, p, sr, c, pk); }
+                else { self.selection_line(ui, p, sr, c, pk); }
             }
         }
         if sel.is_empty() {
@@ -283,10 +383,19 @@ impl App {
         }) {
             self.ask_delete(&sel, drafts);
         }
+        if hold { return; }
         let remove = if drafts { "Сбросить правки" } else { "Удалить" };
-        let batch = batch_available && sel.len() > 1;
-        if batch {
+        if sel.len() > 1 {
+            if !batch_available {
+                // Ctrl+A or a second selection happened after measuring the list.
+                ui.ctx().request_repaint();
+                return;
+            }
             match batch_toolbar(ui, p, sel.len(), remove) {
+                Some(BatchAction::Open) => self.open_editor_group(sel.clone(), now),
+                Some(BatchAction::Combine) => self.open_compilation(sel.clone()),
+                Some(BatchAction::SelectAll) => self.lists[li].sel = clips.iter().map(|c| c.id.clone()).collect(),
+                Some(BatchAction::Pin) => self.pin_videos(&sel),
                 Some(BatchAction::Template) => self.editor.begin_batch(&sel),
                 Some(BatchAction::Remove) => self.ask_delete(&sel, drafts),
                 Some(BatchAction::Clear) => {
@@ -295,6 +404,7 @@ impl App {
                 }
                 None => {}
             }
+            return;
         }
         // в узком окне кнопки второго плана сжимаются до иконок, подпись уходит в подсказку
         let extend = sel.len() == 1 && crate::extend::available(&sel[0]);
@@ -315,38 +425,42 @@ impl App {
         };
         let url = !sel[0].url.trim().is_empty();
         let desc = !sel[0].desc.trim().is_empty();
-        let edit_tier = if linked { 2 } else { 3 };
-        let level = action_density(ui, &[
-            (if linked { project_name } else { "" }, 3), (edit, edit_tier),
-            (if extend { trim } else { "" }, 2), (if sel.len() > 1 { "Подборка" } else { "" }, 2),
-            ("Смотреть", 1), ("На стол", 1), ("В проводнике", 1),
-            (if url { source } else { "" }, 1), (if desc { "Скопировать описание" } else { "" }, 1),
-            ("Выбрать все", 1), (if batch { "" } else { remove }, 2),
+        let plan = |folder| single_actions(ui, [
+            (if linked { project_name } else { "" }, 9), (edit, 8),
+            (if extend { trim } else { "" }, 5),
+            ("Смотреть", 7), (PIN, 4), (folder, 4),
+            (if url { source } else { "" }, 3), (if desc { "Скопировать описание" } else { "" }, 1),
+            ("Выбрать все", 2), (remove, 6),
         ]);
-        let compact = level >= 1;
-        // кнопкам ниже нужен выбранный клип: без него они тусклые, а нажатие подсказывает, что сделать
+        let (folder, layout) = with_folder_label(plan);
+        let ([short_project, short_edit, short_trim, short_watch, short_pin, short_folder,
+            short_source, short_copy, short_all, short_remove], inset) = layout;
+        let action = |ui: &mut Ui, key: &str, kind, enabled, short| {
+            if inset > 0. && enabled {
+                w::button_exact(ui, p, key, kind, w::button_width(ui, key) - inset)
+            } else {
+                w::button_dim(ui, p, key, kind, enabled, short)
+            }
+        };
         let has = !sel.is_empty();
         ui.horizontal(|ui| {
             let one = sel.first().cloned();
             if let Some(source) = project {
-                if w::button_compact(ui, p, project_name, Kind::Accent, level >= 3)
+                if action(ui, project_name, Kind::Accent, true, short_project)
                     .on_hover_text(crate::t("Последняя правка из «В работе» со всеми фрагментами и дорожками. Готовое видео не изменится."))
                     .clicked() {
                     self.open_editor(Some(source),now);
                 }
             }
             let hint = if linked { crate::t("Открыть готовое видео как один ролик. Для отдельных дорожек нажми «Продолжить проект».") }
-                else if sel.len() > 1 { crate::t("Открыть выбранные клипы в отдельных вкладках редактора") }
                 else { crate::t("Открыть клип в редакторе") };
-            if w::button_dim(ui, p, edit, if linked {Kind::Soft} else {Kind::Accent}, has, level >= edit_tier).on_hover_text(hint).clicked() {
+            if action(ui, edit, if linked {Kind::Soft} else {Kind::Accent}, has, short_edit).on_hover_text(hint).clicked() {
                 match &one {
-                    // выбрано несколько: открываются все, в редакторе между ними листают стрелками
-                    Some(_) if sel.len() > 1 => self.open_editor_group(sel.clone(), now),
                     Some(_) => self.open_editor(one.clone(), now),
                     None => self.say_hint(crate::t("Сначала выбери клип в списке, потом жми «Редактор».")),
                 }
             }
-            if extend && w::button_compact(ui, p, trim, Kind::Soft, level >= 2)
+            if extend && action(ui, trim, Kind::Soft, true, short_trim)
                 .on_hover_text(crate::t("Добавить секунды в начало и конец клипа из исходной записи. Сохранится отдельная копия.")).clicked() {
                 if self.eng.is_busy() {
                     self.say_hint(crate::t("Дождись завершения текущей задачи или останови её."));
@@ -354,10 +468,12 @@ impl App {
                     self.extend_dlg = crate::extend::Dialog::new(sel[0].clone(), self.eng.cfg());
                 }
             }
-            if sel.len()>1 && w::button_compact(ui,p,"Подборка",Kind::Soft,level >= 2).on_hover_text(crate::t("Выбрать порядок и собрать выделенные клипы в одно видео")).clicked() {
-                self.open_compilation(sel.clone());
-            }
-            if w::button_dim(ui, p, "Смотреть", Kind::Soft, has, compact).on_hover_text(crate::t("Посмотреть клип в плеере")).clicked() {
+            let watch = action(ui, "Смотреть", Kind::Soft, has, short_watch);
+            let playing = detail < PREVIEW_H && one.as_ref().is_some_and(|clip| {
+                self.watch_preview(ui, clip, watch.id.with("compact-preview"), watch.rect)
+            });
+            if !playing { watch.clone().on_hover_text(crate::t("Посмотреть клип в плеере")); }
+            if watch.clicked() {
                 if let Some(f) = one.as_ref().and_then(|c| c.file().cloned()) {
                     open_path(&f);
                 } else if one.is_some() {
@@ -366,8 +482,11 @@ impl App {
                     self.say_hint(crate::t("Сначала выбери клип в списке, потом жми «Смотреть»."));
                 }
             }
-            if has && w::button_compact(ui,p,"На стол",Kind::Soft,compact).on_hover_text(crate::t("Добавить выбранные клипы на рабочий стол или в папку")).clicked(){self.pin_videos(&sel);}
-            if w::button_dim(ui, p, "В проводнике", Kind::Soft, has, compact).on_hover_text(crate::t("Показать файл клипа в проводнике")).clicked() {
+            if action(ui, PIN, Kind::Soft, has, short_pin)
+                .on_hover_text(crate::t("Добавить ярлык на рабочий стол FastClipper")).clicked() {
+                self.pin_videos(&sel);
+            }
+            if action(ui, folder, Kind::Soft, has, short_folder).on_hover_text(crate::t("Показать файл клипа в проводнике")).clicked() {
                 match one.as_ref().and_then(|c| c.file().cloned()) {
                     Some(f) => reveal(&f),
                     None if one.is_some() => self.say_err(crate::t("Файл клипа не найден: его удалили или переместили.")),
@@ -375,7 +494,7 @@ impl App {
                 }
             }
             if url &&
-               w::button_dim(ui, p, source, Kind::Soft, has, compact).on_hover_text(crate::t("Открыть исходное видео")).clicked() {
+               action(ui, source, Kind::Soft, has, short_source).on_hover_text(crate::t("Открыть исходное видео")).clicked() {
                 match one.as_ref().filter(|c| !c.url.is_empty()) {
                     Some(c) => ui.ctx().open_url(egui::OpenUrl::new_tab(&c.url)),
                     None if one.is_some() => self.say_hint(crate::t("У клипа нет ссылки на источник.")),
@@ -384,15 +503,15 @@ impl App {
             }
             if let Some(c) = one.as_ref().filter(|c| !c.desc.trim().is_empty()) {
                 let (copy, queued) = ui.push_id(("catalog_copy_clip", &c.id), |ui|
-                    w::clipboard_button(ui, p, "Скопировать описание", true, compact, || Some(c.desc.clone()))).inner;
+                    w::clipboard_button(ui, p, "Скопировать описание", true, short_copy, || Some(c.desc.clone()))).inner;
                 copy.on_hover_text(crate::t("Скопировать описание"));
                 if queued { self.say_ok(crate::t("Описание скопировано: название и хештеги.")); }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !batch && w::button_dim(ui, p, remove, Kind::Danger, has, level >= 2).clicked() {
+                if action(ui, remove, Kind::Danger, has, short_remove).clicked() {
                     self.ask_delete(&sel, drafts);
                 }
-                if w::button_dim(ui, p, "Выбрать все", Kind::Soft, !clips.is_empty(), compact).on_hover_text(crate::t("Выбрать все клипы в списке (Ctrl+A)")).clicked() {
+                if action(ui, "Выбрать все", Kind::Soft, !clips.is_empty(), short_all).on_hover_text(crate::t("Выбрать все клипы в списке (Ctrl+A)")).clicked() {
                     self.lists[li].sel = clips.iter().map(|c| c.id.clone()).collect();
                 }
             });
@@ -505,6 +624,37 @@ impl App {
         }
     }
 
+    // At laptop height the card already shows the image. Keep the title,
+    // duration and interactive score instead of repeating the whole card.
+    fn selection_line(&mut self, ui: &mut Ui, p: &Pal, r: Rect, c: &Clip, k: f32) {
+        let mut paint = ui.painter_at(r);
+        paint.multiply_opacity(k);
+        if p.glass { w::paint_control_surface(&paint, r, p, 8); }
+        else { paint.rect_filled(r, 8, p.field); }
+        if r.height() < 20. { return; }
+        let cy = r.center().y;
+        let left = r.left() + 10.;
+        let mut right = r.right() - 10.;
+        let pending = self.eng.reviews.pending(&c.id);
+        if c.displayed_rating().is_some() || pending {
+            let badge = cards::ScoreBadge::for_clip(c, p, pending);
+            let id = ui.scope_id().with(("compact-score", &c.id));
+            let width = badge.draw(ui, &paint, pos2(right, cy), w::T_HINT,
+                (cards::preview_ink(p, badge.color), p.muted), id, false);
+            let area = r.with_min_x(right - width - 5.);
+            if k >= 0.99 { self.score_button(ui, p, c, area, id, pending); }
+            right -= width + 16.;
+        }
+        let duration = media_duration(self.editor.library_duration(c));
+        let d = paint.text(pos2(right, cy), Align2::RIGHT_CENTER, duration, w::f(w::T_HINT), p.muted);
+        let name = c.library_title();
+        let title = if name.trim().is_empty() { crate::t("Без названия") } else { name.as_ref() };
+        let text = cards::clip_title(&paint, title, w::fb(w::T_TEXT), (d.left() - left - 12.).max(0.));
+        paint.text(pos2(left, cy), Align2::LEFT_CENTER, text, w::fb(w::T_TEXT), p.text);
+        ui.interact(r.with_max_x(right), ui.scope_id().with("selection-title"), Sense::hover())
+            .on_hover_text(title);
+    }
+
     fn preview_strip(&mut self, ui: &mut Ui, p: &Pal, r: Rect, c: &Clip, k: f32) {
         self.want_thumb(c);
         let pnt = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
@@ -590,7 +740,10 @@ impl App {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.on_hover_text(crate::t("Смотреть клип в плеере")).clicked() {
+        let playing = k >= 0.99 && self.thumbnail_panel(&cu, c, resp.id, tr);
+        if !playing { resp.clone().on_hover_text(crate::t("Смотреть клип в плеере")); }
+        if resp.clicked() {
+            self.clip_hover = None;
             match c.file().cloned() {
                 Some(f) => open_path(&f),
                 None => self.say_err(crate::t("Файл клипа не найден: его удалили или переместили.")),
@@ -673,29 +826,21 @@ impl App {
             }
             return;
         }
-        let grade = c.rating_grade().to_string();
-        let gc = fade(cards::rating_ink(w::grade_color(p, &grade), p.field));
+        let badge = cards::ScoreBadge::for_clip(c, p, pending);
         let score_area = Rect::from_min_max(pos2(x, cy + 10.), r.right_bottom());
-        cards::grade_mark(
-            &cu,
-            pos2(x + 8.0, cy + 24.0),
-            &grade,
-            16.,
-            gc,
-            ui.scope_id().with(("preview-grade", &c.id)),
-            cu.rect_contains_pointer(score_area),
-        );
-        let g = text_clip.layout_no_wrap(format!("{} {}", c.rating(), crate::t(&grade)), w::fb(w::T_TEXT), gc);
-        let gw = g.size().x;
-        text_clip.galley(pos2(x + 22.0, cy + 24.0 - g.size().y / 2.0), g, gc);
-        self.score_button(ui, p, c, score_area, ui.scope_id().with("preview_score"));
+        let edge = r.right() - 12.;
+        let width = badge.draw(&cu, &text_clip, pos2(edge, cy + 24.), w::T_TEXT,
+            (fade(cards::preview_ink(p, badge.color)), fade(p.muted)),
+            ui.scope_id().with(("preview-grade", &c.id)), cu.rect_contains_pointer(score_area));
+        let right = edge - width - 12.;
+        self.score_button(ui, p, c, score_area, ui.scope_id().with("preview_score"), pending);
         if let Some(review) = &c.neural_review {
-            let tx = x + 22.0 + gw + 12.0;
+            let tx = x;
             let text = fit_text(
                 &text_clip,
-                &crate::tf!("ИИ · {}", review.evidence()),
+                review.evidence(),
                 w::f(w::T_HINT),
-                (r.right() - tx - 14.).max(0.),
+                (right - tx).max(0.),
                 false,
             );
             text_clip.text(
@@ -705,28 +850,19 @@ impl App {
                 w::f(w::T_HINT),
                 fade(p.muted),
             );
-        } else if !c.why.trim().is_empty() {
+        } else {
             // у слабого и среднего клипа сначала говорим, чего ему не хватило, потом разбор баллов
             let weak = crate::score::weak_points(&c.why);
             // «не хватило» тёплым цветом, разбор приглушённым; что не влезло до правого края, сворачивается в многоточие
-            let (lead, rest) = if let Some(details) = (c.score > 0)
-                .then(|| crate::score::sound_only_details(&c.why))
-                .flatten()
-            {
-                (
-                    String::new(),
-                    format!("{} {}", crate::score::AUDIO_ONLY_EXPLANATION, details),
-                )
-            } else if c.score < 55 && !weak.is_empty() {
+            let (lead, rest) = if c.score < 55 && !weak.is_empty() {
                 (
                     crate::tf!("не хватило: {}", weak.join(", ")),
                     crate::tf!("  ·  разбор: {}", c.why.trim()),
                 )
             } else {
-                (String::new(), crate::tf!("за что: {}", c.why.trim()))
+                (String::new(), c.primary_reason().replace('\n', " "))
             };
-            let mut tx = x + 22.0 + gw + 12.0;
-            let right = r.right() - 14.0;
+            let mut tx = x;
             let font = w::f(w::T_HINT);
             if !lead.is_empty() {
                 let warm = fade(w::grade_color(p, "Средний"));
@@ -804,10 +940,11 @@ impl App {
         h: f32,
         decoration: &moments::Decorations,
         selecting: bool,
+        reveal: Option<usize>,
     ) {
         let mut clicked = None;
         let mut mods = ui.input(|i| i.modifiers);
-        cards::grid(ui, Id::unique(("grid", li)), clips.len(), h, |ui, i, rect| {
+        cards::grid(ui, Id::unique(("grid", li)), clips.len(), h, reveal, |ui, i, rect| {
             let c = &clips[i];
             self.want_thumb(c);
             let name = c.library_title();
@@ -819,7 +956,11 @@ impl App {
             let source = if li == VIDEO_LIST {
                 video::Filter::display(c)
             } else {
-                crate::t(&c.source)
+                crate::t(match c.source.as_str() {
+                    "Клип зрителей" => "Зрители",
+                    "Запись стрима" => "Запись",
+                    source => source,
+                })
             };
             let meta = decoration.episode(c).map(str::to_owned).unwrap_or_else(|| {
                 [crate::kick::show(&c.login), source.to_owned()]
@@ -828,45 +969,48 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("  ·  ")
             });
-            let grade = c.rating_grade();
             let pending = self.eng.reviews.pending(&c.id);
             let rated = c.displayed_rating().is_some();
-            let score = if !rated {
-                pending.then(|| (crate::t("ИИ…").to_string(), p.muted))
-            } else {
-                let score = if pending {
-                    crate::tf!("ИИ… {}", c.rating())
-                } else if c.neural_review.is_some() {
-                    crate::tf!("ИИ · {}", c.rating())
-                } else if crate::score::sound_only_details(&c.why).is_some() {
-                    format!("♪ {}", c.rating())
-                } else {
-                    format!("{} {}", w::grade_icon(grade), c.rating())
-                };
-                Some((score, w::grade_color(p, grade)))
-            };
+            let score = (rated || pending).then(|| cards::ScoreBadge::for_clip(c, p, pending));
             let is_selected = self.lists[li].sel.contains(&c.id);
             let viewer_mark = c.rest.get("viewer_mark").and_then(|v| v.as_bool()) == Some(true);
+            let id = ui.scope_id().with(("clip", li, &c.id));
+            let media = cards::media_rect(rect);
+            let corner = cards::selection_zone(rect);
+            let duration = self.editor.library_duration(c);
+            let preview = if ui.rect_contains_pointer(corner) { None }
+                else { self.hover_frame(ui, c, id, media, Rect::NOTHING) };
             let (resp, score_rect) = cards::Card {
-                id: ui.scope_id().with(("clip", li, &c.id)),
+                id,
                 title,
                 meta: &meta,
-                duration: self.editor.library_duration(c),
+                duration,
                 selected: is_selected,
                 score,
                 viewer_mark,
                 multi_select: true,
-                cover: match self.thumbs.get(&c.id) {
+                cover_failed: matches!(self.thumbs.get(&c.id), Some(Thumb::Failed(_))),
+                cover: preview.as_ref().or_else(|| match self.thumbs.get(&c.id) {
                     Some(Thumb::Ready(t, _)) => Some(t),
                     _ => None,
-                },
+                }),
             }
             .draw_with_selection(ui, p, rect, selecting);
             if let Some(zone) = score_rect.filter(|_| rated) {
-                self.score_button(ui, p, c, zone, resp.id);
+                self.score_button(ui, p, c, zone, resp.id, pending);
             }
-            let corner = cards::selection_zone(rect);
-            let (_, handled) = self.moment_buttons(ui, p, c, li, rect, true, decoration);
+            let (reserve, mut handled) = self.moment_buttons(ui, p, c, li, rect, true, decoration);
+            let mut resp = resp;
+            if preview.is_some() && let Some(player) = &mut self.clip_hover {
+                let badge = if !p.glass && duration.is_finite() && duration > 0. {
+                    ui.painter().layout_no_wrap(media_duration(duration), w::fb(12.), p.text).size().x + 20.
+                } else { 0. };
+                let left = if reserve > 0. { reserve + 5. } else { 0. };
+                let controls = player.controls(ui, media, left, badge);
+                handled |= controls.clicked() && !mods.shift && !mods.command;
+                // Forward right-click and modifier selection to the existing card.
+                resp = resp.union(controls);
+            }
             if !handled && resp.clicked() {
                 let check = resp.interact_pointer_pos().is_some_and(|at| corner.contains(at));
                 if check {
@@ -879,25 +1023,38 @@ impl App {
                 ));
             }
             resp.context_menu(|ui| self.clip_menu(ui, c, li));
-            if resp.has_focus() && !resp.hovered() && ui.is_rect_visible(rect) {
+            if resp.has_focus() && !cards::item_hovered(ui, &resp) && ui.is_rect_visible(rect) {
                 let login = crate::kick::show(&c.login);
                 resp.show_tooltip_text(if login.is_empty() { title.to_owned() } else { format!("{title}\n{login}") });
-            } else if resp.hovered() {
+            } else if resp.hovered() && preview.is_none() {
                 if ui.rect_contains_pointer(corner) {
                     resp.on_hover_text(if is_selected {
                         crate::t("Снять выделение")
                     } else {
                         crate::t("Добавить к выделению")
                     });
+                } else if score_rect.is_some_and(|zone| ui.rect_contains_pointer(zone)) {
+                    // The score button owns its detailed explanation.
+                    if pending && !rated {
+                        resp.on_hover_text(crate::t("В очереди на оценку ИИ"));
+                    }
+                } else if !meta.is_empty() &&
+                    ui.rect_contains_pointer(cards::metadata_zone(rect, ui.clip_rect(), score_rect))
+                {
+                    let login = crate::kick::show(&c.login);
+                    let channel = !login.is_empty() && meta.strip_prefix(&login)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with("  ·  "));
+                    resp.on_hover_text(if channel { login } else { meta });
                 } else {
                     resp.on_hover_ui(|ui| {
+                        // The preceding tooltip may have contained only the
+                        // channel name. A title must not inherit that width.
+                        ui.set_max_width(380.);
                         w::wrap(ui, p, title, w::T_TEXT, false);
-                        if !c.login.is_empty() {
-                            w::wrap(ui, p, crate::kick::show(&c.login), w::T_HINT, true);
-                        }
-                        let when = catalog_ui::date_label(&c.created);
-                        if !when.is_empty() { w::label(ui, p, when, w::T_HINT, true); }
-                        if rated { w::wrap(ui, p, c.rating_hint(), w::T_HINT, false); }
+                        let info = [crate::kick::show(&c.login), catalog_ui::date_label(&c.created)]
+                            .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                        if !info.is_empty() { w::wrap(ui, p, info, w::T_HINT, true); }
+                        if pending { w::wrap(ui, p, crate::t("В очереди на оценку ИИ"), w::T_HINT, true); }
                         let tip = if c.project_id().is_some_and(|id| self.editor.has_draft(id)) {
                             crate::t("Двойной клик открывает готовый файл. Для работы с дорожками нажми правой кнопкой и выбери «Продолжить проект».")
                         } else { crate::t("Двойной клик — монтаж. Ctrl или Shift — выделить несколько.") };
@@ -906,7 +1063,7 @@ impl App {
                 }
             }
         });
-        self.select_clips(clips, li, mods, clicked);
+        self.select_clips(ui, clips, li, mods, clicked);
     }
 
     /// Both views act on the right-clicked item, even if a different clip
@@ -936,7 +1093,7 @@ impl App {
         {
             open = Some(c.clone());
         }
-        if ui.fc_button(crate::t("На рабочий стол…")).clicked() {
+        if ui.fc_button(crate::t("На стол FastClipper…")).clicked() {
             self.pin_videos(std::slice::from_ref(c));
             ui.close();
         }
@@ -950,6 +1107,7 @@ impl App {
 
     fn select_clips(
         &mut self,
+        ui: &Ui,
         clips: &[Clip],
         li: usize,
         mods: egui::Modifiers,
@@ -958,6 +1116,8 @@ impl App {
         if let Some((i, dbl)) = clicked {
             let id = clips[i].id.clone();
             let l = &mut self.lists[li];
+            let first = l.sel.is_empty();
+            l.reveal = None;
             if dbl {
                 l.sel = [id.clone()].into();
                 let now = self.t_start.elapsed().as_secs_f64();
@@ -983,8 +1143,16 @@ impl App {
                 }
                 l.anchor = Some(id);
             } else {
+                let pointer_y = if first { ui.input(|i| i.pointer.interact_pos().map(|pos| pos.y)) } else { None };
+                let until = ui.input(|i| i.time) + ui.ctx().options(|o| o.input_options.max_double_click_delay);
+                l.reveal = Some(Reveal { id: id.clone(), until, pointer_y });
                 l.sel = [id.clone()].into();
                 l.anchor = Some(id);
+            }
+            if (mods.command || mods.shift) && l.sel.len() == 1 {
+                l.reveal = l.sel.iter().next().map(|id| Reveal {
+                    id: id.clone(), until: 0., pointer_y: None,
+                });
             }
         }
     }
@@ -993,6 +1161,38 @@ impl App {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn preview_waits_only_if_it_would_cover_the_second_click() {
+        let mut pending = Reveal { id: "six".to_owned(), until: 1.3, pointer_y: Some(512.) };
+        assert!(pending.hold(1.1, 479.));
+        assert!(!pending.hold(1.3, 479.));
+        assert!(!pending.hold(1.1, 549.));
+        pending.pointer_y = None;
+        assert!(!pending.hold(1.1, 479.));
+    }
+
+    #[test]
+    fn narrow_library_keeps_all_six_single_clip_labels_and_a_gap_before_select_all() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        w::apply_style(&ctx, &w::palette("dark"));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(720., 120.))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let controls = |folder| [
+                ("Редактор", 8), ("Смотреть", 7), (PIN, 4), (folder, 4),
+                ("Выбрать все", 2), ("Удалить", 6),
+            ];
+            let (folder, (flags, trim)) = with_folder_label(|folder| single_actions(ui, controls(folder)));
+            let controls = controls(folder);
+            assert_eq!(flags, [false; 6]);
+            let width = controls.iter().map(|(key, _)| w::button_width(ui, key) - trim).sum::<f32>();
+            assert!(width + 6. * ui.spacing().item_spacing.x <= ui.available_width());
+        }).textures_delta.clear();
+    }
 
     #[test]
     fn selection_count_and_actions_align_the_first_capital() {
@@ -1022,9 +1222,14 @@ mod selection_tests {
             };
             let count = cap(&crate::tf!("Выбрано клипов · {}", 2));
             let clear = cap(w::icon_parts("Снять выделение").1);
+            let reset = cap(w::icon_parts(remove).1);
             let template = cap(w::icon_parts("Применить шаблон").1);
-            assert!((count - clear).abs() <= 1. && (count - template).abs() <= 1.,
-                "count {count}, clear {clear}, template {template}");
+            let combine = cap(w::icon_parts("Собрать в один ролик").1);
+            let open = cap(w::icon_parts("Открыть во вкладках").1);
+            assert!((count - clear).abs() <= 1. && (count - reset).abs() <= 1.,
+                "count {count}, clear {clear}, remove {reset}");
+            assert!((open - combine).abs() <= 1. && (open - template).abs() <= 1.,
+                "open {open}, combine {combine}, template {template}");
         }
     }
 
@@ -1032,12 +1237,11 @@ mod selection_tests {
     fn clip_actions_fit_at_the_minimum_window_and_restore_full_labels() {
         let single = [
             ("Продолжить проект", 3), ("Монтаж файла", 2), ("Изменить границы", 2),
-            ("Смотреть", 1), ("На стол", 1), ("В проводнике", 1), ("На YouTube", 1),
+            ("Смотреть", 1), (PIN, 1), ("В проводнике", 1), ("На YouTube", 1),
             ("Скопировать описание", 1), ("Выбрать все", 1), ("Удалить", 2),
         ];
         let batch = [
-            ("Продолжить монтаж", 3), ("Подборка", 2), ("Смотреть", 1), ("На стол", 1),
-            ("В проводнике", 1), ("На YouTube", 1), ("Скопировать описание", 1), ("Выбрать все", 1),
+            ("Открыть", 3), ("Собрать в один ролик", 2), ("Применить шаблон", 2), (PIN, 1),
         ];
         let ctx = egui::Context::default();
         let p = w::palette("dark");
@@ -1049,28 +1253,35 @@ mod selection_tests {
                 ..Default::default()
             };
             ctx.run_ui(input, |ui| {
-                for controls in [single.as_slice(), batch.as_slice()] {
-                    let level = action_density(ui, controls);
+                let single_flags = compact_actions(ui, single);
+                let batch_flags = compact_actions(ui, batch);
+                let mut check = |controls: &[(&str, usize)], flags: &[bool]| {
                     if width >= 1680. {
-                        assert_eq!(level, 0);
+                        assert!(flags.iter().all(|short| !short));
                     }
                     let row = ui.horizontal(|ui| {
-                        for &(label, tier) in controls {
-                            w::button_compact(ui, &p, label, Kind::Soft, level >= tier);
+                        for (&(label, _), &short) in controls.iter().zip(flags) {
+                            w::button_compact(ui, &p, label, Kind::Soft, short);
                         }
                     });
                     assert!(row.response.rect.width() <= width + 1.);
                     assert!(row.response.rect.height() <= w::CTL_H + 1.);
-                }
+                };
+                check(&single, &single_flags);
+                check(&batch, &batch_flags);
             }).textures_delta.clear();
         }
     }
 
     #[test]
-    fn batch_actions_stay_clickable_in_one_row_at_wide_and_narrow_widths() {
+    fn batch_actions_stay_clickable_in_two_rows_at_wide_and_narrow_widths() {
         for width in [236., 480., 1024.] {
             for (target, action) in [
+                ("Открыть", BatchAction::Open),
+                ("Собрать в один ролик", BatchAction::Combine),
                 ("Применить шаблон", BatchAction::Template),
+                (PIN, BatchAction::Pin),
+                ("Выбрать все", BatchAction::SelectAll),
                 ("Снять выделение", BatchAction::Clear),
                 ("Удалить", BatchAction::Remove),
             ] {
@@ -1089,22 +1300,33 @@ mod selection_tests {
                     ctx.run_ui(input, |ui| {
                         action = batch_toolbar(ui, &p, 5, "Удалить");
                         assert!(ui.min_rect().width() <= width + 1.);
-                        assert!(ui.min_rect().height() <= w::CTL_H + 1.);
+                        assert!(ui.min_rect().height() <= 2. * w::CTL_H + ui.spacing().item_spacing.y + 1.);
                     }).textures_delta.clear();
                     action
                 };
                 assert_eq!(draw(vec![]), None);
                 let button = |label: &str| w::test_button_rect(&ctx, label)
                     .or_else(|| w::test_button_rect(&ctx, crate::t(label)))
+                    .or_else(|| match label {
+                        "Применить шаблон" => w::test_button_rect(&ctx, "Шаблон"),
+                        "Собрать в один ролик" => w::test_button_rect(&ctx, "Склеить"),
+                        "Открыть" => w::test_button_rect(&ctx, "Открыть во вкладках"),
+                        _ => None,
+                    })
                     .unwrap_or_else(|| panic!("missing {label}"));
+                let open = button("Открыть");
+                let combine = button("Собрать в один ролик");
                 let template = button("Применить шаблон");
                 let clear = button("Снять выделение");
                 let remove = button("Удалить");
-                assert!(remove.right() < clear.left() && clear.right() < template.left());
-                assert_eq!(remove.center().y, template.center().y);
+                assert!(clear.right() < remove.left() && remove.bottom() < template.top());
+                assert_eq!(remove.center().y, clear.center().y);
+                assert!(open.right() < combine.left() && combine.right() < template.left());
+                assert_eq!(open.center().y, template.center().y);
                 assert!(template.width() >= w::CTL_H - 1.);
                 if width >= 480. {
-                    let name = w::icon_parts("Применить шаблон").1.to_owned();
+                    let label = if w::test_button_rect(&ctx, "Применить шаблон").is_some() { "Применить шаблон" } else { "Шаблон" };
+                    let name = w::icon_parts(label).1.to_owned();
                     let line = ctx.fonts_mut(|f| f.layout_no_wrap(name, w::fb(w::T_TEXT), p.text));
                     assert!(template.width() >= line.size().x + 22.);
                 }

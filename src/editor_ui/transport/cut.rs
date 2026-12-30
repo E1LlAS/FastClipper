@@ -21,33 +21,40 @@ pub(super) struct Button {
     text: String,
 }
 
+fn slot(ui: &Ui, cut: &str, restore: &str, pad: f32) -> f32 {
+    let width = |s: &str| {
+        ui.painter().layout_no_wrap(s.into(), w::fb(w::T_TEXT), Color32::WHITE).size().x
+    };
+    (16. + 7. + width(cut).max(width(restore)) + 2. * pad).ceil()
+}
+
+// Keep the row count stable while playback crosses the start or end of a cut.
+pub(super) fn full_width(ui: &Ui, span: f64) -> f32 {
+    let sample = w::time_label(8.888, precision(span).max(1));
+    slot(ui, &format!("{} · {sample}", crate::t("Вырезать кусок")), crate::t("Вернуть кусок"), w::PAD_X)
+}
+
 impl Button {
-    pub(super) fn new(ui: &Ui, span: f64, range: &edit::Range, restore: bool, room: f32) -> Self {
+    pub(super) fn new(
+        ui: &Ui, span: f64, range: &edit::Range, restore: bool, room: f32, with_labels: f32,
+    ) -> Self {
         let duration = range.t1 - range.t0;
         let time = w::time_label(duration, precision(duration));
-        // The start snaps to tenths. A fractional end may require milliseconds.
-        // Reserve that width throughout playback and when the command flips to Restore.
         let sample = w::time_label(8.888, precision(span).max(1));
         let full = crate::t("Вырезать кусок");
         let undo = crate::t("Вернуть кусок");
         let short = crate::t("Убрать");
         let back = crate::t("Вернуть");
-        let width = |s: &str| {
-            ui.painter()
-                .layout_no_wrap(s.into(), w::fb(w::T_TEXT), Color32::WHITE)
-                .size()
-                .x
-        };
-        let slot = |cut: &str, restore: &str, pad: f32| {
-            (16. + 7. + width(cut).max(width(restore)) + 2. * pad).ceil()
-        };
-        let full_w = slot(&format!("{full} · {sample}"), undo, w::PAD_X);
-        let short_w = slot(&format!("{short} {sample}"), back, 9.);
+        let full_w = full_width(ui, span);
+        let short_w = slot(ui, &format!("{short} {sample}"), back, 9.);
         let name = if restore {
             undo.to_owned()
         } else {
             format!("{full} · {time}")
         };
+        // A shorter, still explicit cut command can save the last label in
+        // the row. At smaller sizes keep the duration and full tooltips.
+        let room = if with_labels >= short_w { room.min(with_labels) } else { room };
         let (width, text) = if full_w <= room {
             (full_w, name.clone())
         } else if short_w <= room {
@@ -61,7 +68,7 @@ impl Button {
             )
         } else {
             (
-                slot(&sample, back, 6.),
+                slot(ui, &sample, back, 6.),
                 if restore { back.to_owned() } else { time },
             )
         };

@@ -386,7 +386,7 @@ impl App {
             self.add_text.clear();
             self.picker = Default::default();
             if count == 1 {
-                self.say_ok(crate::tf!("{name} добавлен. Слежу за эфиром."));
+                self.say_ok(crate::tf!("Канал {name} добавлен. Автоклипы включены."));
             } else {
                 self.say_ok(crate::tf!("Добавлено стримеров в эфире: {count}."));
             }

@@ -604,7 +604,7 @@ impl Panel {
                 ui.separator();
                 ui.add_space(w::GAP_XS);
                 let action=match model {
-                    Model::Person=>crate::t("Слежение за человеком"),
+                    Model::Person=>crate::t("Автокадрирование по человеку"),
                     Model::Portrait=>crate::t("Удаление фона вебки"),
                     Model::Voice=>crate::t("Отделение голоса"),
                     Model::Yamnet=>crate::t("Распознавание звуков"),

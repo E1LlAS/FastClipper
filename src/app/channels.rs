@@ -5,9 +5,9 @@ fn state_line(row: &Streamer, status: Option<&LiveStatus>) -> String {
     if !row.watch {
         return match status {
             Some(live) if live.live => {
-                crate::tf!("В эфире · {} зр. · слежение выключено", human(live.viewers))
+                crate::tf!("В эфире · {} зр.", human(live.viewers))
             }
-            _ => crate::t("Не слежу").to_owned(),
+            _ => crate::t("Автоклипы выкл.").to_owned(),
         };
     }
     match status {
@@ -24,6 +24,22 @@ fn state_line(row: &Streamer, status: Option<&LiveStatus>) -> String {
     }
 }
 
+#[test]
+fn live_status_and_auto_clips_are_independent() {
+    let mut row = Streamer::default();
+    let mut status = LiveStatus::default();
+    assert_eq!(state_line(&row, None), crate::t("Автоклипы выкл."));
+    status.live = true;
+    status.viewers = 125;
+    assert_eq!(state_line(&row, Some(&status)), crate::tf!("В эфире · {} зр.", 125));
+    row.watch = true;
+    assert!(state_line(&row, Some(&status)).contains(crate::t("Подключаюсь")));
+    status.rec = true;
+    assert_eq!(state_line(&row, Some(&status)), crate::tf!("В эфире · {} зр.", 125));
+    status.live = false;
+    assert_eq!(state_line(&row, Some(&status)), crate::t("Жду эфира"));
+}
+
 fn watch(ui: &mut Ui, p: &Pal, row: &Streamer) -> Option<(String, bool)> {
     let mut on = row.watch;
     let resp = w::toggle_height(ui, p, &mut on, 30.);
@@ -32,13 +48,13 @@ fn watch(ui: &mut Ui, p: &Pal, row: &Streamer) -> Option<(String, bool)> {
             egui::Role::CheckBox,
             resp.enabled(),
             on,
-            crate::tf!("Следить за эфиром {}", crate::kick::show(&row.login)),
+            crate::tf!("Автоклипы для канала {}", crate::kick::show(&row.login)),
         )
     });
     let tip = if row.watch {
-        crate::t("Слежение за этим каналом включено. Нажми, чтобы выключить автоматический поиск клипов только на нём.")
+        crate::t("Выключить автоклипы для этого канала. Готовые клипы останутся в библиотеке.")
     } else {
-        crate::t("Слежение за этим каналом выключено. Включи, чтобы автоматически сохранять моменты его эфиров.")
+        crate::t("Включить автоклипы, чтобы автоматически сохранять моменты из эфиров этого канала.")
     };
     resp.on_hover_text(tip).changed().then(|| (row.login.clone(), on))
 }
@@ -288,7 +304,7 @@ impl App {
                             )
                         });
                         hit.context_menu(|ui| {
-                            if ui.fc_button(crate::t("На рабочий стол…")).clicked() {
+                            if ui.fc_button(crate::t("На стол FastClipper…")).clicked() {
                                 self.pin_channel(&row.login);
                                 ui.close();
                             }
@@ -321,7 +337,7 @@ impl App {
                             egui::Popup::menu(&menu)
                                 .align(egui::RectAlign::BOTTOM_END)
                                 .show(|ui| {
-                                    if ui.fc_button(crate::t("На рабочий стол…")).clicked() {
+                                    if ui.fc_button(crate::t("На стол FastClipper…")).clicked() {
                                         self.pin_channel(&row.login);
                                         ui.close();
                                     }

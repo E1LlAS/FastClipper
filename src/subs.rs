@@ -350,7 +350,7 @@ pub fn transcribe_track(path: &str, start: f64, end: f64, quality: &str, lang: &
             let msg=if parts>1 { crate::tf!("Часть {} из {parts} · {detail}",i+1) } else { detail };
             report(msg,progress);
         };
-        step("Распознаю речь…".into());
+        step(crate::t("Распознаю речь…").into());
         let text = {
             let _ai = crate::performance::acquire_ai(stop)?;
             transcribe_locked(speech_lock(&LOCK,stop)?,path,from,to,quality,lang,stop,&step,track)?
@@ -386,7 +386,7 @@ fn transcribe_locked(_g: std::sync::MutexGuard<'_, ()>, path: &str, a: f64, b: f
     if !ff::ok(&r) || std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) < 2000 {
         return Err(crate::t("в этом клипе нет звука").into());
     }
-    step("Слушаю речь…".into());
+    step(crate::t("Распознаю речь…").into());
     engine.listen(SpeechWindow {
         wav: &wav, start: a, end: b, language: speech_language(lang),
         live_levels: None, stop, step,
@@ -442,7 +442,7 @@ fn speech_run(
             let sec = t0.elapsed().as_secs();
             if sec != shown {
                 shown = sec;
-                step(format!("Слушаю речь… {sec} с.{slow}"));
+                step(crate::tf!("Распознаю речь… {sec} с.{slow}"));
             }
             if stop.load(Ordering::Acquire) || !crate::store::neural() {
                 let _ = child.kill();

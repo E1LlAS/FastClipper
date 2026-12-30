@@ -271,6 +271,7 @@ impl App {
             Id::unique(("vods-grid", &self.vod_login)),
             self.vods.len(),
             h,
+            None,
             |ui, i, rect| {
                 let v = &self.vods[i];
                 let date = super::catalog_ui::date_label(&v.date);
@@ -289,6 +290,7 @@ impl App {
                     multi_select: false,
                     duration: v.length as f64,
                     selected: self.vod_sel.as_ref() == Some(&v.id),
+                    cover_failed: v.cover.is_empty() || matches!(self.vod_covers.entries.get(&v.id), Some(Entry::Missing)),
                     cover: self.vod_covers.get(ui.ctx(), v),
                 }
                 .draw(ui, p, rect);

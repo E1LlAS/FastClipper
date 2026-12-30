@@ -119,10 +119,7 @@ impl Engine {
         self.progress(crate::t("Нарезка: открываю видео"), 0.02);
         let download = |url: &str| {
             extra::download_video(url, work, cfg.quality, &self.stop, |p| {
-                self.progress(
-                    crate::tf!("Нарезка: скачиваю видео {:.0}%", p * 100.0),
-                    0.02 + p * 0.33,
-                );
+                self.downloading(crate::t("Нарезка: скачиваю видео…"), p, 0.02, 0.33);
             })
         };
         let (file, title, login, home, page) = match source {

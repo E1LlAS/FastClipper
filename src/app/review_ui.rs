@@ -122,22 +122,32 @@ impl App {
         }
     }
 
-    fn rating_ready(&self) -> bool {
-        self.cfg(review::enabled)
-            && (self.model_check.state == Availability::Ready
-                || review::install::installed(&store::tools_dir(), review::install::QWEN)
-                    .is_some())
+    fn rating_model_available(&self) -> bool {
+        self.model_check.state == Availability::Ready
+            || review::install::installed(&store::tools_dir(), review::install::QWEN).is_some()
     }
 
-    pub(super) fn review_menu(&mut self, ui: &mut Ui, p: &Pal, li: usize) {
+    fn rating_ready(&self) -> bool {
+        self.cfg(review::enabled) && self.rating_model_available()
+    }
+
+    pub(super) fn review_menu(&mut self, ui: &mut Ui, p: &Pal, li: usize, compact: bool) {
         let s = self.eng.reviews.snapshot();
         let active = self.rating_ready();
         let text = if s.running {
             crate::tf!("ИИ · {}/{}", s.done + s.skipped, s.total)
         } else {
-            crate::t("Оценка ИИ").into()
+            crate::t("Оценить с ИИ").into()
         };
-        let resp = w::button(ui, p, &text, Kind::Soft);
+        let slot = w::button_width(ui, "Оценить с ИИ");
+        let resp = if compact {
+            w::button(ui, p, "ИИ", if s.running { Kind::Accent } else { Kind::Soft })
+                .on_hover_text(if s.running { text } else { crate::t("Оценить клипы по кадрам и речи").into() })
+        } else if s.running && w::button_width(ui, &text) > slot {
+            w::button_exact(ui, p, "Оценить с ИИ", Kind::Accent, slot).on_hover_text(text)
+        } else {
+            w::button_exact(ui, p, if s.running { &text } else { "Оценить с ИИ" }, Kind::Soft, slot)
+        };
         if !active {
             if resp
                 .on_hover_text(crate::t("Настроить оценку клипов по кадрам и речи"))
@@ -209,9 +219,9 @@ impl App {
             });
     }
 
-    pub(super) fn score_order(&mut self, ui: &mut Ui, p: &Pal, li: usize) {
+    pub(super) fn score_order(&mut self, ui: &mut Ui, p: &Pal, li: usize, compact: bool) {
         let top = self.lists[li].sort == Some((Col::Score, true));
-        let resp = w::button(ui, p, "Лучшие", if top { Kind::Accent } else { Kind::Soft });
+        let resp = w::button_compact(ui, p, "По оценке", if top { Kind::Accent } else { Kind::Soft }, compact);
         if resp
             .on_hover_text(if top {
                 crate::t("Вернуть порядок добавления")

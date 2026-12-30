@@ -269,9 +269,9 @@ impl App {
             w::wrap(ui, p, hint, w::T_HINT, false);
         } else if let Ok(login) = live_options::channel(&self.setup_nick,self.setup_site) {
             w::wrap(ui,p,if crate::youtube_live::is(&login) {
-                crate::t("После добавления FastClipper начнёт следить за эфиром.")
+                crate::t("FastClipper будет автоматически сохранять моменты из эфиров канала.")
             } else {
-                crate::t("После добавления FastClipper начнёт следить за эфиром и скачает лучшие клипы зрителей.")
+                crate::t("FastClipper будет сохранять моменты из эфиров и скачает лучшие клипы зрителей.")
             },w::T_HINT,true);
         }
         (enter, bad_nick)
@@ -315,30 +315,12 @@ impl App {
         }
         ui.add_space(w::GAP_S);
         ui.separator();
-        self.setup_video_tools(ui,p);
-        let manage = if self.setup_models { "Свернуть" } else { "Управление моделями" };
-        if header(ui, Some("Нейросети"), manage) {
-            self.setup_models = !self.setup_models;
-            if self.setup_models {
-                self.desk.advanced = false;
-            }
-        }
-        if !self.setup_models && self.components.model_progress(ui,p){
-            w::wrap(ui,p,crate::t("Модели устанавливаются в фоне. Можно продолжить настройку."),w::T_HINT,true);
-        } else {
-            w::wrap(ui,p,crate::t("Для обычного монтажа модели не нужны. Для речи по умолчанию используется TinyASR. Другие модели можно установить отдельно."),w::T_HINT,true);
-        }
-        if self.setup_models {
-            let enabled = self.neural_toggle(ui, p);
-            self.components.model_summary(ui,p,enabled);
-            self.components.models_ui(ui,p,enabled);
-        }
-        ui.separator();
-        if self.setup_models && header(ui, None, "Тема, качество и стример") {
+        let toggle = if self.desk.advanced { "Свернуть" } else { "Развернуть" };
+        if header(ui, Some("Дополнительные настройки"), toggle) {
+            self.desk.advanced = !self.desk.advanced;
             self.setup_models = false;
-            self.desk.advanced = true;
         }
-        if !self.setup_models || self.test_setup_go {
+        if self.desk.advanced || self.test_setup_go {
             w::title(ui, p, crate::t("Тема"), w::T_HEAD);
             if let Some(theme) = w::theme_picker(ui, p, &self.theme) {
                 self.theme = theme.into();
@@ -346,13 +328,23 @@ impl App {
                 self.repal(ui.ctx());
             }
             ui.add_space(w::GAP_XS);
-            let toggle = if self.desk.advanced { "Свернуть" } else { "Развернуть" };
-            if header(ui, Some("Цвет, качество и канал"), toggle) {
-                self.desk.advanced = !self.desk.advanced;
+            let channel = self.setup_advanced(ui, p);
+            ui.separator();
+            let manage = if self.setup_models { "Свернуть" } else { "Управление моделями" };
+            if header(ui, Some("Нейросети"), manage) {
+                self.setup_models = !self.setup_models;
             }
-            if self.desk.advanced || self.test_setup_go {
-                return self.setup_advanced(ui, p);
+            if self.setup_models {
+                let enabled = self.neural_toggle(ui, p);
+                self.components.model_summary(ui, p, enabled);
+                self.components.models_ui(ui, p, enabled);
+            } else if !self.components.model_progress(ui, p) {
+                w::wrap(ui, p, crate::t("Для обычного монтажа модели не нужны. Для речи по умолчанию используется TinyASR. Другие модели можно установить отдельно."), w::T_HINT, true);
             }
+            return channel;
+        }
+        if self.components.model_progress(ui, p) {
+            w::wrap(ui, p, crate::t("Модели устанавливаются в фоне. Можно продолжить настройку."), w::T_HINT, true);
         }
         let mut bad_nick = false;
         if !self.setup_nick.trim().is_empty() {
@@ -410,16 +402,16 @@ impl App {
                     if compact && self.desk.advanced {
                         ui.spacing_mut().item_spacing.y = w::GAP_XS;
                     }
-                    self.setup_content(ui, p, &mut dir)
+                    let input = self.setup_content(ui, p, &mut dir);
+                    self.components.setup_info(ui, p, self.desk.advanced);
+                    input
                 })
                 .inner;
             ui.add_space(gap);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // самопроверка с FC_SETUP_NICK вписывает ник и нажимает «Начать» сама
                 let auto = std::mem::take(&mut self.test_setup_go);
-                let start = ui.add_enabled_ui(!bad_nick, |ui| w::button_sized(ui, p, "Начать", Kind::Accent, 140.0)).inner;
-                if (start.clicked() || enter || auto) && !bad_nick { done = true; }
-                if bad_nick {
+                if bad_nick && !self.components.downloading() {
                     // This stays visible even when the channel section is collapsed or scrolled away.
                     if w::button(ui, p, "Проверить канал", Kind::Soft).clicked() {
                         self.setup_models = false;
@@ -427,8 +419,8 @@ impl App {
                         ui.ctx().data_mut(|d| d.insert_temp(Id::unique("setup_focus_channel"), true));
                         ui.ctx().request_repaint();
                     }
-                } else if self.setup_nick.trim().is_empty() {
-                    w::wrap(ui, p, crate::t("Всё можно изменить в настройках."), w::T_HINT, true);
+                } else {
+                    done = (auto || self.components.setup_actions(ui, p, enter)) && !bad_nick;
                 }
             });
         });

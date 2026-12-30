@@ -245,7 +245,7 @@ fn unpack(
         fs::create_dir_all(out.parent().unwrap()).map_err(|_| FILE_ERROR)?;
         let file = fs::File::create_new(&out).map_err(|_| FILE_ERROR)?;
         transfer(&mut item, file, s, h, stop, &|n| {
-            step(format!("Распаковка · {} МБ", (extracted + n) / 1_000_000))
+            step(crate::tf!("Распаковка · {}", crate::transfer::size(extracted + n)))
         })?;
         extracted += s;
     }
@@ -352,7 +352,7 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
             let family = if name == BGE { "bge-m3" } else { "qwen3-vl" };
             let url = format!("https://registry.ollama.ai/v2/library/{family}/blobs/sha256:{hash}");
             download(&url, &out, size, hash, stop, &|n| {
-                step(crate::tf!("Модель · {} из {} МБ", (received + n) / 1_000_000, model_total / 1_000_000))
+                step(crate::transfer::file_progress(crate::t("Модель"), received + n, model_total))
             })?;
             received += size;
         }

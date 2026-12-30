@@ -150,25 +150,13 @@ pub(super) fn draw(g: &Pen<'_>, code: u16, t: f32) -> bool {
             g.line((8.65, 21.48), (15.35, 21.48));
         }
         0xe0f6 => {
-            let s = 1.05 * part(t, 0., 0.79);
-            let front = 2.86 - 0.54 * s;
-            let y = 8.05 + 1.85 * k;
-            let edge = 17.38 - 1.37 * s;
-            let r = 21.34 + 0.35 * s;
-            let b = 15.65 - 1.32 * s;
-            g.soft(
-                &[
-                    (7.35 + s, y),
-                    (7.35 + s, 3.7 - s),
-                    (r, 3.7 - s),
-                    (r, b),
-                    (edge, b),
-                ],
-                3.3,
-            );
-            g.rect(front, y, edge - front, 20.3 + 1. * s - y, 2.84);
-            g.weight(0.87)
-                .line((front + 0.4, y + 4.15), (edge - 0.4, y + 4.15));
+            // Show the actual grid layout even when the caption is hidden.
+            let spread = 5.35 + 0.60 * k;
+            for dx in [-spread, spread] {
+                for dy in [-spread, spread] {
+                    g.rect(8.42 + dx, 8.42 + dy, 7.16, 7.16, 1.75);
+                }
+            }
         }
         0xe462 => {
             let divider = 11.4 - 3.68 * k;

@@ -7,7 +7,7 @@ impl EditorUi {
             || self.library.open || self.director.choosing || self.director.reporting || self.track_selection.suspended
             || egui::Popup::is_any_open(ui.ctx()) || !ui.memory(|m|m.is_above_modal_layer(ui.layer_id())) || self.export_check.is_some() || self.batch.is_some() { return; }
         let focus=ui.memory(|m|m.focused());
-        let blocks_play=focus.is_some_and(|id|self.timeline_tools.keys.contains(&Some(id)));
+        let blocks_play=focus.is_some_and(|id|self.timeline_tools.keys.contains(&Some(id)) || self.guide.owns_focus(id));
         let actions=ui.input_mut(|input|{
             let mut list=Vec::new();
             input.events.retain(|ev|{

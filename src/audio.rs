@@ -43,33 +43,107 @@ struct Shared {
     no_device: AtomicBool,
     child: Mutex<Option<Child>>,
     base: Instant,
+    preview_poll_ms: Option<AtomicU64>,
+}
+
+impl Shared {
+    fn stop(&self) {
+        if self.preview_poll_ms.is_some() {
+            self.gate.store(false, Ordering::SeqCst);
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn running(&self) -> bool {
+        if self.stop.load(Ordering::SeqCst) { return false; }
+        // A minimized native window may stop receiving UI frames altogether.
+        // Only the hover loop depends on a visible player polling its clock.
+        // Allow slow frames, including a synchronous screenshot readback.
+        if let Some(last) = &self.preview_poll_ms
+            && self.base.elapsed().as_millis() as u64 > last.load(Ordering::Relaxed) + 2_000
+        {
+            self.stop();
+            return false;
+        }
+        true
+    }
 }
 
 pub struct Audio {
     sh: Arc<Shared>,
 }
 
+enum Repeat {
+    Once,
+    File,
+    Preview,
+}
+
+// Keep the samples for exactly one video loop. Trim the leading part only
+// after looping, so unmuting mid-frame does not shorten subsequent passes.
+fn preview_filter(duration: f64, phase: f64) -> String {
+    let samples = (duration * 48_000.).round().max(1.) as u32;
+    let start = (phase * 48_000.).round() as u32 % samples;
+    // Keep an intentionally late audio track late, including on each repeat.
+    format!("aresample=48000:first_pts=0,aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples},aloop=loop=-1:size={samples},atrim=start_sample={start},asetpts=N/SR/TB")
+}
+
+#[test]
+#[ignore = "requires FFmpeg, no playback device"]
+fn preview_audio_starts_at_the_visible_frame_and_repeats_the_entire_window() {
+    let decode = |phase, delay: &str| {
+        let out = ff::run(&["-f", "lavfi", "-i", "sine=frequency=431:sample_rate=48000:duration=0.25",
+            "-af", &format!("{delay}{}", preview_filter(0.5, phase)), "-t", "1", "-f", "f32le", "-"]);
+        assert!(out.status.success());
+        out.stdout
+    };
+    let period = 24_000 * 2 * 4;
+    let pcm = decode(0., "");
+    assert_eq!(pcm.len(), 2 * period);
+    assert!(pcm[..period / 2].iter().any(|b| *b != 0));
+    assert!(pcm[period / 2..period].iter().all(|b| *b == 0));
+    assert!(pcm[..period] == pcm[period..]);
+    let shifted = decode(0.125, "");
+    assert!(shifted[..period] == pcm[period / 4..period + period / 4]);
+    assert!(shifted[..period] == shifted[period..]);
+    let late = decode(0., "asetpts=PTS+6000,");
+    assert!(late[..period / 4].iter().all(|b| *b == 0));
+    assert!(late[period / 4..3 * period / 4] == pcm[..period / 2]);
+}
+
 impl Audio {
     pub fn edited(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64, filter: Option<String>, track: Option<usize>) -> Self {
-        Self::start_with(Some(path), from, dur, volume, false, speed, filter, track)
+        Self::start_with(Some(path), from, dur, volume, Repeat::Once, speed, filter, track)
+    }
+
+    pub(crate) fn preview(path: &str, from: f64, dur: f64, phase: f64, volume: Arc<AtomicU32>) -> Self {
+        let filter = preview_filter(dur, phase);
+        let a = Self::start_with(Some(path), from, dur, volume, Repeat::Preview, 1., Some(filter), None);
+        a.open_gate();
+        a
     }
 
     /// Аудио под клипом: звучит сразу, не дожидаясь картинки; looped — по кругу, если короче клипа.
     pub fn start_under(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64) -> Self {
-        let a = Self::start_with(Some(path), from, dur, volume, looped, speed, None, None);
+        let repeat = if looped { Repeat::File } else { Repeat::Once };
+        let a = Self::start_with(Some(path), from, dur, volume, repeat, speed, None, None);
         a.open_gate();
         a
     }
 
     /// Короткий синтезированный звук тем же фильтром, что используется для клипа.
     pub(crate) fn signal(dur: f64, filter: String) -> Self {
-        let a = Self::start_with(None, 0.0, dur, Arc::new(AtomicU32::new(1f32.to_bits())), false, 1.0, Some(filter), None);
+        let a = Self::start_with(None, 0.0, dur, Arc::new(AtomicU32::new(1f32.to_bits())), Repeat::Once, 1.0, Some(filter), None);
         a.open_gate();
         a
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_with(path: Option<&str>, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>, track: Option<usize>) -> Self {
+    fn start_with(path: Option<&str>, from: f64, dur: f64, volume: Arc<AtomicU32>, repeat: Repeat, speed: f64, filter: Option<String>, track: Option<usize>) -> Self {
         let sh = Arc::new(Shared {
             buf: Mutex::new(VecDeque::new()),
             before: AtomicU64::new(0),
@@ -84,9 +158,10 @@ impl Audio {
             no_device: AtomicBool::new(false),
             child: Mutex::new(None),
             base: Instant::now(),
+            preview_poll_ms: matches!(repeat, Repeat::Preview).then(AtomicU64::default),
         });
         let (s2, path) = (sh.clone(), path.map(str::to_owned));
-        std::thread::spawn(move || run(s2, path, from, dur, volume, looped, speed, filter, track));
+        std::thread::spawn(move || run(s2, path, from, dur, volume, repeat, speed, filter, track));
         Self { sh }
     }
 
@@ -101,6 +176,9 @@ impl Audio {
 
     pub fn pos(&self) -> Pos {
         let sh = &self.sh;
+        if let Some(last) = &sh.preview_poll_ms {
+            last.store(sh.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
         if sh.no_device.load(Ordering::SeqCst) {
             return Pos::NoDevice;
         }
@@ -125,11 +203,7 @@ impl Audio {
     }
 
     pub fn stop(&self) {
-        self.sh.stop.store(true, Ordering::SeqCst);
-        if let Some(mut c) = self.sh.child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.sh.stop();
     }
 }
 
@@ -185,7 +259,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<AtomicU32>, looped: bool, speed: f64, filter: Option<String>, track: Option<usize>) {
+fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<AtomicU32>, repeat: Repeat, speed: f64, filter: Option<String>, track: Option<usize>) {
+    if sh.stop.load(Ordering::SeqCst) { return; }
     let no_device = |sh: &Shared| sh.no_device.store(true, Ordering::SeqCst);
     let Some(dev) = cpal::default_host().default_output_device() else { return no_device(&sh) };
     let Ok(sup) = dev.default_output_config() else { return no_device(&sh) };
@@ -204,7 +279,11 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
     if stream.play().is_err() {
         return no_device(&sh);
     }
-    let mut args: Vec<std::ffi::OsString> = if looped { vec!["-stream_loop".into(), "-1".into()] } else { vec![] };
+    let mut args: Vec<std::ffi::OsString> = match repeat {
+        Repeat::Once => vec![],
+        Repeat::File => vec!["-stream_loop".into(), "-1".into()],
+        Repeat::Preview => vec!["-protocol_whitelist".into(), "file".into()],
+    };
     if let Some(path) = path {
         if from > 0.0000005 { args.extend([std::ffi::OsString::from("-ss"), format!("{from:.6}").into()]); }
         args.extend([std::ffi::OsString::from("-t"), format!("{:.6}", dur.max(0.1)).into(), "-i".into(), path.into()]);
@@ -227,6 +306,7 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
     }
     args.extend(["-vn", "-ac", "2", "-ar", &rate.to_string(), "-f", "f32le", "-"].map(std::ffi::OsString::from));
 
+    if !sh.running() { return; }
     let Ok(mut child) = ff::spawn(&args, true) else { return sh.no_track.store(true, Ordering::SeqCst) };
     let stdout = child.stdout.take();
     let mut current = sh.child.lock().unwrap();
@@ -245,7 +325,7 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
     let mut raw = vec![0u8; 16384];
     let mut carry: Vec<u8> = Vec::with_capacity(32768);
     let mut total = 0usize;
-    while !sh.stop.load(Ordering::SeqCst) {
+    while sh.running() {
         if sh.buf.lock().unwrap().len() > cap {
             std::thread::sleep(Duration::from_millis(6));
             continue;
@@ -270,7 +350,7 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
     }
     sh.eof.store(true, Ordering::SeqCst);
     // поток звука живёт, пока его не остановят: иначе хвост из запаса не доиграет
-    while !sh.stop.load(Ordering::SeqCst) {
+    while sh.running() {
         std::thread::sleep(Duration::from_millis(15));
     }
     drop(stream);

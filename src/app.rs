@@ -218,8 +218,8 @@ impl TransferEstimate {
 pub(crate) fn download_size(bytes: u64) -> String {
     match bytes {
         0..=999_999 => history::bytes(bytes),
-        1_000_000..=999_999_999 => crate::tf!("{:.0} МБ", bytes as f64 / 1e6),
-        _ => crate::tf!("{:.1} ГБ", bytes as f64 / 1e9).replace('.', ","),
+        1_000_000..=99_999_999 => crate::tf!("{:.0} МБ", bytes as f64 / 1e6),
+        _ => crate::transfer::size(bytes),
     }
 }
 
@@ -366,7 +366,7 @@ impl RecordingDlg {
 fn clip_table_thumb_rect(cell: Rect) -> Rect {
     let width = (cell.width() * 0.35).clamp(44.0, 64.0);
     let height = (width * 9.0 / 16.0).min((cell.height() - 6.0).max(1.0));
-    Rect::from_min_size(pos2(cell.left() + 4.0, cell.center().y - height / 2.0), vec2(width, height))
+    Rect::from_min_size(pos2(cell.left(), cell.center().y - height / 2.0), vec2(width, height))
 }
 
 #[test]
@@ -464,21 +464,11 @@ const TRANS: f64 = 0.155;
 
 pub const SCALE_TEXT: &str = "75 и выше — Огонь. 55–74 — Хороший. 35–54 — Средний. Ниже 35 — Слабый.
 
-Эфиры и записи
-  • ускорение чата — до 55 баллов
-  • доля реакций во время всплеска — до 30
-  • совпадение чата и громкого звука — до 15
-Сильный звук сам по себе даёт до 65 баллов. Из двух оценок берётся большая. На YouTube активность чата оценивается по движению в выбранной области.
+Первичная оценка зависит от источника клипа. На эфирах и в записях учитываются доступные сигналы чата, звука и зрителей, в видео — ещё и монтаж. В клипах зрителей учитываются просмотры и их рост, длина, звук и название.
 
-Клипы зрителей
-  • просмотры — до 25 баллов
-  • темп набора с поправкой на возраст — до 10
-  • длина 8–60 секунд — до 10
-  • устойчивый перепад громкости — до 30
-  • слышимый подъём от 3 до 6 секунд подряд — до 20
-  • отдельное название — до 5
+ИИ оценивает клип отдельно по кадрам или речи. Его оценка появится в списке, а первичная сохранится в разборе.
 
-При включённой оценке ИИ это первичные баллы. После разбора учитываются событие, развязка, контекст, завершённость и темп. Сохранённые клипы можно оценить в «Настройки → Нейросети».";
+Нажми на балл, чтобы увидеть разбор конкретного клипа.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
@@ -499,6 +489,7 @@ struct ClipList {
     sort: Option<(Col, bool)>,
     sel: HashSet<String>,
     anchor: Option<String>,
+    reveal: Option<catalog::Reveal>,
 }
 
 mod window;
@@ -536,6 +527,8 @@ mod legal;
 mod update_ui;
 use update_ui::UpdateState;
 mod video;
+mod link_input;
+mod recent;
 mod cinema_ui;
 
 struct DraftOpenChoice {
@@ -571,6 +564,7 @@ pub struct App {
     page_t0: f64,
     status: String,
     progress: f32,
+    transfer: Option<(String, crate::transfer::Download)>,
     busy: bool,
     last_clip_at: Option<f64>,
     logs: Vec<String>,
@@ -596,9 +590,10 @@ pub struct App {
     vod_rows: bool,
     vod_sel: Option<String>,
     vod_url: String,
+    vod_target: Option<link_input::Target>,
     /// Проверяем формат ссылки только при изменении поля, а не в каждом кадре.
     clip_link: String,
-    clip_slug: Option<String>,
+    clip_target: Option<link_input::Target>,
     /// Новая версия из GitHub, если она вышла.
     update: Option<crate::update::Release>,
     update_state: UpdateState,
@@ -640,6 +635,7 @@ pub struct App {
     vods_for: String,
     vod_job: Option<task::Job<Vec<Vod>>>,
     vods_failed: bool,
+    clip_hover: Option<catalog::HoverPreview>,
     /// Кадры клипов для полосы просмотра: по номеру клипа.
     thumbs: std::collections::HashMap<String, Thumb>,
     thumb_lru: std::collections::VecDeque<String>,
@@ -744,6 +740,7 @@ impl App {
             // пока ничего не случилось, строка состояния сама пишет, что сейчас делает программа (см. statusbar)
             status: String::new(),
             progress: 0.0,
+            transfer: None,
             busy: false,
             last_clip_at: None,
             logs: vec![],
@@ -766,10 +763,11 @@ impl App {
             vod_rows: false,
             vod_sel: None,
             vod_url: String::new(),
+            vod_target: None,
             video: video::State::default(),
             cinema: cinema_ui::State::default(),
             clip_link: String::new(),
-            clip_slug: None,
+            clip_target: None,
             update: None,
             update_state: UpdateState::Idle,
             opening_editor: None,
@@ -801,6 +799,7 @@ impl App {
             vods_for: String::new(),
             vod_job: None,
             vods_failed: false,
+            clip_hover: None,
             thumbs: Default::default(),
             thumb_lru: Default::default(),
             thumb_pending: Default::default(),
@@ -901,10 +900,15 @@ impl App {
     pub(crate) fn begin_exit(&mut self) {
         // Signal preview workers before waiting for the engine or persisting
         // settings. Dropping the window afterwards is too late for the workers.
+        self.clip_hover = None;
         self.youtube.clear();
         self.vod_job = None;
         self.cancel_editor_open();
         self.preferences.stop();
+    }
+
+    fn opened_tabs_hint(&self) -> String {
+        crate::tf!("Открыто во вкладках · {}. Переключайся клавишами Alt+← и Alt+→.", self.editor.queue.len())
     }
 
     pub fn go_tab(&mut self, i: usize, now: f64) {
@@ -912,6 +916,9 @@ impl App {
             if self.tab==1 && !self.editor.can_leave_board() {return;}
             self.cancel_editor_open();
             if TABS[self.tab] == "Редактор" {
+                if self.editor.queue.len() > 1 && self.status == self.opened_tabs_hint() {
+                    self.status.clear();
+                }
                 self.editor.leave();
                 self.cinema.leaving_editor(&self.editor);
                 if self.editor.is_layout_status(&self.status) { self.status.clear(); }
@@ -920,6 +927,7 @@ impl App {
             if self.tab == VIDEO_TAB {
                 self.youtube.cancel_chat_frame();
             }
+            self.clip_hover = None;
             self.tab = i;
             self.tab_t0 = now;
         }
@@ -961,6 +969,7 @@ impl App {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.storage_step(ui) {
+            self.clip_hover = None;
             self.last_clip_at = None;
             crate::logo::suspend_main(ui.ctx());
             return;
@@ -991,8 +1000,10 @@ impl App {
         let watching=editing_full&&self.editor.preview_only();
         let minimal=self.first_home()||matches!(self.tab,DESKTOP_TAB|VIDEO_TAB|SETTINGS_TAB|HISTORY_TAB);
         let viewport=ui.available_size();
-        let streamer_overlay=!minimal && matches!(self.tab,0|2) && streamers_use_overlay(viewport.x);
-        if !streamer_overlay {
+        let narrow_streamers = self.streamers_in_drawer(viewport.x);
+        let streamer_overlay=!minimal && matches!(self.tab,0|2)
+            && (narrow_streamers || self.cfg(|c| c.streamers_collapsed));
+        if !streamer_overlay || !narrow_streamers {
             self.compact_streamers_open=false;
             self.compact_streamers_refocus=false;
         }
@@ -1093,6 +1104,7 @@ impl App {
                         });
                     } else {
                         self.editor.show(child, &p, self.cinema.modal || self.export_panel.open || self.opening_editor.is_some() || self.draft_open_choice.is_some() || self.drops.prompting() || self.video_tools.waiting());
+                        if self.editor.take_preferences_changed() { self.preferences.request(); }
                     }
                     if let Some(clip) = self.editor.extend_request.take() {
                         self.extend_dlg = crate::extend::Dialog::new(clip, self.eng.cfg());
@@ -1150,6 +1162,7 @@ impl App {
             }
         }
         self.preference_error_dialog(ui.ctx(),&p);
+        self.finish_clip_hover(ui);
         self.show_toast(ui.ctx(), &p, now);
         // Сначала сохраняем черновик при уходе из редактора, потом выбираем нужный список.
         if self.editor.want_clips {
@@ -1181,6 +1194,19 @@ impl App {
 
     // ---------- левая панель ----------
 
+    fn streamers_in_drawer(&self, width: f32) -> bool {
+        streamers_use_overlay(width)
+            || (width < STREAMER_WIDTH + 4. * w::GAP_L + 3. * 275.
+                && self.cfg(|c| c.streamers.is_empty()))
+    }
+
+    fn collapse_streamers(&self, ui:&mut Ui, p:&Pal) {
+        if w::button_compact(ui, p, "Свернуть панель стримеров", Kind::Soft, true).clicked() {
+            self.set_cfg(|cfg| cfg.streamers_collapsed = true);
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn streamer_pane(&mut self, ui:&mut Ui, p:&Pal, now:f64) {
             // обновление из GitHub: кнопка появляется, только когда вышла версия новее
             if self.update.is_some() {
@@ -1191,7 +1217,10 @@ impl App {
             if count > 1 {
                 self.streamer_header(ui, p);
             } else {
-                ui.horizontal(|ui| { w::title(ui, p, crate::t("Стримеры"), w::T_TITLE); });
+                ui.horizontal(|ui| {
+                    w::title(ui, p, crate::t("Стримеры"), w::T_TITLE);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.collapse_streamers(ui,p));
+                });
             }
             self.streamer_controls(ui,p,now,count);
     }
@@ -1233,13 +1262,13 @@ impl App {
             ui.add_space(4.0);
             if count>1 {ui.horizontal(|ui| {
                 // место делится по длине подписей: длинная кнопка шире, поля у обеих одинаковые
-                let (a, b) = (crate::t("Следить за всеми"), crate::t("Не следить"));
+                let (a, b) = (crate::t("Включить всем"), crate::t("Выключить всем"));
                 let (wa, wb) = (w::button_width(ui, a), w::button_width(ui, b));
                 let extra = (ui.available_width() - 8.0 - wa - wb) / 2.0;
-                if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text(crate::t("Включить слежение за эфиром у всех стримеров из списка")).clicked() {
+                if w::button_exact(ui, p, a, Kind::Soft, wa + extra).on_hover_text(crate::t("Включить автоклипы для всех каналов в списке")).clicked() {
                     self.watch_all(true);
                 }
-                if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text(crate::t("Выключить слежение у всех. Стримеры остаются в списке")).clicked() {
+                if w::button_exact(ui, p, b, Kind::Soft, wb + extra).on_hover_text(crate::t("Выключить автоклипы для всех каналов. Список стримеров сохранится.")).clicked() {
                     self.watch_all(false);
                 }
             });}
@@ -1274,52 +1303,10 @@ impl App {
             self.say_hint(crate::t("В списке пока нет стримеров."));
             return;
         }
-        self.say_ok(if on { crate::t("Слежу за эфиром у всех стримеров.") } else { crate::t("Слежение выключено у всех. Стримеры остались в списке.") });
+        self.say_ok(if on { crate::t("Автоклипы включены для всех каналов.") } else { crate::t("Автоклипы выключены для всех каналов. Список стримеров сохранён.") });
     }
 
     // ---------- клипы ----------
-
-    /// Один и тот же импорт на старте и над библиотекой.
-    fn clip_link_field(&mut self, ui: &mut Ui, p: &Pal, library: bool) {
-        let mut add = false;
-        let ready = self.clip_slug.is_some();
-        let r = w::input_row(ui, p, &mut self.clip_link, "Вставь ссылку на клип Twitch или Kick", |ui| {
-            add = w::button_dim(ui, p, "Скачать клип", Kind::Accent, ready, false)
-                .on_hover_text(crate::t("Скачать видео и добавить в «Исходные»")).clicked() && ready;
-        });
-        if r.changed() {
-            self.clip_slug = crate::twitch::parse_clip_slug(self.clip_link.trim());
-            ui.ctx().request_repaint();
-        }
-        let invalid = !self.clip_link.trim().is_empty() && self.clip_slug.is_none();
-        if invalid {
-            ui.label(egui::RichText::new(crate::t("Нужна ссылка на сам клип Twitch или Kick. Ссылка на канал или запись не подойдёт."))
-                .font(w::f(w::T_HINT)).color(p.danger));
-        }
-        if std::mem::take(&mut self.focus_clip_link) {
-            r.request_focus();
-        }
-        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if add || enter {
-            let text = self.clip_link.trim();
-            match self.clip_slug.clone() {
-                _ if text.is_empty() => {
-                    self.focus_clip_link = true;
-                    self.say_hint(crate::t("Вставь ссылку на клип Twitch или Kick."));
-                }
-                Some(slug) if !self.eng.is_busy() => {
-                    self.eng.add_twitch_clip(slug);
-                    self.clip_link.clear();
-                    self.clip_slug = None;
-                    if !library || self.lists[0].kind != ALL { self.lists[0].kind = ORIGINAL; }
-                    self.lists[0].search.clear();
-                    self.say(crate::t("Скачиваю клип в «Исходные»…"));
-                }
-                Some(_) => self.say_hint(crate::t("Дождись завершения текущей задачи или останови её.")),
-                None => self.focus_clip_link = true,
-            }
-        }
-    }
 
     fn in_library(&self, c: &Clip, mode: usize) -> bool {
         if mode == VIDEO_LIST { self.video.source.includes(c) } else { c.home() == "Клипы" }
@@ -1574,7 +1561,7 @@ impl App {
         ui.horizontal(|ui| {
             if !self.youtube.direct && self.youtube.selected().is_some() {
                 let target = self.yt_target();
-                let label=if self.youtube.selected().is_some_and(|v|v.live) {crate::t("Следить за эфиром")} else {crate::t("Разобрать выбранный ролик…")};
+                let label=if self.youtube.selected().is_some_and(|v|v.live) {crate::t("Добавить канал")} else {crate::t("Разобрать выбранный ролик…")};
                 if w::button_dim(ui, p, label, Kind::Accent, target.is_some(), false).clicked() {
                     match target {
                         Some(url) => self.start_youtube(url),

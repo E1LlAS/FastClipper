@@ -386,7 +386,6 @@ enum StartStep {
     #[default]
     Choose,
     Streamer,
-    Clip,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -514,11 +513,20 @@ fn hover_offset(duration: f64) -> f64 {
 fn hover_decode(path: &str, at: f64, job: &std::sync::atomic::AtomicBool,
     on_frame: impl FnMut(egui::ColorImage) -> bool + Send,
 ) -> bool {
+    decode_sample(path, at, job, PREVIEW_SIZE, PREVIEW_FPS, PREVIEW_FRAMES, on_frame)
+}
+
+/// One local-only, bounded decode for either desktop or library thumbnails.
+pub(super) fn decode_sample(path: &str, at: f64, job: &std::sync::atomic::AtomicBool,
+    size: [usize; 2], fps: f64, frames: usize,
+    on_frame: impl FnMut(egui::ColorImage) -> bool + Send,
+) -> bool {
     use std::{io::Read, sync::atomic::Ordering, time::{Duration, Instant}};
     if job.load(Ordering::Relaxed) { return false; }
     let seek = format!("{at:.3}");
-    let count = PREVIEW_FRAMES.to_string();
-    let filter = format!("fps={PREVIEW_FPS},scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2");
+    let count = frames.to_string();
+    let [width, height] = size;
+    let filter = format!("fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2");
     let Ok(mut child) = crate::ff::spawn(&["-protocol_whitelist", "file", "-filter_threads", "2", "-threads", "2", "-ss", &seek, "-i", path,
         "-map","0:v:0","-an","-sn","-dn","-frames:v",&count,"-vf",&filter,
         "-f","rawvideo","-pix_fmt","rgb24","-"],true) else {return false;};
@@ -530,9 +538,9 @@ fn hover_decode(path: &str, at: f64, job: &std::sync::atomic::AtomicBool,
     std::thread::scope(|scope| {
         let reader = scope.spawn(move || {
             let mut on_frame=on_frame;
-            let mut raw = vec![0u8; PREVIEW_SIZE[0]*PREVIEW_SIZE[1]*3];
-            for _ in 0..PREVIEW_FRAMES {
-                if out.read_exact(&mut raw).is_err() || !on_frame(egui::ColorImage::from_rgb(PREVIEW_SIZE,&raw)) {break}
+            let mut raw = vec![0u8; width*height*3];
+            for _ in 0..frames {
+                if out.read_exact(&mut raw).is_err() || !on_frame(egui::ColorImage::from_rgb(size,&raw)) {break}
             }
         });
         let start=Instant::now();
@@ -971,7 +979,7 @@ impl App {
                 }
                 Dialog::Delete(k)=>{
                     w::title(ui,p,crate::t("Удалить папку?"),w::T_TITLE);
-                    w::wrap(ui,p,crate::tf!("«{}» и все вложенные папки вместе с ярлыками попадут в корзину. Клипы останутся в библиотеке, слежение продолжится.",d.title(*k)),w::T_TEXT,false);
+                    w::wrap(ui,p,crate::tf!("«{}» со всеми вложенными папками и ярлыками попадёт в корзину. Клипы останутся в библиотеке. Настройки каналов сохранятся.",d.title(*k)),w::T_TEXT,false);
                     ui.horizontal(|ui|{
                         cancel|=w::button(ui,p,"Отмена",Kind::Soft).clicked();
                         if w::button(ui,p,"Удалить папку",Kind::Danger).clicked(){d.discard(&Item::Folder(*k));done=true;}
@@ -1151,11 +1159,6 @@ fn source_rects(area: Rect, min_link: f32) -> ([Rect; 3], Rect) {
 }
 
 impl App {
-    pub(super) fn first_link_step(&mut self) {
-        self.picker.cancel_lookup();
-        self.desk.step = StartStep::Clip;
-    }
-
     pub(super) fn first_home(&self) -> bool {
         if self.tab != 0
             || self.desk.start
@@ -1171,35 +1174,27 @@ impl App {
     }
     fn first_source(&mut self, ui: &mut Ui, p: &Pal, _now: f64) {
         let area = ui.available_rect_before_wrap();
-        let streamer = self.desk.step == StartStep::Streamer;
         let width = (area.width() - 24.).clamp(1., 486.);
-        let title = if streamer { crate::t("За кем следить?") } else { crate::t("Скачать клип по ссылке") };
-        let hint = crate::t("Введи ник и выбери площадку или вставь ссылку на канал.");
+        let title = crate::t("Какой канал добавить?");
+        let hint = crate::t("Введи ник или вставь ссылку на канал.");
         let gap = ui.spacing().item_spacing.y;
         // Keep the text field stable when validation or extra account options appear.
         let mut height = ui.painter().layout(title.into(), w::fb(w::T_TITLE), p.text, width).size().y
             + 2. * (w::GAP_S + gap + w::CTL_H);
-        if streamer {
-            height += ui.painter().layout(hint.into(), w::f(w::T_TEXT), p.muted, width).size().y
-                + w::CTL_H + 2. * gap;
-        }
+        height += ui.painter().layout(hint.into(), w::f(w::T_TEXT), p.muted, width).size().y
+            + ui.painter().layout(crate::t("Можно выбрать несколько площадок").into(), w::f(w::T_HINT), p.muted, width).size().y
+            + w::CTL_H + 3. * gap;
         let y = (area.center().y - 0.5 * height).max(area.top());
         let bounds = Rect::from_min_size(pos2(area.center().x - width / 2., y), vec2(width, area.bottom() - y));
         let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(bounds).layout(egui::Layout::top_down(egui::Align::Min)));
         egui::ScrollArea::vertical().id_salt("first_source").auto_shrink([false,true]).show(&mut panel, |ui| {
             w::title(ui, p, title, w::T_TITLE);
-            if streamer {
-                w::wrap(ui, p, hint, w::T_TEXT, true);
-            }
+            w::wrap(ui, p, hint, w::T_TEXT, true);
             ui.add_space(w::GAP_S);
-            if streamer {
-                if std::mem::take(&mut self.desk.focus) {
-                    ui.ctx().data_mut(|d| d.insert_temp(Id::unique("focus_first_login"), true));
-                }
-                self.pick_channels(ui, p, true);
-            } else {
-                self.clip_link_field(ui, p, false);
+            if std::mem::take(&mut self.desk.focus) {
+                ui.ctx().data_mut(|d| d.insert_temp(Id::unique("focus_first_login"), true));
             }
+            self.pick_channels(ui, p, true);
             ui.add_space(w::GAP_S);
             ui.horizontal_wrapped(|ui| {
                 if w::button(ui, p, "Назад", Kind::Soft).clicked() {
@@ -1216,7 +1211,7 @@ impl App {
             return;
         }
         let area = ui.available_rect_before_wrap();
-        let (cards, link) = source_rects(area, w::button_width(ui, "Клип по ссылке Twitch или Kick"));
+        let (cards, link) = source_rects(area, area.width());
         let compact = area.height() < 288.;
         let first = cards[0].left_top();
         let ink=if p.glass {p.text}else{w::legible_ink(p.accent,p.card)};
@@ -1225,7 +1220,7 @@ impl App {
         ui.painter().text(first - vec2(0., if compact { 18. } else { 32. }),
             Align2::LEFT_CENTER, crate::t("Выбери источник видео"), w::f(if compact { w::T_TEXT } else { w::T_HEAD }), p.muted);
         let options = [
-            (crate::t("Следить за эфиром"), if cfg!(fc_creator) { "Twitch, Kick" } else { "Twitch, Kick, YouTube" }, "Эфир"),
+            (crate::t("Автоклипы из эфира"), if cfg!(fc_creator) { "Twitch, Kick" } else { "Twitch, Kick, YouTube" }, "Эфир"),
             (crate::t("Найти моменты"), crate::t("Запись Twitch или Kick"), "Записи"),
             (crate::t("Открыть файл"), crate::t("Видео с компьютера"), "Фильмы"),
         ];
@@ -1271,7 +1266,10 @@ impl App {
                 paint.line_segment([arrow+start,arrow],pen);
             }
             let x = content.left() + inset;
-            let name = fit_text(paint, label, title_font.clone(), text_width, false);
+            let caption = if i == 0 && paint.layout_no_wrap((*label).into(), title_font.clone(), ink).size().x > text_width {
+                crate::t("Автоклипы")
+            } else { *label };
+            let name = fit_text(paint, caption, title_font.clone(), text_width, false);
             let details = fit_text(paint, sub, sub_font.clone(), text_width, false);
             paint.text(pos2(x, content.bottom() - if compact { 42. } else { 53. }),
                 Align2::LEFT_CENTER, &name, title_font.clone(), p.text);
@@ -1294,19 +1292,10 @@ impl App {
                 }
             }
         }
-        let resp = ui
-            .interact(link, ui.make_persistent_id("first_link"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        w::paint_button(ui, p, link, &resp, "Клип по ссылке Twitch или Kick", Kind::Soft, true);
-        if p.festive {
-            let gap = link.top() - cards[1].bottom();
-            w::winter::ledge(ui, resp.id, link, 10., (gap - 3.).min(10.));
-        }
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::t("Клип по ссылке Twitch или Kick")));
-        if resp.on_hover_text(crate::t("Вставить ссылку на клип Twitch или Kick  ·  Ctrl+V")).clicked() {
-            self.desk.step = StartStep::Clip;
-            self.focus_clip_link = true;
-        }
+        let bounds = Rect::from_min_max(link.min, pos2(link.right(), area.bottom()));
+        let mut host = ui.new_child(egui::UiBuilder::new().id_salt("first_link").max_rect(bounds)
+            .layout(egui::Layout::top_down(egui::Align::Min)));
+        self.clip_link_field(&mut host, p, false);
         ui.allocate_rect(area, Sense::hover());
     }
 }

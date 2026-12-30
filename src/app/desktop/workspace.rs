@@ -1020,14 +1020,18 @@ impl App {
             }
             sub = if active {
                 if n == 0 {
-                    crate::t("В эфире · не слежу").into()
+                    crate::t("В эфире · авто выкл.").into()
+                } else if rows.len() == 1 {
+                    crate::t("В эфире · авто вкл.").into()
                 } else {
-                    crate::tf!("В эфире · слежу {n}/{}", rows.len())
+                    crate::tf!("В эфире · авто {n}/{}", rows.len())
                 }
             } else if n == 0 {
-                crate::t("Не слежу").into()
+                crate::t("Автоклипы выкл.").into()
+            } else if rows.len() == 1 {
+                crate::t("Автоклипы вкл.").into()
             } else {
-                crate::tf!("Слежу · {n}/{}", rows.len())
+                crate::tf!("Автоклипы · {n}/{}", rows.len())
             };
             if r.clicked() && !toggle {
                 self.edit_live(s.clone());

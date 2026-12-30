@@ -51,7 +51,7 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(390.);
                 w::title(ui, p, crate::t("Какие каналы убрать из списка?"), w::T_TITLE);
-                w::wrap(ui, p, crate::t("Фастик перестанет следить за выбранными каналами. Остальные останутся вместе. Клипы сохранятся."), w::T_HINT, true);
+                w::wrap(ui, p, crate::t("На выбранных каналах автоклипы отключатся. Остальные каналы останутся вместе. Готовые клипы сохранятся."), w::T_HINT, true);
                 ui.add_space(6.);
                 let mut all = selected.len() == rows.len();
                 ui.horizontal(|ui| {

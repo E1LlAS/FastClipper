@@ -45,6 +45,7 @@ mod studio_link;
 mod subs;
 mod tgs;
 mod transcript;
+mod transfer;
 mod twitch;
 mod update;
 mod upscale;

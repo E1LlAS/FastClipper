@@ -223,6 +223,9 @@ impl EditorUi {
     pub(super) fn hidden(&self,index:usize)->bool{
         self.screen.mode==Mode::Editing && self.screen.show_single.is_some_and(|only|only!=index)
     }
+    pub(super) fn show_tool_monitor(&mut self, index: usize) {
+        if self.hidden(index) { self.screen.show_single = Some(index); }
+    }
     pub(super) fn monitor_height(&mut self,ui:&Ui,p:&Pal,area:Rect,y:f32,normal:f32)->f32{
         if self.screen.mode!=Mode::Editing||area.height()<380.{return normal}
         let max=(area.height()-184.-(y-area.top())).max(95.);

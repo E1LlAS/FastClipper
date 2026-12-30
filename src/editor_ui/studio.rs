@@ -229,23 +229,34 @@ fn disclosure(ui: &mut Ui, p: &Pal, title: &str, open: &mut bool, applied: bool)
     }
     *open
 }
+fn model_download_note(m: Model) -> String {
+    crate::tf!(
+        "При запуске загрузится {} · {}. Обработка на этом компьютере.",
+        m.label(),
+        crate::transfer::size(m.size())
+    )
+}
+
+#[test]
+fn voice_model_note_matches_the_download_in_both_languages() {
+    use crate::i18n::{self, Language};
+    let model = Model::Voice;
+    for (language, amount) in [(Language::Ru, "29,7 МБ"), (Language::En, "29.7 MB")] {
+        i18n::set(language);
+        assert!(model_download_note(model).contains(amount));
+        let status = crate::transfer::file_progress(model.label(), 1_000_000, model.size());
+        assert!(status.contains(amount), "{status}");
+    }
+    i18n::set(Language::Ru);
+}
+
 fn model_note(ui: &mut Ui, p: &Pal, m: Model) -> bool {
     let available = m
         .path()
         .metadata()
         .is_ok_and(|v| v.is_file() && v.len() == m.size());
     if !available {
-        w::wrap(
-            ui,
-            p,
-            crate::tf!(
-                "При запуске загрузится {} · {:.1} МБ. Обработка на этом компьютере.",
-                m.label(),
-                m.size() as f64 / 1048576.
-            ),
-            w::T_HINT,
-            true,
-        );
+        w::wrap(ui, p, model_download_note(m), w::T_HINT, true);
     }
     available
 }
@@ -390,7 +401,7 @@ impl EditorUi {
                 self.studio.current = None;
                 self.studio.candidate_tex = None;
                 self.tracks_preview = 1;
-                crate::tf!("Слежение готово · {n} точек. Проверь переходы между сценами.")
+                crate::tf!("Автокадрирование завершено. Точек движения · {n}. Проверь переходы между сценами.")
             }
             Ok(Outcome::Cutout(c)) => {
                 self.e

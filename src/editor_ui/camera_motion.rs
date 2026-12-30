@@ -18,7 +18,7 @@ impl EditorUi {
     pub(super) fn camera_motion_controls(&mut self, ui: &mut Ui, p: &Pal) {
         if self.e.mode != "split" {
             let (_,help)=w::feature_button_help(ui,p,crate::t("Движение камеры"),Kind::Soft,
-                Some((crate::t("Для слежения нужен отдельный кадр камеры. Выбери «Вебка + игра»."),crate::t("К виду клипа"))));
+                Some((crate::t("Для движения камеры нужна отдельная рамка. Выбери «Вебка + игра»."),crate::t("К виду клипа"))));
             if help { self.camera_mode_help(ui); }
             return;
         }
@@ -47,9 +47,9 @@ impl EditorUi {
         let unavailable = if has_auto_blur {
             Some((crate::t("Старые маски 18+ могут не совпасть с новым кадрированием. Ручные маски не удаляются."),"К дорожке «Размытие»"))
         } else if self.cam_job.is_some() {
-            Some((crate::t("Идёт поиск вебки. Новое слежение станет доступно после него."),"К виду клипа"))
+            Some((crate::t("Дождись, пока FastClipper найдёт вебку. Затем можно настроить движение камеры."),"К виду клипа"))
         } else if !self.e.scenes.is_empty() {
-            Some((crate::t("В проекте есть сцены. Автослежение не заменяет ручную раскладку."),"К дорожкам"))
+            Some((crate::t("В проекте уже есть сцены. Автокадрирование недоступно при ручной раскладке."),"К дорожкам"))
         } else if !(1.0..=camera_motion::MAX_SPAN).contains(&self.e.span()) {
             Some((crate::t("Для анализа нужен отрывок от 1 до 120 секунд."),"К дорожкам"))
         } else if !self.e.rects.iter().any(|r| r.name.starts_with("Камера")) {
@@ -73,17 +73,17 @@ impl EditorUi {
             return;
         }
         ui.fc_menu(crate::t("Движение камеры"), |ui| {
-            if ui.fc_button(crate::t("Следить за лицом")).on_hover_text(
+            if ui.fc_button(crate::t("Лицо в кадре")).on_hover_text(
                 crate::t("Камера движется плавно между редактируемыми точками на дорожке сцен.")
             ).clicked() {
                 ui.close();
                 self.start_camera_motion(true,false,false);
             }
-            let reason=(!self.e.has_audio).then_some((crate::t("У этого клипа нет аудиодорожки. Для зума нужен звук; слежение за лицом доступно."),crate::t("Открыть другое видео")));
+            let reason=(!self.e.has_audio).then_some((crate::t("В клипе нет звука для зума. Можно выбрать «Лицо в кадре»."),crate::t("Открыть другое видео")));
             for (label,track,needs_motion) in [
                 (crate::t("Акценты: звук + вебка"),false,true),
                 (crate::t("Зум на пиках звука"),false,false),
-                (crate::t("Слежение и зум по звуку"),true,false),
+                (crate::t("Лицо в кадре + зум по звуку"),true,false),
             ] {
                 let (action,help)=w::feature_button_help(ui,p,label,Kind::Soft,reason);
                 if help {

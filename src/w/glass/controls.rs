@@ -51,10 +51,13 @@ pub(in crate::w) fn action(
     let press = optics.motion[1];
     let hover = optics.motion[0];
     let lift = optics.flow[2];
+    let primary = enabled && kind == Kind::Accent && !close;
     let ink = if !enabled {
         // add_enabled_ui already applies disabled_alpha. Only manually
         // disabled controls in a live Ui still need their own dimming.
         if ui.is_enabled() { lerp(p.card, p.text, 0.68) } else { p.text }
+    } else if primary {
+        p.bg
     } else if kind == Kind::Danger {
         p.danger
     } else if close || kind == Kind::Ghost {
@@ -67,6 +70,14 @@ pub(in crate::w) fn action(
     if !close && kind != Kind::Ghost {
         ui.painter()
             .add(face.shape(ui.painter(), p, r, r.height() * 0.5, optics));
+        if primary {
+            // Invert the main action over the moving lens. Leave the outer
+            // highlight exposed and follow the optical centre during a press.
+            let core = r.shrink(1.25);
+            let opacity = (0.66 + 0.08 * hover - 0.04 * press).clamp(0.62, 0.76);
+            ui.painter().rect(core, core.height() * 0.5, p.text.gamma_multiply(opacity),
+                Stroke::new(1., p.text.gamma_multiply(0.88)), StrokeKind::Inside);
+        }
     }
     let size = 1. + lift * 0.044 - press * 0.032;
     let centre = r.center();
@@ -138,6 +149,9 @@ pub(in crate::w) fn segments(
         surface.multiply_opacity(opacity);
         let pill = selected_rect.shrink(0.7 * press);
         surface.add(Face::Choice(1.).shape(&surface, p, pill, pill.height() * 0.5, optics));
+        // A glass lens can all but disappear on a matching wallpaper. Anchor
+        // the cue to the moving lens so it never lights a second selection.
+        selected_mark(&surface, p, pill);
     }
     for (i, (hit, resp)) in hits.iter().enumerate() {
         let selected = i == cur;

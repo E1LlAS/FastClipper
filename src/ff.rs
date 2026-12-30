@@ -5,6 +5,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+// The bundled FFmpeg 9.1 AAC two-loop search can stall at 384 ms on a
+// normalized mono track with short transients. The native fast search
+// preserves the channel layout, sample rate and target bitrate. This is
+// for newly encoded output only. Stream copies must not get codec options.
+pub(crate) const EXPORT_AAC: [&str; 6] = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"];
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -287,7 +292,7 @@ pub(crate) fn run_monitored<S: AsRef<std::ffi::OsStr>>(
 /// Keep the entire bounded analysis log, not a diagnostic suffix.  If the
 /// event budget is exhausted the result is unusable, never a partial success.
 pub(crate) fn run_for_audio_analysis<S: AsRef<std::ffi::OsStr>>(args: &[S], stop: &AtomicBool, max: Duration) -> Output {
-    run_with_log(None, args, stop, max, None, true, None)
+    run_with_log(None, args, stop, max, None, true, None, None)
 }
 
 fn analysis_log(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
@@ -312,7 +317,15 @@ pub(crate) fn run_monitored_with<S: AsRef<std::ffi::OsStr>>(
     exe: Option<&Path>, args: &[S], stop: &AtomicBool, max: Duration,
     progress: Option<(f64, &mut dyn FnMut(f64))>,
 ) -> Output {
-    run_with_log(exe, args, stop, max, progress, false, None)
+    run_with_log(exe, args, stop, max, progress, false, None, None)
+}
+
+/// One matched media timestamp and muxer byte count per FFmpeg report.
+/// total_size measures the local output, not the incoming network traffic.
+pub(crate) fn run_transfer<S: AsRef<std::ffi::OsStr>>(
+    args: &[S], stop: &AtomicBool, max: Duration, update: &mut dyn FnMut(f64, Option<u64>),
+) -> Output {
+    run_with_log(None, args, stop, max, None, false, None, Some(update))
 }
 
 /// Read actual encoded frame counts from the same progress pipe as out_time_us.
@@ -320,14 +333,16 @@ pub(crate) fn run_with_frames<S: AsRef<std::ffi::OsStr>>(
     exe: Option<&Path>, args: &[S], stop: &AtomicBool, seconds: f64,
     progress: &mut dyn FnMut(f64), frames: &mut dyn FnMut(u64),
 ) -> Output {
-    run_with_log(exe, args, stop, Duration::MAX, Some((seconds, progress)), false, Some(frames))
+    run_with_log(exe, args, stop, Duration::MAX, Some((seconds, progress)), false, Some(frames), None)
 }
 
 fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     exe: Option<&Path>, args: &[S], stop: &AtomicBool, max: Duration,
     mut progress: Option<(f64, &mut dyn FnMut(f64))>, whole_log: bool,
     mut frames: Option<&mut dyn FnMut(u64)>,
+    mut transfer: Option<&mut dyn FnMut(f64, Option<u64>)>,
 ) -> Output {
+    let monitored = progress.is_some() || transfer.is_some();
     let output_dir=if frames.is_some() {
         args.last().map(|arg|Path::new(arg.as_ref())).filter(|path|path.is_absolute()).and_then(Path::parent)
     } else {None};
@@ -335,14 +350,14 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
         && args.iter().any(|a| matches!(a.as_ref().to_str(), Some("[v]" | "[slice]" | "[resized]"))) && progress.is_some();
     let mut c = base_cmd_with(exe);
     #[cfg(windows)]
-    if progress.is_some() && crate::performance::background() {
+    if monitored && crate::performance::background() {
         c.creation_flags(NO_WINDOW | 0x4000); // BELOW_NORMAL_PRIORITY_CLASS
     }
-    if progress.is_some() {
+    if monitored {
         c.args(["-progress", "pipe:1", "-stats_period", "0.5", "-nostats"]);
     }
     c.args(args).stdin(Stdio::null()).stderr(Stdio::piped())
-        .stdout(if progress.is_some() { Stdio::piped() } else { Stdio::null() });
+        .stdout(if monitored { Stdio::piped() } else { Stdio::null() });
     let mut child = match spawn_owned(&mut c) {
         Ok(c) => c,
         Err(e) => return Output { status: failed_status(), stdout: vec![], stderr: crate::tf!("ffmpeg не запустился: {e}").into_bytes() },
@@ -353,21 +368,24 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     }));
     let (progress_tx, progress_rx) = std::sync::mpsc::channel();
     let progress_reader = child.stdout.take().map(|stdout| std::thread::spawn(move || {
-        let mut sample = (0., 0u64);
+        let mut sample = (0., 0u64, None);
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(n) = line.strip_prefix("frame=").and_then(|v| v.trim().parse::<u64>().ok()) {
                 sample.1 = n;
+            }
+            if let Some(value) = line.strip_prefix("total_size=") {
+                sample.2 = value.trim().parse::<u64>().ok();
             }
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
                 sample.0 = us / 1e6;
             }
             if line.starts_with("progress=") {
                 let _ = progress_tx.send(sample);
-                sample = (0., 0);
+                sample = (0., 0, None);
             }
         }
         // Preserve the last frame/time even if FFmpeg exits mid-report.
-        if sample != (0., 0) { let _ = progress_tx.send(sample); }
+        if sample != (0., 0, None) { let _ = progress_tx.send(sample); }
     }));
     let began = Instant::now();
     let mut note = "";
@@ -376,7 +394,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     let mut advanced = began;
     let mut high_water = (0., 0u64);
     let status = loop {
-        if record_progress(&progress_rx, &mut high_water, &mut progress, export) {
+        if record_progress(&progress_rx, &mut high_water, &mut progress, export, &mut transfer) {
             advanced = Instant::now();
             if let Some(cb) = frames.as_mut() { cb(high_water.1); }
         }
@@ -390,7 +408,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
             note = "остановлено";
         } else if began.elapsed() > max {
             note = PROCESS_TIMEOUT;
-        } else if note.is_empty() && progress.is_some() && Instant::now() >= next_check {
+        } else if note.is_empty() && monitored && Instant::now() >= next_check {
             next_check = Instant::now() + Duration::from_secs(1);
             let (memory, critical) = export_memory(&child);
             if critical || (export && Instant::now() >= next_log) {
@@ -419,7 +437,7 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     }
     // try_wait can see exit before the stdout reader delivers its final report.
     // Finish counting it before the editor decides whether fallback is safe.
-    record_progress(&progress_rx, &mut high_water, &mut progress, export);
+    record_progress(&progress_rx, &mut high_water, &mut progress, export, &mut transfer);
     if let Some(cb) = frames.as_mut() { cb(high_water.1); }
     let mut stderr = match reader.and_then(|t| t.join().ok()) {
         Some(Ok(log)) => log,
@@ -435,11 +453,22 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
 }
 
 fn record_progress(
-    rx: &std::sync::mpsc::Receiver<(f64, u64)>,
+    rx: &std::sync::mpsc::Receiver<(f64, u64, Option<u64>)>,
     high_water: &mut (f64, u64),
     progress: &mut Option<(f64, &mut dyn FnMut(f64))>,
     export: bool,
+    transfer: &mut Option<&mut dyn FnMut(f64, Option<u64>)>,
 ) -> bool {
+    if let Some(update) = transfer {
+        let mut moved = false;
+        for (seconds, _, bytes) in rx.try_iter() {
+            let new_time = high_water.0.max(seconds);
+            moved |= new_time > high_water.0;
+            high_water.0 = new_time;
+            update(new_time, bytes);
+        }
+        return moved;
+    }
     let Some((duration, callback)) = progress else { return false; };
     let before = *high_water;
     let mut latest = None;
@@ -464,12 +493,12 @@ fn export_progress_drains_all_reports_and_keeps_frame_only_activity() {
     let mut fractions = Vec::new();
     let mut callback = |part| fractions.push(part);
     let mut progress: Option<(f64, &mut dyn FnMut(f64))> = Some((120., &mut callback));
-    tx.send((0., 1)).unwrap(); // First frame can precede positive timestamps.
-    assert!(record_progress(&rx, &mut high_water, &mut progress, true));
-    tx.send((119., 3500)).unwrap();
-    tx.send((0., 0)).unwrap(); // Do not lose progress to a final empty report.
-    assert!(record_progress(&rx, &mut high_water, &mut progress, true));
-    assert!(!record_progress(&rx, &mut high_water, &mut progress, true));
+    tx.send((0., 1, None)).unwrap(); // First frame can precede positive timestamps.
+    assert!(record_progress(&rx, &mut high_water, &mut progress, true, &mut None));
+    tx.send((119., 3500, Some(40_000))).unwrap();
+    tx.send((0., 0, None)).unwrap(); // Do not lose progress to a final empty report.
+    assert!(record_progress(&rx, &mut high_water, &mut progress, true, &mut None));
+    assert!(!record_progress(&rx, &mut high_water, &mut progress, true, &mut None));
     assert_eq!(high_water, (119., 3500));
     assert_eq!(fractions, [0., 0.99]);
 }
@@ -547,7 +576,8 @@ pub(crate) fn cut_obs_replay(src: &str, start: f64, duration: f64, out: &Path, s
     args.extend(video_args(19, true, false).0);
     args.push("-af".into());
     args.push(format!("aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length}"));
-    args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    args.extend(EXPORT_AAC.map(String::from));
+    args.extend(["-movflags", "+faststart"].map(String::from));
     args.push(out.to_string_lossy().into_owned());
     run_stoppable(&args, stop, Duration::from_secs(1800))
 }
@@ -559,7 +589,8 @@ fn exact_args(src: &str, start: f64, duration: f64, out: &Path, video: Vec<Strin
     args.extend(["-t".into(), format!("{duration:.3}")]);
     args.extend(["-map", "0:v:0", "-map", audio_map, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"].map(String::from));
     args.extend(video);
-    args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    args.extend(EXPORT_AAC.map(String::from));
+    args.extend(["-movflags", "+faststart"].map(String::from));
     args.push(out.to_string_lossy().into_owned());
     args
 }
@@ -702,12 +733,14 @@ impl SliceCopy {
         if stop.load(Ordering::Relaxed) || start != first.pts as f64 / self.timescale as f64
             || (duration - ticks as f64 / self.timescale as f64).abs() > 0.000001 { return false; }
         // Аудиопакеты не обязаны совпадать с границами видео. Обрезаем звук по сэмплам.
-        let result = run_monitored(&[
+        let mut args = [
             "-xerror", "-ss", &format!("{start:.6}"), "-i", &self.source.to_string_lossy(), "-t", &format!("{duration:.6}"),
             "-map", "0:v:0", "-map", "0:a:0?", "-map_chapters", "-1", "-map_metadata", "-1",
-            "-c:v", "copy", "-af", &format!("atrim=0:{duration:.6}"), "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart", &out.to_string_lossy(),
-        ], stop, Duration::from_secs(1800), Some((duration, progress)));
+            "-c:v", "copy", "-af", &format!("atrim=0:{duration:.6}"),
+        ].map(String::from).to_vec();
+        args.extend(EXPORT_AAC.map(String::from));
+        args.extend(["-movflags", "+faststart", &out.to_string_lossy()].map(String::from));
+        let result = run_monitored(&args, stop, Duration::from_secs(1800), Some((duration, progress)));
         if ok(&result) && result.stderr.is_empty() && self.verify(out, first, ticks, stop).is_some() {
             return true;
         }
@@ -795,7 +828,8 @@ pub(crate) fn slice_exact_on_track(
             let graph = if mode == "fill" { VERTICAL_FILL } else { VERTICAL };
             args.extend(["-filter_complex", graph, "-map", "[v]", "-map", &audio_map].map(String::from));
             args.extend(video);
-            args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+            args.extend(EXPORT_AAC.map(String::from));
+            args.extend(["-movflags", "+faststart"].map(String::from));
             args.push(path.to_string_lossy().into_owned());
         }
         let result = run_monitored(&args, stop, Duration::from_secs(2 * 60 * 60), Some((duration, &mut progress)));
@@ -1435,7 +1469,7 @@ fn render_vertical(src: &str, out: &str, mode: &str, gpu: bool, stop: Option<&At
         let (video, hardware) = video_args(19, true, gpu);
         let mut args: Vec<String> = ["-threads:v", "2", "-i", src, "-filter_complex_threads", "2", "-filter_complex", graph, "-map", "[v]", "-map", "0:a?"].map(String::from).to_vec();
         args.extend(video);
-        args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
+        args.extend(EXPORT_AAC.map(String::from));
         args.extend(["-movflags", "+faststart", out].map(String::from));
         let result = if let Some(flag) = stop {
             run_stoppable(&args, flag, Duration::from_secs(2 * 60 * 60))

@@ -367,7 +367,7 @@ pub(crate) fn large_model_progress(dir:&std::path::Path,stop:&AtomicBool,step:&d
             break;
         }
         bytes.extend_from_slice(&block[..n]);
-        step(format!("Скачиваю · {:.1} из 98,7 МБ · {:.0}%",bytes.len() as f64/1048576.,bytes.len() as f64*100./103538690.));
+        step(crate::transfer::file_progress(crate::t("Скачиваю"), bytes.len() as u64, 103_538_690));
     }
     step("Проверяю модель".into());
     if stop.load(Relaxed) {

@@ -25,6 +25,8 @@ impl EditorUi {
         let reason = self.audio_unavailable();
         if let Some(reason) = reason {
             w::wrap(ui, p, reason, w::T_HINT, true);
+        } else {
+            self.first_tip(ui, p, "voice", crate::t("Поставь курсор на речь и нажми «Проба до 5 с». Проба не меняет клип."));
         }
         model_note(ui, p, Model::Voice);
         let ready = self.studio_progress(ui, p, Task::Voice, true) && reason.is_none();

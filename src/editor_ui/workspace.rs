@@ -104,6 +104,7 @@ impl EditorUi {
         }
         if !self.track_selection.suspended {
             if self.timeline_tools.open.is_none()
+                && !egui::Popup::is_any_open(ui.ctx())
                 && !ui.ctx().text_edit_focused()
                 && self.track_selection.owns_focus(ui)
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -115,6 +116,7 @@ impl EditorUi {
                 ui.ctx().request_repaint();
             }
             if self.timeline_tools.open.is_none()
+                && !egui::Popup::is_any_open(ui.ctx())
                 && ((self.tracks_expanded) || self.large_preview.is_some())
                 && !ui.ctx().egui_wants_keyboard_input()
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -343,7 +345,7 @@ impl EditorUi {
         let summary = self.time_summary_height(&frame, p);
         let gap = if stage.height() < 480. { 4. } else { 6. };
         let track_h = tracks::visible_lane_height(stage.height(), self.line_h(), !self.e.subs.is_empty());
-        let combined = width >= 720. && self.timeline_zoom <= 1.001 && !self.audition_active();
+        let combined = self.single_transport_row(&frame, p, width);
         let rows = if combined { 1. } else { 2. };
         let budget = track_h
             + rows * w::CTL_H
@@ -551,7 +553,11 @@ impl EditorUi {
             .on_hover_text(&title);
         };
         if narrow {
-            title_row(ui);
+            // Use the existing title row, keeping the tool and export rows intact.
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.favorite_menu(ui, p, true);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), title_row);
+            });
             ui.horizontal_wrapped(|ui| self.editor_header_actions(ui, p, true));
         } else {
             ui.allocate_ui_with_layout(
@@ -789,6 +795,9 @@ impl EditorUi {
             Some(KeyAction::Redo) => self.redo_step(),
             _ => {}
         }
+        if !narrow {
+            self.favorite_menu(ui, p, false);
+        }
     }
 
     pub(super) fn history_buttons(
@@ -971,6 +980,7 @@ impl EditorUi {
             self.tool_time(ui, p);
             return;
         }
+        self.reveal_favorite(ui, Favorite::Panel(self.tool));
         match self.tool {
             0 => self.tool_rects(ui, p),
             1 => self.tool_texts(ui, p),

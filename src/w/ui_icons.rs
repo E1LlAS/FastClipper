@@ -10,7 +10,7 @@ pub(super) fn disclosure(label: &str) -> Option<(bool, &str)> {
         (true, label.strip_prefix("−  ")?)
     };
     let plain = title.strip_suffix(" · в клипе").or_else(|| title.strip_suffix(" · in clip")).unwrap_or(title);
-    ["Личные данные", "Следить за человеком", "Удалить фон", "Разделить аудио"]
+    ["Личные данные", "Автокадрирование", "Удалить фон", "Разделить аудио"]
         .iter().any(|key| plain == *key || plain == crate::t(key))
         .then_some((open, title))
 }
@@ -228,7 +228,7 @@ mod tests {
         assert_ne!(w::icon_for("Сохранить как шаблон"), w::icon_for("Применить шаблон"));
         assert_eq!(disclosure("+  2 с"), None);
         assert_eq!(disclosure("−"), None);
-        let title = "Следить за человеком · в клипе";
+        let title = "Автокадрирование · в клипе";
         assert_eq!(w::icon_parts(&format!("+  {title}")), (Some('\u{e13a}'), title));
         assert_eq!(w::icon_parts(&format!("−  {title}")), (Some('\u{e136}'), title));
         for scale in [1., 1.25, 1.5, 2.] {

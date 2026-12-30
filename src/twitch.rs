@@ -276,7 +276,8 @@ fn parse_variants(master: &str, text: &str) -> R<Vec<Variant>> {
     let mut pending = false;
     let re_name = regex::Regex::new(r#"NAME="([^"]+)""#).unwrap();
     let re_res = regex::Regex::new(r"RESOLUTION=\d+x(\d+)").unwrap();
-    let re_rate = regex::Regex::new(r"(?:[:,])BANDWIDTH=(\d+)").unwrap();
+    let re_rate = regex::Regex::new(r"(?:[:,])\s*BANDWIDTH=(\d+)").unwrap();
+    let re_average = regex::Regex::new(r"(?:[:,])\s*AVERAGE-BANDWIDTH=(\d+)").unwrap();
     let mut bandwidth = 0;
     let re_vid = regex::Regex::new(r#"VIDEO="([^"]+)""#).unwrap();
     let (mut out, mut name, mut height) = (vec![], None::<String>, 0u32);
@@ -285,7 +286,10 @@ fn parse_variants(master: &str, text: &str) -> R<Vec<Variant>> {
             name = re_name.captures(line).map(|m| m[1].to_string());
         } else if line.starts_with("#EXT-X-STREAM-INF") {
             pending = true;
-            bandwidth = re_rate.captures(line).and_then(|m| m[1].parse().ok()).unwrap_or(0);
+            // An advertised peak can substantially overstate a long VOD's size.
+            bandwidth = [&re_average, &re_rate].iter().find_map(|re|
+                re.captures(line)?.get(1)?.as_str().parse::<u64>().ok().filter(|v| *v > 0)
+            ).unwrap_or(0);
             height = re_res.captures(line).and_then(|m| m[1].parse().ok()).unwrap_or(0);
             if name.is_none() {
                 name = re_vid.captures(line).map(|m| m[1].to_string());
@@ -339,10 +343,45 @@ pub fn vod_urls(vod: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
     Ok(pick(vod_variants(vod)?, max_h))
 }
 
+#[derive(Default)]
+pub(crate) struct VodStreams {
+    pub video: Option<String>,
+    pub audio: Option<String>,
+    pub video_bps: u64,
+    pub audio_bps: u64,
+}
+
+fn select_streams(variants: Vec<Variant>, max_h: u32) -> VodStreams {
+    let (video, audio) = pick(variants.clone(), max_h);
+    let rate = |url: &Option<String>| variants.iter()
+        .find(|v| Some(&v.2) == url.as_ref() && v.3 > 0).map_or(0, |v| v.3);
+    VodStreams { video_bps: rate(&video), audio_bps: rate(&audio), video, audio }
+}
+
+/// Keep sizes and signed URLs tied to the same selection and issuance.
+pub(crate) fn vod_streams(vod: &str, max_h: u32) -> R<VodStreams> {
+    Ok(select_streams(vod_variants(vod)?, max_h))
+}
+
 pub fn vod_bandwidth(vod: &str, max_h: u32) -> Option<u64> {
-    let variants = vod_variants(vod).ok()?;
-    let selected = pick(variants.clone(), max_h).0?;
-    variants.iter().find(|v| v.2 == selected && v.3 > 0).map(|v| v.3)
+    let bps = vod_streams(vod, max_h).ok()?.video_bps;
+    (bps > 0).then_some(bps)
+}
+
+#[test]
+fn vod_estimates_prefer_the_declared_average_and_fall_back_to_peak() {
+    let input = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,AVERAGE-BANDWIDTH=2800000,RESOLUTION=1280x720\nhi\n#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=0,BANDWIDTH=128000,VIDEO=\"audio_only\"\na\n";
+    let streams = select_streams(parse_variants("https://cdn.example/x", input).unwrap(), 720);
+    assert_eq!((streams.video_bps, streams.audio_bps), (2_800_000, 128_000));
+}
+
+#[test]
+fn selected_audio_and_video_keep_their_own_bandwidth() {
+    let input = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6100000,RESOLUTION=1920x1080\nhi\n#EXT-X-STREAM-INF:BANDWIDTH=1250000,RESOLUTION=852x480\nlo\n#EXT-X-STREAM-INF:BANDWIDTH=128000,VIDEO=\"audio_only\"\na\n";
+    let streams = select_streams(parse_variants("https://cdn.example/x", input).unwrap(), 720);
+    assert_eq!(streams.audio.as_deref(), Some("https://cdn.example/a"));
+    assert_eq!(streams.video.as_deref(), Some("https://cdn.example/lo"));
+    assert_eq!((streams.video_bps, streams.audio_bps), (1_250_000, 128_000));
 }
 
 fn vod_variants(vod: &str) -> R<Vec<Variant>> {
@@ -604,14 +643,9 @@ pub fn download(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>, mu
 }
 
 pub(crate) fn fetch_model(url:&str,path:&std::path::Path,stop:&AtomicBool,step:&dyn Fn(String))->R<()> {
-    step(format!("Подключаюсь к {}",host_of(url)));
+    step(crate::tf!("Подключаюсь к {}",host_of(url)));
     download_file(url,path,Some(stop),true,|got,total| {
-        let mb = got as f64 / 1048576.;
-        if total > 0 {
-            step(format!("Скачиваю · {mb:.1} из {:.1} МБ · {:.0}%",total as f64 / 1048576.,got as f64 * 100. / total as f64));
-        } else {
-            step(format!("Скачиваю · {mb:.1} МБ"));
-        }
+        step(crate::transfer::file_progress(crate::t("Скачиваю"), got, total));
     })
 }
 
@@ -1140,7 +1174,7 @@ fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str,
     if broadcaster.is_empty() || client.is_empty() { return Err(crate::t("нет идентификатора канала или приложения Twitch").into()); }
     let authorization = twitch_auth_header("Bearer", token)?;
     let call = |with_dur: bool, with_title: bool| -> R<_> {
-        if !allowed() { return Err(crate::t("публикация отменена: изменились настройки или остановлено слежение").into()); }
+        if !allowed() { return Err(crate::t("публикация отменена. Настройки изменились или автоклипы остановлены").into()); }
         let mut url = format!("{endpoint}?{}", query(&[("broadcaster_id",broadcaster)]));
         if let (true, Some(d)) = (with_dur, asked) {
             url += &format!("&duration={d:.1}");

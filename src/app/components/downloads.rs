@@ -60,7 +60,7 @@ fn packages(root: &Path, selection: &[&str], progress: &Progress, ctx: &egui::Co
     rows
 }
 impl Panel {
-    fn fetch(&mut self, ctx: &egui::Context, selection: &'static [&'static str]) {
+    pub(super) fn fetch(&mut self, ctx: &egui::Context, selection: &'static [&'static str]) {
         if self.tasks() {
             return;
         }

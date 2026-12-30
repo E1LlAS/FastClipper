@@ -73,6 +73,8 @@ const CORE: [(u64, u64, &str); 2] = [
 ];
 fn core_archive(path: &Path, stop: &AtomicBool, step: &dyn Fn(String)) -> R<()> {
     let mut dst = fs::File::create_new(path).map_err(|_| FILE_ERROR)?;
+    let total = archive_bytes(BGE);
+    let mut received = 0;
     for (start, end, sha) in CORE {
         check(stop)?;
         let response = agent()
@@ -101,8 +103,9 @@ fn core_archive(path: &Path, stop: &AtomicBool, step: &dyn Fn(String)) -> R<()> 
             end - start + 1,
             sha,
             stop,
-            &|n| step(crate::tf!("Модуль поиска · {} из 36 МБ", n / 1_000_000)),
+            &|n| step(crate::transfer::file_progress(crate::t("Модуль поиска"), received + n, total)),
         )?;
+        received += end - start + 1;
     }
     Ok(())
 }
@@ -156,13 +159,7 @@ pub(super) fn runtime(stage: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
             len,
             sha,
             stop,
-            &|n| {
-                step(crate::tf!(
-                    "Скачиваю · {} из {} МБ",
-                    n.div_ceil(1_000_000),
-                    len.div_ceil(1_000_000)
-                ))
-            },
+            &|n| step(crate::transfer::file_progress(crate::t("Скачиваю"), n, len)),
         );
     }
     if name == BGE {
@@ -172,16 +169,28 @@ pub(super) fn runtime(stage: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     } else {
         let a = archive(name).ok_or(HASH_ERROR)?;
         download(a.url, &path, a.bytes, a.sha, stop, &|n| {
-            step(crate::tf!(
-                "Скачиваю · {} из {} МБ",
-                n.div_ceil(1_000_000),
-                a.bytes.div_ceil(1_000_000)
-            ))
+            step(crate::transfer::file_progress(crate::t("Скачиваю"), n, a.bytes))
         })?;
         unpack(stage, &path, name, stop, step)?;
     }
     fs::remove_file(path).map_err(|_| FILE_ERROR)?;
     check(stop)
+}
+
+#[test]
+fn large_runtime_uses_gb_and_distinguishes_the_final_chunk() {
+    use crate::i18n::{self, Language};
+    let total = archive_bytes(QWEN);
+    let progress = |n| crate::transfer::file_progress(crate::t("Скачиваю"), n, total);
+    assert_eq!(progress(500_000_000), "Скачиваю · 500 МБ из 1,81 ГБ · 27%");
+    assert_eq!(progress(total - 2_000_000), "Скачиваю · Осталось 2 МБ · 99%");
+    assert_eq!(progress(total - 1), "Скачиваю · Осталось < 0,1 МБ · 99%");
+    assert_eq!(progress(total), "Скачиваю · 1,81 ГБ · 100%");
+    i18n::set(Language::En);
+    assert_eq!(progress(500_000_000), "Downloading · 500 MB of 1.81 GB · 27%");
+    assert_eq!(progress(total - 1), "Downloading · < 0.1 MB left · 99%");
+    assert_eq!(progress(total), "Downloading · 1.81 GB · 100%");
+    i18n::set(Language::Ru);
 }
 
 #[cfg(test)]

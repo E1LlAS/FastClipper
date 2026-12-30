@@ -11,16 +11,38 @@ const QUALITIES:[Quality;3]=[Quality::Small,Quality::Standard,Quality::High];
 const RESOLUTION_NAMES:[&str;5]=["Проект","720","1080","1440","2160"];
 const QUALITY_NAMES:[&str;3]=["Компактное","Стандартное","Высокое"];
 
-pub(crate) fn option_fields(ui:&mut Ui,p:&Pal, options:&mut Options) {
+fn format_field(ui:&mut Ui, p:&Pal, options:&mut Options) {
     let mut format=ExportFormat::ALL.iter().position(|v|*v==options.format).unwrap_or_default();
-    let mut resolution=RESOLUTIONS.iter().position(|v|*v==options.resolution).unwrap_or_default();
-    let mut quality=QUALITIES.iter().position(|v|*v==options.quality).unwrap_or(1);
     w::label(ui,p,crate::t("Формат"),w::T_HINT,true);
     if w::seg_fit(ui,p,"export_file_format",&["MP4","MOV","MKV"],&mut format) {options.format=ExportFormat::ALL[format];}
+}
+
+fn resolution_field(ui:&mut Ui, p:&Pal, options:&mut Options) {
+    let mut resolution=RESOLUTIONS.iter().position(|v|*v==options.resolution).unwrap_or_default();
     w::label(ui,p,crate::t("Разрешение по короткой стороне"),w::T_HINT,true);
     if w::seg_fit(ui,p,"export_resolution",&RESOLUTION_NAMES,&mut resolution) {options.resolution=RESOLUTIONS[resolution];}
+}
+
+fn quality_field(ui:&mut Ui, p:&Pal, options:&mut Options) {
+    let mut quality=QUALITIES.iter().position(|v|*v==options.quality).unwrap_or(1);
     w::label(ui,p,crate::t("Качество"),w::T_HINT,true);
     if w::seg_fit(ui,p,"export_quality",&QUALITY_NAMES,&mut quality) {options.quality=QUALITIES[quality];}
+}
+
+pub(crate) fn option_fields(ui:&mut Ui,p:&Pal, options:&mut Options) {
+    format_field(ui,p,options);
+    resolution_field(ui,p,options);
+    quality_field(ui,p,options);
+}
+
+fn submit_title(format:ExportFormat, queued:bool, paired:bool) -> &'static str {
+    if queued { return "Добавить в очередь"; }
+    if paired { return "Экспортировать два файла"; }
+    match format {
+        ExportFormat::Mp4 => "Экспортировать MP4",
+        ExportFormat::Mov => "Экспортировать MOV",
+        ExportFormat::Mkv => "Экспортировать MKV",
+    }
 }
 
 fn warning(ui:&mut Ui,p:&Pal,message:&str){
@@ -50,13 +72,14 @@ pub(crate) struct Preflight {
     checked:Option<Precheck>,
     privacy_review:bool,
     privacy_checked:bool,
+    details:bool,
 }
 
 impl Preflight {
     pub fn new(request:Request,queue:&Queue)->Self {
         let receiver=Self::check(&request,queue);
         let privacy_review=request.edit.privacy_needs_review();
-        Self{request,receiver,checked:None,privacy_review,privacy_checked:false}
+        Self{request,receiver,checked:None,privacy_review,privacy_checked:false,details:false}
     }
 
     fn check(request:&Request,queue:&Queue)->Receiver<Precheck>{
@@ -65,11 +88,12 @@ impl Preflight {
             let (vertical,wide)=if pair[0].edit.portrait_canvas(){(&pair[0],&pair[1])}else{(&pair[1],&pair[0])};
             (forecast::Spec::from(vertical),Some(forecast::Spec::from(wide)))
         }else{(forecast::Spec::from(request),None)};
-        let folder=request.directory.clone();
+        let folder=request.output_folder();
         let data=queue.dashboard();
         let (tx,rx)=crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let result=(||{
+                let folder=folder?;
                 if !spec.valid(){return Err(crate::t("Проверь длительность и размер клипа.").into());}
                 ff::ensure_ffmpeg(&|_|{})?;
                 if spec.encoder!="CPU" && ff::gpu_known().is_none() {
@@ -134,41 +158,75 @@ impl Preflight {
         checks_passed && (!self.privacy_review || self.privacy_checked)
     }
 
+    fn set_folder(&mut self, folder:PathBuf, ctx:&Context, queue:&Queue) {
+        let current=self.request.output_folder();
+        if current.as_ref().ok()!=Some(&folder) {
+            self.request.directory=folder;
+            self.request.exact_directory=true;
+            // Replacing the receiver also discards late results for the old disk.
+            self.recheck(ctx,queue);
+        }
+    }
+
+    fn folder_row(&mut self, ui:&mut Ui, p:&Pal, queue:&Queue) {
+        let path=self.request.output_folder()
+            .unwrap_or_else(|_|self.request.directory.clone());
+        let folder=path.to_string_lossy();
+        w::label(ui,p,crate::t("Папка сохранения"),w::T_HINT,true);
+        let change=ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),w::CTL_H),
+            egui::Layout::right_to_left(egui::Align::Center),|ui|{
+            let change=w::button(ui,p,"Изменить",Kind::Soft)
+                .on_hover_text(crate::t("Выбрать папку только для этого экспорта")).clicked();
+            let short=crate::app::fit_text(ui.painter(),&folder,w::f(w::T_TEXT),ui.available_width()-2.,true);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                w::label(ui,p,short,w::T_TEXT,false).on_hover_text(folder.as_ref());
+            });
+            change
+        }).inner;
+        if change && let Some(path)=rfd::FileDialog::new()
+            .set_title(crate::t("Папка для этого экспорта"))
+            .set_directory(if path.is_dir() { &path } else { &self.request.directory }).pick_folder() {
+            self.set_folder(path,ui.ctx(),queue);
+        }
+    }
+
     pub fn show(&mut self,ctx:&Context,p:&Pal,queue:&Queue)->Option<bool>{
         self.poll_check(ctx);
+        let status=queue.dashboard();
+        let queued=status.paused || status.recovery || status.limit==0 || status.active()!=0 || queue.is_busy();
         let mut answer=None;
         let close=dialog(ctx,p,"export_preflight",510.,|ui,height|{
-            let footer=w::modal_footer_space(ui,&[crate::t("В очередь экспорта"),crate::t("Проверить заново"),crate::t("Отмена")]);
+            let caption=submit_title(self.request.edit.output.format,queued,self.request.paired);
+            let footer=w::modal_footer_space(ui,&[crate::t(caption),crate::t("Проверить заново"),crate::t("Отмена")]);
             let can_start=w::modal_scroll((height-footer).max(64.)).id_salt("export_preflight")
                 .auto_shrink([false,true]).show(ui,|ui|{
                 w::title(ui,p,crate::t("Экспорт клипа"),w::T_TITLE);
-                ui.add(egui::Label::new(RichText::new(self.request.title()).font(w::f(w::T_TEXT)).color(p.muted)).truncate());
-                let pair_changed=w::check(ui,p,&mut self.request.paired,"Два файла · 9:16 и 16:9")
-                    .on_hover_text(crate::t("Добавить обе версии в очередь. Каждую можно поставить на паузу или отменить отдельно.")).changed();
-                if pair_changed {
-                    self.privacy_checked=false;
-                    self.privacy_review=self.request.edit.privacy_needs_review() || (self.request.paired &&
-                        (!self.request.edit.studio.privacy.areas.is_empty() || !self.request.edit.blurs.is_empty()));
+                let name=self.request.title();
+                ui.add(egui::Label::new(RichText::new(&name).font(w::f(w::T_TEXT)).color(p.muted)).truncate()).on_hover_text(name);
+                if let Some(Ok((spec,estimate,_)))=&self.checked {
+                    let (x,y)=spec.size;
+                    let dimensions=if self.request.paired { crate::tf!("{x} × {y} и {y} × {x}") } else {format!("{x} × {y}")};
+                    w::title(ui,p,format!("{} · {dimensions} · {} · ≈ {}",spec.format.extension().to_uppercase(),
+                        crate::app::media_duration(spec.duration),size(estimate.bytes)),w::T_TEXT);
+                } else {
+                    w::label(ui,p,crate::t("Размер файла уточняется…"),w::T_TEXT,true);
                 }
-                if self.request.paired {
-                    w::wrap(ui,p,self.request.pair_hint(),w::T_HINT,true);
-                    if let Some(note)=self.request.pair_camera_note() {
-                        w::wrap(ui,p,note,w::T_HINT,true);
-                    }
-                }
-                self.review_masks(ui,p);
+                ui.add_space(w::GAP_XS);
                 let before=self.request.edit.output;
-                option_fields(ui,p,&mut self.request.edit.output);
-                if pair_changed || before!=self.request.edit.output {
-                    self.recheck(ctx,queue);
+                format_field(ui,p,&mut self.request.edit.output);
+                quality_field(ui,p,&mut self.request.edit.output);
+                self.folder_row(ui,p,queue);
+                let more=if self.details {"Свернуть"} else {"Дополнительно"};
+                if w::setup_link(ui,p,more).clicked() {
+                    self.details=!self.details;
                 }
-                ui.add_space(w::GAP_S);
-                if let Some(Ok((spec,estimate,space)))=&self.checked {
-                        let (x,y)=spec.size;
-                        let dimensions=if self.request.paired { crate::tf!("{x} × {y} и {y} × {x}") } else {format!("{x} × {y}")};
-                        w::title(ui,p,crate::tf!("{dimensions} · 30 кадр/с · {}",crate::app::media_duration(spec.duration)),w::T_TEXT);
-                        w::wrap(ui,p,format!("{} · H.264 · {} · ≈ {} · ≈ {}",
-                            spec.format.extension().to_uppercase(),spec.encoder,size(estimate.bytes),clock(estimate.seconds)),w::T_TEXT,false);
+                let mut pair_changed=false;
+                if self.details {
+                    resolution_field(ui,p,&mut self.request.edit.output);
+                    pair_changed=w::check(ui,p,&mut self.request.paired,"Два файла · 9:16 и 16:9")
+                        .on_hover_text(crate::t("Добавить обе версии в очередь. Каждую можно поставить на паузу или отменить отдельно.")).changed();
+                    if let Some(Ok((spec,estimate,space)))=&self.checked {
+                        w::wrap(ui,p,crate::tf!("30 кадр/с · H.264 · {} · ≈ {}",spec.encoder,clock(estimate.seconds)),w::T_TEXT,false);
                         let label=if estimate.samples==0 {crate::t("Предварительная оценка. Фактический кодировщик и скорость будут видны в очереди.").to_string()}
                             else {crate::tf!("Прогноз по похожим экспортам на этом компьютере · {}",estimate.samples)};
                         w::wrap(ui,p,label,w::T_HINT,true);
@@ -182,15 +240,34 @@ impl Preflight {
                         } else {
                             w::wrap(ui,p,crate::t("Один проход. После паузы или сбоя кодирование начнётся заново с сохранёнными настройками."),w::T_HINT,true);
                         }
+                    }
                 }
-                let can_start=self.checks_passed(ui,p);
-                let folder=self.request.directory.display().to_string();
-                ui.add(egui::Label::new(RichText::new(&folder).font(w::f(w::T_HINT)).color(p.muted)).truncate()).on_hover_text(folder);
-                can_start
+                if pair_changed {
+                    self.privacy_checked=false;
+                    self.privacy_review=self.request.edit.privacy_needs_review() || (self.request.paired &&
+                        (!self.request.edit.studio.privacy.areas.is_empty() || !self.request.edit.blurs.is_empty()));
+                }
+                if pair_changed || before!=self.request.edit.output {
+                    self.recheck(ctx,queue);
+                }
+                // A collapsed details section must never conceal a second file,
+                // a privacy warning, a failed check or an intentionally paused queue.
+                if self.request.paired {
+                    w::wrap(ui,p,self.request.pair_hint(),w::T_HINT,true);
+                    if let Some(note)=self.request.pair_camera_note() {
+                        w::wrap(ui,p,note,w::T_HINT,true);
+                    }
+                }
+                self.review_masks(ui,p);
+                if status.paused || status.recovery {
+                    w::wrap(ui,p,crate::t("Очередь на паузе. Нажми «Очередь → Продолжить очередь»."),w::T_HINT,false);
+                }
+                self.checks_passed(ui,p)
             }).inner;
             ui.add_space(w::GAP_S);
             ui.horizontal_wrapped(|ui|{
-                if ui.add_enabled_ui(self.can_enqueue(can_start),|ui|w::button(ui,p,"В очередь экспорта",Kind::Accent)).inner.clicked(){answer=Some(true);}
+                let title=submit_title(self.request.edit.output.format,queued,self.request.paired);
+                if ui.add_enabled_ui(self.can_enqueue(can_start),|ui|w::button(ui,p,title,Kind::Accent)).inner.clicked(){answer=Some(true);}
                 if !can_start && self.checked.is_some() && w::button(ui,p,"Проверить заново",Kind::Soft).clicked(){
                     self.recheck(ctx,queue);
                 }
@@ -285,12 +362,14 @@ pub(crate) struct Panel {
 impl Panel {
     pub const NAV_WIDTH:f32=66.;
 
-    // Reserve room for the counter before a task starts. The controls beside
-    // it and the active tab stay in place as the number of tasks changes.
-    pub fn nav_width(ui:&Ui, available:f32)->f32 {
-        let text=ui.painter().layout_no_wrap(crate::t("Очередь · 999+").into(),w::fb(w::T_HINT),egui::Color32::WHITE);
-        let full=text.size().x.ceil()+44.;
-        if available>=full { full } else { Self::NAV_WIDTH }
+    // Both sizes are stable across changes to the task count. The smaller
+    // one can trade the decorative icon for the full text and counter.
+    pub fn nav_widths(ui:&Ui)->(f32,f32) {
+        let measure=|label:&str| ui.painter().layout_no_wrap(
+            crate::t(label).into(),w::fb(w::T_HINT),egui::Color32::WHITE,
+        ).size().x.ceil();
+        let counted=measure("Очередь · 999+");
+        ((counted+16.).max(measure("Очередь")+44.),counted+44.)
     }
 
     fn nav_caption(count: usize, compact: bool) -> String {
@@ -313,14 +392,18 @@ impl Panel {
         let rect=w::painted_rect(ui,p,&response,rect);
         let ink=if !data.warning.is_empty() || data.recovery {p.danger} else {p.text};
         let text=ui.painter().layout_no_wrap(label,w::fb(w::T_HINT),ink);
-        let point=rect.center()-egui::vec2((text.mesh_bounds.width()+6.)*0.5,0.);
+        let show_icon=text.mesh_bounds.width()+38. <= width;
         // The translucent toolbar follows its label ink, independent of the wallpaper.
         let glyph=if p.glass || ink==p.danger { ink } else {
             w::accent_glyph_between(p,ink,p.soft,p.soft_hover,p.soft,false)
         };
-        w::icon_hover_for(ui,point,'\u{e6ac}',18.,glyph,response.id,response.hovered()||response.has_focus());
+        if show_icon {
+            let point=rect.center()-egui::vec2((text.mesh_bounds.width()+6.)*0.5,0.);
+            w::icon_hover_for(ui,point,'\u{e6ac}',18.,glyph,response.id,response.hovered()||response.has_focus());
+        }
         let top = w::label_top(ui.painter(), &text, rect.center().y);
-        ui.painter().galley(egui::pos2(rect.center().x+12.-text.mesh_bounds.center().x,top),text,ink);
+        let offset=if show_icon {12.} else {0.};
+        ui.painter().galley(egui::pos2(rect.center().x+offset-text.mesh_bounds.center().x,top),text,ink);
         if response.on_hover_ui(|ui|{
             w::title(ui,p,crate::t("Очередь экспорта"),w::T_TEXT);
             w::wrap(ui,p,data.summary(),w::T_HINT,false);
@@ -625,6 +708,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn export_action_matches_format_file_count_and_queue_state() {
+        for (format,label) in [
+            (ExportFormat::Mp4, "Экспортировать MP4"),
+            (ExportFormat::Mov, "Экспортировать MOV"),
+            (ExportFormat::Mkv, "Экспортировать MKV"),
+        ] {
+            assert_eq!(submit_title(format, false, false), label);
+            assert_eq!(submit_title(format, true, false), "Добавить в очередь");
+            assert_eq!(submit_title(format, false, true), "Экспортировать два файла");
+            assert_eq!(submit_title(format, true, true), "Добавить в очередь");
+        }
+    }
+
+    #[test]
+    fn export_folder_is_per_request_and_replaces_outdated_disk_checks() {
+        let folder=testkit::temporary();
+        let queue=Queue::default();
+        let mut original=testkit::request(&folder.0,"folder-choice");
+        original.clip.login="studio".into();
+        original.paired=true;
+        let root=original.directory.clone();
+        let (sender,receiver)=crossbeam_channel::bounded(1);
+        let mut pre=Preflight {
+            request:original.clone(), receiver, checked:Some(Err("previous disk".into())),
+            privacy_review:true,privacy_checked:false,details:false,
+        };
+        let ctx=Context::default();
+        pre.set_folder(root.join("studio"),&ctx,&queue);
+        assert_eq!(pre.request.directory,root);
+        assert!(pre.checked.is_some());
+        let next=folder.0.join("new");
+        pre.set_folder(next.clone(),&ctx,&queue);
+        assert!(pre.checked.is_none());
+        assert!(sender.send(Err("stale".into())).is_err());
+        assert_eq!(original.directory,root);
+        assert!(!pre.can_enqueue(true));
+        for request in pre.request.jobs() {
+            assert_eq!(request.directory,next);
+            assert!(request.exact_directory);
+            assert_eq!(request.output_folder().unwrap(),next);
+        }
+    }
+
+    #[test]
     fn failed_attempts_do_not_claim_reused_version_numbers() {
         let request = testkit::request(Path::new("prompt"), "Part");
         let mut row = Record {
@@ -674,6 +801,43 @@ mod tests {
     }
 
     #[test]
+    fn queue_labels_fit_their_slots_even_with_a_paused_four_digit_batch() {
+        use crate::i18n::{self, Language};
+        let queue = Queue::default();
+        let spec = forecast::Spec::from(&testkit::request(Path::new("prompt"), "Part"));
+        let rows = (1..=1001).map(|id| Row { progress: None, record: Record {
+            id, ordinal:id, batch:1, status:Status::Paused, forecast:spec.clone(), single_pass:false,
+            saved_frames:0, title:"Отрывок".into(), source_id:"x".into(), error:String::new(),
+            approved:vec![], review:None, media:vec![], missing:vec![], output:None, project:None,
+            publication:None, superseded:false,
+        }}).collect();
+        *queue.view.current.lock().unwrap() = std::sync::Arc::new(Dashboard { rows, paused:true, ..Default::default() });
+        let ctx = Context::default();
+        let p = w::palette("dark");
+        w::setup_fonts(&ctx);
+        w::apply_style(&ctx, &p);
+        for language in [Language::En, Language::Ru] {
+            i18n::set(language);
+            for kind in 0..3 {
+                let mut bounds = egui::Rect::NOTHING;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let (small, full) = Panel::nav_widths(ui);
+                    let width = [Panel::NAV_WIDTH, small, full][kind];
+                    bounds = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(width,w::CTL_H));
+                    Panel::default().nav(ui, &p, &queue, width);
+                });
+                out.textures_delta.clear();
+                let caption = Panel::nav_caption(1001, kind == 0);
+                let ink = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == caption => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                    _ => None,
+                }).expect("queue caption must be visible");
+                assert!(ink.left() >= bounds.left()+5. && ink.right() <= bounds.right()-5., "{caption} {bounds:?} {ink:?}");
+            }
+        }
+    }
+
+    #[test]
     fn toolbar_uses_the_current_language_with_or_without_jobs() {
         use crate::i18n::{self, Language};
         i18n::set(Language::En);
@@ -692,7 +856,7 @@ mod tests {
         let spec=forecast::Spec::from(&request);
         let estimate=forecast::History::default().estimate(&spec);
         let (sender,receiver)=crossbeam_channel::bounded(1);
-        let mut pre=Preflight{request,receiver,checked:None,privacy_review:true,privacy_checked:false};
+        let mut pre=Preflight{request,receiver,checked:None,privacy_review:true,privacy_checked:false,details:false};
         let ctx=Context::default();
         let p=w::palette("dark");
         let ready=|pre:&mut Preflight| {
@@ -727,7 +891,7 @@ mod tests {
         let mut request=testkit::request(&dir.0,"preflight");
         request.clip.title="Проверка экспорта".into();
         let (sender,receiver)=crossbeam_channel::bounded(1);
-        let mut check=Preflight{request,receiver,checked:None,privacy_review:false,privacy_checked:false};
+        let mut check=Preflight{request,receiver,checked:None,privacy_review:false,privacy_checked:false,details:false};
         for (i,(width,height,theme)) in [(920.,610.,"glass_dark"),(1100.,680.,"ny_dark"),(1480.,900.,"glass_light")].into_iter().enumerate() {
             let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height));
             let p=w::palette(theme);
@@ -758,7 +922,9 @@ mod tests {
             }
             for _ in 0..2 {frame(&mut export);}
             let out=frame(&mut export);
-            visible(&out,"В очередь экспорта");
+            visible(&out,"Добавить в очередь");
+            visible(&out,"Изменить");
+            visible(&out,"Дополнительно");
             visible(&out,"Отмена");
             let mut list=||{panel.show(&ctx,&p,&queue);};
             for _ in 0..3 {frame(&mut list);}

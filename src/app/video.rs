@@ -122,6 +122,7 @@ enum Entry {
     Web(String),
     File(String),
     Vod(String),
+    StreamLink(link_input::Target),
     Invalid(&'static str),
 }
 
@@ -205,6 +206,9 @@ fn classify(input: &str) -> Entry {
         if domain(host, "t.me") || domain(host, "telegram.me") {
             return Entry::Invalid(crate::t("Скачай видео в Telegram и открой его через «Выбрать файл»."));
         }
+        if let Some(target @ (link_input::Target::Clip(_) | link_input::Target::Channel(_))) = link_input::target(url.as_str()) {
+            return Entry::StreamLink(target);
+        }
         if domain(host, "youtube.com")
             || domain(host, "youtu.be")
             || domain(host, "youtube-nocookie.com")
@@ -218,11 +222,7 @@ fn classify(input: &str) -> Entry {
             if let Some(id) = vod_id(url.as_str()) {
                 return Entry::Vod(id);
             }
-            if crate::twitch::parse_clip_slug(url.as_str()).is_some() {
-                return Entry::Invalid(
-                    crate::t("Готовый клип Twitch или Kick можно скачать в разделе «Клипы»."),
-                );
-            }
+            return Entry::Invalid(crate::t("Не распознал ссылку. Проверь адрес видео, клипа, записи или канала."));
         }
         return Entry::Web(url.to_string());
     }
@@ -257,7 +257,7 @@ impl App {
         self.lists[VIDEO_LIST].search.clear();
     }
 
-    fn submit_video(&mut self, ctx: &egui::Context) {
+    pub(super) fn submit_video(&mut self, ctx: &egui::Context) {
         self.video.error = None;
         if crate::cinema::catalog::title_link(&self.video.input).is_some(){
             self.cinema.search(ctx,self.video.input.clone());
@@ -288,6 +288,9 @@ impl App {
                 self.ask_recording(RecordingSource::FileOrUrl(url.clone()), url, None)
             }
             Entry::Vod(id) => self.start_vod(id),
+            Entry::StreamLink(target) => {
+                self.submit_target(ctx, target, false);
+            }
             Entry::YouTube(url) => {
                 self.video.results = true;
                 if !self.youtube.direct || self.youtube.error.is_some() {
@@ -325,10 +328,12 @@ impl App {
                 Entry::Empty | Entry::Query if self.youtube.loading => "Ищу…",
                 Entry::Empty | Entry::Query if cfg!(fc_creator) => "Открыть",
                 Entry::Empty => "Открыть",
+                Entry::StreamLink(target) => target.label(),
+                Entry::Vod(_) => "Открыть запись",
                 Entry::Query => "Найти на YouTube",
                 Entry::YouTube(_) if self.youtube.loading => "Проверяю…",
                 Entry::YouTube(_) if self.youtube.error.is_some() => "Повторить",
-                Entry::YouTube(_) if self.youtube.selected().is_some_and(|v| v.live) => "Следить за эфиром",
+                Entry::YouTube(_) if self.youtube.selected().is_some_and(|v| v.live) => "Добавить канал",
                 _ => "Разобрать видео",
             }
         };
@@ -611,12 +616,13 @@ mod tests {
                 Entry::YouTube("https://www.youtube.com/watch?v=DemoTest_01".into())
             );
         }
+        #[cfg(not(fc_creator))]
+        assert!(matches!(classify("https://youtube.com/@Example"), Entry::StreamLink(link_input::Target::Channel(_))));
+        assert!(matches!(classify("https://clips.twitch.tv/SomeClip"), Entry::StreamLink(link_input::Target::Clip(_))));
         for input in [
-            "https://youtube.com/@Example",
             "https://youtu.be/short",
             "t.me/channel/1",
             "https://telegram.me/user/4",
-            "https://clips.twitch.tv/SomeClip",
             "ftp://example.org/private.mp4",
         ] {
             assert!(matches!(classify(input), Entry::Invalid(_)), "{input}");

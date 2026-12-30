@@ -37,7 +37,7 @@ impl Model {
     }
     pub(crate) fn description(self) -> &'static str {
         match self {
-            Self::Person => crate::t("Поиск человека и слежение за движением · DirectX или CPU"),
+            Self::Person => crate::t("Поиск людей и автокадрирование · DirectX или CPU"),
             Self::Portrait => crate::t("Удаление фона вебки без хромакея · DirectX или CPU"),
             Self::Voice => crate::t("Разделение голоса и фонового звука · DirectX или CPU"),
             Self::Yamnet => crate::t("Распознавание аудиособытий · DirectX или CPU"),
@@ -157,13 +157,7 @@ impl Model {
                 .map_err(|e| crate::store::disk_hint(&e))?;
             sha.update(&buf[..n]);
             bytes += n as u64;
-            step(format!(
-                "{} · {:.1} из {:.1} МБ · {}%",
-                self.label(),
-                bytes as f64 / 1048576.,
-                self.size() as f64 / 1048576.,
-                100 * bytes / self.size()
-            ));
+            step(crate::transfer::file_progress(self.label(), bytes, self.size()));
         }
         check(stop)?;
         if bytes != self.size() || format!("{:x}", sha.finalize()) != self.digest() {

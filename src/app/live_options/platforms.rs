@@ -109,7 +109,7 @@ impl Links {
     }
     pub(super) fn show(&mut self, ui: &mut Ui, p: &Pal, owner: &mut Streamer, all: &[Streamer]) {
         if owner.linked_to.as_deref().is_some_and(|id| !youtube_live::can_watch(id)) {
-            w::wrap(ui, p, crate::t("У площадок общие настройки эфира. Слежение можно включать отдельно."), w::T_HINT, true);
+            w::wrap(ui, p, crate::t("Настройки эфира общие. Автоклипы можно включить отдельно для каждой площадки."), w::T_HINT, true);
             return;
         }
         if let Some(rx) = &self.pending {
@@ -196,7 +196,7 @@ impl Links {
             w::wrap(
                 ui,
                 p,
-                crate::t("У площадок общие настройки эфира. Слежение можно включать отдельно."),
+                crate::t("Настройки эфира общие. Автоклипы можно включить отдельно для каждой площадки."),
                 w::T_HINT,
                 true,
             );

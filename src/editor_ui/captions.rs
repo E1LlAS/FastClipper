@@ -178,13 +178,18 @@ impl EditorUi {
         if let Some(note) = self.speech_note() {
             w::wrap(ui, p, note, w::T_HINT, true);
         }
+        let model = subs::MODELS[self.sub_quality].0;
+        let neural = store::neural();
+        let ready = !self.sub_busy && neural && w::speech_ready(ui, model);
+        if self.e.has_audio && self.e.subs.is_empty() && ready {
+            self.first_tip(ui, p, "transcription", crate::t("Выбери язык записи. Распознавание охватит только отрезок между началом и концом клипа."));
+        }
         ui.horizontal_wrapped(|ui| {
-            let model = subs::MODELS[self.sub_quality].0;
             let (action, hint) = if self.sub_busy {
                 ("Остановить", crate::t("Прервать распознавание"))
-            } else if !store::neural() {
+            } else if !neural {
                 (crate::t("Включить нейросети"), crate::t("Открыть настройки нейросетей"))
-            } else if !w::speech_ready(ui, model) {
+            } else if !ready {
                 if model == subs::WHISPER {
                     (crate::t("Настроить Whisper"), crate::t("Открыть настройки и установить Whisper"))
                 } else {
@@ -319,6 +324,9 @@ impl EditorUi {
     /// Вид субтитров: шрифт, цвет, размер, анимация. Стоит в панели «Субтитры» между распознаванием и списком фраз,
     /// сворачивается кликом по заголовку, чтобы список фраз был ближе.
     pub(super) fn sub_style(&mut self, ui: &mut Ui, p: &Pal) {
+        if self.reveal_favorite(ui, Favorite::SubtitleStyle) {
+            self.sub_style_open = true;
+        }
         if frame_ui::section(ui, p, crate::t("  Вид субтитров").trim(), "", self.sub_style_open)
             .on_hover_text(crate::t("Шрифт, цвет, размер и анимация субтитров. Клик сворачивает блок"))
             .clicked()
@@ -328,6 +336,7 @@ impl EditorUi {
         if !self.sub_style_open {
             return;
         }
+        self.favorite_detail(ui, Favorite::SubtitleStyle);
         w::glass_group(
             ui,
             p,

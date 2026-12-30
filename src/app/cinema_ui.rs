@@ -1281,12 +1281,8 @@ fn online_controls(
                         ));
                     }
                     if offer.bandwidth > 0 {
-                        let mb = seconds * offer.bandwidth as f64 / 8_000_000.;
-                        let size = if mb > 1000. {
-                            crate::tf!("{:.1} ГБ", mb / 1000.)
-                        } else {
-                            crate::tf!("{:.0} МБ", mb.max(1.))
-                        };
+                        let bytes = (seconds * offer.bandwidth as f64 / 8.).ceil() as u64;
+                        let size = super::download_size(bytes.max(1));
                         amount.push_str(&format!("  ·  ≈ {size}"));
                     }
                     w::label(ui, p, amount, w::T_HINT, true);

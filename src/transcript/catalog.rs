@@ -545,11 +545,14 @@ pub fn recover(known: Vec<Info>, task: &Control) {
 pub struct Control {
     pub stop: Arc<AtomicBool>,
     pub pause: AtomicBool,
-    pub progress: Mutex<(String, f32)>,
+    pub progress: Mutex<super::Progress>,
 }
 impl Control {
     pub fn report(&self, label: String, ratio: f64) {
-        *self.progress.lock().unwrap() = (label, ratio.clamp(0., 1.) as f32);
+        self.update(super::Progress::stage(label, ratio));
+    }
+    pub fn update(&self, step: super::Progress) {
+        *self.progress.lock().unwrap() = step;
     }
     pub fn wait(&self) -> Result<(), String> {
         while self.pause.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
@@ -579,14 +582,13 @@ pub fn index(
     let total = entries.len();
     for (i, info) in entries.into_iter().enumerate() {
         task.wait()?;
-        let report = |label: String, ratio: f64| {
-            task.report(
-                format!("{} / {total} · {label}", i + 1),
-                (i as f64 + ratio) / total as f64,
-            );
+        let report = |mut step: super::Progress| {
+            step.label = format!("{} / {total} · {}", i + 1, step.label);
+            step.overall = (i as f32 + step.overall) / total as f32;
+            task.update(step);
             let _ = task.wait();
         };
-        report(crate::t("Проверяю индекс").into(), 0.);
+        report(super::Progress::stage(crate::t("Проверяю индекс"), 0.));
         let result = (|| -> Result<(), String> {
             let info = info.safe()?;
             if let Some(mut entry) = existing(&info)

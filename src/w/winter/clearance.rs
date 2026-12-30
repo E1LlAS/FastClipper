@@ -54,6 +54,13 @@ pub(crate) fn status_label(ui: &mut Ui, label: egui::Label, background: Color32)
     });
 }
 
+/// Keep the download numbers and rail readable even under a dragged figure.
+pub(crate) fn status_painter(ui: &Ui, area: Rect, background: Color32) -> egui::Painter {
+    let paint = ui.ctx().layer_painter(carry_layer()).with_clip_rect(ui.clip_rect());
+    paint.rect_filled(area.expand(2.), 4, background);
+    paint
+}
+
 #[test]
 fn footer_finds_space_even_when_a_snowman_straddles_the_text() {
     let row = Rect::from_min_size(pos2(18., 763.), vec2(1324., 22.));

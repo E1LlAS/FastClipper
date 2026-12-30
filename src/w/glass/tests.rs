@@ -2,6 +2,67 @@ use super::*;
 use egui::{Context, RawInput};
 
 #[test]
+fn glass_interval_and_single_choice_keep_an_explicit_marker_on_both_walls() {
+    let ctx = Context::default();
+    setup_fonts(&ctx);
+    let rail = Rect::from_min_size(pos2(40., 110.), vec2(280., 18.));
+    for dark in [false, true] {
+        let p = palette(dark);
+        apply_style(&ctx, &p);
+        for (left, right) in [(-120., 195.), (120., 600.), (66., 69.), (335., 540.)] {
+            let kept = Rect::from_min_max(pos2(left, 98.), pos2(right, 158.));
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                for chosen in [true, false] {
+                    let (r, resp) = ui.allocate_exact_size(vec2(155., 40.), Sense::click());
+                    choice_face(ui, &p, &resp, r, chosen);
+                }
+                glass_interval(ui.painter(), &p, rail, kept);
+            });
+            frame.textures_delta.clear();
+            let rects: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some(r),
+                _ => None,
+            }).collect();
+            let cut = rail.intersect(kept);
+            let rim = p.text.gamma_multiply(0.82);
+            let selected: Vec<_> = rects.iter().filter(|r| r.stroke.color == rim).collect();
+            assert_eq!(selected.len(), usize::from(cut.is_positive()));
+            if cut.is_positive() {
+                assert_eq!(selected[0].rect, cut);
+                assert!(selected[0].fill.a() >= 80);
+            }
+            assert_eq!(rects.iter().filter(|r| r.fill == p.text && r.rect.size() == vec2(26., 2.)).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn glass_primary_buttons_keep_contrast_on_both_walls_and_leave_secondary_actions_clear() {
+    let ctx = Context::default();
+    setup_fonts(&ctx);
+    for dark in [true, false] {
+        let p = palette(dark);
+        apply_style(&ctx, &p);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            button(ui, &p, "Открыть во вкладках", Kind::Accent);
+            button(ui, &p, "Склеить", Kind::Soft);
+            ui.add_enabled_ui(false, |ui| { button(ui, &p, "Открыть", Kind::Accent); });
+        });
+        out.textures_delta.clear();
+        let filled: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.stroke.color == p.text.gamma_multiply(0.88) => Some(r.fill),
+            _ => None,
+        }).collect();
+        assert_eq!(filled.len(), 1);
+        for surface in room_bounds(dark) {
+            for tint in [filled[0], p.text.gamma_multiply(0.62)] {
+                assert!(contrast_ratio(surface.blend(tint), p.bg) >= 4.5, "{surface:?} {tint:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn glass_contrast_covers_room_and_accent_centres() {
     for dark in [true, false] {
         let p = palette(dark);
@@ -99,6 +160,14 @@ fn one_texture_all_families_no_idle_repaint_and_plain_fallback() {
             assert!(lens.contains(label("Внешний вид")));
             assert!(!lens.contains(label("Эфир")));
             assert!(!lens.contains(label("Нейросети")));
+            let marks = frame.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == p.text && (r.rect.height() - 2.).abs() < 0.1
+                    && r.rect.width() >= 12. && lens.contains_rect(r.rect) => Some(r.rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(marks.len(), 1, "one readable cue inside the selected lens");
+            assert!((marks[0].center().x - lens.center().x).abs() <= 1.);
+            assert!(marks[0].top() > label("Внешний вид").y + 6.);
             assert!(
                 frame
                     .textures_delta

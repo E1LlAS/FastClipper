@@ -72,6 +72,10 @@ pub(crate) struct Request {
     pub source: SourceId,
     pub description: String,
     pub directory: PathBuf,
+    /// Settings provide a root organized by channel. A folder chosen for a
+    /// single export is already its final destination, including after restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_directory: bool,
     pub stamp: String,
     pub gpu: bool,
     #[serde(default)]
@@ -79,6 +83,16 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    fn output_folder(&self) -> Result<PathBuf, String> {
+        if !self.exact_directory {
+            return store::edit_directory(&self.directory, &self.clip.login);
+        }
+        if !self.directory.is_absolute() || self.directory.to_string_lossy().encode_utf16().count() > 219 {
+            return Err(crate::t("Выбери папку экспорта ближе к корню диска.").into());
+        }
+        Ok(self.directory.clone())
+    }
+
     fn title(&self) -> String {
         if self.clip.title.trim().is_empty() {
             Path::new(&self.edit.path).file_name().unwrap_or_default().to_string_lossy().into_owned()

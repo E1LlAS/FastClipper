@@ -140,6 +140,15 @@ fn overscan_keeps_the_join_and_trims_both_sides() {
     check_overscan(false);
 }
 
+// Keep the test's PATH-only tool selection but use the same Windows launch
+// mode as the editor. Closing a transient console would interrupt a render.
+#[cfg(test)]
+fn placement_ffmpeg() -> std::process::Command {
+    let mut command = std::process::Command::new("ffmpeg");
+    crate::ff::hide(&mut command);
+    command
+}
+
 #[test]
 #[ignore = "requires FFmpeg on PATH"]
 fn overscan_export() {
@@ -164,12 +173,12 @@ fn check_overscan(export:bool) {
     let graph=e.scene_graph(1920);
     assert!(graph.contains("overlay=-314:960"),"{graph}");
     if export {
-        let out=std::process::Command::new("ffmpeg").args([
+        let out=placement_ffmpeg().args([
             "-v","error","-f","lavfi","-i","color=red:s=1920x1080:d=1,drawbox=y=540:h=540:color=lime:t=fill",
             "-filter_complex_threads","2","-filter_complex",&graph,"-map","[m]",
             "-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1"
         ]).output().unwrap();
-        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(),"{} {}",out.status,String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.stdout.len(),1080*1920*3);
         for y in [0,959,960,1919] {
             for x in [0,540,1079] {
@@ -216,7 +225,7 @@ fn preview_magnet_export() {
     e.rects[0].shape = FrameShape::Rounded;
     e.save_scene();
     let graph = e.scene_graph(1920) + ";[m]scale=270:480[proof]";
-    let out = std::process::Command::new("ffmpeg")
+    let out = placement_ffmpeg()
         .args([
             "-hide_banner",
             "-loglevel",
@@ -247,12 +256,13 @@ fn preview_magnet_export() {
         .unwrap();
     assert!(
         out.status.success(),
-        "{}",
+        "{} {}",
+        out.status,
         String::from_utf8_lossy(&out.stderr)
     );
     use std::io::Write;
     use std::process::Stdio;
-    let mut decoder = std::process::Command::new("ffmpeg")
+    let mut decoder = placement_ffmpeg()
         .args([
             "-loglevel",
             "error",
@@ -272,7 +282,7 @@ fn preview_magnet_export() {
     let writer = std::thread::spawn(move || input.write_all(&out.stdout));
     let decoded = decoder.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
-    assert!(decoded.status.success());
+    assert!(decoded.status.success(), "{}", decoded.status);
     assert_eq!(decoded.stdout.len(), 270 * 480 * 3 * 30);
     for (i, frame) in decoded.stdout.chunks_exact(270 * 480 * 3).enumerate() {
         let pixel = |x: usize, y: usize| &frame[(y * 270 + x) * 3..][..3];
@@ -320,9 +330,9 @@ fn single_output_matches_preview() {
             e.set_placement(0,Some([0.25,0.3,0.6]));
             let ((w,h),_,[x,y,right,bottom])=e.single_layout().unwrap();
             let (graph,_,_)=e.graph(&std::env::temp_dir(),&[]);
-            let out=std::process::Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=white:s=640x360:r=30:d=1",
+            let out=placement_ffmpeg().args(["-v","error","-f","lavfi","-i","color=white:s=640x360:r=30:d=1",
                 "-filter_complex_threads","2","-filter_complex",&graph,"-map","[v]","-frames:v","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]).output().unwrap();
-            assert!(out.status.success(),"{mode} {} {graph}",String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(),"{mode} {shape:?} {} {} {graph}",out.status,String::from_utf8_lossy(&out.stderr));
             assert_eq!(out.stdout.len(),(w*h) as usize);
             let px=|i:i32,j:i32|out.stdout[(j*w as i32+i) as usize];
             let (cx,cy)=((x+right)/2,(y+bottom)/2);

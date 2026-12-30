@@ -23,6 +23,9 @@ mod open;
 mod camera;
 mod undo;
 mod workspace;
+mod favorites;
+use favorites::Favorite;
+mod hints;
 mod transport;
 mod sound;
 mod playback;
@@ -498,6 +501,7 @@ pub struct EditorUi {
     banner_previews: HashMap<usize, BannerPreview>,
     textures: HashMap<String, (TextureHandle, [usize; 2], Arc<RgbaImage>)>,
     tool: usize,
+    guide: favorites::Guide,
     grab: Option<Grab>,
     line_drag: Option<LineDrag>,
     held_caption_rows: Option<caption_rows::Layout>,
@@ -965,6 +969,7 @@ impl EditorUi {
             banner_previews: HashMap::new(),
             textures: HashMap::new(),
             tool: 0,
+            guide: Default::default(),
             grab: None,
             line_drag: None,
             held_caption_rows: None,

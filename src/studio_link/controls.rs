@@ -516,7 +516,7 @@ impl Panel {
                 egui::ComboBox::from_id_salt("my-channel")
                     .truncate()
                     .selected_text(if login.is_empty() {
-                        crate::t("Выбери из отслеживаемых")
+                        crate::t("Каналы с автоклипами")
                     } else {
                         login.as_str()
                     })
@@ -534,7 +534,7 @@ impl Panel {
                     })
                     .response
                     .on_hover_text(if login.is_empty() {
-                        crate::t("Выбери из отслеживаемых")
+                        crate::t("Каналы с автоклипами")
                     } else {
                         login.as_str()
                     });

@@ -328,9 +328,16 @@ pub(crate) fn glass_interval(painter:&egui::Painter, p:&Pal, rail:Rect, kept:Rec
     if !visible(painter,rail) { return; }
     painter.add(Face::Field(0.).shape(painter,p,rail,6.,Optical::default()));
     let cut=rail.intersect(kept);
-    if cut.width()>0.5 {
-        painter.add(Face::Choice(1.).shape(painter,p,cut,5.,Optical::default()));
+    if cut.width() <= 0.5 || !cut.is_positive() { return; }
+    let radius = (cut.height().min(cut.width()) * 0.5).min(5.);
+    if cut.width() > 5. {
+        painter.add(Face::Choice(1.).shape(painter,p,cut,radius,Optical::default()));
     }
+    // The glass texture alone can be almost the same as the rail on a
+    // flat patch of wallpaper. Keep the end handles and markers on top.
+    let fill = p.text.gamma_multiply(if p.dark { 0.37 } else { 0.32 });
+    let line = p.text.gamma_multiply(0.82);
+    painter.rect(cut, radius, fill, Stroke::new(cut.width().min(1.25), line), StrokeKind::Inside);
 }
 
 /// Shared small glass plate for media segments and folder flaps. Clip
@@ -498,6 +505,14 @@ pub(super) fn paint(ui: &Ui, p: &Pal, r: Rect, face: Face, resp: Option<&Respons
     }
     true
 }
+fn selected_mark(surface: &egui::Painter, p: &Pal, bounds: Rect) {
+    let mark = Rect::from_center_size(
+        pos2(bounds.center().x, bounds.bottom() - 2.),
+        vec2((bounds.width() * 0.32).min(26.), 2.),
+    );
+    surface.rect_filled(mark, 1., p.text);
+}
+
 pub(crate) fn choice_face(ui: &Ui, p: &Pal, resp: &Response, r: Rect, on: bool) -> Color32 {
     if p.glass {
         let t =
@@ -506,6 +521,7 @@ pub(crate) fn choice_face(ui: &Ui, p: &Pal, resp: &Response, r: Rect, on: bool) 
         let hit = r.shrink(1.1 * optic.motion[1]);
         ui.painter()
             .add(Face::Choice(t).shape(ui.painter(), p, hit, 14., optic));
+        if on { selected_mark(ui.painter(), p, hit); }
         focus(ui, p, resp, hit);
         p.text
     } else {

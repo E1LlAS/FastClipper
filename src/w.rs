@@ -795,8 +795,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         _ => text,
     };
     match text {
-        "Следить за всеми" => return Some('\u{e220}'),
-        "Не следить" | "Скрыть кнопку OBS" => return Some('\u{e224}'),
+        "Скрыть кнопку OBS" => return Some('\u{e224}'),
         "Собрать клипы зрителей" | "Клипы зрителей у всех" => return Some('\u{e4d6}'),
         "Разобрать запись стрима" => return Some('\u{e792}'),
         "Вставить ссылку на клип" | "Клип по ссылке Twitch или Kick" => return Some('\u{e2e2}'),
@@ -806,7 +805,7 @@ pub fn icon_for(text: &str) -> Option<char> {
             .and_then(|v|v.parse::<u32>().ok()).is_some_and(|n|(1..=120).contains(&n)) => return Some('\u{eae0}'),
         "Показать клипы" => return Some('\u{eae0}'),
         "Скачать клип" => return Some('\u{e20c}'),
-        "Назад" | "К монтажу" | "К моим клипам" | "Назад к настройкам" => return Some('\u{e058}'),
+        "Назад" | "К монтажу" | "К моим клипам" | "Назад к настройкам" | "Свернуть панель стримеров" => return Some('\u{e058}'),
         "Вперёд" => return Some('\u{e06c}'),
         "К дорожкам" => return Some('\u{e466}'),
         "Дополнительно" | "Развернуть" => return Some('\u{e136}'),
@@ -825,7 +824,7 @@ pub fn icon_for(text: &str) -> Option<char> {
     let c = match text {
         // вкладки и разделы
         "Клипы" => '\u{eae0}',
-        "Редактор" | "В редактор" | "Открыть редактор" | "Монтаж файла" | "Продолжить монтаж" => '\u{e3b4}',
+        "Редактор" | "В редактор" | "Открыть редактор" | "Монтаж файла" | "Продолжить монтаж" | "Открыть снова" => '\u{e3b4}',
         "Все" => '\u{e466}',
         "Записи" | "Из записей" | "Показать записи" => '\u{e792}',
         "YouTube" => '\u{e4fc}',
@@ -833,8 +832,10 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Настройки" => '\u{e270}',
         "Сохранение" => '\u{e248}', // FloppyDisk
         "Эфир" => '\u{e0f2}',       // Broadcast
+        "Стримеры" => '\u{e4d6}',
         "Внешний вид" => '\u{e6c8}', // Palette
-        "Нейросети" => '\u{e74e}',
+        "По оценке" => '\u{e444}',
+        "Нейросети" | "Оценка ИИ" | "Оценить с ИИ" | "ИИ" => '\u{e74e}',
         "По ссылке" => '\u{e2e2}',
         "Метки чата" => '\u{e178}',
         "Индекс" | "Расшифровки" | "Добавить в индекс" => '\u{eb50}',
@@ -843,7 +844,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Очередь" => '\u{e6ac}',
         "Поиск" => '\u{e30c}',
         "Разобрать запись" => '\u{e792}',
-        "Применить шаблон" => '\u{e6d6}', // Layout
+        "Применить шаблон" | "Шаблон" => '\u{e6d6}', // Layout
         "На Kick" => '\u{e5de}',
         "Нагрузка" => '\u{e628}',
         "Хранилище" => '\u{e29e}',
@@ -864,7 +865,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Добавить аккаунт" => '\u{e3d4}',
         "Убрать из набора" => '\u{e32a}',
         "Корзина" => '\u{e4a6}',
-        "Подборка" => '\u{e466}',
+        "Подборка" | "Собрать в один ролик" | "Склеить" => '\u{e466}',
         "Сбросить правки" => '\u{e038}',
         "Изменить границы" | "Границы" => '\u{e1d4}',
         "Тепловая карта" | "Построить карту" => '\u{e802}',
@@ -895,7 +896,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         // действия
         "Стоп" | "Остановить" | "Стоп звука" | "Остановить поиск пауз" => '\u{e46c}',
         "Найти паузы" => '\u{e30c}',
-        "Добавить" | "Добавить в слежение" | "Добавить клип" | "Добавить фразу на текущем кадре" | "Вшить" | "Добавить в клип" | "Добавить фразу" => '\u{e3d4}',
+        "Добавить" | "Добавить канал" | "Добавить клип" | "Добавить фразу на текущем кадре" | "Вшить" | "Добавить в клип" | "Добавить фразу" => '\u{e3d4}',
         "Включить все" => '\u{e220}',
         "Выключить все" => '\u{e224}',
         "На Twitch" => '\u{e5ce}',
@@ -912,13 +913,13 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Перезапустить" => '\u{e094}',
         "Выбрать все" => '\u{eadc}', // ListChecks
         "Очистить все" | "Убрать все" => '\u{ec54}',
-        "Открыть" | "Смотреть" | "Запустить" => '\u{e3d0}',
+        "Открыть" | "Открыть во вкладках" | "Смотреть" | "Запустить" => '\u{e3d0}',
         "Сохранить клип" | "Сохранить как пресет" | "Сохранить как шаблон" => '\u{e248}',
         "Показать в папке сохранённый клип" | "Показать в папке" => '\u{e256}',
         "Добавить стримеров в онлайне" => '\u{e0f2}',
         "Пауза" => '\u{e39e}',
         "В проводнике" | "В папке" | "Открыть папку" | "Показать JPG" | "Показать файл" => '\u{e256}',
-        "Рабочий стол" | "На стол" => '\u{e560}',
+        "Рабочий стол" | "На стол" | "На стол FastClipper" => '\u{e560}',
         "Папка" | "Папка шрифтов" => '\u{e24a}',
         "Источник" => '\u{e5de}',
         "Описание" => '\u{e23a}',
@@ -1502,6 +1503,21 @@ pub fn button_compact(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, compact: boo
     }
 }
 
+/// Reuse the text and shortcut of an existing action while distinguishing
+/// the destination (e.g. editor tabs rather than video playback).
+pub(crate) fn destination_button(ui: &mut Ui, p: &Pal, label: &str, destination: &str, kind: Kind, compact: bool) -> Response {
+    let Some(icon) = icon_for(destination) else { return button_compact(ui, p, label, kind, compact) };
+    let width = if compact { CTL_H + 4. } else { button_width(ui,label) };
+    let (rect,resp) = ui.allocate_exact_size(vec2(width,CTL_H),Sense::click());
+    if compact {
+        paint_button_glyph(ui,p,rect,&resp,(&icon.to_string(),label),kind,true,None);
+        resp.on_hover_text(crate::t(label))
+    } else {
+        paint_button_glyph(ui,p,rect,&resp,(label,label),kind,true,Some(icon));
+        resp
+    }
+}
+
 /// Centre caller-drawn contents on the same optical surface as the button.
 /// The stable response rectangle remains the hit target and popup anchor.
 pub(crate) fn painted_rect(ui: &Ui, p: &Pal, resp: &Response, r: Rect) -> Rect {
@@ -1664,6 +1680,8 @@ fn paint_button_glyph(
     }
     #[cfg(test)]
     remember_button(ui,label,rect);
+    #[cfg(debug_assertions)]
+    crate::selftest::usability::track(ui.ctx(), label, rect);
     let state = if enabled {
         Some((resp.id, resp.hovered() || resp.has_focus()))
     } else {
@@ -1837,6 +1855,18 @@ fn seg_row(
     for (i, w) in widths.iter().enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(*w, rect.height() - 6.0));
         let resp = ui.interact(r, id.with(i), Sense::click());
+        if stationary {
+            let hint = match items[i] {
+                "Клипы" => Some("Мои клипы и черновики"),
+                "Записи" => Some("Записи эфиров"),
+                "Рабочий стол" => Some("Папки и ярлыки внутри FastClipper"),
+                "Видео" => Some("Видео с компьютера и сайтов"),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                resp.clone().on_hover_text(crate::t(hint));
+            }
+        }
         if scroll_focused && resp.gained_focus() {
             resp.scroll_to_me(Some(egui::Align::Center));
         }
@@ -2136,8 +2166,17 @@ pub fn input_ex(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, width: f32,
 }
 
 pub(crate) fn singleline_field(ui: &mut Ui, p: &Pal, enabled: bool, input: egui::TextEdit<'_>) -> Response {
-    // Match adjacent button captions without changing the line's height or hit area.
-    let margin = egui::Margin { left: 10, right: 10, top: 4, bottom: 8 };
+    // TextEdit centres its line box, while buttons centre the visible ink.
+    // The difference changes with the active UI face and pixel scale. Keep
+    // the total vertical padding fixed so neither the caret nor the hit area
+    // changes when the placeholder gives way to text.
+    let paint = ui.painter();
+    let regular = paint.layout_no_wrap("H".into(), f(T_TEXT), Color32::WHITE);
+    let bold = paint.layout_no_wrap("H".into(), fb(T_TEXT), Color32::WHITE);
+    let shift = (regular.size().y * 0.5 + label_top(paint, &bold, 0.)
+        + bold.mesh_bounds.center().y - regular.mesh_bounds.center().y)
+        .round_ties_even().clamp(-4., 4.) as i8;
+    let margin = egui::Margin { left: 10, right: 10, top: 6 + shift, bottom: 6 - shift };
     let input = input.min_size(vec2(0., CTL_H)).align(egui::Align2::LEFT_CENTER);
     add_edit_field(ui, p, enabled, input, margin)
 }
@@ -3048,20 +3087,25 @@ mod feature_controls_tests {
     #[test]
     fn winter_search_hint_and_value_align_with_button_ink() {
         for theme in ["ny", "ny_dark"] {
-            let ctx = egui::Context::default();
-            setup_fonts(&ctx);
-            let p = palette(theme);
-            apply_style(&ctx, &p);
-            // Identical capitals let us compare visible ink without descenders.
-            for mut value in [String::new(), "HH".to_owned()] {
-                let out = frame(&ctx, vec![], |ui| {
-                    input_row(ui, &p, &mut value, "HH", |ui| {
-                        button(ui, &p, "HH", Kind::Accent);
-                    });
-                });
-                let ink = labels(&out, "HH");
-                assert_eq!(ink.len(), 2, "{theme} {value:?}");
-                assert!((ink[0].y - ink[1].y).abs() <= 1., "{theme} {value:?} {ink:?}");
+            for selection in ["auto", "segoe", "arial", "bahn", "builtin"] {
+                let ctx = egui::Context::default();
+                ui_fonts::setup(&ctx, selection);
+                let p = palette(theme);
+                apply_style(&ctx, &p);
+                for scale in [1., 1.25, 1.5, 2.] {
+                    ctx.set_pixels_per_point(scale);
+                    // Identical capitals let us compare visible ink without descenders.
+                    for mut value in [String::new(), "HH".to_owned()] {
+                        let out = frame(&ctx, vec![], |ui| {
+                            input_row(ui, &p, &mut value, "HH", |ui| {
+                                button(ui, &p, "HH", Kind::Accent);
+                            });
+                        });
+                        let ink = labels(&out, "HH");
+                        assert_eq!(ink.len(), 2, "{theme} {value:?}");
+                        assert!((ink[0].y - ink[1].y).abs() <= 1., "{theme} {selection} {scale} {value:?} {ink:?}");
+                    }
+                }
             }
         }
     }

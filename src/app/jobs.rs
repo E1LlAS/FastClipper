@@ -202,14 +202,21 @@ impl App {
                     self.logs.drain(..self.logs.len() - 500);
                 }
             }
-            Event::Progress(t, v) => {
-                self.status = friendly(t);
-                self.progress = v;
+            Event::Progress(stage) => {
+                self.progress = stage.overall;
+                if let Some(data) = stage.download {
+                    self.status.clear();
+                    self.transfer = Some((stage.label, data));
+                } else {
+                    self.status = friendly(stage.label);
+                    self.transfer = None;
+                }
             }
             Event::Busy(busy) => {
                 self.busy = busy;
                 if !busy {
                     self.progress = 0.0;
+                    self.transfer = None;
                 }
             }
             Event::ClipJobFinished(report) => self.show_clip_report(report),

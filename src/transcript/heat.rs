@@ -152,7 +152,7 @@ pub fn analyze(
             expected = Some(v.length as f64);
             }
         let audio = if cfg.use_audio || source.local_file().is_some() || expected.is_none() {
-            super::audio_source(engine, &source, &tmp.0, &|stage, p| task.report(stage, p))
+            super::audio_source(engine, &source, &tmp.0, expected, &|step| task.update(step))
         } else {
             Err(crate::t("Анализ звука выключен.").into())
         };
@@ -517,7 +517,7 @@ impl Map {
             (t, marks)
         };
         let signal = self.data.points[t].signals(self.layers);
-        (self.scores[t], signal.reason(), marks)
+        (self.scores[t], signal.rated(&self.weights).1, marks)
     }
     fn timeline(&mut self, ui: &mut Ui, p: &Pal, pad: (u32, u32), enabled: bool) -> Option<Action> {
         let mut action = None;

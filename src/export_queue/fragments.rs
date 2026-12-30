@@ -200,8 +200,8 @@ pub(crate) fn render(e:&Edit,out:&Path,work:&Workspace,progress:&Progress) -> Re
     }
     args.extend(["-map","0:v:0","-c:v","copy"].map(String::from));
     if e.has_audio {
-        args.extend(["-map".into(),format!("1:a:{}",e.audio_track.unwrap_or(0)),
-            "-c:a".into(),"aac".into(),"-b:a".into(),"192k".into()]);
+        args.extend(["-map".into(),format!("1:a:{}",e.audio_track.unwrap_or(0))]);
+        args.extend(ff::EXPORT_AAC.map(String::from));
         if (e.volume-1.).abs()>0.01 {
             args.extend(["-af".into(),format!("volume={:.2}",e.volume.clamp(0.,3.))]);
         }

@@ -1,28 +1,60 @@
-# FastClipper 1.1.1.3 for Windows
+# FastClipper 1.1.2 for Windows
 
 [Home](../README.en.md) · [Speech models](speech.en.md) · [Русский](guide.md)
 
 ## Make your first clip
 
-1. Download [FastClipper.exe](https://github.com/E1LlAS/FastClipper/releases/latest/download/FastClipper.exe), launch it, choose **English** and pick a folder for your videos. You can skip the streamer name. Click **Get started**.
+1. Launch **FastClipper.exe** and choose **English**. If video tools are missing, click **Download and start**. The download size takes installed components into account. FastClipper opens when verification finishes. If everything is ready, click **Get started**. To install later, choose **Continue without downloading**.
 2. On the **New clip** screen, click **Open file** and choose a video. If your library already has clips, go to **Video → Videos and files → Choose file**.
-3. Choose **Full recording → Open in editor**. Set the start and end points. To remove part of the middle, hover over **Cut section** to preview the range on the timeline, then click. Use **Restore cut** to bring it back.
-4. Click **Export MP4**. The arrow beside it changes the file format. You can edit another clip during export. Open **Queue** at the top and click **Show in folder** on the completed job.
+3. Choose **Full recording → Open in editor**. Move the playhead to the first frame and click **Set start**. Move it to the end of the clip and click **Set end**. To remove part of the middle, hover over **Cut section** to preview the range on the timeline, then click. Use **Restore cut** to bring it back.
+4. Click **Export MP4**. Choose a format and quality, then check the estimated size and folder. **Edit** changes the folder for this export only. Open **More options** to set the resolution or save two versions. Confirm the export. When the video is ready, open **Queue** and click **Show in folder**.
 
 To change languages later, go to **Settings → Appearance → Interface language**.
 
-If Windows reports a missing `MSVCP140.dll` or `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). Select **Download video tools** during setup or under **Settings → App**. If you opened a file before installing FFmpeg, click **Download FFmpeg** in that dialog, then select **Retry import** or **Open in editor**.
+If Windows reports a missing `MSVCP140.dll` or `VCRUNTIME140.dll`, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). To install video tools later, go to **Settings → App → Download video tools**.
 
 ## Where to start with a link
 
-| Source | First step |
+Paste a link on the **New clip** screen or under **Clips** or **Recordings**. If the field is hidden, click **From URL** or press Ctrl+V while no other text field has focus. Check the action and confirm with the button or Enter.
+
+| Source | Action |
 | --- | --- |
-| YouTube or another supported video site | Paste the link in **Video → Videos and files** and click **Analyze video**. For YouTube, you can also enter a title and click **Find on YouTube**. |
-| Past Twitch or Kick stream | Open **Recordings**, choose a stream, then select **Highlights → Find highlights**. |
-| Existing Twitch or Kick clip | Choose **Twitch or Kick clip URL** on the **New clip** screen. |
-| Live channel | Choose **Monitor stream** on the **New clip** screen. Set up chat, audio and voice triggers in **Settings → Live**. |
+| Twitch or Kick clip | **Download clip** adds it to **Originals**. |
+| Past Twitch or Kick stream | **Open recording** opens the analysis dialog. |
+| Twitch, Kick or YouTube channel | **Add channel** opens the channel settings. Auto clips start once you confirm. |
+| YouTube or another supported video site | **Open video** starts processing the link. To search by title, go to **Video → Videos and files**. |
+
+## How to save live highlights
+
+On the **New clip** screen, choose **Auto clips from streams**. Enter a username, select one or more platforms and click **Add**. Paste a channel link to detect the platform automatically. Choose what triggers a clip, such as a voice command or a burst of chat activity.
+
+Under **Streamers**, use the switch next to a channel to turn auto clips on or off. **Waiting for stream** means setup is complete and the channel is offline. With auto clips off, FastClipper still checks whether the channel is live and shows its viewer count. Your existing clips stay in the library.
+
+## How much is left to download?
+
+The progress bar shows how much of a recording or its audio has downloaded and how much is left. Each counter switches to gigabytes at 1 GB. For example, “Downloaded 4.25 GB · 86 MB left”. The percentage covers this download. File checks, transcription and editing are separate steps.
+
+The ≈ symbol marks an estimate based on available stream data. It can change during the download. If the total size is unknown, FastClipper shows the available measurements. Separate video and audio tracks count towards one download.
+
+## Browse and select clips
+
+Hover over the thumbnail of a local clip to start a muted preview. Adjust the volume at the bottom or click the speaker to mute it. Each new clip starts muted. In list view, move from the thumbnail into the preview window.
+
+**Initial** marks a clip’s first score. After an AI review, the label changes to **AI score**. The label appears to the right of the number in list view and to the left on cards. Click the score to see both ratings. Older clips show only the information saved at the time.
+
+Click **By score** to put the highest scores first. Click it again to restore the order in which you added the clips.
+
+**To FastClipper desktop** adds a shortcut to **Desktop** inside the app. Click **Show in Explorer** or **Show in folder** to locate the video file on your PC.
+
+To make room for more clips, collapse the streamer panel with the arrow beside its heading. Click **Streamers** to bring it back.
+
+In a narrow window with no channels, click **Streamers** at the top to add your first channel. Use the grid and list icons to change views. Three dots in place of a thumbnail mean the frame is loading.
+
+Click a clip to see its details or double-click to edit it. To select several clips, click the circles on their thumbnails or hold Ctrl while clicking clips. **Open in tabs** gives each clip its own editor tab. In a narrow window this button reads **Open**. **Combine into one video** joins the clips. **Apply template** applies common settings to the selection.
 
 ## Resume an edit
+
+**Continue editing** returns to the latest project with a draft. **Recent projects** lists up to five recent videos and links to the full history. In the editor, click the **Favorites** star to pin up to four tools. You can dismiss first-use tips with the close button.
 
 Open **In progress** under **Clips** or **Video** to find drafts with separate tracks. **History** lists the videos you’ve opened in the editor.
 

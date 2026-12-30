@@ -6,6 +6,22 @@ const LENGTHS: [&str; 4] = ["30 с", "1 мин", "2 мин", "5 мин"];
 const FORMATS: [&str; 3] = ["9:16", "16:9", "Оба"];
 const QUALITY: [&str; 4] = ["480p", "720p", "1080p", "2K"];
 
+// Before a VOD is looked up, its fallback title already contains the localized
+// source. Keep that title for queued work, but only show the source once.
+fn show_source_label(label: &str, title: &str) -> bool {
+    !title.strip_prefix(label).is_some_and(|rest| rest.is_empty() || rest.starts_with(" · "))
+}
+
+#[test]
+fn recording_source_appears_once_for_pasted_links_and_named_recordings() {
+    assert!(!show_source_label("Запись Twitch", "Запись Twitch · 123456789"));
+    assert!(!show_source_label("Twitch recording", "Twitch recording · 123456789"));
+    assert!(!show_source_label("Запись Kick", "Запись Kick"));
+    assert!(show_source_label("Запись Twitch", "Запись TwitchCon"));
+    assert!(show_source_label("Запись Twitch", "Вечерний эфир"));
+    assert!(show_source_label("Запись Kick", ""));
+}
+
 // Keep the values on one axis. Stack every label above its control if a
 // longer translation or a wider font leaves too little room for any row.
 fn recording_label_width(ui: &Ui, mode: usize, online: bool) -> f32 {
@@ -306,10 +322,11 @@ impl App {
                                 _ => 25,
                             } * n
                                 * d.top;
+                            let size = crate::transfer::size(mb as u64 * 1_000_000);
                             let min = ((n * d.top * 5) as f32 / 60.0).ceil().max(1.0) as u32;
                             ui.label(
                                 egui::RichText::new(crate::tf!(
-                                    "На время проверки понадобится около {mb} МБ · ≈ {min} мин"
+                                    "На время проверки понадобится около {size} · ≈ {min} мин"
                                 ))
                                 .font(w::f(w::T_HINT))
                                 .color(p.muted),
@@ -445,7 +462,9 @@ impl App {
                 RecordingSource::FileOrUrl(_) => crate::t("Файл"),
             };
             ui.horizontal(|ui| {
-                w::label(ui, p, source_label, w::T_HINT, true);
+                if show_source_label(source_label, &d.title) {
+                    w::label(ui, p, source_label, w::T_HINT, true);
+                }
                 let duration = d.duration.map(fmt_len);
                 let reserve = duration.as_ref().map_or(0., |s| {
                     ui.painter().layout_no_wrap(s.clone(), w::f(w::T_HINT), p.muted).size().x.ceil()

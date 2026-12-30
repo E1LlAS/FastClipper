@@ -200,6 +200,11 @@ pub struct Config {
     pub yt_chat: bool,
     pub yt_chat_rect: Option<[f32; 4]>,
     pub editor_scale: f32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub editor_favorites: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub editor_tips_seen: std::collections::BTreeSet<String>,
+    pub streamers_collapsed: bool,
     /// Границы своего клипа подстраиваются под звук: начало с начала фразы, конец когда реакция стихла.
     pub context: bool,
     /// Пользователь уже выбрал, где лежит папка FastClipper (спрашиваем один раз при первом запуске).
@@ -288,6 +293,9 @@ impl Default for Config {
             ui_layout: "classic".into(),
             ui_font: "auto".into(),
             imported_ui_fonts: vec![],
+            editor_favorites: vec![],
+            editor_tips_seen: Default::default(),
+            streamers_collapsed: false,
             yt_chat: false,
             yt_chat_rect: None,
             editor_scale: 1.0,
@@ -314,6 +322,24 @@ impl Default for Config {
             rest: Map::new(),
         }
     }
+}
+
+#[test]
+fn clip_library_and_editor_options_survive_a_profile_upgrade() {
+    let path = Path::new("editor-options-test.json");
+    let mut cfg = Config::decode(serde_json::json!({"theme":"ny_dark","extension_key":73}), path);
+    assert!(!cfg.streamers_collapsed);
+    assert!(cfg.editor_favorites.is_empty() && cfg.editor_tips_seen.is_empty());
+    cfg.editor_favorites = vec!["captions".into(), "frames".into()];
+    cfg.editor_tips_seen.insert("sound".into());
+    cfg.streamers_collapsed = true;
+    let reloaded = Config::decode(serde_json::to_value(cfg).unwrap(), path);
+    assert_eq!(reloaded.editor_favorites, ["captions", "frames"]);
+    assert_eq!(reloaded.editor_tips_seen.len(), 1);
+    assert!(reloaded.editor_tips_seen.contains("sound"));
+    assert!(reloaded.streamers_collapsed);
+    assert_eq!(reloaded.theme, "ny_dark");
+    assert_eq!(reloaded.rest["extension_key"], 73);
 }
 
 #[test]
@@ -2156,7 +2182,7 @@ impl ExportFormat {
 
 #[cfg(test)]
 pub fn new_edit_path(root: &Path, login: &str, stem: &str, format: ExportFormat) -> Result<PathBuf, String> {
-    new_edit_path_reserved(root, login, stem, format, "", |_| false)
+    new_edit_path_reserved(&edit_directory(root, login)?, login, stem, format, "", |_| false)
 }
 
 /// Resolve the same per-channel directory during export and crash recovery.
@@ -2170,9 +2196,8 @@ pub(crate) fn edit_directory(root:&Path,login:&str) -> Result<PathBuf,String> {
 }
 
 /// The queue also reserves the description path across simultaneous formats.
-pub(crate) fn new_edit_path_reserved(root: &Path, login: &str, stem: &str, format: ExportFormat, aspect:&'static str, reserved: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
-    let dir = edit_directory(root,login)?;
-    std::fs::create_dir_all(&dir).map_err(|e|crate::tf!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
+pub(crate) fn new_edit_path_reserved(dir: &Path, login: &str, stem: &str, format: ExportFormat, aspect:&'static str, reserved: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e|crate::tf!("не удалось создать папку экспорта. {}", disk_hint(&e)))?;
     let max = 250usize.saturating_sub(dir.to_string_lossy().encode_utf16().count()+16);
     let stem = shortened(&layout::named(login,stem),max.saturating_sub(aspect.len()));
     for n in 1..=99_999 {

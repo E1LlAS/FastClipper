@@ -117,7 +117,7 @@ fn overlapping_imports_drag_without_jumping_or_resizing_other_cues() {
     assert!(ed.e.subs[0].t0 <= ed.e.subs[1].t0);
 }
 
-fn test_editor() -> EditorUi {
+pub(super) fn test_editor() -> EditorUi {
     let ctx = egui::Context::default();
     w::setup_fonts(&ctx);
     let store = Arc::new(std::sync::Mutex::new(store::Store {
@@ -179,6 +179,145 @@ fn click(ed: &mut EditorUi, width: f32, at: Pos2) -> egui::FullOutput {
     };
     frame(ed, width, vec![Input::PointerMoved(at), button(true)]);
     frame(ed, width, vec![Input::PointerMoved(at), button(false)])
+}
+
+#[test]
+fn favorite_actions_are_fully_visible_after_opening_and_resizing() {
+    for (width, keys) in [
+        (1024., vec![]),
+        (1360., vec!["frames"]),
+        (1024., vec!["frames", "text", "captions", "media"]),
+        (1360., vec!["text", "captions", "media", "image"]),
+    ] {
+        let mut ed = test_editor();
+        let ctx = ed.ctx.clone();
+        ed.store.lock().unwrap().cfg.editor_favorites =
+            keys.into_iter().map(str::to_owned).collect();
+        frame(&mut ed, width, vec![]);
+        let trigger = w::test_button_rect(&ctx, "Избранные инструменты").unwrap();
+        click(&mut ed, width, trigger.center());
+        for w in [width, 1024., 1360.] {
+            frame(&mut ed, w, vec![]);
+            frame(&mut ed, w, vec![]);
+            let rect = w::test_button_rect(&ctx, "Выбрать инструменты").unwrap();
+            assert!(rect.height() >= crate::w::CTL_H - 0.5, "clipped at {w} {rect:?}");
+            assert!(rect.left() >= 0. && rect.right() <= w, "outside {w} {rect:?}");
+        }
+        let choose = w::test_button_rect(&ctx, "Выбрать инструменты").unwrap();
+        click(&mut ed, 1360., choose.center());
+        frame(&mut ed, 1360., vec![]);
+        assert!(w::test_button_rect(&ctx, "Готово").is_some());
+        assert!(w::test_button_rect(&ctx, "Выбрать инструменты").is_none());
+    }
+}
+
+#[test]
+fn favorite_tools_add_remove_and_reopen_from_the_title_or_toolbar() {
+    for width in [320., 680., 820., 1240.] {
+        let mut ed = test_editor();
+        let ctx = ed.ctx.clone();
+        let target = |label: &str| {
+            let rect = w::test_button_rect(&ctx, label).unwrap_or_else(|| panic!("missing {label} at {width}"));
+            assert!(rect.left() >= 0. && rect.right() <= width && rect.width() >= 24., "{rect:?}");
+            rect.center()
+        };
+        frame(&mut ed, width, vec![]);
+        let history = ed.undo.len();
+        click(&mut ed, width, target("Избранные инструменты"));
+        frame(&mut ed, width, vec![]);
+        click(&mut ed, width, target("Добавить «Рамки»"));
+        assert_eq!(ed.store.lock().unwrap().cfg.editor_favorites, ["frames"]);
+        assert!(ed.take_preferences_changed());
+        assert!(!ed.take_preferences_changed());
+        frame(&mut ed, width, vec![]);
+        click(&mut ed, width, target("Убрать «Рамки» из избранного"));
+        assert!(ed.store.lock().unwrap().cfg.editor_favorites.is_empty());
+        assert!(ed.take_preferences_changed());
+        assert_eq!(ed.undo.len(), history);
+    }
+}
+
+#[test]
+fn favorite_menu_activates_from_the_keyboard_and_escape_only_closes_the_menu() {
+    let mut ed = test_editor();
+    let ctx = ed.ctx.clone();
+    let width = 1240.;
+    ed.set_tracks_expanded(true);
+    let key = |key| vec![Input::Key {
+        key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }];
+    frame(&mut ed, width, vec![]);
+    let opener = ed.guide.buttons[0];
+    ctx.memory_mut(|m| m.request_focus(opener));
+    frame(&mut ed, width, key(egui::Key::Space));
+    frame(&mut ed, width, vec![]);
+    assert!(egui::Popup::is_any_open(&ctx));
+    assert!(!ed.watching() && ed.store.lock().unwrap().cfg.editor_favorites.is_empty());
+    frame(&mut ed, width, key(egui::Key::Enter));
+    assert_eq!(ed.store.lock().unwrap().cfg.editor_favorites, ["frames"]);
+    frame(&mut ed, width, key(egui::Key::Escape));
+    frame(&mut ed, width, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(opener));
+    assert!(ed.tracks_expanded);
+}
+
+#[test]
+fn favorite_picker_reaches_another_tool_in_a_narrow_window_in_both_languages() {
+    use crate::i18n::{self, Language};
+    for language in [Language::Ru, Language::En] {
+        i18n::set(language);
+        let width = 320.;
+        let mut ed = test_editor();
+        let ctx = ed.ctx.clone();
+        let press = |ed: &mut EditorUi, key: &str| {
+            frame(ed, width, vec![]);
+            let rect = w::test_button_rect(&ctx, key).unwrap_or_else(|| panic!("missing {key} in {language:?}"));
+            assert!(rect.left() >= 0. && rect.right() <= width && rect.width() >= 24., "{rect:?}");
+            click(ed, width, rect.center());
+        };
+        press(&mut ed, crate::t("Избранные инструменты"));
+        press(&mut ed, "Выбрать инструменты");
+        let picker = frame(&mut ed, width, vec![]);
+        let item = locate(&picker.shapes, crate::t("Надписи")).expect("visible second checkbox");
+        click(&mut ed, width, item);
+        assert_eq!(ed.store.lock().unwrap().cfg.editor_favorites, ["text"]);
+        press(&mut ed, "Готово");
+        press(&mut ed, crate::t("Избранные инструменты"));
+        press(&mut ed, crate::t("Надписи"));
+        assert_eq!((ed.tool, ed.narrow_page), (1, 1));
+        assert!(ed.e.texts.is_empty());
+    }
+    i18n::set(Language::Ru);
+}
+
+#[test]
+fn favorite_nested_tool_reveals_the_existing_inspector_in_every_layout() {
+    for width in [460., 820., 1240.] {
+        let mut ed = test_editor();
+        ed.store.lock().unwrap().cfg.editor_favorites = vec!["subtitle_style".into()];
+        ed.narrow_page = 2;
+        ed.tracks_sidebar_tab = 1;
+        ed.tracks_sidebar = false;
+        ed.output_options = true;
+        ed.preview_mode(Some(0));
+        let original = draft_stamp(&ed.e, &ed.desc);
+        frame(&mut ed, width, vec![]);
+        if width < EDITOR_REFLOW_WIDTH {
+            let menu = w::test_button_rect(&ed.ctx, "Избранные инструменты").unwrap().center();
+            click(&mut ed, width, menu);
+            frame(&mut ed, width, vec![]);
+        }
+        let shortcut = w::test_button_rect(&ed.ctx, "Вид субтитров").unwrap().center();
+        click(&mut ed, width, shortcut);
+        frame(&mut ed, width, vec![]);
+        assert_eq!(ed.tool, 2);
+        assert!(ed.sub_style_open && !ed.output_options && ed.tracks_sidebar);
+        assert_eq!(ed.tracks_sidebar_tab, 0);
+        assert_eq!(ed.narrow_page, 1);
+        assert_eq!(ed.large_preview, (width >= EDITOR_REFLOW_WIDTH).then_some(1));
+        assert_eq!(original, draft_stamp(&ed.e, &ed.desc));
+    }
 }
 
 #[test]
@@ -284,6 +423,30 @@ fn inline_board_has_one_view_local_history_and_safe_escape() {
     click(&mut ed, 680., close);
     assert!(!ed.on_board());
     assert_eq!(ed.undo.len(), original);
+}
+
+#[test]
+fn transport_preserves_trim_and_insert_labels_when_widened_in_both_languages() {
+    use crate::i18n::{self, Language};
+    for language in [Language::Ru, Language::En] {
+        i18n::set(language);
+        let mut ed = test_editor();
+        ed.e.has_audio = true;
+        // Include both sides of the old one-line breakpoint and a full HD window.
+        for width in [1024., 1100., 1280., 1366., 1440., 1536., 1600., 1920., 1024.] {
+            let view = frame(&mut ed, width, vec![]);
+            let mut labels = Vec::new();
+            for label in ["Начало здесь", "Конец здесь", "Разделить", "Вставить видео", "Звук", "Ещё"] {
+                let at = locate(&view.shapes, crate::t(label))
+                    .unwrap_or_else(|| panic!("missing {label} at {width}, {language:?}"));
+                assert!(at.x >= 0. && at.x < width && at.y < 620., "{label} {at:?}");
+                labels.push(at);
+            }
+            assert!(labels[0].x < labels[1].x && (labels[0].y - labels[1].y).abs() <= 1.);
+            assert!(labels[2].x < labels[3].x && (labels[2].y - labels[3].y).abs() <= 1.);
+        }
+    }
+    i18n::set(Language::Ru);
 }
 
 #[test]

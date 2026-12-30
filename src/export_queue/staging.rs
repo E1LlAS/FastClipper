@@ -217,9 +217,7 @@ pub(super) fn recover(root: &Path, row: &Record) -> io::Result<()> {
     let Ok((saved, _)) = render::Stored::load(&folder, row) else {
         return Ok(());
     };
-    let Ok(destination) =
-        store::edit_directory(&saved.request.directory, &saved.request.clip.login)
-    else {
+    let Ok(destination) = saved.request.output_folder() else {
         return Ok(());
     };
     if out

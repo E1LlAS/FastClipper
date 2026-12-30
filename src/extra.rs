@@ -1,5 +1,6 @@
 //! Описания клипов, YouTube (через yt-dlp), стоковые видео.
 use crate::ff;
+use crate::transfer::{Download, ytdlp as meter};
 use crate::store::tools_dir;
 use crate::twitch::{self, R};
 use std::time::Duration;
@@ -130,8 +131,9 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Запускает yt-dlp. Строки прогресса «PROG done/total» уходят в progress, остальное собирается в ответ.
-fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f64)) -> R<String> {
+/// Formatting of metadata-only requests stays unchanged. For media the same
+/// process supplies its chosen tracks as well as cumulative byte counters.
+fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: Option<&mut dyn FnMut(Download)>) -> R<String> {
     let cancelled = || stop.is_some_and(|s| s.load(Ordering::Acquire));
     if cancelled() { return Err("остановлено".into()); }
     #[cfg(fc_creator)]
@@ -153,7 +155,11 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
     }
     // без этих пределов yt-dlp при закрытом или молчащем сервере ждал по пять минут на каждую попытку
     c.args(["--socket-timeout", "20", "--retries", "2", "--fragment-retries", "3", "--extractor-retries", "1"]);
-    c.args(["--no-warnings", "--no-playlist", "--newline", "--progress-template", "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s"]);
+    c.args(["--no-warnings", "--no-playlist", "--newline"]);
+    if let Some(update) = progress.as_mut() {
+        update(Download::default());
+        c.args(["--no-simulate", "--progress", "--print", meter::PLAN, "--progress-template", meter::BYTES]);
+    }
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if cancelled() { return Err("остановлено".into()); }
     let mut child = ff::spawn_owned(&mut c).map_err(|e| crate::tf!("yt-dlp не запустился: {e}"))?;
@@ -208,15 +214,21 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: impl FnMut(f6
             }
         });
         if let Some(so) = so {
+            let mut meter = meter::Meter::default();
+            let mut sent = None::<std::time::Instant>;
             for line in BufReader::new(so).split(10).map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line).trim_end().to_string();
                 last.store(t0.elapsed().as_secs(), Ordering::Relaxed);
-                if let Some(rest) = line.strip_prefix("PROG ") {
-                    let mut it = rest.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(0.0));
-                    if let (Some(a), Some(b)) = (it.next(), it.next())
-                        && b > 0.0 {
-                        progress((a / b).min(1.0));
-                        }
+                if let Some(update) = progress.as_mut() {
+                    if let Some(plan) = line.strip_prefix("FC_PLAN ") {
+                        if let Some(snapshot) = meter.plan(plan) { update(snapshot); }
+                        sent = None;
+                    } else if let Some(data) = line.strip_prefix("FC_BYTES ")
+                        && let Some(snapshot) = meter.bytes(data)
+                        && (data.starts_with("finished ") || sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(125))) {
+                        update(snapshot);
+                        sent = Some(std::time::Instant::now());
+                    }
                 } else {
                     out.push_str(&line);
                     out.push(char::from(10));
@@ -291,7 +303,7 @@ pub fn yt_search(q: &str, count: u32) -> R<Vec<YtVideo>> {
 
 pub fn yt_search_with_stop(q: &str, count: u32, stop: Option<&AtomicBool>) -> R<Vec<YtVideo>> {
     if cfg!(fc_creator) { return Err(crate::youtube_live::import_disabled().into()); }
-    let out = ytdlp(&["--flat-playlist".into(), "-J".into(), format!("ytsearch{count}:{q}")], stop, |_| {})?;
+    let out = ytdlp(&["--flat-playlist".into(), "-J".into(), format!("ytsearch{count}:{q}")], stop, None)?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     Ok(d["entries"].as_array().cloned().unwrap_or_default().iter().filter(|e| e["id"].is_string()).map(|e| {
         let mut v = yv(e);
@@ -302,7 +314,7 @@ pub fn yt_search_with_stop(q: &str, count: u32, stop: Option<&AtomicBool>) -> R<
 
 pub fn yt_preview_info(id: &str, stop: &AtomicBool) -> R<YtVideo> {
     let url = format!("https://www.youtube.com/watch?v={id}");
-    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--ignore-no-formats-error".into(), "--".into(), url], Some(stop), |_| {})?;
+    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--ignore-no-formats-error".into(), "--".into(), url], Some(stop), None)?;
     let data: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     let video = yv(&data);
     if video.id != id || video.title.is_empty() { return Err(crate::t("YouTube не вернул данные ролика.").into()); }
@@ -314,7 +326,7 @@ pub fn yt_info(url: &str) -> R<YtVideo> {
 }
 
 pub fn yt_info_with_stop(url: &str, stop: &AtomicBool) -> R<YtVideo> {
-    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--".into(), url.into()], Some(stop), |_| {})?;
+    let out = ytdlp(&["-J".into(), "--skip-download".into(), "--".into(), url.into()], Some(stop), None)?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
     let mut video = yv(&d);
     if cfg!(fc_creator) {
@@ -337,19 +349,19 @@ fn find_out(folder: &Path, stem: &str) -> Option<PathBuf> {
 }
 
 /// Скачивает только звук для разбора.
-pub fn yt_audio(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
-    ytdlp(&["-f".into(), "ba[abr<=80]/ba/worstaudio/b".into(), "-o".into(), folder.join("audio.%(ext)s").to_string_lossy().into(), "--".into(), url.into()], Some(stop), progress)?;
+pub fn yt_audio(url: &str, folder: &Path, stop: &AtomicBool, mut progress: impl FnMut(Download)) -> R<PathBuf> {
+    ytdlp(&["-f".into(), "ba[abr<=80]/ba/worstaudio/b".into(), "-o".into(), folder.join("audio.%(ext)s").to_string_lossy().into(), "--".into(), url.into()], Some(stop), Some(&mut progress))?;
     find_out(folder, "audio").ok_or(crate::t("звук не скачался").into())
 }
 
-/// Скачивает ролик в низком качестве без звука: нужен только чтобы следить за чатом на картинке.
-pub fn yt_video_low(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
-    ytdlp(&["-f".into(), "bv*[height<=480][height>=240]/bv*[height<=720]/b[height<=480]/b".into(), "-o".into(), folder.join("low.%(ext)s").to_string_lossy().into(), "--".into(), url.into()], Some(stop), progress)?;
+/// Скачивает ролик в низком качестве без звука: нужен только для анализа чата в кадре.
+pub fn yt_video_low(url: &str, folder: &Path, stop: &AtomicBool, mut progress: impl FnMut(Download)) -> R<PathBuf> {
+    ytdlp(&["-f".into(), "bv*[height<=480][height>=240]/bv*[height<=720]/b[height<=480]/b".into(), "-o".into(), folder.join("low.%(ext)s").to_string_lossy().into(), "--".into(), url.into()], Some(stop), Some(&mut progress))?;
     find_out(folder, "low").ok_or(crate::t("видео не скачалось").into())
 }
 
 /// Фильм или серия по ссылке с любого сайта, который понимает yt-dlp: лёгкая копия со звуком для разбора.
-pub fn movie_low(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
+pub fn movie_low(url: &str, folder: &Path, stop: &AtomicBool, mut progress: impl FnMut(Download)) -> R<PathBuf> {
     ytdlp(
         &[
             "-f".into(), "bv*[height<=360]+ba/b[height<=480]/bv*[height<=480]+ba/b".into(),
@@ -358,13 +370,13 @@ pub fn movie_low(url: &str, folder: &Path, stop: &AtomicBool, progress: impl FnM
             "--".into(), url.into(),
         ],
         Some(stop),
-        progress,
+        Some(&mut progress),
     )?;
     find_out(folder, "movie").ok_or(crate::t("видео не скачалось").into())
 }
 
 /// Одна локальная копия видео для последовательной нарезки.
-pub fn download_video(url: &str, folder: &Path, max_h: u32, stop: &AtomicBool, progress: impl FnMut(f64)) -> R<PathBuf> {
+pub fn download_video(url: &str, folder: &Path, max_h: u32, stop: &AtomicBool, mut progress: impl FnMut(Download)) -> R<PathBuf> {
     ytdlp(
         &[
             "--no-playlist".into(),
@@ -374,7 +386,7 @@ pub fn download_video(url: &str, folder: &Path, max_h: u32, stop: &AtomicBool, p
             "--".into(), url.into(),
         ],
         Some(stop),
-        progress,
+        Some(&mut progress),
     )?;
     find_out(folder, "source").ok_or(crate::t("видео не скачалось").into())
 }
@@ -402,7 +414,7 @@ pub fn cut_url(url: &str, start: f64, dur: f64, out: &Path, max_h: u32, stop: &A
     }
     args.extend(["--".into(), url.into()]);
     crate::diagnostics::record(format_args!("yt-dlp | отрезок {dur:.2}с высота до {max_h} точный={exact}"));
-    let result=ytdlp(&args, Some(stop), |_| {});
+    let result=ytdlp(&args, Some(stop), None);
     crate::diagnostics::record(format_args!("yt-dlp | отрезок получен={}",result.is_ok() && out.exists()));
     result?;
     if out.exists() { Ok(out.to_path_buf()) } else { Err(crate::t("YouTube не отдал отрезок").into()) }
@@ -412,7 +424,7 @@ pub fn cut_url(url: &str, start: f64, dur: f64, out: &Path, max_h: u32, stop: &A
 pub fn section_bytes(url: &str, seconds: f64, max_h: u32, stop: &AtomicBool) -> Option<u64> {
     if !ytdlp_path().is_file() { return None; }
     let data = ytdlp(&["-J".into(), "--skip-download".into(), "-f".into(),
-        format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b[height<=?{max_h}]"), "--".into(), url.into()], Some(stop), |_| {}).ok()?;
+        format!("bv*[height<={max_h}]+ba/b[height<={max_h}]/b[height<=?{max_h}]"), "--".into(), url.into()], Some(stop), None).ok()?;
     let v: Value = serde_json::from_str(data.trim()).ok()?;
     let length = v["duration"].as_f64().filter(|v| *v > 0.0);
     let estimate = |track: &Value| {

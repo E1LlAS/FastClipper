@@ -125,7 +125,7 @@ pub(super) fn prepare(input:Input,settings:&Settings,stop:&Arc<AtomicBool>,camer
     // linked_project resolves it only when the user has really saved the draft.
     let stamp=draft_stamp(&e,&description);
     let source=e.reel.as_ref().map(|r|r.proof.clone()).unwrap_or(source);
-    let request=Request {clip,edit:e,source,description,directory:settings.directory.clone(),stamp,gpu:settings.gpu,paired:false};
+    let request=Request {clip,edit:e,source,description,directory:settings.directory.clone(),stamp,gpu:settings.gpu,paired:false,exact_directory:false};
     let privacy_review = request.edit.privacy_needs_review();
     Ok(ResultItem{privacy_review,request,draft,image,texture:None,note:notes.join(" · "),saved:false,sent:false,
         ticket:None,queue_error:String::new()})

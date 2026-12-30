@@ -19,6 +19,7 @@ use std::{
 type R<T> = Result<T, String>;
 mod models;
 mod downloads;
+mod welcome;
 const REAL: &str = "realesrgan-ncnn-vulkan.exe";
 const REAL_FILES: [&str; 2] = [
     "models/realesr-animevideov3-x2.bin",
@@ -726,6 +727,7 @@ fn install_tracked(
 
 #[derive(Default)]
 pub(super) struct Panel {
+    welcome: welcome::Setup,
     models: models::Manager,
     rows: Vec<Row>,
     job: Option<(Arc<Progress>, mpsc::Receiver<Vec<Row>>, bool)>,
@@ -851,12 +853,14 @@ impl Panel {
                     if stopped {
                         self.summary.insert_str(0, crate::t("Остановлено. "))
                     }
+                    self.welcome.settle(!stopped && failed == 0 && !rows.is_empty() && ready == rows.len());
                     self.rows = rows;
                     self.job = None;
                     refresh = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.summary = crate::t("Проверка прервалась. Повтори поиск.").into();
+                    self.welcome.settle(false);
                     self.job = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -1144,7 +1148,7 @@ mod tests {
                 move |cancel, step| {
                     if index == 8 {
                         for _ in 0..60 {
-                            step("Скачиваю · 0 МБ".into());
+                            step(crate::transfer::file_progress(crate::t("Скачиваю"), 0, 0));
                             std::thread::sleep(Duration::from_millis(15));
                             if cancel.load(Relaxed) {
                                 tx.send(index).unwrap();

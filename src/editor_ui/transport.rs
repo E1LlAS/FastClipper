@@ -2,7 +2,35 @@
 use super::*;
 mod cut;
 
+const TOOL_GAP: f32 = 5.;
+const ZOOM_SPACE: f32 = 2. * w::CTL_H + 16.;
+
+fn labelled_actions(ui: &Ui) -> f32 {
+    ["Разделить", "Вставить видео", "Звук", "Ещё"].iter()
+        .map(|s| w::button_width(ui, s) + TOOL_GAP).sum()
+}
+
+fn play_width(ui: &Ui) -> f32 {
+    w::button_width(ui, "Смотреть").max(w::button_width(ui, "Пауза")).max(110.)
+}
+
+fn trim_width(ui: &Ui) -> f32 {
+    w::button_width(ui, "Начало здесь") + w::button_width(ui, "Конец здесь") + 2. * TOOL_GAP
+}
+
 impl EditorUi {
+    // Sharing a line is an optimisation only when the translated commands fit.
+    // Include the longest clock, Cut/Restore, zoom and the scroll-area gutter.
+    pub(super) fn single_transport_row(&self, ui: &Ui, p: &Pal, width: f32) -> bool {
+        if self.timeline_zoom > 1.001 || self.audition_active() {
+            return false;
+        }
+        let row = play_width(ui) + Self::transport_clock_width(ui, p, self.timeline_length())
+            + 2. * TOOL_GAP + trim_width(ui) + cut::full_width(ui, self.e.span())
+            + labelled_actions(ui) + ZOOM_SPACE;
+        width >= row + ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + TOOL_GAP
+    }
+
     pub(super) fn output_length_changed(&self) -> bool {
         let total = self.e.out_dur();
         (self.e.span() - total).abs() >= 0.05 || (self.e.dur - total).abs() >= 0.05
@@ -150,14 +178,13 @@ impl EditorUi {
     pub(super) fn video_transport_row(&mut self, ui: &mut Ui, p: &Pal, width: f32, combined_actions: bool) {
         let active = self.timeline_tools.open;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
+            ui.spacing_mut().item_spacing.x = TOOL_GAP;
             // Button helpers pick the icon from the original action, then translate.
             let play = if self.watching() { "Пауза" } else { "Смотреть" };
             let button = if width < 430. {
                 w::button_compact(ui, p, play, Kind::Accent, true)
             } else {
-                let slot = w::button_width(ui, "Смотреть").max(w::button_width(ui, "Пауза")).max(110.);
-                w::button_exact(ui, p, play, Kind::Accent, slot)
+                w::button_exact(ui, p, play, Kind::Accent, play_width(ui))
             };
             if button
                 .on_hover_text(self.keys.hint(KeyAction::Play, crate::t("Смотреть или приостановить")))
@@ -173,21 +200,24 @@ impl EditorUi {
                     clock_time(self.e.out_dur(), self.e.out_dur())
                 ),
             );
-            let icon_trim = ui.available_width() < if combined_actions { 875. } else { 418. };
-            if w::button_compact(ui, p, "Начало здесь", Kind::Soft, icon_trim)
+            let space = ui.available_width() - ZOOM_SPACE;
+            let short = space < trim_width(ui);
+            let (start, end) = if short { ("Начало", "Конец") } else { ("Начало здесь", "Конец здесь") };
+            let icon_trim = short && space < w::button_width(ui, start) + w::button_width(ui, end) + 2. * TOOL_GAP;
+            if w::button_compact(ui, p, if icon_trim { "Начало здесь" } else { start }, Kind::Soft, icon_trim)
                 .on_hover_text(crate::t("Клип начнётся здесь. Со шкалы: F6 → Shift + Home"))
                 .clicked()
             {
                 self.mark_trim_here(true);
             }
-            if w::button_compact(ui, p, "Конец здесь", Kind::Soft, icon_trim)
+            if w::button_compact(ui, p, if icon_trim { "Конец здесь" } else { end }, Kind::Soft, icon_trim)
                 .on_hover_text(crate::t("Клип закончится здесь. Со шкалы: F6 → Shift + End"))
                 .clicked()
             {
                 self.mark_trim_here(false);
             }
             if combined_actions {
-                let budget = ui.available_width() - 2. * w::CTL_H - 16.;
+                let budget = ui.available_width() - ZOOM_SPACE;
                 ui.scope(|ui| self.video_action_buttons_compact(ui, p, active, budget));
             }
             if ui.available_width() >= 72.0 {
@@ -314,7 +344,7 @@ impl EditorUi {
             && ui
                 .input_mut(|input| input.focused && input.consume_key(egui::Modifiers::SHIFT, egui::Key::F6));
         let mut open = None;
-        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.spacing_mut().item_spacing.x = TOOL_GAP;
         let at = self.player.now_pos();
         let cut = self.range_here(at, true);
         let pending = self.range_at(at, true);
@@ -322,7 +352,9 @@ impl EditorUi {
         // Reserve compact targets first. Keep the duration even when no other label fits.
         let compact = w::CTL_H + 4.;
         let room = budget - (4. + f32::from(can_stop)) * (compact + ui.spacing().item_spacing.x);
-        let action = cut::Button::new(ui, self.e.span(), &pending, cut.is_some(), room);
+        let with_labels = budget - labelled_actions(ui)
+            - if can_stop { w::button_width(ui, "Стоп звука") + TOOL_GAP } else { 0. };
+        let action = cut::Button::new(ui, self.e.span(), &pending, cut.is_some(), room, with_labels);
         let mut extra = room - action.width;
         let mut shorten = |label: &str| {
             let cost = w::button_width(ui, label) - compact;

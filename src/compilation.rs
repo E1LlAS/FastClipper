@@ -371,9 +371,10 @@ fn join_segments(work: &Path, inputs: &[&Input], out: &Path, stop: &AtomicBool, 
     }
     std::fs::write(&list, contents).map_err(|e| e.to_string())?;
     let duration = seconds(frame_count(inputs.iter().copied())?);
-    let args = ["-f", "concat", "-safe", "1", "-i", &list.to_string_lossy(),
-        "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart", &out.to_string_lossy()];
+    let mut args = ["-f", "concat", "-safe", "1", "-i", &list.to_string_lossy(),
+        "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy"].map(String::from).to_vec();
+    args.extend(crate::ff::EXPORT_AAC.map(String::from));
+    args.extend(["-movflags", "+faststart", &out.to_string_lossy()].map(String::from));
     let res = crate::ff::run_monitored(&args, stop, Duration::from_secs(3600), Some((duration, progress)));
     if crate::ff::ok(&res) {
         Ok(())

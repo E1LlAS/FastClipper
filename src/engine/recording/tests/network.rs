@@ -101,7 +101,7 @@ impl Origin {
             let i = issuances.fetch_add(1, Ordering::SeqCst);
             let mode = modes[i.min(modes.len() - 1)];
             let url = format!("{address}/{mode}/{i}/index.m3u8?signature=secret-fixture");
-            Ok((Some(url.clone()), Some(url)))
+            Ok(twitch::VodStreams { video: Some(url.clone()), audio: Some(url), ..Default::default() })
         })
         .unwrap();
         (stream, count)
@@ -145,6 +145,9 @@ fn serve(
     let Some(body) = files.get(file) else {
         return Ok(());
     };
+    if mode == "paced" && file.ends_with(".ts") {
+        thread::sleep(Duration::from_millis(175));
+    }
     let fail = mode
         .split_once('-')
         .filter(|(_, idx)| file == format!("chunk-{idx}.ts"));
@@ -197,7 +200,8 @@ fn messages(rx: &crossbeam_channel::Receiver<Event>) -> Vec<String> {
     let lines = rx
         .try_iter()
         .filter_map(|event| match event {
-            Event::Log(line) | Event::Progress(line, _) => Some(line),
+            Event::Log(line) => Some(line),
+            Event::Progress(stage) => Some(stage.line()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -207,6 +211,47 @@ fn messages(rx: &crossbeam_channel::Receiver<Event>) -> Vec<String> {
             .all(|s| !s.contains("secret-fixture") && !s.contains("127.0.0.1"))
     );
     lines
+}
+
+#[test]
+#[ignore = "Isolated FC_PROFILE_DIR, paced loopback HLS and local FFmpeg only"]
+fn recording_hls_shows_live_megabytes_for_audio_and_the_whole_recording() {
+    let dir = sandbox().join("transfer-ui");
+    fs::create_dir(&dir).unwrap();
+    let server = Origin::new(&dir, 48, 3);
+    let (e,rx) = test_engine(&store::Config::default(),vec![]);
+    let (mut stream, issued) = server.stream(&["paced"]);
+    let actual:u64 = fs::read_dir(&dir).unwrap().flatten()
+        .filter(|f| f.path().extension().is_some_and(|s|s=="ts"))
+        .map(|f| f.metadata().unwrap().len()).sum();
+    stream.video_bps = actual * 8 / 48;
+    let audio = dir.join("test.mka");
+    let meter = crate::transfer::hls::Meter::new(Some(48.),stream.video_bps,None,false);
+    let updates = std::cell::RefCell::new(Vec::new());
+    crate::transcript::copy_audio(&e, stream.audio(), &audio, meter,
+        &|s| updates.borrow_mut().push(s)).unwrap();
+    let full = dir.join("test.mkv");
+    stream.download(&e,&full,48.,true).unwrap();
+    assert_eq!(issued.load(Ordering::Acquire),1);
+    let screen = rx.try_iter().filter_map(|ev| match ev {
+        Event::Progress(p) => p.download,
+        _ => None,
+    }).collect::<Vec<_>>();
+    for (name, data, file) in [("audio",updates.into_inner(),audio),("full",screen,full)] {
+        assert!(file.is_file());
+        assert!((47.8..=48.3).contains(&ff::probe(&file.to_string_lossy()).0));
+        let moving = data.iter().filter_map(|d| d.fraction).filter(|p| *p>0. && *p<0.99).collect::<Vec<_>>();
+        assert!(moving.len()>=2,"{name}: {moving:?}");
+        assert!(moving.windows(2).all(|p|p[1]>=p[0]),"{moving:?}");
+        for update in &data {
+            let line = crate::transfer::Progress::downloading(name,*update,0.05,0.15).line();
+            assert!(line.contains("МБ") && line.contains('≈'));
+            assert!(line.contains("Осталось") ||
+                (update.fraction.is_some_and(|p| p >= 0.9999) && line.contains("Завершаю загрузку…")));
+            assert!(!line.contains("secret-fixture") && !line.contains("127.0.0.1"));
+            eprintln!("{line}");
+        }
+    }
 }
 
 #[test]

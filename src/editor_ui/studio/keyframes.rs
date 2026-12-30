@@ -138,6 +138,9 @@ impl EditorUi {
         self.ctx.request_repaint();
     }
     pub(in crate::editor_ui) fn animate_controls(&mut self, ui: &mut Ui, p: &Pal, target: Target) {
+        if matches!(target, Target::Frame(_)) && self.reveal_favorite(ui, Favorite::FrameKeys) {
+            self.studio.key.open = Some(target);
+        }
         let size = self
             .e
             .studio
@@ -174,6 +177,8 @@ impl EditorUi {
         if self.studio.key.open != Some(target) {
             return;
         }
+        if matches!(target, Target::Frame(_)) { self.favorite_detail(ui, Favorite::FrameKeys); }
+        self.first_tip(ui, p, "keyframes", crate::t("Нажми ромб у параметра. Перемести курсор и задай следующее значение."));
         let at = self.key_time(target);
         let maximum = self.key_end(target);
         let editable = at >= -1e-6 && at <= maximum + 1e-6;
@@ -235,13 +240,6 @@ impl EditorUi {
             }
         });
         let Some(track) = self.e.studio.track(target, focus) else {
-            w::wrap(
-                ui,
-                p,
-                crate::t("Нажми ромб у параметра. Перемести курсор и задай следующее значение."),
-                w::T_HINT,
-                true,
-            );
             return;
         };
         let previous = track.keys.iter().rev().find(|k| k.at < at - SNAP).copied();

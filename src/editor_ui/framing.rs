@@ -95,10 +95,14 @@ impl EditorUi {
         }
         let id = ui.scope_id().with("framing_extras");
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        if self.guide.reveal_camera() {
+            open = true;
+            ui.data_mut(|d| d.insert_temp(id, true));
+        }
         let busy = self.cam_job.is_some() || self.motion_job.is_some();
         let state = if busy {crate::t("Идёт анализ")} else if !self.e.studio.follows.is_empty() || !self.e.studio.cutouts.is_empty() {crate::t("В клипе")} else {""};
         if frame_ui::section(ui,p,crate::t("Камера и эффекты"),state,open || busy)
-            .on_hover_text(crate::t("Поиск вебки, ключевые кадры, слежение и удаление фона")).clicked() {
+            .on_hover_text(crate::t("Поиск вебки, ключевые кадры, автокадрирование и удаление фона")).clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_temp(id,open));
         }
@@ -236,7 +240,7 @@ mod tests {
             for name in ["Новая сцена","Камера и эффекты","Форма рамки","Вырезать область","Размывать края","Вписать целиком"] {
                 assert!(labels.iter().any(|(label,r)|*label==name && screen.expand(1.).contains_rect(*r)),"{theme} {name} {labels:?}");
             }
-            assert!(labels.iter().all(|(label,_)| !matches!(*label,"Найти вебку и игру"|"Покадрово"|"Следить за человеком"|"Удалить фон")));
+            assert!(labels.iter().all(|(label,_)| !matches!(*label,"Найти вебку и игру"|"Покадрово"|"Автокадрирование"|"Удалить фон")));
         }
     }
 }

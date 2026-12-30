@@ -92,7 +92,7 @@ fn fixture(root:&Path,seconds:u32,size:&str)->Request{
     edit.b=seconds as f64;
     let clip=Clip{id:"qa-source".into(),src:file.into(),files:vec![file.to_string()],login:"qa".into(),title:"Synthetic".into(),
         duration:edit.b,..Default::default()};
-    Request{clip,edit,source,description:"queue fixture".into(),directory:root.join("output"),stamp:"immutable".into(),gpu:false,paired:false}
+    Request{clip,edit,source,description:"queue fixture".into(),directory:root.join("output"),stamp:"immutable".into(),gpu:false,paired:false,exact_directory:false}
 }
 
 fn launch(path:&Path,limit:&Arc<AtomicUsize>)->(Queue,Receiver<Event>,std::thread::JoinHandle<()>) {
@@ -133,6 +133,50 @@ fn drain(queue:&Queue,events:&Receiver<Event>,success:usize,fail:usize)->Vec<Cli
     assert_eq!(rendered.len(),success);
     assert_eq!(errors.len(),fail);
     rendered
+}
+
+#[test]
+fn legacy_job_keeps_the_per_channel_folder_and_explicit_choice_round_trips() {
+    let temp=testkit::temporary();
+    let mut request=testkit::request(&temp.0,"folder-choice");
+    request.clip.login="studio".into();
+    let saved=serde_json::to_value(&request).unwrap();
+    assert!(saved.get("exact_directory").is_none());
+    let old:Request=serde_json::from_value(saved).unwrap();
+    assert_eq!(old.output_folder().unwrap(),request.directory.join("studio"));
+    request.exact_directory=true;
+    let selected:Request=serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+    assert_eq!(selected.output_folder().unwrap(),request.directory);
+    request.directory=PathBuf::from("relative");
+    assert!(request.output_folder().is_err());
+    request.directory=temp.0.join("long".repeat(75));
+    assert!(request.output_folder().is_err());
+}
+
+#[test]
+#[ignore="uses FFmpeg in isolated FC_PROFILE_DIR"]
+fn queue_custom_folder_exports_exactly_there_without_affecting_the_next_job() {
+    let dir=sandbox();
+    let original=fixture(&dir.0,2,"320x180");
+    let mut selected=original.clone();
+    let chosen=dir.0.join("Мой экспорт");
+    std::fs::create_dir(&chosen).unwrap();
+    selected.directory=chosen.clone();
+    selected.exact_directory=true;
+    let default=original.directory.join("qa");
+    let (queue,events,handle)=launch(&dir.0.join("queue"),&Arc::new(AtomicUsize::new(1)));
+    for (request,expected) in [(selected, chosen.clone()),(original, default)] {
+        queue.submit(request.jobs()).unwrap();
+        let out=drain(&queue,&events,1,0);
+        let path=Path::new(&out[0].files[0]);
+        assert_eq!(path.parent(),Some(expected.as_path()));
+        assert!(path.with_extension("txt").is_file());
+        let (duration, _, has_audio)=ff::probe(&out[0].files[0]);
+        assert!((duration-2.).abs()<0.1 && has_audio);
+    }
+    assert!(!chosen.join("qa").exists());
+    drop(queue);
+    handle.join().unwrap();
 }
 
 #[test]

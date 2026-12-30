@@ -185,6 +185,7 @@ impl EditorUi {
             w::modal_scroll((bounds.height()-160.).max(90.)).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=w::GAP_S;
                 if choosing {
+                    self.first_tip(ui, p, "director", crate::t("Оставь только нужные правки и нажми «Запустить». В конце откроется отчёт об изменениях."));
                     let opts=&mut self.director.choices;
                     if can_frame {
                         w::check(ui,p,&mut opts.layout,"Найти вебку и игру");
