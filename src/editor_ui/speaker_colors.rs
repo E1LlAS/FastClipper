@@ -511,6 +511,23 @@ mod regression {
         });
     }
 
+    // App::new loads the export journal asynchronously. Until the first
+    // snapshot arrives, even an empty queue must veto closing. These tests
+    // exercise an already-open editor with no exports, not app startup.
+    fn app_with_idle_exports(editor: EditorUi) -> crate::app::App {
+        let cc = eframe::CreationContext::_new_kittest(editor.ctx.clone());
+        let mut app = crate::app::App::new(&cc);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.eng.exports.is_busy() {
+            assert!(std::time::Instant::now() < deadline, "export queue did not become idle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.eng.exports.protection_error(), None);
+        assert_eq!(app.eng.exports.active_count(), 0);
+        app.editor = editor;
+        app
+    }
+
     #[test]
     fn gate31_minimized_close_drains_transcription_to_disk_before_exit() {
         isolated(|| {
@@ -530,8 +547,7 @@ mod regression {
             });
             let job = ed.sub_stop.clone();
             let ctx = ed.ctx.clone();
-            let mut app = crate::app::App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
-            app.editor = ed;
+            let mut app = app_with_idle_exports(ed);
             let mut input = egui::RawInput::default();
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             viewport.minimized = Some(true);
@@ -585,8 +601,7 @@ mod regression {
         isolated(|| {
             let (editor, send) = analyzing();
             let ctx = editor.ctx.clone();
-            let mut app = crate::app::App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
-            app.editor = editor;
+            let mut app = app_with_idle_exports(editor);
             app.editor.leave();
             assert_eq!(saved_voices(), [4, 0, 0]);
 
