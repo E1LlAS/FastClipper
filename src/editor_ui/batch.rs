@@ -159,6 +159,20 @@ impl EditorUi {
         if !batch.show(ctx,p,self) {self.batch=Some(batch);}
     }
 
+    pub(super) fn batch_processing(&self) -> bool {
+        self.batch.as_ref().is_some_and(|b| b.job.is_some() || b.sending())
+    }
+
+    pub(super) fn poll_batch_hidden(&mut self) -> bool {
+        let Some(mut batch) = self.batch.take() else { return false; };
+        let preparing = batch.job.is_some() && !batch.job.as_ref().is_some_and(|job| job.saving);
+        batch.receive(self);
+        let decision = !batch.busy() && (preparing || batch.list.iter().any(|row| row.include &&
+            (!row.error.is_empty() || row.output.as_ref().is_some_and(|o| !o.queue_error.is_empty() || !o.sent && !o.saved))));
+        self.batch = Some(batch);
+        decision
+    }
+
     pub(crate) fn stop_batch_preview(&mut self) {
         if let Some(batch) = &mut self.batch { batch.playback = None; }
     }

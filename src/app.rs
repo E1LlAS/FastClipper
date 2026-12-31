@@ -520,6 +520,7 @@ pub(crate) fn prepare_clip_preview(c:&Clip)->bool {
 mod drops;
 mod video_tools;
 mod storage_gate;
+mod tray_jobs;
 mod preference_exit;
 mod cards;
 mod moments;
@@ -560,6 +561,7 @@ pub struct App {
     storage_panel: crate::storage::Panel,
     storage_hold: Option<crate::maintenance::Guard>,
     draining_auxiliary: bool,
+    tray_state: tray_jobs::Background,
     drops:drops::Drops,
     studio_link: crate::studio_link::Panel,
     obs_quick: crate::studio_link::Quick,
@@ -738,7 +740,7 @@ impl App {
             tab: 0,
             components,
             video_tools,
-            storage_panel, storage_hold: None, draining_auxiliary: false,
+            storage_panel, storage_hold: None, draining_auxiliary: false, tray_state: Default::default(),
             drops:Default::default(),
             key_picker: Default::default(),
             model_check: Default::default(),
@@ -871,7 +873,10 @@ impl App {
     fn show_notice(&mut self, notice: Notice) {
         match notice {
             Notice::Success(text) => self.say_ok(text),
-            Notice::Warning(text) => self.say_hint(text),
+            Notice::Warning(text) => {
+                if self.tray_state.active { self.tray_state.issue.get_or_insert_with(|| text.clone()); }
+                self.say_hint(text);
+            }
             Notice::Error(text) => self.say_err(text),
         }
     }
@@ -886,6 +891,9 @@ impl App {
     }
 
     fn pop(&mut self, text: String, kind: u8, action: Option<(&'static str, usize)>) {
+        if kind == 2 && self.tray_state.active {
+            self.tray_state.issue.get_or_insert_with(|| text.clone());
+        }
         self.toast = Some(Toast { text, kind, t0: self.now(),
             action: action.map(|(label, tab)| ToastAction::Tab(label, tab)) });
     }
@@ -1211,7 +1219,7 @@ impl App {
     }
 
     fn export_shutdown_blocked(&self)->bool {
-        let recording=!self.eng.recs.lock().unwrap().is_empty();
+        let recording=self.eng.live_work() || self.eng.titles_running();
         self.busy || self.eng.is_busy() || self.eng.exports.blocks_shutdown()
             || self.preferences.state()!=store::PreferenceState::Clean
             || recording || self.export_panel.recordings.active()>0 || self.quick_review_active() || self.editor.background_jobs_active()

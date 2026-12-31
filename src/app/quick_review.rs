@@ -256,6 +256,14 @@ impl Review {
 }
 
 impl App {
+    pub(super) fn suspend_review(&mut self) {
+        if let Some(review) = self.quick_review.as_mut() { review.viewer.stop(); }
+    }
+
+    pub(super) fn resume_review(&mut self, ctx: &Context) {
+        if let Some(review) = self.quick_review.as_mut() { review.load(ctx); }
+    }
+
     pub(super) fn quick_review_active(&self) -> bool {
         self.quick_review.is_some()
     }

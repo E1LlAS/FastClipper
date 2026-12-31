@@ -405,11 +405,20 @@ impl Queue {
     }
     fn dashboard(&self) -> Arc<Dashboard> { self.view.current.lock().unwrap().clone() }
     pub fn summary(&self) -> String { self.dashboard().summary() }
-    pub fn is_busy(&self) -> bool {
-        if self.view.loading.load(Ordering::Acquire) || self.view.pending.load(Ordering::Acquire)>0 { return true; }
+    pub(crate) fn loading(&self) -> bool { self.view.loading.load(Ordering::Acquire) }
+    pub fn is_busy(&self) -> bool { self.loading() || self.processing(false) }
+
+    /// A game can temporarily set the budget to zero. This differs from a
+    /// user pausing the queue: it is still meant to continue automatically.
+    pub(crate) fn processing(&self, include_game_hold: bool) -> bool {
+        if self.view.pending.load(Ordering::Acquire)>0 { return true; }
         let d=self.dashboard();
         d.rows.iter().any(|r|r.record.status.running() ||
-            (r.record.status==Status::Waiting && !d.paused && !d.recovery && d.limit>0))
+            (r.record.status==Status::Waiting && !d.paused && !d.recovery && (include_game_hold || d.limit>0)))
+    }
+    pub(crate) fn background_warning(&self) -> bool {
+        let d = self.dashboard();
+        !d.warning.is_empty() || d.recovery && d.active() > 0
     }
     pub(crate) fn blocks_shutdown(&self)->bool {
         let d=self.dashboard();

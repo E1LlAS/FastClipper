@@ -116,6 +116,9 @@ pub struct Engine {
     pub(crate) exports: crate::export_queue::Queue,
     shutdown:Arc<AtomicBool>,
     finishing:Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    // A capture owns a read guard from connection through handoff, even
+    // between removing its recorder PID and spawning its final clip writer.
+    live_sessions: Arc<std::sync::RwLock<()>>,
     pub watchers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub status: Arc<Mutex<HashMap<String, LiveStatus>>>,
     /// разбудить опрос статусов раньше минуты (добавили стримера или выключили автоклипы)
@@ -236,7 +239,7 @@ impl Engine {
             titles: Default::default(),
             exports: Default::default(),
             files: Default::default(),
-            busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),
+            busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),live_sessions:Default::default(),
             watchers: Default::default(),
             status: Default::default(),
             poke: Arc::new(AtomicBool::new(false)),
@@ -255,6 +258,18 @@ impl Engine {
 
     pub fn log(&self, text: impl AsRef<str>) {
         self.emit(Event::Log(format!("{}  {}", chrono::Local::now().format("%H:%M:%S"), crate::diagnostics::redact(text.as_ref()))));
+    }
+
+    /// A failed save needs a visible decision even when there is no UI pass.
+    fn report_worker_issue(&self, text: &str) {
+        if crate::performance::in_tray() && !self.shutdown.load(Ordering::Acquire) {
+            self.emit(Event::Notice(Notice::Error(crate::diagnostics::redact(text))));
+        }
+    }
+
+    fn log_worker_issue(&self, text: String) {
+        self.report_worker_issue(&text);
+        self.log(text);
     }
 
     pub fn progress(&self, text: impl Into<String>, v: f64) {
@@ -467,6 +482,26 @@ impl Engine {
         self.sync_watchers();
     }
 
+    pub(crate) fn live_work(&self) -> bool {
+        self.live_sessions.try_write().is_err() || self.live_writes()
+    }
+
+    fn live_writes(&self) -> bool {
+        !self.recs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.finishing.lock().unwrap_or_else(|e| e.into_inner())
+                .iter().any(|job| !job.is_finished())
+    }
+
+    /// Prevent a new capture racing the last idle check. Never wait for a
+    /// recorder on the window thread and never cancel it to get this lock.
+    pub(crate) fn close_if_live_idle(&self, close: impl FnOnce() -> bool) -> Option<bool> {
+        let _idle = self.live_sessions.try_write().ok()?;
+        if self.live_writes() { return None; }
+        let sealed = close();
+        if sealed { self.shutdown.store(true, Ordering::Release); }
+        Some(sealed)
+    }
+
     pub fn stop_all(&self) {
         self.shutdown.store(true,Ordering::Release);
         self.reviews.cancel();
@@ -559,6 +594,27 @@ enum End {
     Offline,
     /// видео не пришло или оборвалось: причина и сколько секунд оно шло
     Dead(String, f64),
+}
+
+#[test]
+fn tray_exit_waits_for_capture_handoff_and_respects_a_cancelled_close() {
+    let store = Arc::new(Mutex::new(crate::store::Store {cfg:Default::default(),clips:vec![]}));
+    let engine = Engine::new(store,crossbeam_channel::unbounded().0);
+    let hold = engine.live_sessions.read().unwrap();
+    assert!(engine.live_work());
+    assert_eq!(engine.close_if_live_idle(|| panic!("still recording")), None);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    engine.finishing.lock().unwrap().push(std::thread::spawn(move || { let _ = wait.recv(); }));
+    drop(hold);
+    assert!(engine.live_work());
+    assert_eq!(engine.close_if_live_idle(|| panic!("still saving")), None);
+    release.send(()).unwrap();
+    engine.finishing.lock().unwrap().pop().unwrap().join().unwrap();
+    assert!(!engine.live_work());
+    assert_eq!(engine.close_if_live_idle(|| false), Some(false));
+    assert!(!engine.shutdown.load(Ordering::Acquire));
+    assert_eq!(engine.close_if_live_idle(|| true), Some(true));
+    assert!(engine.shutdown.load(Ordering::Acquire));
 }
 
 #[test]
@@ -684,6 +740,33 @@ fn proxy_blocks_only_unsupported_chats() {
 
 /// quiet: при повторном подключении ждём, пока видео пойдёт устойчиво.
 fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> Result<End, String> {
+    let _capture = e.live_sessions.read().unwrap_or_else(|err| err.into_inner());
+    if e.shutdown.load(Ordering::Acquire) { return Ok(End::Stopped); }
+    let result = capture_session(e, info, flag, quiet);
+    if !flag.load(Ordering::Acquire) && let Some(message) = reconnect_notice(&info.login, &result) {
+        // Queue the issue before dropping the live guard. A retry sleeps for
+        // much longer than the drain grace period.
+        e.report_worker_issue(&message);
+    }
+    result
+}
+
+fn reconnect_notice(login: &str, result: &Result<End, String>) -> Option<String> {
+    match result {
+        Err(why) | Ok(End::Dead(why, _)) => Some(crate::tf!("{login}: видео эфира оборвалось ({why}). Подключаюсь снова…")),
+        Ok(End::Stopped | End::Offline) => None,
+    }
+}
+
+#[test]
+fn tray_connection_loss_is_not_a_completed_broadcast() {
+    assert!(reconnect_notice("live", &Ok(End::Offline)).is_none());
+    assert!(reconnect_notice("live", &Ok(End::Stopped)).is_none());
+    assert!(reconnect_notice("live", &Ok(End::Dead("offline".into(), 18.))).is_some());
+    assert!(reconnect_notice("live", &Err("network".into())).is_some());
+}
+
+fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> Result<End, String> {
     let cfg = e.cfg();
     let login = info.login.clone();
     let yt = crate::youtube_live::is(&login);
@@ -886,7 +969,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                 e.log(crate::tf!("{login}: к моменту не успело поступить видео"));
                 continue;
             };
-            let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log(crate::tf!("{login}: не удалось подготовить запись ({err})"));continue;} };
+            let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log_worker_issue(crate::tf!("{login}: не удалось подготовить запись ({err})"));continue;} };
             let (e2,info2,snap2,audio2,keep)=(e.clone(),info.clone(),snap.clone(),audio.iter().copied().collect::<Vec<_>>(),dir.clone());
             let ended=end.is_some();
             let stop_session = Arc::clone(flag);
@@ -898,7 +981,7 @@ fn session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> 
                 let _files=files;
                 let _session=keep;
                 if let Err(why)=finish(&e2,m,&snap2,&audio2,&info2,&work,window,broadcast_start,ended,&stop_session) {
-                    e2.log(crate::tf!("{}: не удалось сохранить момент ({why})",info2.login));
+                    e2.log_worker_issue(crate::tf!("{}: не удалось сохранить момент ({why})",info2.login));
                 }
                 drop(work);
             }));

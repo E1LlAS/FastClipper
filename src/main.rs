@@ -47,6 +47,7 @@ mod subs;
 mod tgs;
 mod transcript;
 mod transfer;
+mod tray;
 mod twitch;
 mod update;
 mod upscale;
@@ -94,14 +95,25 @@ struct Root {
     scroll: Option<scroll::AutoScroll>,
     update_marker: Option<std::path::PathBuf>,
     display: display::Display,
+    #[cfg(windows)]
+    tray: tray::Controller,
+    #[cfg(windows)]
+    skip_ui: bool,
 }
 
 impl eframe::App for Root {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            self.skip_ui = self.tray.tick(ctx, _frame, &mut self.app);
+            if self.skip_ui { return; }
+        }
         self.app.background_jobs(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self.skip_ui { return; }
         #[cfg(windows)]
         self.display.update_icons(_f, ui.ctx());
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
@@ -196,6 +208,8 @@ fn open_profile_or_report(interactive: bool) -> Option<store::ProfileWriter> {
     match store::ProfileWriter::acquire() {
         Ok(writer) => Some(writer),
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            #[cfg(windows)]
+            if interactive && tray::restore_existing() { return None; }
             report(
                 crate::t("Этот профиль FastClipper уже открыт. Закрой другое окно или используй отдельный профиль."),
             );
@@ -288,6 +302,10 @@ fn main() -> eframe::Result {
                 scroll: None,
                 update_marker,
                 display: display::Display::default(),
+                #[cfg(windows)]
+                tray: tray::Controller::default(),
+                #[cfg(windows)]
+                skip_ui: false,
             }))
         }),
     );

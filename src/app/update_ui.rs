@@ -117,6 +117,8 @@ impl App {
                 {
                     if self.editor.is_exporting() || self.eng.exports.is_busy() {
                         self.notice_export_before_exit();
+                    } else if self.task_in_progress().is_some() || self.export_panel.pending_shutdown() {
+                        self.say_hint(crate::t("Дождись завершения обработки или записи."));
                     } else {
                         update::RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);

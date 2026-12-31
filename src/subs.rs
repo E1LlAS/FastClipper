@@ -436,7 +436,13 @@ fn speech_run(
         if stop.load(Ordering::Acquire) {return Err("остановлено".into());}
         crate::store::require_neural()?;
         let mut c = Command::new(cli);
-        ff::ai_priority(&mut c);
+        // A temporary tray budget is reversible. Keep a configured low
+        // priority, but let the budget own the temporary priority change.
+        if crate::performance::in_tray() && !crate::performance::background() && !crate::performance::gaming() {
+            ff::hide(&mut c);
+        } else {
+            ff::ai_priority(&mut c);
+        }
         c.current_dir(cli.parent().unwrap_or(Path::new("."))).args(args);
         if !gpu && let Some(switch) = cpu {c.arg(switch);}
         let stderr = std::fs::File::create(&log).map_err(|e|e.to_string())?;
@@ -444,7 +450,11 @@ fn speech_run(
         c.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
         let mut child = crate::ff::spawn_owned(&mut c).map_err(|e|crate::tf!("программа распознавания не запустилась ({e})"))?;
         let (t0, mut shown) = (std::time::Instant::now(), 0u64);
+        #[cfg(windows)]
+        let mut budget = ff::scheduling::Background::default();
         let status = loop {
+            #[cfg(windows)]
+            budget.update(&child, crate::performance::in_tray());
             let sec = t0.elapsed().as_secs();
             if sec != shown {
                 shown = sec;

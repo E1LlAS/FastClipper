@@ -120,6 +120,17 @@ pub struct Studio {
     index_meta: Option<usize>,
 }
 impl Studio {
+    pub(crate) fn paused(&self) -> bool {
+        self.work.as_ref().is_some_and(|job| job.control.pause.load(Ordering::Acquire))
+    }
+    pub(crate) fn suspend_preview(&mut self) {
+        if let Some(view) = self.map.as_mut() { view.unload(); }
+    }
+    pub(crate) fn background_poll(&mut self, ctx: &Context, eng: &Engine) -> bool {
+        if !self.active() { return false; }
+        self.poll(ctx, eng, false);
+        !self.active() && (!self.error.is_empty() || self.open)
+    }
     pub(crate) fn active(&self) -> bool {
         self.work.is_some()
     }
@@ -211,7 +222,7 @@ impl Studio {
                 if self.open
                     && self.tab == HEAT
                     && let Some(view) = self.map.as_mut()
-                    && let Err(error) = view.set_media(media, at, play) {
+                    && let Err(error) = view.set_media(media, at, play && !crate::performance::in_tray()) {
                     self.error = error;
                     }
             }

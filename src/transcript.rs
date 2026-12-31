@@ -283,6 +283,20 @@ impl Dialog {
         self.preview_error = "";
     }
 
+    pub(crate) fn processing(&self) -> bool { self.job.is_some() }
+
+    pub(crate) fn needs_retry(&self) -> bool { self.retry.is_some() }
+
+    pub(crate) fn suspend_preview(&mut self) { self.preview = None; }
+
+    pub(crate) fn poll_background(&mut self) -> bool {
+        let pending = self.processing();
+        self.collect_job();
+        // Keep a recovered file reachable. A completed search is interactive.
+        self.needs_retry() || pending && !self.processing()
+            && (!self.error.is_empty() || self.saved.is_none())
+    }
+
     fn collect_job(&mut self) {
         let Some(job) = &self.job else { return };
         match job.try_recv() {

@@ -159,13 +159,9 @@ impl App {
         self.check_selection(Action::Original(path,at),Some(self.editor.drop_stamp()));
     }
 
-    pub(super) fn video_tools_tick(&mut self, ui: &Ui, now: f64) {
-        if self.draining_auxiliary || ui.input(|i| i.viewport().close_requested()) {
-            self.video_tools.cancel();
-            return;
-        }
+    pub(super) fn poll_video_probe(&mut self, ctx: &egui::Context) -> bool {
         if self.components.poll_tools() {
-            self.components_refreshed(ui);
+            self.components_refreshed(ctx);
         }
         if let Some(rx) = &self.video_tools.probe {
             let result = match rx.try_recv() {
@@ -174,8 +170,8 @@ impl App {
                     Err(crate::t("Проверка FFmpeg прервалась. Попробуй ещё раз.").into())
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                    return;
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    return false;
                 }
             };
             let first = self.video_tools.found.is_none();
@@ -195,6 +191,17 @@ impl App {
             {
                 self.show_notice(notice);
             }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn video_tools_tick(&mut self, ui: &Ui, now: f64) {
+        if self.draining_auxiliary || ui.input(|i| i.viewport().close_requested()) {
+            self.video_tools.cancel();
+            return;
+        }
+        if self.poll_video_probe(ui.ctx()) {
             if let Some(item) = self.video_tools.take_ready(false) {
                 self.continue_file(ui, item, now);
             }
@@ -285,14 +292,14 @@ impl App {
 
     pub(super) fn show_component_tools(&mut self, ui: &mut Ui, p: &Pal) {
         if self.components.show(ui, p) {
-            self.components_refreshed(ui);
+            self.components_refreshed(ui.ctx());
         }
     }
 
-    fn components_refreshed(&mut self, ui: &Ui) {
+    fn components_refreshed(&mut self, ctx: &egui::Context) {
         self.editor.semantic_probe.retry();
         crate::upscale::refresh_capability();
-        self.video_tools.check(ui.ctx());
+        self.video_tools.check(ctx);
     }
 
     pub(super) fn video_tools_settings(&mut self, ui: &mut Ui, p: &Pal) {
@@ -323,7 +330,7 @@ impl App {
         }
         let (retry, refresh) = self.video_tools.dialog(ui, p, &mut self.components);
         if refresh {
-            self.components_refreshed(ui);
+            self.components_refreshed(ui.ctx());
         }
         if retry && let Some(item) = self.video_tools.take_ready(true) {
             self.continue_file(ui, item, self.now());

@@ -42,42 +42,7 @@ impl EditorUi {
                 crate::t("Поиск по тексту субтитров. Для поиска по смыслу введи запрос и нажми «По смыслу»."),
             );
         }
-        let stamp = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.e.path.hash(&mut h);
-            self.subtitle_query.trim().hash(&mut h);
-            for p in &self.e.subs {
-                p.text.hash(&mut h);
-            }
-            h.finish()
-        };
-        if let Some((key, rx)) = &self.semantic_scan {
-            let got = match rx.try_recv() {
-                Ok(r) => Some(r),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(crate::t("Локальный поиск не завершился.").into()))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = got {
-                let current = *key == stamp;
-                self.semantic_scan = None;
-                if current {
-                    match result {
-                        Ok(found) => self.semantic_matches = Some((stamp, found)),
-                        Err(err) => self.say(err),
-                    }
-                }
-            }
-        }
-        if self
-            .semantic_matches
-            .as_ref()
-            .is_some_and(|(key, _)| *key != stamp)
-        {
-            self.semantic_matches = None;
-        }
+        let stamp = self.poll_semantic_result();
         let prerequisite = if self.is_exporting() {
             Some(crate::t("Дождись завершения экспорта."))
         } else if self.semantic_scan.is_some() {
@@ -591,5 +556,47 @@ impl EditorUi {
         }
         self.ctx.request_repaint();
         self.sub_note = (crate::t("Готовлю распознавание…").into(), false);
+    }
+}
+
+impl EditorUi {
+    pub(super) fn poll_semantic_result(&mut self) -> u64 {
+        let stamp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.e.path.hash(&mut h);
+            self.subtitle_query.trim().hash(&mut h);
+            for p in &self.e.subs {
+                p.text.hash(&mut h);
+            }
+            h.finish()
+        };
+        if let Some((key, rx)) = &self.semantic_scan {
+            let got = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(crate::t("Локальный поиск не завершился.").into()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = got {
+                let current = *key == stamp;
+                self.semantic_scan = None;
+                if current {
+                    match result {
+                        Ok(found) => self.semantic_matches = Some((stamp, found)),
+                        Err(err) => self.say(err),
+                    }
+                }
+            }
+        }
+        if self
+            .semantic_matches
+            .as_ref()
+            .is_some_and(|(key, _)| *key != stamp)
+        {
+            self.semantic_matches = None;
+        }
+        stamp
     }
 }

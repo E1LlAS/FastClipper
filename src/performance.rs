@@ -1,5 +1,13 @@
 //! One admission policy for renderers and ML tasks. Live capture is never
 //! admitted through the export queue and never paused by the game switch.
+mod quiet;
+pub(crate) use quiet::active as in_tray;
+
+pub(crate) fn set_quiet(on: bool) {
+    quiet::switch(on);
+    WAKE.notify_all();
+}
+
 use std::sync::{Arc,Condvar,LazyLock,Mutex,RwLock,atomic::{AtomicBool,Ordering::Relaxed}};
 use std::time::Duration;
 use crate::{ff,store,w};
@@ -179,7 +187,7 @@ fn limit(s:&Settings,m:&Machine,game:bool)->usize {
     let max=if m.total>=24<<30 && m.cpus>=12 {4} else if m.total>=10<<30 && m.cpus>=6 {2}else{1};
     (s.jobs as usize).clamp(1,max)
 }
-pub(crate) fn export_limit()->usize{limit(&prefs(),&machine(),gaming())}
+pub(crate) fn export_limit()->usize{quiet::tasks(limit(&prefs(),&machine(),gaming()))}
 pub(crate) fn export_hardware_key()->String {
     let count=threads();
     let selected=prefs().device;
@@ -189,7 +197,8 @@ pub(crate) fn export_hardware_key()->String {
     let cpu=if m.cpu.is_empty(){std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default()}else{m.cpu.clone()};
     format!("{cpu}|{count}|{gpu}")
 }
-pub(crate) fn threads()->u32{
+pub(crate) fn threads()->u32{quiet::threads(configured_threads())}
+fn configured_threads()->u32{
     let s=prefs();let m=machine();
     let n=m.cpus.max(1);
     if (gaming()&&s.game_export==0) || pressure(&m,&s) {return n.min(2).min(if s.mode==4 {s.threads.max(1)} else {2})}
@@ -204,7 +213,7 @@ pub(crate) fn decode()->bool{prefs().decode}
 pub(crate) fn filters()->bool{let s=prefs();s.filters && !(gaming() && s.game_export==0)}
 pub(crate) fn batch()->usize {
     let s=prefs();
-    if gaming()||s.mode==1||pressure(&machine(),&s){1}else{s.batch.clamp(1,2) as usize}
+    if in_tray()||gaming()||s.mode==1||pressure(&machine(),&s){1}else{s.batch.clamp(1,2) as usize}
 }
 pub(crate) fn allow_gpu()->bool{store::neural_gpu()}
 pub(crate) fn gpu_index()->Option<u32>{let idx=prefs().device?;machine().gpus.iter().any(|g|g.index==idx).then_some(idx)}
@@ -286,7 +295,7 @@ fn admit(current:&dyn Fn()->bool, wait:bool)->Result<Guard,String> {
     let ticket = Waiting(AI.lock().unwrap_or_else(|e|e.into_inner()).enqueue());
     loop {
         check()?;
-        let limit = ai_limit(&prefs(), &machine(), gaming());
+        let limit = quiet::tasks(ai_limit(&prefs(), &machine(), gaming()));
         let mut slots = AI.lock().unwrap_or_else(|e|e.into_inner());
         if slots.enter(ticket.0,limit) {
             drop(slots);
@@ -317,7 +326,7 @@ pub(crate) fn ollama_options()->serde_json::Value {
     if !store::neural_gpu() {options["num_gpu"] = 0.into();}
     options
 }
-pub(crate) fn ai_background()->bool {gaming() || background()}
+pub(crate) fn ai_background()->bool {in_tray() || gaming() || background()}
 pub(crate) fn ai_contended()->bool {!AI.lock().unwrap_or_else(|e|e.into_inner()).queue.is_empty()}
 fn gb(n:u64)->String{crate::tf!("{:.1} ГБ",n as f64/1073741824.)}
 

@@ -20,8 +20,7 @@ fn status(s: &Snapshot) -> String {
     }
 }
 impl App {
-    pub(super) fn model_tick(&mut self, ui: &mut Ui) {
-        let enabled = self.cfg(|c| c.neural_enabled);
+    pub(super) fn poll_current_models(&mut self) {
         if self.components.managed_delete_started() {
             self.eng.reviews.cancel();
         }
@@ -36,6 +35,11 @@ impl App {
         if (stopped || finished) && !self.cfg(|c| c.model_setup_started) {
             self.set_cfg(|c| c.model_setup_started = true);
         }
+    }
+
+    pub(super) fn model_tick(&mut self, ui: &mut Ui) {
+        let enabled = self.cfg(|c| c.neural_enabled);
+        self.poll_current_models();
         if !enabled {
             self.components.stop_download();
             self.eng.reviews.cancel();

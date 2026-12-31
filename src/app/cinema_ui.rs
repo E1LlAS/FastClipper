@@ -118,6 +118,9 @@ pub(super) struct State {
     repeat_note: String,
 }
 impl State {
+    pub(super) fn suspend_sample(&mut self) {
+        self.sample = Default::default();
+    }
     pub(super) fn finish_sample_frame(&mut self) {
         self.sample.finish_frame();
     }

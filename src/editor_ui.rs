@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod projects;
+mod background;
 mod open;
 mod camera;
 mod undo;

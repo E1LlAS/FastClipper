@@ -323,6 +323,7 @@ impl EditorUi {
         if !job.current(&self.e) || self.replacing_captions() {
             self.speaker_note =
                 crate::t("Исходник или субтитры изменились. Запусти анализ ещё раз.").into();
+            self.report_speaker_failure();
             return;
         }
         match result {
@@ -339,13 +340,23 @@ impl EditorUi {
                 self.speaker_note =
                     crate::tf!("Голосов найдено · {count}. Проверь выбор под текстом фразы.");
             }
-            Err(error) => self.speaker_note = error,
+            Err(error) => {
+                self.speaker_note = error;
+                self.report_speaker_failure();
+            }
             _ => {
                 self.speaker_note = crate::t(
                     "Не удалось различить голоса. Проверь дорожку или задай цвета вручную.",
                 )
-                .into()
+                .into();
+                self.report_speaker_failure();
             }
+        }
+    }
+
+    fn report_speaker_failure(&self) {
+        if crate::performance::in_tray() {
+            self.eng.emit(crate::engine::Event::Notice(crate::engine::Notice::Error(self.speaker_note.clone())));
         }
     }
 }
@@ -526,6 +537,53 @@ mod regression {
         assert_eq!(app.eng.exports.active_count(), 0);
         app.editor = editor;
         app
+    }
+
+    #[test]
+    fn tray_waits_for_voice_results_and_preserves_saved_labels() {
+        isolated(|| {
+            use crate::tray::{Status, Task};
+            let (editor, send) = analyzing();
+            let ctx = editor.ctx.clone();
+            let mut app = app_with_idle_exports(editor);
+            app.editor.eng = app.eng.clone();
+            app.editor.leave();
+            assert_eq!(saved_voices(), [4, 0, 0]);
+            assert_eq!(app.tray_status(), Status::Running(Task::Subtitles));
+            app.enter_tray(&ctx);
+            assert_eq!(app.tray_tick(&ctx), Status::Running(Task::Subtitles));
+            assert!(!app.closing_after_jobs());
+            send.send(Ok(vec![0, 1, 2])).unwrap();
+            assert_eq!(app.tray_tick(&ctx), Status::Idle);
+            assert!(app.editor.prepare_close());
+            assert_eq!(saved_voices(), [4, 1, 2]);
+            app.leave_tray(&ctx, false);
+            assert!(app.tray_status() == Status::Idle);
+        });
+    }
+
+    #[test]
+    fn tray_does_not_close_on_late_failure_or_forget_existing_captions() {
+        isolated(|| {
+            use crate::tray::Status;
+            let (editor, send) = analyzing();
+            let ctx = editor.ctx.clone();
+            let mut app = app_with_idle_exports(editor);
+            app.editor.eng = app.eng.clone();
+            app.editor.leave();
+            crate::performance::set_quiet(true);
+            app.enter_tray(&ctx);
+            send.send(Err("synthetic voice analysis error".into())).unwrap();
+            assert_eq!(app.tray_tick(&ctx), Status::Attention);
+            assert_eq!(saved_voices(), [4, 0, 0]);
+            crate::performance::set_quiet(false);
+            app.leave_tray(&ctx, false);
+            assert!(!app.closing_after_jobs());
+            app.enter_tray(&ctx);
+            app.eng.emit(Event::ExportsDone { succeeded: 1, failed: 1 });
+            assert_eq!(app.tray_tick(&ctx), Status::Attention);
+            app.leave_tray(&ctx, false);
+        });
     }
 
     #[test]

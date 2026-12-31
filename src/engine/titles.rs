@@ -47,7 +47,7 @@ impl Engine {
         if let Err(error) = launch {
             *queue = Queue::default();
             drop(queue);
-            self.log(format!(
+            self.log_worker_issue(crate::tf!(
                 "Не удалось запустить распознавание названий. {error}"
             ));
         }
@@ -120,10 +120,9 @@ impl Engine {
                         if let Err(error) = store::write_description(&notes, &expected.desc)
                             && error.kind() != io::ErrorKind::AlreadyExists
                         {
-                            crate::diagnostics::record(format_args!(
-                                "Описание клипа не сохранено. {}",
-                                store::disk_hint(&error)
-                            ));
+                            let message = crate::tf!("Описание клипа не сохранено. {}", store::disk_hint(&error));
+                            self.report_worker_issue(&message);
+                            crate::diagnostics::record(format_args!("{message}"));
                         }
                     }
                 }
@@ -132,7 +131,7 @@ impl Engine {
             }
             Err(error) => {
                 drop(catalog);
-                self.log(format!(
+                self.log_worker_issue(crate::tf!(
                     "Заголовок не сохранился на диске. {}",
                     store::disk_hint(&error)
                 ));

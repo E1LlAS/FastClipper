@@ -5090,5 +5090,16 @@
   "Завершаю распознавание речи перед выходом. Чтобы прервать, нажми «Остановить» в «Субтитрах».": "Finishing transcription before closing. To cancel, click Stop in Captions.",
   "Дождись разметки голосов или нажми «Стоп» рядом с её прогрессом.": "Wait for speaker detection to finish or click Stop next to its progress indicator.",
   "При продолжении проверю готовые фрагменты": "Saved segments will be checked on resume",
-  "Кодирование начнётся заново": "Encoding will restart from the beginning"
+  "Кодирование начнётся заново": "Encoding will restart from the beginning",
+  "Запись и разбор": "Recording and processing",
+  "Установка компонентов": "Installing components",
+  "Завершаю работу…": "Finishing up…",
+  "Работаю в фоне. Когда всё будет готово, закроюсь.": "Working in the background. FastClipper will close when everything is ready.",
+  "Не удалось показать значок в трее. Окно останется открытым, работа продолжится.": "Could not show the tray icon. The window will stay open while work continues.",
+  "Сначала заверши действие в открытом окне. Обработка продолжается.": "Finish the action in the open window first. Processing will continue.",
+  "Не удалось запустить распознавание названий. {error}": "Could not start title recognition. {error}",
+  "Описание клипа не сохранено. {}": "Could not save the clip description. {}",
+  "Заголовок не сохранился на диске. {}": "Could not save the title to disk. {}",
+  "Проверь очередь экспорта. Для продолжения нужно твоё решение.": "Check the export queue. Choose how to continue.",
+  "Проверь очередь записей. Для продолжения нужно твоё решение.": "Check the recording queue. Choose how to continue."
 }

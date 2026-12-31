@@ -420,6 +420,8 @@ impl Board {
         self.line.parts != self.original
     }
 
+    pub(super) fn processing(&self) -> bool { self.job.is_some() }
+
     pub(super) fn pending(&self) -> bool {
         self.job.is_some() || self.grab.is_some() || self.dirty()
     }
@@ -740,7 +742,7 @@ impl EditorUi {
         });
     }
 
-    pub(super) fn show_board(&mut self, ui: &mut Ui, p: &Pal) {
+    pub(super) fn poll_board_job(&mut self) {
         let Some(mut board) = self.board.take() else {
             return;
         };
@@ -761,7 +763,7 @@ impl EditorUi {
                         self.redo.clear();
                         self.seek_preview(sec(board.line.cursor).min((self.e.b - 0.04).max(0.)));
                         self.remember_draft(true);
-                        ui.ctx().request_repaint();
+                        self.ctx.request_repaint();
                         self.say(if separated{crate::t("Монтаж применён. Для новой дорожки повтори разделение звука. Ctrl+Z вернёт предыдущую.")}
                             else{crate::t("Монтаж применён. Ctrl+Z вернёт исходную дорожку.")});
                         return;
@@ -771,6 +773,14 @@ impl EditorUi {
                 }
             }
         }
+        self.board = Some(board);
+    }
+
+    pub(super) fn show_board(&mut self, ui: &mut Ui, p: &Pal) {
+        self.poll_board_job();
+        let Some(mut board) = self.board.take() else {
+            return;
+        };
         let mut full=false;
         let discard=ui.push_id("splice_inline",|ui|board.controls(ui,p,&self.e,&self.keys,&mut full)).inner;
         if full {self.toggle_cinema();}

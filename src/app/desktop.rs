@@ -392,7 +392,7 @@ pub(super) struct State {
     smart: Smart,
     smart_group: Option<String>,
     preview: HoverVideo,
-    imports: Option<std::sync::mpsc::Receiver<(u64, std::io::Result<Vec<String>>)>>,
+    pub(super) imports: Option<std::sync::mpsc::Receiver<(u64, std::io::Result<Vec<String>>)>>,
     step: StartStep,
     pub(super) tidy: bool,
     selection: Vec<Item>,

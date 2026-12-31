@@ -16,6 +16,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 mod lifetime;
+#[cfg(windows)]
+pub(crate) mod scheduling;
 
 #[cfg(test)]
 mod long_qa;
@@ -393,7 +395,14 @@ fn run_with_log<S: AsRef<std::ffi::OsStr>>(
     let mut next_check = began;
     let mut advanced = began;
     let mut high_water = (0., 0u64);
+    #[cfg(windows)]
+    let mut budget = scheduling::Background::default();
     let status = loop {
+        // This is the monitored offline worker, never the live ingest process.
+        #[cfg(windows)]
+        if monitored {
+            budget.update(&child, crate::performance::in_tray());
+        }
         if record_progress(&progress_rx, &mut high_water, &mut progress, export, &mut transfer) {
             advanced = Instant::now();
             if let Some(cb) = frames.as_mut() { cb(high_water.1); }

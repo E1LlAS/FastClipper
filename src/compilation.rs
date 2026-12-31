@@ -76,7 +76,10 @@ impl Dialog {
     }
 
     /// Возвращает false, когда окно можно закрыть.
-    pub fn show(&mut self, ctx: &Context, p: &Pal, eng: &Engine) -> bool {
+    pub(crate) fn processing(&self) -> bool { self.job.is_some() }
+
+    pub(crate) fn poll_background(&mut self) -> bool {
+        let pending = self.processing();
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Ok(clip)) => {
@@ -94,6 +97,11 @@ impl Dialog {
                 Err(mpsc::TryRecvError::Empty) => (),
             }
         }
+        pending && !self.processing() && !self.error.is_empty()
+    }
+
+    pub fn show(&mut self, ctx: &Context, p: &Pal, eng: &Engine) -> bool {
+        self.poll_background();
         let busy = self.job.is_some();
         let mut close = false;
         let mut start = false;

@@ -76,6 +76,16 @@ Open **Queue → Recordings → Add recording**. Paste a link and choose **Next*
 
 After restarting, check the list. **Resume queue** starts waiting jobs. For interrupted recordings, choose **Resume analysis** if a saved step is available. If you see **Start over**, check the clips already saved to avoid duplicates.
 
+## Finish work in the background
+
+On Windows, press **×** or **Alt+F4** during an export or recording analysis. FastClipper moves to the system tray, stops previews and reduces CPU use while the queue runs. Processing may take longer. Live recording settings stay the same.
+
+- Click the tray icon or launch FastClipper again to restore the window, resume normal processing and cancel automatic exit.
+- While recordings or exports are queued, right-click the icon and select **Queue** to check progress or stop a job. To stop auto clips for a live stream, use the channel card.
+- FastClipper saves your work and exits when the queue finishes successfully. If something fails or needs confirmation, the window reopens.
+
+Use **−** to minimize the window to the taskbar. When nothing is running, **×** closes the app.
+
 ## Use a different caption color for each speaker
 
 Select a caption and enable **Color by speaker** below its text. You can choose a speaker number manually without installing a model. For automatic detection, choose **Set up speaker detection**, install WeSpeaker, then return to the captions and choose **Detect speakers**. Check brief or overlapping lines by hand. Turning colors off keeps the speaker assignments.

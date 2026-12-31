@@ -123,7 +123,10 @@ impl RecordingQueue {
     pub(crate) fn visible(&self) -> bool {
         self.active() > 0 || !self.history.is_empty() || !self.warning.is_empty()
     }
-    fn work_pending(&self) -> bool {
+    pub(super) fn background_warning(&self) -> bool {
+        !self.warning.is_empty() || !self.error.is_empty() || self.interrupted.is_some()
+    }
+    pub(super) fn work_pending(&self) -> bool {
         self.running.is_some()
             || !self.waiting.is_empty() && !self.paused && self.interrupted.is_none()
     }

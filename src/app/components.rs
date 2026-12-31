@@ -732,6 +732,7 @@ pub(super) struct Panel {
     rows: Vec<Row>,
     job: Option<(Arc<Progress>, mpsc::Receiver<Vec<Row>>, bool)>,
     summary: String,
+    failed: bool,
     full: bool,
     download_report: bool,
     individual: bool,
@@ -819,6 +820,10 @@ impl Panel {
     }
     // A user can close the import prompt while a requested search is still
     // running. Collect its report even when no tools panel is visible.
+    pub(super) fn take_install_failure(&mut self) -> Option<String> {
+        let tools = std::mem::take(&mut self.failed).then(|| self.summary.clone());
+        self.take_model_failure().or(tools)
+    }
     pub(super) fn poll_tools(&mut self)->bool {
         let mut refresh = false;
         if let Some((progress, rx, installing)) = &self.job {
@@ -848,6 +853,7 @@ impl Panel {
                         )
                     };
                     let failed = progress.failed.load(Relaxed);
+                    self.failed = failed > 0;
                     if failed > 0 {
                         self.summary
                             .push_str(&crate::tf!(" Ошибок · {failed}. Подробности ниже."));
@@ -862,6 +868,7 @@ impl Panel {
                     refresh = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.failed = true;
                     self.summary = crate::t("Проверка прервалась. Повтори поиск.").into();
                     self.welcome.settle(false);
                     self.job = None;

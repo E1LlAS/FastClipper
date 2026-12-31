@@ -5,7 +5,7 @@ mod ui_tests;
 mod versions;
 
 enum Completion {
-    Message(String),
+    Message(String, bool),
     Catalogue(R<Box<versions::Report>>),
 }
 
@@ -315,6 +315,7 @@ pub(super) struct Manager {
     version_action: bool,
     versions: Option<versions::Report>,
     message: String,
+    failed: bool,
     deleting: bool,
     pub(in crate::app) external_qwen: bool,
     external_search: bool,
@@ -330,10 +331,14 @@ impl Manager {
             return false;
         };
         match rx.try_recv() {
-            Ok(Completion::Message(msg)) => self.message = msg,
+            Ok(Completion::Message(msg, failed)) => {
+                self.failed = failed;
+                self.message = msg;
+            }
             Ok(Completion::Catalogue(Ok(report))) => self.versions = Some(*report),
-            Ok(Completion::Catalogue(Err(e))) => self.message = e,
+            Ok(Completion::Catalogue(Err(e))) => { self.message = e; self.failed = true; }
             Err(mpsc::TryRecvError::Disconnected) => {
+                self.failed = true;
                 self.message = crate::t("Операция прервана").into()
             }
             Err(mpsc::TryRecvError::Empty) => return false,
@@ -412,7 +417,7 @@ impl Manager {
             if let Some(update) = upgrade
                 && let Err(e) = update.check(&root, &progress.stop)
             {
-                let _ = tx.send(Completion::Message(e));
+                let _ = tx.send(Completion::Message(e, true));
                 ctx.request_repaint();
                 return;
             }
@@ -459,7 +464,7 @@ impl Manager {
                 "{action} {ok} из {}. {}",
                 items.len(),
                 errors.join(" · ")
-            )));
+            ), !errors.is_empty()));
             ctx.request_repaint();
         });
     }
@@ -509,6 +514,9 @@ impl Panel {
         false
     }
 
+    pub(in crate::app) fn take_model_failure(&mut self) -> Option<String> {
+        std::mem::take(&mut self.models.failed).then(|| self.models.message.clone())
+    }
     pub(in crate::app) fn model_poll(&mut self) -> bool {
         self.models.poll()
     }

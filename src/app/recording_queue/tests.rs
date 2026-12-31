@@ -294,6 +294,16 @@ fn native_three_local_jobs_survive_missing_middle_source() {
 #[test]
 #[ignore = "Uses a disposable FC_TEST profile, FFmpeg and two local video fixtures"]
 fn minimized_native_window_keeps_analyzing_and_starts_the_next_job_without_ui() {
+    drive_two_local_jobs(false);
+}
+
+#[test]
+#[ignore = "Uses a disposable FC_TEST profile, FFmpeg and two local video fixtures"]
+fn tray_drains_both_recordings_without_running_the_ui_or_cancelling_the_engine() {
+    drive_two_local_jobs(true);
+}
+
+fn drive_two_local_jobs(tray: bool) {
     let dir = PathBuf::from(std::env::var_os("FC_TEST").expect("isolated test mode"));
     assert!(dir.is_absolute() && store::app_dir() == dir.join("profile"));
     assert!(!store::app_dir().join("config.json").exists());
@@ -336,6 +346,10 @@ fn minimized_native_window_keeps_analyzing_and_starts_the_next_job_without_ui() 
         .get_mut(&egui::ViewportId::ROOT)
         .unwrap()
         .minimized = Some(true);
+    if tray {
+        assert_eq!(app.tray_status(), crate::tray::Status::Running(crate::tray::Task::Recording));
+        app.enter_tray(&ctx);
+    }
     while app.export_panel.recordings.active() > 0 || app.eng.is_busy() {
         assert!(
             std::time::Instant::now() < limit,
@@ -344,7 +358,14 @@ fn minimized_native_window_keeps_analyzing_and_starts_the_next_job_without_ui() 
         );
         let _ = ctx.run_logic(&input, |c| {
             assert_eq!(c.input(|i| i.viewport().visible()), Some(false));
-            app.background_jobs(c);
+            if tray {
+                let status = app.tray_tick(c);
+                assert_ne!(status, crate::tray::Status::Attention, "{}", app.status);
+                assert!(!app.closing_after_jobs());
+                assert!(!app.eng.stopped());
+            } else {
+                app.background_jobs(c);
+            }
         });
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
@@ -361,8 +382,31 @@ fn minimized_native_window_keeps_analyzing_and_starts_the_next_job_without_ui() 
             .try_iter()
             .filter(|e| matches!(e, Event::ClipJobFinished(_)))
             .count(),
-        2
+        if tray { 0 } else { 2 }
     );
+    if tray {
+        // Video receipts can arrive before title recognition or scoring has
+        // saved its result. These are workers too, not a reason to exit early.
+        let mut last = None;
+        loop {
+            let status = app.tray_tick(&ctx);
+            if last != Some(status) {
+                eprintln!("after video: {status:?} titles={} ratings={} editor={:?} activity={}",
+                    app.eng.titles_running(), app.eng.reviews.snapshot().running,
+                    app.editor.tray_task(), app.activity.active());
+                last = Some(status);
+            }
+            if status == crate::tray::Status::Idle { break; }
+            assert_eq!(status, crate::tray::Status::Running(crate::tray::Task::Analysis));
+            assert!(app.eng.titles_running() || app.eng.reviews.snapshot().running
+                || app.tray_status() == crate::tray::Status::Idle);
+            assert!(std::time::Instant::now() < limit, "analysis did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(45));
+        }
+        assert!(!app.eng.titles_running() && !app.eng.reviews.snapshot().running);
+        app.leave_tray(&ctx, true);
+        assert!(app.export_panel.open && !app.closing_after_jobs());
+    }
     app.begin_exit();
     app.eng.stop_all();
 }

@@ -13,6 +13,19 @@ fn completed_cancelled_and_rejected_exports_are_not_an_empty_queue() {
         title:"Клип".into(), source_id:"x".into(), error:String::new(), approved:vec![], review:None,
         media:vec![], missing:vec![], output:None, project:None, publication:None, superseded:false,
     }};
+    // Game mode temporarily blocking dispatch must not behave like a manual pause.
+    let queue = Queue::default();
+    let mut held = Dashboard { rows: vec![row(10, Status::Waiting)], limit: 0, ..Default::default() };
+    *queue.view.current.lock().unwrap() = Arc::new(held.clone());
+    assert!(!queue.is_busy() && queue.processing(true));
+    held.paused = true;
+    *queue.view.current.lock().unwrap() = Arc::new(held.clone());
+    assert!(!queue.processing(true));
+    held.paused = false;
+    held.recovery = true;
+    *queue.view.current.lock().unwrap() = Arc::new(held);
+    assert!(!queue.processing(true) && queue.background_warning());
+
     dashboard.rows = vec![row(1, Status::Done), row(2, Status::Done)];
     assert_eq!(dashboard.summary(), "Готово · 2");
     dashboard.rows.extend([row(3, Status::Cancelled), row(4, Status::FileOnly)]);

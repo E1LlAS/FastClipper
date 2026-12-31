@@ -1190,6 +1190,7 @@ dependencies = [
  "ureq",
  "url",
  "windows",
+ "windows-sys 0.61.2",
  "winit",
  "winreg",
  "winresource",

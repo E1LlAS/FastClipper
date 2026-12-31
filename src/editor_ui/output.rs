@@ -587,7 +587,7 @@ impl EditorUi {
         Ok(())
     }
 
-    pub(crate) fn export_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+    pub(super) fn poll_export_receipts(&mut self, ctx: &egui::Context) {
         self.tick_drafts();
         // Runs on all tabs. Finish an explicit import even after leaving the editor.
         if self.previews.adding() || self.library.busy() {
@@ -622,6 +622,10 @@ impl EditorUi {
         if !self.pending_exports.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    pub(crate) fn export_dialog(&mut self, ctx: &egui::Context, p: &Pal) {
+        self.poll_export_receipts(ctx);
         let Some(mut dialog) = self.export_check.take() else {
             return;
         };

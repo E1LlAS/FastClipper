@@ -174,6 +174,9 @@ impl App {
                 || !self.seal_obs_exit(ctx)
         };
         if blocked {
+            if !self.closing_after_jobs() {
+                crate::update::RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if closing {
             self.editor.seal_exit();

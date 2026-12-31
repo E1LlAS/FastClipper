@@ -3,16 +3,26 @@ use super::*;
 mod completion;
 
 impl App {
-    pub(super) fn events(&mut self, now: f64) {
+    pub(super) fn worker_events(&mut self, now: f64) {
         self.clear_removed_shortcuts();
         self.poll_desktop_import();
         self.poll_vods();
         while let Ok(e) = self.rx.try_recv() {
+            if self.tray_state.active && matches!(&e,
+                Event::OpenEditor(_) | Event::EditorPrepared {..} | Event::CinemaReady(_) |
+                Event::CinemaParts(_) | Event::ExportsDone { failed: 1.., .. })
+            {
+                self.tray_state.attention = true;
+            }
             self.dispatch(e, now);
         }
         if let Some(report) = self.poll_recording_queue() {
             self.show_clip_report(report);
         }
+    }
+
+    pub(super) fn events(&mut self, now: f64) {
+        self.worker_events(now);
         self.poll_thumbnails();
         // стример из приветственного окна добавлен: как только всё готово к работе, собираем у него клипы зрителей
         if let Some(l) = self.collect_after.clone()
