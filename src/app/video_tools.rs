@@ -187,7 +187,7 @@ impl App {
             if first
                 && self.setup_dir.is_none()
                 && !self.video_tools.waiting()
-                && let Some(notice) = startup_video_notice(result)
+                && let Some(notice) = startup_video_notice(result, self.tray_state.active)
             {
                 self.show_notice(notice);
             }

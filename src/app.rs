@@ -425,7 +425,10 @@ fn count_noun(n: usize, [one, few, many]: [&str; 3]) -> &str {
     }
 }
 
-fn startup_video_notice(result: Result<std::path::PathBuf, String>) -> Option<Notice> {
+fn startup_video_notice(result: Result<std::path::PathBuf, String>, in_tray: bool) -> Option<Notice> {
+    // This one-time availability hint is unrelated to a running job. The
+    // probe still records availability and actual job failures stay visible.
+    if in_tray { return None; }
     result.err().map(Notice::Warning)
 }
 
@@ -433,8 +436,9 @@ fn startup_video_notice(result: Result<std::path::PathBuf, String>) -> Option<No
 fn unavailable_ffmpeg_never_uses_success_dialog() {
     // Includes words that the generic notice heuristic treats as successes.
     let diagnostic = "FFmpeg не установлен: нужна доверенная копия ffmpeg.exe. Старые автоматически скачанные копии не запускаются.";
-    assert_eq!(startup_video_notice(Err(diagnostic.into())), Some(Notice::Warning(diagnostic.into())));
-    assert_eq!(startup_video_notice(Ok("ffmpeg.exe".into())), None);
+    assert_eq!(startup_video_notice(Err(diagnostic.into()), false), Some(Notice::Warning(diagnostic.into())));
+    assert_eq!(startup_video_notice(Ok("ffmpeg.exe".into()), false), None);
+    assert_eq!(startup_video_notice(Err(diagnostic.into()), true), None);
 }
 
 /// Тон сообщения, пришедшего из фоновой работы: по словам видно, получилось или нет.
