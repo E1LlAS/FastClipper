@@ -48,16 +48,19 @@ impl EditorUi {
         }];
         self.e.subs = vec![
             subs::Phrase {
+                speaker: 0,
                 t0: 0.5,
                 t1: 2.5,
                 text: "Первая фраза".into(),
             },
             subs::Phrase {
+                speaker: 0,
                 t0: 3.0,
                 t1: 3.5,
                 text: "Да".into(),
             },
             subs::Phrase {
+                speaker: 0,
                 t0: 4.0,
                 t1: self.e.dur.min(8.),
                 text: "Вторая фраза".into(),
@@ -76,6 +79,7 @@ impl EditorUi {
                 self.preview_mode(None);
                 self.e.subs = (0..32)
                     .map(|i| subs::Phrase {
+                        speaker: 0,
                         t0: i as f64 / 4.,
                         t1: (i + 1) as f64 / 4.,
                         text: format!("Фраза {}", i + 1),
@@ -143,6 +147,7 @@ impl EditorUi {
                     ..self.bn_next.clone()
                 }];
                 self.e.subs = vec![subs::Phrase {
+                    speaker: 0,
                     t0: 1.,
                     t1: 4.,
                     text: "Проверка".into(),

@@ -240,7 +240,8 @@ pub(super) fn surface(p: &Painter, snow: &Bank, body: Rect, rail: Rect, dark: bo
 }
 
 // The native atlas uses 36 px cells, thirty angles over a sixth of a turn and
-// two line weights. Keep a gutter around each cell for mip filtering at 1×.
+// two line weights. A narrow, analytic coverage ramp preserves the forks
+// at 1× without averaging the core into the transparent space between arms.
 const POSES: usize = 30;
 const PITCH: usize = 64;
 const SHEET: usize = PITCH * 8;
@@ -279,10 +280,11 @@ fn crystal_sheet() -> std::sync::Arc<egui::ColorImage> {
                         };
                         let mut d = (v * v + (u - 15.).max(0.).powi(2)).min(branch(8., 11.9, 4.));
                         if fine { d = d.min(branch(4., 6.6, 2.8)); }
-                        let width = if fine { 2.45 } else { 3.18 };
+                        let width = if fine { 3.12 } else { 3.36 };
                         0.5 * width - d.sqrt()
                     };
-                    let alpha = ((edge + 0.5).clamp(0., 1.) * 255.).round() as u8;
+                    let coverage = if tile >= DOT { 2.5 } else { 1.6 };
+                    let alpha = ((edge / coverage + 0.5).clamp(0., 1.) * 255.).round() as u8;
                     image[(at.x as usize + x - 18, at.y as usize + y - 18)] = Color32::from_white_alpha(alpha);
                 }
             }
@@ -296,7 +298,9 @@ fn snow_texture(ctx: &egui::Context) -> egui::TextureHandle {
     if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return texture;
     }
-    let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    // A flake is only a few screen pixels wide. Sampling a generated mip
+    // level blends the arms into a grey disk. Filter only at the base level.
+    let options = egui::TextureOptions::LINEAR;
     let texture = ctx.load_texture("winter-crystals", crystal_sheet(), options);
     ctx.data_mut(|d| d.insert_temp(key, texture.clone()));
     texture
@@ -317,14 +321,13 @@ fn flake_style(f: &fall::Flake) -> (f32, f32, f32) {
     let near = ((f.speed() - 54.) / 15.).clamp(0., 1.);
     let mix = (2. * near).min(1.);
     let dot_radius = f.speed() / 36. * (1. - mix).sqrt();
-    (dot_radius, 3. + 5. * near, mix)
+    (dot_radius, 3. + 7.5 * near, mix)
 }
 
-// Wait for the cards and their text rows to be laid out. Append the snow
-// to this same layer after them, below the figures and any floating menus.
+// This pass is purely decorative. One topmost mesh covers the whole
+// viewport, even over foreground menus and tooltips, with no widget hitbox.
 #[derive(Clone)]
 struct PendingSky {
-    layer: egui::LayerId,
     pass: u64,
     flakes: Vec<fall::Flake>,
     span: f32,
@@ -336,7 +339,6 @@ struct PendingSky {
 
 pub(super) fn sky(p: &Painter, snow: &Bank, rail: Rect, floor: f32, dark: bool) {
     let sky = PendingSky {
-        layer: p.layer_id(),
         pass: p.ctx().cumulative_pass_nr(),
         flakes: snow.flakes.clone(),
         span: snow.span,
@@ -347,56 +349,30 @@ pub(super) fn sky(p: &Painter, snow: &Bank, rail: Rect, floor: f32, dark: bool) 
     p.ctx().data_mut(|d| d.insert_temp(key, Some(sky)));
 }
 
-fn text_fade(at: Pos2, radius: f32, rows: &[Rect]) -> f32 {
-    let mut distance = 6.0_f32;
-    for row in rows {
-        let dy = (row.top() - at.y).max(at.y - row.bottom());
-        if dy >= distance + radius { continue; }
-        let dx = (row.left() - at.x).max(at.x - row.right());
-        distance = distance.min(dx.max(dy) - radius);
-        if distance <= 0. { return 0.; }
-    }
-    smooth(distance / 6.)
-}
-
 pub(super) fn finish_sky(ctx: &egui::Context) {
     let key = id().with(("sky", ctx.viewport_id()));
     let Some(snow) = ctx.data_mut(|d| d.remove_temp::<Option<PendingSky>>(key)).flatten() else { return };
     if snow.pass != ctx.cumulative_pass_nr() { return; }
     let (dark, rail, floor) = (snow.dark, snow.rail, snow.floor);
     let unit = 1. / ctx.pixels_per_point().max(0.5);
-    let mut rows = Vec::new();
-    ctx.graphics(|g| {
-        let Some(page) = g.get(snow.layer) else { return };
-        for item in page.all_entries() {
-            let egui::Shape::Text(text) = &item.shape else { continue };
-            if text.opacity_factor <= 0. { continue; }
-            for row in &text.galley.rows {
-                let rect = row.rect_without_leading_space().translate(text.pos.to_vec2()).intersect(item.clip_rect);
-                if rect.is_positive() { rows.push(rect); }
-            }
-        }
-    });
     let texture = snow_texture(ctx);
     let mut mesh = egui::Mesh::with_texture(texture.id());
     let quads = snow.flakes.len() * 5 / 4;
     mesh.reserve_vertices(quads * 4);
     mesh.reserve_triangles(quads * 2);
-    let (ink, dots, crystals) = if dark { (hex(0xeff6fc), 0.60, 0.79) }
-        else { (hex(0x779bbd), 0.50, 0.70) };
+    let (ink, dots, crystals) = if dark { (hex(0xf1f8ff), 0.58, 0.89) }
+        else { (hex(0x638db0), 0.48, 0.78) };
     for f in &snow.flakes {
         let at = pos2(rail.left() + f.x * rail.width(), floor - (1. - f.y) * snow.span);
         let (r, size, mix) = flake_style(f);
         let extent = if mix > 0. { size * 0.5 } else { r };
         if !rail.expand(extent + unit).contains(at) { continue; }
-        let fade = text_fade(at, extent + unit, &rows);
-        if fade <= 0. { continue; }
         let mut sprite = |tile, width, opacity| {
             let tx = if tile == DOT { 16. } else { 36. };
             let uv = Rect::from_center_size(tile_center(tile) / SHEET as f32,
                 egui::Vec2::splat(tx / SHEET as f32));
             let quad = Rect::from_center_size(at, egui::Vec2::splat(width));
-            mesh.add_rect_with_uv(quad, uv, ink.gamma_multiply(fade * opacity));
+            mesh.add_rect_with_uv(quad, uv, ink.gamma_multiply(opacity));
         };
         if mix > 0. { sprite(crystal_pose(f, snow.elapsed), size, crystals * mix); }
         if r > 0. {
@@ -409,7 +385,7 @@ pub(super) fn finish_sky(ctx: &egui::Context) {
     ctx.graphics_mut(|g| {
         // Keep the decorative group distinct from images that protect
         // their own controls when a snowman is dragged across the page.
-        g.entry(snow.layer).add(clip, egui::Shape::Vec(vec![egui::Shape::mesh(mesh)]));
+        g.entry(egui::LayerId::new(egui::Order::TOP, id().with("flakes"))).add(clip, egui::Shape::Vec(vec![egui::Shape::mesh(mesh)]));
     });
 }
 
@@ -435,9 +411,9 @@ fn study_sheet_has_six_forked_arms_and_two_distinct_profiles() {
     assert_eq!(flake_style(&f), (1.5, 3., 0.));
     f.depth = 0.75;
     let (dot, diameter, mix) = flake_style(&f);
-    assert!(dot > 1. && dot < 1.2 && diameter == 4.25 && mix == 0.5);
+    assert!(dot > 1. && dot < 1.2 && diameter == 4.875 && mix == 0.5);
     f.depth = 1.;
-    assert_eq!(flake_style(&f), (0., 8., 1.));
+    assert_eq!(flake_style(&f), (0., 10.5, 1.));
     f.depth = 0.75;
     assert!(crystal_pose(&f, 1.) > 10);
     f.depth = 0.861;
@@ -447,45 +423,54 @@ fn study_sheet_has_six_forked_arms_and_two_distinct_profiles() {
 }
 
 #[test]
-fn snow_finishes_above_cards_but_skips_the_label_and_its_spaces() {
-    let ctx = egui::Context::default();
-    ctx.plugin_or_default::<super::composite::SnowOverlay>();
+fn flakes_pass_in_front_of_text_controls_and_footer_in_both_themes() {
     let rail = Rect::from_min_size(Pos2::ZERO, vec2(1000., 690.));
-    let mut snow = Bank::seeded(109);
-    snow.span = rail.height();
-    snow.flakes = [0.35, 0.5].map(|x| fall::Flake {
-        x, y: 0.5, depth: 0.9, ..Default::default()
-    }).to_vec();
-    let raw = egui::RawInput { screen_rect: Some(rail), ..Default::default() };
-    let mut out = ctx.run_ui(raw, |ui| {
-        let p = ui.painter();
-        sky(p, &snow, rail, rail.bottom(), true);
-        p.rect_filled(rail.shrink(80.), 6., Color32::DARK_GRAY);
-        p.text(rail.center(), egui::Align2::CENTER_CENTER, "video     video",
-            egui::FontId::proportional(16.), Color32::WHITE);
-    });
-    out.textures_delta.clear();
-    let label = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Text(_))).unwrap();
-    let (index, mesh) = out.shapes.iter().enumerate().find_map(|(i, s)| {
-        let egui::Shape::Vec(shapes) = &s.shape else { return None };
-        let [egui::Shape::Mesh(mesh)] = shapes.as_slice() else { return None };
-        Some((i, mesh))
-    }).unwrap();
-    assert!(index > label);
-    assert_eq!(mesh.vertices.len(), 4);
-    assert_eq!(mesh.indices.len(), 6);
-    assert!(mesh.calc_bounds().center().distance(pos2(350., 345.)) < 0.01);
-    assert_eq!(out.shapes[index].clip_rect, rail);
-}
-
-#[test]
-fn snow_fades_through_spaces_in_a_line_and_resumes_beyond_it() {
-    let line = Rect::from_min_max(pos2(564., 378.), pos2(797., 399.));
-    assert_eq!(text_fade(pos2(684., 392.), 2., &[line]), 0.);
-    assert_eq!(text_fade(pos2(685., 393.), 2., &[line]), 0.);
-    assert_eq!(text_fade(pos2(685., 404.), 2., &[line]), 0.5);
-    assert_eq!(text_fade(pos2(685., 407.), 2., &[line]), 1.);
-    assert_eq!(text_fade(pos2(685., 22.), 2., &[line]), 1.);
+    for dark in [true, false] {
+        let ctx = egui::Context::default();
+        ctx.plugin_or_default::<super::composite::SnowOverlay>();
+        let mut snow = Bank::seeded(109);
+        snow.span = rail.height();
+        for y in [331., 338., 345., 352., 359.] {
+            snow.flakes = [(350., y), (500., y), (500., 654.)].map(|(x, y)|fall::Flake {
+                x:x/rail.width(), y:y/rail.height(), depth:0.9, ..Default::default()
+            }).to_vec();
+            let raw = egui::RawInput { screen_rect: Some(rail), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = ui.painter();
+                sky(p, &snow, rail, rail.bottom(), dark);
+                p.rect_filled(rail.shrink(80.), 6., Color32::DARK_GRAY);
+                p.rect_filled(Rect::from_center_size(rail.center(),vec2(180.,32.)), 8., Color32::BLACK);
+                p.text(rail.center(), egui::Align2::CENTER_CENTER, "Font / Auto",
+                    egui::FontId::proportional(16.), Color32::WHITE);
+                for order in [egui::Order::Foreground,egui::Order::Tooltip] {
+                    let top=ctx.layer_painter(egui::LayerId::new(order,id().with(order)));
+                    top.text(rail.center(),egui::Align2::CENTER_CENTER,"Dialog / Tooltip",
+                        egui::FontId::proportional(14.),Color32::WHITE);
+                }
+                let area=Rect::from_center_size(pos2(500.,654.), vec2(320.,22.));
+                super::status_painter(ui,area,Color32::DARK_GRAY).text(area.center(),
+                    egui::Align2::CENTER_CENTER,"Video folder / FastClipper",egui::FontId::proportional(14.),Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let label = out.shapes.iter().rposition(|s| matches!(&s.shape, egui::Shape::Text(_))).unwrap();
+            let (index, mesh) = out.shapes.iter().enumerate().find_map(|(i, s)| {
+                let egui::Shape::Vec(shapes) = &s.shape else { return None };
+                let [egui::Shape::Mesh(mesh)] = shapes.as_slice() else { return None };
+                Some((i, mesh))
+            }).unwrap();
+            assert!(index > label, "a label covers the snow");
+            assert_eq!(mesh.vertices.len(), 12);
+            assert_eq!(mesh.indices.len(), 18);
+            let ink = mesh.vertices[0].color;
+            assert!(ink.a() > 0);
+            for (verts,(x,y)) in mesh.vertices.chunks_exact(4).zip([(350.,y),(500.,y),(500.,654.)]) {
+                let bounds=Rect::from_points(&verts.iter().map(|v| v.pos).collect::<Vec<_>>());
+                assert!(bounds.center().distance(pos2(x,y)) < 0.01);
+                assert!(verts.iter().all(|v|v.color==ink), "snow dimmed over the text");
+            }
+            assert_eq!(out.shapes[index].clip_rect, rail);
+        }
+    }
 }
 
 #[test]

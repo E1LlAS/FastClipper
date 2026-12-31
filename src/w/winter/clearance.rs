@@ -44,8 +44,8 @@ pub(crate) fn status_space(ui: &Ui, row: Rect, desired: f32) -> Rect {
     } else { space }
 }
 
-// The weather covers the whole window. Mask just the measured text, above
-// a carried figure as well as falling flakes, even on a fully occupied rail.
+// Place the status on top of a carried figure. Falling flakes are added to
+// a separate pass above this label and all other text in the window.
 pub(crate) fn status_label(ui: &mut Ui, label: egui::Label, background: Color32) {
     ui.scope_builder(egui::UiBuilder::new().layer_id(carry_layer()), |ui| {
         let plate = ui.painter().add(egui::Shape::Noop);

@@ -23,7 +23,7 @@ fn asr_censor_export_native_editor() {
     assert!(media.canonicalize().unwrap().starts_with(&checked));
     let lang = std::env::var("FC_CENSOR_LANG").unwrap();
     let direct = std::env::var_os("FC_CENSOR_FIND_ONLY").is_some();
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, _rx) = crossbeam_channel::unbounded();
     let ctx = egui::Context::default();
     w::setup_fonts(&ctx);
     let store = Arc::new(std::sync::Mutex::new(store::Store {
@@ -54,13 +54,11 @@ fn asr_censor_export_native_editor() {
     let started = Instant::now();
     ed.start_recognition(direct);
     assert!(ed.sub_busy, "{:?}", ed.sub_note);
-    while ed.sub_busy {
-        let event = rx
-            .recv_timeout(Duration::from_secs(420))
-            .expect("timed out waiting for ASR");
-        let _ = ed.event(event);
-        println!("{} {:.3}s", ed.sub_note.0, started.elapsed().as_secs_f64());
+    while ed.poll_transcription() {
+        assert!(started.elapsed() < Duration::from_secs(420), "timed out waiting for ASR");
+        std::thread::sleep(Duration::from_millis(50));
     }
+    println!("{} {:.3}s", ed.sub_note.0, started.elapsed().as_secs_f64());
     assert!(!ed.sub_note.1, "{:?}", ed.sub_note);
     let words = ed.words_for_censor().to_vec();
     assert!(!words.is_empty(), "no verified speech");

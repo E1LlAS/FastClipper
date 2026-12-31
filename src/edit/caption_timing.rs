@@ -121,7 +121,7 @@ mod tests {
     use std::path::Path;
 
     fn cue(t0: f64, t1: f64, text: &str) -> Phrase {
-        Phrase { t0, t1, text: text.into() }
+        Phrase { speaker: 0, t0, t1, text: text.into() }
     }
 
     fn spans(edit: &Edit) -> Vec<(i64, i64, usize)> {

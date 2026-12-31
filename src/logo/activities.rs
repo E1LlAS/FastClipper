@@ -1,4 +1,5 @@
 use super::*;
+mod blanket;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
@@ -45,10 +46,25 @@ impl Act {
     }
 }
 
+// Keep the last rendered pose while an input or a preview click takes over.
+// This contains no video frames and never holds the next interaction hostage.
+pub(super) const RELEASE: f32 = 0.26;
+
+#[derive(Clone, Copy)]
+struct Departure {
+    act: Act,
+    t: f32,
+    length: f32,
+    variation: u32,
+    at: f64,
+    elapsed: f32,
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Routine {
     prefs: crate::store::ScenePrefs,
     act: Option<Act>,
+    departure: Option<Departure>,
     start: f64,
     t: f32,
     next: f64,
@@ -111,6 +127,9 @@ impl Routine {
         }
         let shorten = prefs.short && !self.prefs.short;
         self.prefs = prefs;
+        if self.departure.is_some_and(|d| !self.enabled(d.act)) {
+            self.departure = None;
+        }
         if !prefs.clap {
             self.pending_clap = false;
         }
@@ -132,7 +151,56 @@ impl Routine {
         None
     }
 
+    fn age_departure(&mut self, now: f64) {
+        if let Some(old) = &mut self.departure {
+            old.elapsed = (now - old.at) as f32;
+            if !(0.0..RELEASE).contains(&old.elapsed) {
+                self.departure = None;
+            }
+        }
+    }
+
+    fn retire(&mut self, now: f64) {
+        let Some(act) = self.act.take() else { return };
+        // Rapid clicks may replace a queued prop before it has appeared.
+        if self.departure.is_none() && self.t > 0. && self.t < self.length {
+            self.departure = Some(Departure {
+                act, t: self.t, length: self.length, variation: self.variation,
+                at: now, elapsed: 0.,
+            });
+        }
+    }
+
+    pub(super) fn settling(&self) -> bool { self.departure.is_some() }
+
+    pub(super) fn clear_departure(&mut self) { self.departure = None; }
+
+    pub(super) fn presentation(&self) -> (Self, f32) {
+        let Some(d) = self.departure else { return (*self, 1.) };
+        let remaining = 1. - smooth(d.elapsed / RELEASE);
+        let mut old = *self;
+        old.act = Some(d.act);
+        old.t = d.t;
+        old.length = d.length;
+        old.variation = d.variation;
+        (old, remaining)
+    }
+
+    pub(super) fn sleep_air(&self) -> Option<(f64, f32)> {
+        if let Some(d) = self.departure {
+            let k = 1. - smooth(d.elapsed / RELEASE);
+            return (d.act == Act::Blanket).then_some((f64::from(d.t + d.elapsed), k));
+        }
+        self.sleeping().then_some((f64::from(self.t.max(0.)), 1.))
+    }
+
+    pub(super) fn preview_shut(&self) -> f32 {
+        let (shown,k) = self.presentation();
+        if shown.sleeping() { smooth(shown.t / 0.22) * k } else { 0. }
+    }
+
     pub(super) fn preview(&mut self, now: f64, clicked: bool) {
+        self.age_departure(now);
         if clicked {
             let acts = [
                 Act::Phone,
@@ -147,10 +215,11 @@ impl Routine {
                 Act::Sweep,
             ];
             if let Some(act) = self.choose(&acts) {
+                self.retire(now);
                 self.begin(act, now);
             }
         }
-        self.t = (now - self.start) as f32;
+        self.t = ((now - self.start) as f32).max(0.);
         if self.act.is_some_and(|a| self.t >= a.duration()) {
             self.act = None;
         }
@@ -166,7 +235,8 @@ impl Routine {
         self.length = act.duration();
         self.variation = 0;
         self.act = Some(act);
-        self.start = now;
+        // The next scene's clock starts only when its first frame is visible.
+        self.start = self.departure.map_or(now, |d| d.at + f64::from(RELEASE));
         self.t = 0.;
     }
 
@@ -189,6 +259,7 @@ impl Routine {
         asleep: bool,
         may_start: bool,
     ) {
+        self.age_departure(now);
         if busy != self.working {
             self.working = busy;
             self.job_at = now + 0.65;
@@ -201,22 +272,23 @@ impl Routine {
             if self.act.is_some() {
                 self.next = self.next.min(now + 4.);
             }
-            self.act = None;
+            self.retire(now);
             return;
         }
         if asleep && !(busy && self.prefs.code && now >= self.job_at) {
             if self.act != Some(Act::Blanket) {
                 if !may_start { return; }
+                self.retire(now);
                 self.begin(Act::Blanket, now);
             }
-            self.t = (now - self.start) as f32;
+            self.t = if self.settling() { 0. } else { (now - self.start) as f32 };
             return;
         }
         if self.act == Some(Act::Blanket) {
-            self.act = None;
+            self.retire(now);
         }
         if self.act.is_some() {
-            self.t = (now - self.start) as f32;
+            self.t = if self.settling() { 0. } else { (now - self.start) as f32 };
             if self.t >= self.length || self.t < 0. {
                 self.act = None;
             }
@@ -231,7 +303,15 @@ impl Routine {
             // Сначала убрать текущий предмет, даже если его только начали доставать.
             if act != Act::Clap && (self.pending_clap || (typing && act != Act::Type)
                 || (act == Act::Type && !busy && self.length.is_infinite())) {
-                let end = self.t + act.put_away() * self.reach_phase(act);
+                // An airborne ball must land before the hands lower. Otherwise
+                // the return stroke changes sides as the ball passes the centre.
+                let wait = if act == Act::Ball {
+                    let t = self.elapsed();
+                    Self::THROWS.iter().find_map(|&(at,flight,_)| {
+                        (at <= t && t < at+flight).then_some(at+flight-t+0.1)
+                    }).unwrap_or(0.)
+                } else { 0. };
+                let end = self.t + wait + act.put_away() * self.reach_phase(act);
                 self.length = self.length.min(end);
                 self.next = self.next.min(now + 4.);
             }
@@ -387,6 +467,10 @@ impl Routine {
                 (t % period - pause).max(0.)
             }
             Act::Type => t % 12.72,
+            Act::Ball => {
+                let last = (self.length - act.put_away() - act.reach()*0.79).max(0.);
+                t.min(last)
+            }
             _ => t,
         }
     }
@@ -862,6 +946,10 @@ impl Routine {
         let Some(act) = self.act else {
             return;
         };
+        if act == Act::Blanket {
+            if !behind { self.blanket(p, r, s, pal); }
+            return;
+        }
         let phase = self.reach_phase(act);
         if matches!(act, Act::Sweep | Act::Peek) {
             if behind {
@@ -1002,7 +1090,9 @@ impl Routine {
             _ => 0.,
         };
         let at_edge = if side != 0. {
-            vec2(side * (0.08 + 0.54 * out), 0.125)
+            // Clear the round flank before moving the angled phone in front.
+            let distance = if act == Act::Phone { 0.625 } else { 0.54 };
+            vec2(side * (0.08 + distance * out), 0.125)
         } else {
             vec2(0., 0.13 + 0.47 * out)
         };
@@ -1052,12 +1142,7 @@ impl Routine {
                 h
             };
             let bounds = Rect::from_center_size(pt(x, y), vec2(w, h) * s);
-            if act == Act::Blanket {
-                // На маленьком логотипе амплитуда дыхания меньше пикселя.
-                p.add(egui::epaint::RectShape::filled(bounds, 2, col).with_round_to_pixels(false));
-            } else {
-                p.rect_filled(bounds, 2, col);
-            }
+            p.rect_filled(bounds, 2, col);
         };
         let hand = |x: f32, y: f32| {
             let lead = if side == 0. {
@@ -1085,18 +1170,19 @@ impl Routine {
                         0.
                     },
                 ) * s;
-            if behind {
-                paint_hand(p, pal, c, s * 0.82, bg, 0.45, None);
-                return;
-            }
-
+            // The layer handoff changes only occlusion. Approach the front
+            // tint before reaching the edge and keep the same paw silhouette.
+            let bg = if behind {
+                mix(bg, Color32::WHITE, 0.18 * smooth((phase - 0.16) / 0.28))
+            } else { bg };
             if matches!(act, Act::Phone | Act::Type) {
                 let (dim, fill) = if act == Act::Type {
                     (vec2(0.177, 0.207), mix(bg, Color32::WHITE, 0.12))
                 } else {
                     (vec2(0.145, 0.177), bg)
                 };
-                hand_fill(p, pal, Rect::from_center_size(c, dim * s), 2, fill, body, s);
+                let radius = (s * 0.055).round().max(2.) as u8;
+                hand_fill(p, pal, Rect::from_center_size(c, dim * s), radius, fill, body, s);
             } else {
                 paint_hand(p, pal, c, s * 0.82, bg, x.abs(), body);
             }
@@ -1167,70 +1253,7 @@ impl Routine {
             }
         };
         match act {
-            Act::Peek | Act::Sweep => return,
-            Act::Blanket => {
-                // Крошечный помощник вытягивает край одеяла, выглядывает и ныряет обратно.
-                let tuck = Self::tuck(t);
-                let top = 0.46 - 0.21 * tuck + 0.018 * (t * 2.35).sin();
-                // Ткань сначала следует за ближней лапкой, затем выравнивается.
-                let lag = 0.21 * (tuck - Self::tuck(t - 0.12));
-                let edge_y = |x: f32| top + lag * ((x + 0.52) / 1.04).clamp(0., 1.);
-                let blue = Color32::from_rgb(44, 76, 151);
-                let sky = Color32::from_rgb(118, 190, 255);
-                let bottom = 0.53;
-                let tilted = lag > 0.0005;
-                if tilted {
-                    p.add(Shape::convex_polygon(
-                        vec![pt(-0.52, top), pt(0.52, top + lag), pt(0.52, bottom), pt(-0.52, bottom)],
-                        blue, Stroke::NONE,
-                    ));
-                } else {
-                    block(0., (top + bottom) * 0.5, 1.04, bottom - top, blue);
-                }
-                for i in -2..=2 {
-                    let x = i as f32 * 0.2;
-                    line(pt(x, edge_y(x)), pt(x, bottom), 0.04, sky.gamma_multiply(0.55));
-                }
-                for j in 1..=2 {
-                    let row = |x| pt(x, lerp(edge_y(x), bottom, j as f32 / 3.));
-                    line(row(-0.49), row(0.49), 0.035, sky.gamma_multiply(0.55));
-                }
-                let peek = smooth((phase - 0.42) / 0.28) * smooth((2. - t) / 0.36);
-                if self.prefs.helper && self.prefs.tuck && peek > 0.02 {
-                    let x = -0.43 + 0.06 * tuck;
-                    // Уходит за отворот в натуральную величину, лапки отпускают край последними.
-                    let edge = pt(x, edge_y(x)).y;
-                    let mut clip = p.clip_rect();
-                    clip.max.y = clip.max.y.min(edge);
-                    let y = edge_y(x) + 0.16 - 0.336 * peek - 0.038 * beat(t, 1.18, 1.33, 1.62);
-                    helper(
-                        &p.with_clip_rect(clip),
-                        pt(x, y),
-                        0.34 * s,
-                        vec2(tuck, -0.48),
-                        beat(t, 1.36, 1.44, 1.56),
-                    );
-                }
-                if tilted {
-                    let left = pt(-0.48, edge_y(-0.48));
-                    let right = pt(0.48, edge_y(0.48));
-                    line(left, right, 0.11, sky);
-                    p.circle_filled(left, 0.055 * s, sky);
-                    p.circle_filled(right, 0.055 * s, sky);
-                } else {
-                    block(0., top, 1.07, 0.11, sky);
-                }
-                if self.prefs.helper && self.prefs.tuck && peek > 0.02 {
-                    let x = -0.43 + 0.06 * tuck;
-                    let hold = smooth(peek / 0.46);
-                    for d in [-0.1, 0.1] {
-                        let hand = Rect::from_center_size(pt(x + d, edge_y(x + d)), vec2(0.083, 0.103) * (s * hold));
-                        if !super::glass_hand(p, pal, hand, 2, false) {
-                            moving_rect(p, hand, 2, pal.helper.body);
-                        }
-                    }
-                }
-            }
+            Act::Peek | Act::Sweep | Act::Blanket => return,
             Act::Phone => {
                 let swipe = Self::swipe(t);
                 let tap = Self::tap(t);
@@ -1239,12 +1262,12 @@ impl Routine {
                 let back = beat(u, 8.24, 8.46, 8.98);
                 let flick =
                     swipe - back * 0.82 + beat(u, 6.57, 6.74, 7.04) + beat(u, 13.65, 13.81, 14.22);
-                let x = 0.466 - 0.016 * tap + 0.017 * flick - 0.187 * show;
+                let x = 0.466 + (-0.016 * tap + 0.017 * flick - 0.187 * show) * lift;
                 let y = 0.209 - 0.031 * flick
                     + 0.022 * tap
                     + 0.181 * show
                     + 0.009 * (self.t * 2.4).sin();
-                let angle = 0.105 + 0.14 * flick - 0.055 * tap - 0.19 * show + 0.32 * (1. - lift);
+                let angle = 0.105 + (0.14 * flick - 0.055 * tap - 0.19 * show) * lift + 0.09 * (1. - lift);
                 let (sn, cs) = angle.sin_cos();
                 let rotate = |a: f32, b: f32| vec2(a * cs - b * sn, a * sn + b * cs);
                 let at = |a, b| pt(x, y) + rotate(a, b) * s;
@@ -2134,6 +2157,84 @@ mod tests {
         assert!(r.sleeping() && !r.playing());
     }
     #[test]
+    fn interrupted_throw_always_lands_before_the_clapper_comes_out() {
+        for (start, flight, hand) in Routine::THROWS {
+            for progress in [0.04, 0.49, 0.51, 0.97] {
+                let mut r = Routine::default();
+                r.begin(Act::Ball, 10.);
+                let clip = 10. + f64::from(Act::Ball.put_away() + start + flight * progress);
+                let mut lowered = false;
+                let mut last: Option<(f32, f32)> = None;
+                for frame in 0..240 {
+                    let now = clip + f64::from(frame) / 120.;
+                    r.step(now, false, Some(clip), true, true, 0., 0, false, true);
+                    if r.act == Some(Act::Clap) { break; }
+                    assert_eq!(r.act, Some(Act::Ball));
+                    let (x, y) = r.toss();
+                    if let Some((old_x, old_y)) = last {
+                        assert!((x - old_x).abs() < 0.03 && (y - old_y).abs() < 0.05);
+                    }
+                    last = Some((x, y));
+                    if r.reach_phase(Act::Ball) < 0.99 {
+                        assert!((x + hand).abs() < 0.001 && y.abs() < 0.001);
+                        lowered = true;
+                    }
+                }
+                assert!(lowered && r.act == Some(Act::Clap));
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_preview_changes_finish_the_last_visible_prop_once() {
+        let mut r = Routine { turn: 7, ..Routine::default() };
+        r.preview(0., true);
+        r.preview(3., false);
+        assert!(r.sleeping());
+        r.preview(3., true);
+        assert_eq!(r.act, Some(Act::Peek));
+        assert_eq!(r.presentation().0.act, Some(Act::Blanket));
+        assert_eq!(r.preview_shut(), 1.);
+        r.preview(3.13, true);
+        assert_eq!(r.act, Some(Act::Sweep));
+        assert!((r.preview_shut() - 0.5).abs() < 0.001);
+        r.preview(3.27, false);
+        assert_eq!(r.presentation().0.act, Some(Act::Sweep));
+        assert!(r.t < 0.02 && !r.settling());
+    }
+
+    #[test]
+    fn a_clip_waking_a_sleeping_mascot_does_not_skip_the_next_entrance() {
+        let mut r = Routine::default();
+        r.step(40., false, None, true, true, 40., 0, true, true);
+        r.step(44., false, None, true, true, 44., 0, true, true);
+        for frame in 0..=32 {
+            let now = 45. + f64::from(frame) / 120.;
+            r.step(now, false, Some(45.), true, true, 0., 0, false, true);
+            assert_eq!(r.act, Some(Act::Clap));
+            assert!(r.t >= 0. && r.t < 0.01);
+            assert_eq!(r.presentation().0.sleeping(), frame < 32);
+        }
+    }
+
+    #[test]
+    fn sleep_letters_start_with_the_nap_and_finish_with_the_blanket() {
+        let mut r = Routine::default();
+        for start in [41.3, 92.1, 2000.7] {
+            r.step(start, false, None, true, true, 42., 0, true, true);
+            assert_eq!(r.sleep_air(), Some((0., 1.)));
+            r.step(start + 3., false, None, true, true, 45., 0, true, true);
+            assert_eq!(r.sleep_air(), Some((3., 1.)));
+            r.step(start + 3.01, false, None, true, true, 0., 0, false, true);
+            r.step(start + 3.14, false, None, true, true, 0., 0, false, true);
+            let (t, alpha) = r.sleep_air().unwrap();
+            assert!((t - 3.13).abs() < 0.001 && (alpha - 0.5).abs() < 0.001);
+            r.step(start + 3.32, false, None, true, true, 0., 0, false, true);
+            assert_eq!(r.sleep_air(), None);
+        }
+    }
+
+    #[test]
     fn blanket_settles_and_releases() {
         let mut r = Routine::default();
         r.step(40., false, None, true, true, 40., 0, true, true);
@@ -2143,6 +2244,11 @@ mod tests {
         assert!(!r.playing());
         r.step(45., false, None, true, true, 0., 0, false, true);
         assert_eq!(r.act, None);
+        assert!(r.settling() && r.presentation().0.sleeping());
+        r.step(45.13, false, None, true, true, 0., 0, false, true);
+        assert!((r.presentation().1 - 0.5).abs() < 0.001);
+        r.step(45.27, false, None, true, true, 0., 0, false, true);
+        assert!(!r.settling() && !r.presentation().0.sleeping());
     }
 }
 

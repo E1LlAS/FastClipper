@@ -62,11 +62,13 @@ pub(super) fn edit_test(video: &str, dir: &std::path::Path) {
     e.sub.font = pick("Georgia");
     e.subs = vec![
         crate::subs::Phrase {
+            speaker: 0,
             t0: 0.3,
             t1: 2.5,
             text: "привет это печатается".into(),
         },
         crate::subs::Phrase {
+            speaker: 0,
             t0: 2.5,
             t1: 5.0,
             text: "а это едет сбоку".into(),
@@ -224,11 +226,13 @@ pub(super) fn edit_test(video: &str, dir: &std::path::Path) {
     let mut e4 = e3.clone();
     e4.subs = vec![
         crate::subs::Phrase {
+            speaker: 0,
             t0: 0.2,
             t1: 1.0,
             text: "до вырезки".into(),
         },
         crate::subs::Phrase {
+            speaker: 0,
             t0: 4.2,
             t1: 5.5,
             text: "после вырезки".into(),

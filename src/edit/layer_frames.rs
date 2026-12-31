@@ -198,7 +198,7 @@ impl Edit {
                     std::collections::hash_map::Entry::Vacant(x) => {
                         let path = work.join(format!("sub{next_file}.png"));
                         next_file += 1;
-                        self.paint_caption(&font, &plan, ow, st)
+                        self.paint_caption(&font, &plan, ow, st, p.speaker)
                             .save(&path)
                             .map_err(|e| crate::tf!("Не удалось сохранить кадр субтитров: {e}"))?;
                         x.insert(path.to_string_lossy().into_owned())

@@ -1334,3 +1334,38 @@ fn snowman_keeps_an_uneven_outline_two_sewn_buttons_and_no_mouth() {
         }
     }
 }
+
+#[test]
+fn full_screen_sky_stays_above_video_but_never_takes_playback_input() {
+    let field=Rect::from_min_size(Pos2::ZERO,vec2(1024.,640.));
+    let point=field.center();
+    for dark in [true,false] {
+        let ctx=egui::Context::default();
+        ctx.plugin_or_default::<super::composite::SnowOverlay>();
+        let mut clicks=0;
+        for (frame,events) in [
+            vec![Event::PointerMoved(point)],
+            vec![Event::PointerMoved(point),button(point,true)],
+            vec![Event::PointerMoved(point),button(point,false)],
+        ].into_iter().enumerate() {
+            let time=1.+frame as f64/30.;
+            let mut out=ctx.run_ui(egui::RawInput{
+                screen_rect:Some(field),time:Some(time),events,focused:true,..Default::default()
+            },|ui|{
+                sky_only(ui,time,dark);
+                let video=ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,Id::unique("fullscreen_test")));
+                video.rect_filled(field,0,Color32::BLACK);
+                if ui.interact(field,Id::unique("toggle_playback"),egui::Sense::click()).clicked(){
+                    clicks+=1;
+                }
+            });
+            out.textures_delta.clear();
+            let video=out.shapes.iter().rposition(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.rect==field)).unwrap();
+            assert!(out.shapes[video+1..].iter().any(|s|matches!(&s.shape,egui::Shape::Vec(v)
+                if v.iter().any(|shape| matches!(shape,egui::Shape::Mesh(m) if !m.vertices.is_empty())))));
+            assert!(ctx.data(|d|d.get_temp::<Bank>(id())).unwrap().drag.is_none());
+        }
+        assert_eq!(clicks,1);
+    }
+}

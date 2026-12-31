@@ -805,7 +805,8 @@ pub fn icon_for(text: &str) -> Option<char> {
             .and_then(|v|v.parse::<u32>().ok()).is_some_and(|n|(1..=120).contains(&n)) => return Some('\u{eae0}'),
         "Показать клипы" => return Some('\u{eae0}'),
         "Скачать клип" => return Some('\u{e20c}'),
-        "Назад" | "К монтажу" | "К моим клипам" | "Назад к настройкам" | "Свернуть панель стримеров" => return Some('\u{e058}'),
+        name if name.starts_with("К отбору · ") || name.starts_with("Back to review · ") => return Some('\u{e058}'),
+        "Назад" | "К отбору" | "К монтажу" | "К моим клипам" | "Назад к настройкам" | "Свернуть панель стримеров" => return Some('\u{e058}'),
         "Вперёд" => return Some('\u{e06c}'),
         "К дорожкам" => return Some('\u{e466}'),
         "Дополнительно" | "Развернуть" => return Some('\u{e136}'),
@@ -844,7 +845,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Очередь" => '\u{e6ac}',
         "Поиск" => '\u{e30c}',
         "Разобрать запись" => '\u{e792}',
-        "Применить шаблон" | "Шаблон" => '\u{e6d6}', // Layout
+        "Шаблон и экспорт" | "Шаблон" => '\u{e6d6}', // Layout
         "На Kick" => '\u{e5de}',
         "Нагрузка" => '\u{e628}',
         "Хранилище" => '\u{e29e}',
@@ -852,6 +853,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "OBS Studio" => '\u{e4da}', // VideoCamera, independent of the connection state
         "Программа" => '\u{e5da}',  // AppWindow
         "Журнал" => '\u{e34e}',
+        "Отбор" | "Продолжить отбор" | "Итоги отбора" => '\u{e184}', // CheckCircle
         "Карточки" => '\u{e0f6}', // Cards
         "Список" => '\u{e2f2}',   // ListBullets
         "Рамки" => '\u{e1d4}',
@@ -882,7 +884,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Картинка" => '\u{e432}',
         "Размытие" => '\u{e210}',
         "Новая" | "Добавить область" => '\u{e3d4}',
-        "Отменить" => '\u{e08a}',
+        "Отменить" | "Шаг назад" => '\u{e08a}',
         "Вернуть" => '\u{e08c}',
         "К списку клипов" => '\u{e058}',
         "Исходные" | "Обычные" => '\u{e792}',
@@ -904,7 +906,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Клипы зрителей у всех" => '\u{e4d6}',
         "Готово" => '\u{e182}',
         "Начать" => '\u{e06c}',
-        "Вернуть родные цвета" | "Сбросить" => '\u{e038}',
+        "Вернуть родные цвета" | "Сбросить" | "Сбросить отбор" => '\u{e038}',
         "Палитра" => '\u{e6c8}',
         "Где взять токен" => '\u{e2d6}',
         "Свой ключ на dev.twitch.tv" => '\u{e2d6}',
@@ -943,7 +945,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Сбросить рамки" => '\u{e038}',
         "Новая папка" => '\u{e25e}',
         "Вставить видео" => '\u{e8c2}',
-        "Добавить видео" => '\u{e3d4}',
+        "Добавить видео" | "Добавить запись" => '\u{e3d4}',
         "Разделить" => '\u{eae0}',
         "Дублировать" => '\u{e1ca}',
         "Монтаж" => '\u{e792}',
@@ -2556,6 +2558,25 @@ pub fn stepper(ui: &mut Ui, p: &Pal, v: &mut f64, step: f64, lo: f64, hi: f64, d
         changed = true;
     }
     changed
+}
+
+/// A fixed-height track for both queues. At zero, leave it empty instead of
+/// painting a minimum-width accent that would imply completed work.
+pub(crate) fn queue_progress(ui: &mut Ui, p: &Pal, fraction: f32) {
+    let (track, response) = ui.allocate_exact_size(vec2(ui.available_width(), 5.), Sense::hover());
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::ProgressIndicator);
+        if fraction.is_finite() {
+            info.value = Some((fraction.clamp(0., 1.) as f64 * 100.).floor());
+        }
+        info
+    });
+    ui.painter().rect_filled(track, 3., p.soft_hover);
+    if fraction.is_finite() && fraction > 0. {
+        let mut fill = track;
+        fill.set_width(track.width() * fraction.min(1.));
+        ui.painter().rect_filled(fill, 3., mark(p));
+    }
 }
 
 pub fn line(ui: &mut Ui, p: &Pal) {

@@ -10,6 +10,7 @@ mod background;
 mod document;
 mod unlink;
 mod recording;
+pub(crate) mod recording_queue;
 pub(crate) use recording::{RecordingCheck, RecordingVersion};
 pub(crate) use unlink::remove_verified_group;
 mod output;

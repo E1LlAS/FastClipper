@@ -51,7 +51,7 @@ impl App {
     }
 
     pub(crate) fn notice_export_before_exit(&mut self) {
-        self.export_panel.open=true;
+        self.export_panel.focus_exports();
         self.say(crate::t("Перед выходом поставь очередь на паузу или дождись завершения экспорта."));
     }
 

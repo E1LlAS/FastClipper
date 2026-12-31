@@ -55,6 +55,43 @@ pub(super) struct Stored {
     editor_digests:std::collections::BTreeMap<String,[u8;32]>,
 }
 
+impl Request {
+    /// Render a private preview using the same validators, timeline, audio
+    /// filters and final decoder check as a queued export. Never enqueue it.
+    pub(crate) fn render_preview(mut self, out: &Path, progress: &Progress) -> Result<store::PendingFile, String> {
+        progress.check()?;
+        progress.begin(Stage::Analyze);
+        progress.allow_gpu(self.gpu);
+        let size = self.edit.out_size();
+        self.edit.output.resolution = if size.0.min(size.1) > 720 {
+            super::Resolution::Hd
+        } else {
+            super::Resolution::Project
+        };
+        self.edit.output.quality = super::Quality::Small;
+        self.edit.output.format = store::ExportFormat::Mp4;
+        self.edit.look.sharp = false;
+        let slots = self.media_slots();
+        let stored = Stored::capture(self, slots)?;
+        // Previews do not enter the queue's missing-file approval flow.
+        if let Some(path) = stored.missing.first() {
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_else(|| crate::t("Медиафайл"));
+            return Err(crate::tf!("Для предпросмотра нужен файл «{name}». Верни его в исходную папку и повтори."));
+        }
+        let _assets = stored.lock_assets(progress)?;
+        let e = &stored.request.edit;
+        let _source = editor_ui::lock_source_tracked(Path::new(&e.path), Some(&stored.request.source),
+            &progress.stop, &|part| progress.fraction(part))?;
+        progress.check()?;
+        let (file, _) = e.verified_export(out, &|_|{}, progress, None, None)?;
+        progress.check()?;
+        Ok(file)
+    }
+}
+
 impl Stored {
     fn capture(mut req:Request,slots:Vec<(String,Option<String>)>)->Result<Self,String> {
         reduce_metadata(&mut req.clip);
@@ -130,7 +167,12 @@ impl Stored {
 
     fn lock_slots(&self,slots:Vec<(String,Option<String>)>,progress:&Progress)->Result<Vec<std::fs::File>,String> {
         let mut guard=Vec::new();
-        let (original,accepted)=self.assets.split_at(self.assets.len()-self.missing.len());
+        let changed = crate::t("Состав медиа изменился. Проверь проект перед экспортом.");
+        if self.assets.len().checked_add(1) != Some(slots.len()) {
+            return Err(changed.into());
+        }
+        let split = self.assets.len().checked_sub(self.missing.len()).ok_or(changed)?;
+        let (original,accepted)=self.assets.split_at(split);
         let mut originals=original.iter();
         let mut approved=accepted.iter();
         for (i,(path,key)) in slots.into_iter().enumerate().skip(1) {
@@ -367,6 +409,21 @@ mod tests {
             let result=build(&source);
             assert!(result.project_id().is_none() && !result.rest.contains_key("project_id"));
         }
+    }
+
+    #[test]
+    fn gate31_preview_reports_a_missing_soundtrack_without_starting_the_encoder() {
+        let dir = testkit::temporary();
+        let mut req = testkit::request(&dir.0, "missing-track");
+        req.edit.music = Some(crate::edit::Music {
+            path: dir.0.join("moved.wav").to_string_lossy().into_owned(),
+            vol: 1., at: 0., from: 0., dur: 15., repeat: false, length: None,
+        });
+        let path = dir.0.join("preview.mp4");
+        let err = req.render_preview(&path, &Progress::default()).err().unwrap();
+        assert!(err.contains("moved.wav"), "{err}");
+        assert!(!err.contains(&dir.0.to_string_lossy().to_string()));
+        assert!(!path.exists());
     }
 
     fn slots_at(req:&Request,root:&Path)->Vec<(String,Option<String>)>{

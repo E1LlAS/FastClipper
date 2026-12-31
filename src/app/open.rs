@@ -454,7 +454,7 @@ impl App {
         self.draft_open_choice = None;
         if let Some(job) = self.opening_editor.take() {
             job.store(true, std::sync::atomic::Ordering::Release);
-            if self.status == "Проверяю исходник…" {
+            if self.status == crate::t("Проверяю исходник…") {
                 self.status.clear();
             }
         }
@@ -630,7 +630,7 @@ impl App {
                     self.say(note);
                 } else if grouped && self.editor.queue.len() > 1 {
                     self.say(self.opened_tabs_hint());
-                } else if self.status == "Проверяю исходник…" {
+                } else if self.status == crate::t("Проверяю исходник…") {
                     self.status.clear();
                 }
                 self.go_tab(1, now);

@@ -1,6 +1,7 @@
 //! Batch templates create independent projects. The source rows and the
 //! active editor are read only. Committing drafts and queueing are explicit.
 mod template;
+mod playback;
 mod work;
 mod ui;
 #[cfg(test)]
@@ -115,6 +116,7 @@ pub(super) struct Batch {
     job:Option<Job>,
     report:String,
     inspected:Option<usize>,
+    playback:Option<playback::Playback>,
     configured:bool,
 }
 
@@ -147,7 +149,7 @@ impl EditorUi {
                 input:Input{clip:clip.clone(),draft:self.drafts.get(&clip.id).cloned()},
                 include:true,output:None,error:String::new(),stage:String::new()
             }).collect(),
-            templates,selected:0,settings,job:None,report:String::new(),inspected:None,configured:true,
+            templates,selected:0,settings,job:None,report:String::new(),inspected:None,playback:None,configured:true,
         });
     }
 
@@ -155,6 +157,10 @@ impl EditorUi {
         let Some(mut batch)=self.batch.take() else {return;};
         batch.receive(self);
         if !batch.show(ctx,p,self) {self.batch=Some(batch);}
+    }
+
+    pub(crate) fn stop_batch_preview(&mut self) {
+        if let Some(batch) = &mut self.batch { batch.playback = None; }
     }
 
     pub(crate) fn batch_running(&self)->bool { self.batch.as_ref().is_some_and(Batch::busy) }
@@ -165,11 +171,12 @@ impl Batch {
         self.list.iter().any(|row|row.output.as_ref().is_some_and(|o|o.ticket.is_some()))
     }
 
-    fn busy(&self)->bool {self.job.is_some() || self.sending()}
+    fn busy(&self)->bool {self.job.is_some() || self.sending() || self.playback.is_some()}
 
     fn clear(&mut self){
         self.report.clear();
         self.inspected=None;
+        self.playback=None;
         for item in &mut self.list {
             item.stage.clear();
             item.error.clear();
@@ -334,7 +341,7 @@ impl Batch {
                         let n=self.list.iter().filter(|r|r.output.as_ref().is_some_and(|x|x.saved)).count();
                         crate::tf!("Новых черновиков · {n}. Ошибок · {errors}.")
                     } else {
-                        crate::tf!("Подготовлено · {ready}. Ошибок · {errors}. Выбери клип, чтобы проверить кадр.")
+                        crate::tf!("Подготовлено · {ready}. Ошибок · {errors}. Проверь монтаж перед экспортом.")
                     };
                     finished=true;
                     break;

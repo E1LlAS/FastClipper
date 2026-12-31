@@ -1,6 +1,6 @@
 # Локальные модели редактора и поиска моментов
 
-Четыре модели из таблицы загружаются отдельно. YOLOX, MODNet и MDX-Net можно установить в настройках или при запуске соответствующего анализа. Для YAMNet сначала выберите «Установить» в настройках нейросетей, затем включите «Анализировать аудиособытия с YAMNet» в разделе «Сигналы и оценка моментов». Открытие клипа само по себе загрузку этих моделей не запускает. Расчёты выполняются на компьютере.
+Пять моделей из таблицы загружаются отдельно. Для распознавания голосов в субтитрах установите WeSpeaker в разделе «Звук и монтаж». YOLOX, MODNet и MDX-Net можно установить в настройках или при запуске соответствующего анализа. Для YAMNet сначала выберите «Установить» в настройках нейросетей, затем включите «Анализировать аудиособытия с YAMNet» в разделе «Сигналы и оценка моментов». Открытие клипа само по себе загрузку этих моделей не запускает. Расчёты выполняются на компьютере.
 
 ## Источники и контрольные суммы
 
@@ -10,6 +10,7 @@
 | `modnet.onnx` | Отделение человека от фона камеры | [MODNet, Z. Ke и соавторы](https://github.com/ZHKKKe/MODNet#license) · Apache 2.0 · [ONNX от DavG25](https://huggingface.co/DavG25/modnet-pretrained-models/blob/main/models/modnet_photographic_portrait_matting.onnx) | 25 888 640 |
 | `mdx-vocals.onnx` | Разделение звука на голос и фон | [KUIELab MDX-Net A](https://github.com/kuielab/mdx-net-submission/blob/master/onnx_A/vocals.onnx) · [MIT](https://github.com/kuielab/mdx-net-submission/blob/master/LICENSE) | 29 703 204 |
 | `yamnet-fp16-0a1f3b05.onnx` | Распознавание речи, смеха, криков, аплодисментов, музыки и других звуков | [Google YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) · [ONNX FP16 от Audio JS, Apache 2.0](https://huggingface.co/audiojs/yamnet) | 7 495 175 |
+| `wespeaker_en_voxceleb_resnet34_LM.onnx` | Группировка реплик по голосу на CPU | [WeSpeaker](https://github.com/wenet-e2e/wespeaker) · [ONNX в релизе sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) | 26 530 589 |
 
 Загрузчик сверяет размер и SHA-256 каждого файла перед установкой. Если в каталоге моделей уже есть файл с тем же именем и другой контрольной суммой, установка остановится. Переместите такой файл в другую папку и повторите установку. Контрольные суммы приведены в порядке таблицы.
 
@@ -18,9 +19,10 @@
 07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9  modnet.onnx
 daba83c2ee1afee9139766ad64c9b6808d6b6f092fff04bed3338be50baac721  mdx-vocals.onnx
 0a1f3b050ebfdfa651e78fb12714c3c1fe750ceebd58529818a1ddddec515688  yamnet-fp16-0a1f3b05.onnx
+ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b  wespeaker_en_voxceleb_resnet34_LM.onnx
 ```
 
-[Windows ML](https://learn.microsoft.com/en-us/windows/ai/windows-ml/) исполняет эти графы ONNX на совместимом устройстве DirectX или на CPU. Ускоритель выбирается в настройках производительности. При ошибке DirectX редактор повторяет вычисление на CPU. Каждая операция запускает временный процесс той же программы, обменивается данными через локальные каналы и завершает его при отмене или закрытии. Для поиска лиц в программу встроены SeetaFace и UltraFace. При установке UltraFace редактор копирует файл из программы в каталог моделей. Для его использования нужно разрешить GPU. Если модель недоступна или GPU отключён, остаётся SeetaFace.
+[Windows ML](https://learn.microsoft.com/en-us/windows/ai/windows-ml/) исполняет эти графы ONNX на совместимом устройстве DirectX или на CPU. Для WeSpeaker используется CPU. Для остальных моделей ускоритель выбирается в настройках производительности. При ошибке DirectX редактор повторяет вычисление на CPU. Каждая операция запускает временный процесс той же программы, обменивается данными через локальные каналы и завершает его при отмене или закрытии. Для поиска лиц в программу встроены SeetaFace и UltraFace. При установке UltraFace редактор копирует файл из программы в каталог моделей. Для его использования нужно разрешить GPU. Если модель недоступна или GPU отключён, остаётся SeetaFace.
 
 ### Распознавание текста в Windows
 

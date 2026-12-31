@@ -439,25 +439,53 @@ pub fn search(q: &str, stop: &AtomicBool) -> Result<Vec<Title>, String> {
     if a.is_err() && b.is_err() {
         return a;
     }
+    Ok(rank_titles(
+        q,
+        [a.unwrap_or_default(), b.unwrap_or_default()],
+        &local,
+    ))
+}
+
+fn rank_titles(q: &str, lists: [Vec<Title>; 2], local: &[Localized]) -> Vec<Title> {
+    const NO_LABEL: usize = usize::MAX;
     let mut ranked = Vec::new();
     let q = q.to_lowercase();
-    for list in [a, b].into_iter().flatten() {
+    for list in lists {
         for (i, mut t) in list.into_iter().enumerate() {
             let localized = local.iter().position(|v| v.id == t.id);
             if let Some(idx) = localized {
                 local[idx].apply(&mut t);
             }
             let matched = t.name.to_lowercase() == q || t.original.to_lowercase() == q;
-            ranked.push(((!matched, localized.unwrap_or(100), i), t));
+            ranked.push(((!matched, localized.unwrap_or(NO_LABEL), i), t));
         }
     }
     ranked.sort_by_key(|(score, _)| *score);
+    // Each list contributes at most one result per position. Without translated
+    // names a tie used to favour the movie list, even for "Title: Subtitle" vs
+    // "Title". Keep provider order for unrelated names and explicit subtitles.
+    let separators = [":", " — ", " – ", " - "];
+    if !separators.iter().any(|sep| q.contains(*sep)) {
+        for tied in ranked.chunk_by_mut(|a, b| a.0 == b.0) {
+            let [((true, NO_LABEL, _), first), (_, second)] = tied else {
+                continue;
+            };
+            let full = first.original.to_lowercase();
+            let base = second.original.to_lowercase();
+            if !full.contains(&q)
+                && let Some(suffix) = full.strip_prefix(base.as_str())
+                && separators.iter().any(|sep| suffix.starts_with(*sep))
+            {
+                std::mem::swap(first, second);
+            }
+        }
+    }
     let mut ids = std::collections::HashSet::new();
-    Ok(ranked
+    ranked
         .into_iter()
         .map(|(_, t)| t)
         .filter(|t| ids.insert(t.id.clone()))
-        .collect())
+        .collect()
 }
 
 pub fn details(mut item: Title) -> Result<Title, String> {
@@ -505,6 +533,48 @@ pub fn poster(id: &str) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn candidate(id: &str, original: &str, series: bool) -> Title {
+        Title {
+            id: id.into(),
+            name: original.into(),
+            original: original.into(),
+            series,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gate31_missing_translation_does_not_promote_a_subtitled_spinoff() {
+        let film = candidate("tt11111", "Orbit: The Return", false);
+        let show = candidate("tt22222", "Orbit", true);
+        let titles = rank_titles("Орбита", [vec![film], vec![show]], &[]);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(titles[0].id, "tt22222");
+        assert!(titles[0].series);
+        assert_eq!(titles[1].id, "tt11111");
+    }
+
+    #[test]
+    fn gate31_explicit_title_localized_identity_and_unrelated_ties_keep_priority() {
+        let film = candidate("tt11111", "Orbit: The Return", false);
+        let show = candidate("tt22222", "Orbit", true);
+        let lists = || [vec![film.clone()], vec![show.clone()]];
+        for q in ["Орбита: Возвращение", "Orbit: The Return", "The Return"] {
+            assert_eq!(rank_titles(q, lists(), &[])[0].id, film.id);
+        }
+        let label = Localized {
+            id: film.id.clone(),
+            name: "Орбита".into(),
+            ..Default::default()
+        };
+        assert_eq!(rank_titles("Орбита", lists(), &[label])[0].id, film.id);
+        let unrelated = candidate("tt33333", "Orbiting", true);
+        let results = rank_titles("Орбита", [vec![film.clone()], vec![unrelated]], &[]);
+        assert_eq!(results[0].id, film.id);
+        let results = rank_titles("Орбита", [vec![show.clone()], vec![show]], &[]);
+        assert_eq!(results.len(), 1);
+    }
+
     #[test]
     fn links_use_only_title_ids() {
         assert_eq!(

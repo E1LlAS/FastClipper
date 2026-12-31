@@ -94,11 +94,13 @@ fn overlapping_imports_drag_without_jumping_or_resizing_other_cues() {
     let mut ed = test_editor();
     ed.e.subs = vec![
         Phrase {
+            speaker: 0,
             t0: 0.63,
             t1: 1.7,
             text: "A".into(),
         },
         Phrase {
+            speaker: 0,
             t0: 0.63,
             t1: 4.6,
             text: "B".into(),
@@ -740,7 +742,7 @@ fn export_error_leaves_the_transport_visible_on_a_short_screen() {
     let mut ed = test_editor();
     ed.export_id = ed.clip.as_ref().unwrap().id.clone();
     ed.e.banners = vec![ed.bn_next.clone(); 4];
-    ed.e.subs.push(Phrase { t0: 0., t1: 1., text: "Подпись".into() });
+    ed.e.subs.push(Phrase { speaker: 0, t0: 0., t1: 1., text: "Подпись".into() });
     let _ = ed.finish_export(Err("Нет добавленного аудио.".into()));
     let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1036., 500.));
     let ctx = ed.ctx.clone();

@@ -144,6 +144,33 @@ fn domain(host: &str, root: &str) -> bool {
             .is_some_and(|part| part.ends_with('.'))
 }
 
+/// Share Video's parser, but never turn a queue entry into a search,
+/// channel subscription or clip import.
+pub(super) fn queue_source(input: &str) -> Result<RecordingSource, &'static str> {
+    let source = match classify(input) {
+        Entry::File(file) => {
+            let path = Path::new(&file);
+            if !supported_path(path) {
+                return Err(crate::t("Выбери видеофайл или вставь ссылку на запись."));
+            }
+            if !path.is_absolute() || !path.is_file() {
+                return Err(crate::t("Файл не найден. Проверь путь или нажми «Выбрать файл»."));
+            }
+            RecordingSource::FileOrUrl(file)
+        }
+        Entry::Web(url) => RecordingSource::FileOrUrl(url),
+        Entry::YouTube(url) => RecordingSource::YouTube(url),
+        Entry::Vod(id) => RecordingSource::Twitch(id),
+        Entry::Invalid(reason) => return Err(reason),
+        Entry::Empty | Entry::Query | Entry::StreamLink(_) => {
+            return Err(crate::t("Выбери видеофайл или вставь ссылку на запись."));
+        }
+    };
+    #[cfg(fc_creator)]
+    source.check_import()?;
+    Ok(source)
+}
+
 fn classify(input: &str) -> Entry {
     let text = input.trim().trim_matches('"').trim();
     if text.is_empty() {

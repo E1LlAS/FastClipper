@@ -249,6 +249,12 @@ impl View {
         }
     }
 
+    pub(super) fn reveal_all(&mut self) {
+        self.scope = Scope::All;
+        self.all = true;
+        self.exceptions.clear();
+    }
+
     pub(super) fn project(&self, clips: Vec<Clip>) -> Projection {
         let mut episodes = Vec::<Episode>::new();
         let mut lookup = HashMap::<Recording, usize>::new();

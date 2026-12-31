@@ -56,8 +56,8 @@ fn recording_row(ui: &mut Ui, p: &Pal, width: f32, label: &str, value: impl FnOn
 
 /// Fit the four labels to the same edges as the title and footer. Each
 /// segment is rounded separately, so change its total padding in whole points.
-fn mode_strip(room: f32, natural: f32) -> (f32, Option<f32>) {
-    let columns = RECORDING_MODES.len() as f32;
+fn mode_strip(room: f32, natural: f32, modes: usize) -> (f32, Option<f32>) {
+    let columns = modes as f32;
     let extra = ((room - natural) / columns).floor();
     let padding = 12. + extra * 0.5;
     if padding >= 6. {
@@ -70,7 +70,7 @@ fn mode_strip(room: f32, natural: f32) -> (f32, Option<f32>) {
 #[test]
 fn recording_modes_share_the_form_edges_without_clipping_labels() {
     for (room, natural) in [(520., 481.), (520., 394.), (476.5, 481.), (379., 492.), (240., 481.)] {
-        let (width, padding) = mode_strip(room, natural);
+        let (width, padding) = mode_strip(room, natural, RECORDING_MODES.len());
         assert!(width <= room && room - width < RECORDING_MODES.len() as f32);
         match padding {
             Some(pad) => {
@@ -416,8 +416,11 @@ impl App {
             0
         };
         let pending = crate::engine::pending_recording(&source);
-        let mode = if pending.is_some() { 0 } else { mode };
+        let mode = if pending.is_some() || self.eng.is_busy() || self.export_panel.recordings.active() > 0 {
+            0
+        } else { mode };
         self.recording_dlg = Some(RecordingDlg {
+            from_queue: false,
             continuing: pending.is_some(),
             pending,
             source,
@@ -439,10 +442,11 @@ impl App {
             return;
         };
         let online = d.online();
-        let busy = self.eng.is_busy();
+        let worker_busy = self.eng.is_busy();
+        let busy = worker_busy || self.export_panel.recordings.active() > 0;
         let mut transcript = false;
         let mut activity = None;
-        let mut ready = !busy;
+        let mut ready = true;
         let (mut go, mut cancel) = (false, false);
         let area = ui.ctx().content_rect().size();
         let tight = area.y < 440. || area.x < 520.;
@@ -451,9 +455,11 @@ impl App {
         let modal = egui::Modal::new(Id::unique("recording"))
             .backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(margin)).show(ui.ctx(), |ui| {
             let room = (area.x - 2. * margin as f32 - 20.).clamp(240., 520.);
-            let (width, padding) = mode_strip(room, w::seg_width(ui, &RECORDING_MODES));
+            let modes = if d.from_queue { &RECORDING_MODES[..2] } else { &RECORDING_MODES[..] };
+            let (width, padding) = mode_strip(room, w::seg_width(ui, modes), modes.len());
             ui.set_width(width);
-            w::title(ui, p, crate::t("Разобрать видео"), w::T_TITLE);
+            let heading = if d.from_queue { crate::t("Добавить запись") } else { crate::t("Разобрать видео") };
+            w::title(ui, p, heading, w::T_TITLE);
             let source_label = match &d.source {
                 RecordingSource::Twitch(id) if crate::kick::is_vod(id) => crate::t("Запись Kick"),
                 RecordingSource::Twitch(_) => crate::t("Запись Twitch"),
@@ -481,14 +487,14 @@ impl App {
             ui.add_space(gap);
             let old_mode=d.mode;
             if let Some(padding) = padding {
-                w::seg_stationary(ui, p, "recording_mode", &RECORDING_MODES, &mut d.mode, padding);
+                w::seg_stationary(ui, p, "recording_mode", modes, &mut d.mode, padding);
             } else {
                 egui::ComboBox::from_id_salt("recording_mode_compact")
                     .width(width)
                     .truncate()
-                    .selected_text(crate::t(RECORDING_MODES[d.mode.min(RECORDING_MODES.len() - 1)]))
+                    .selected_text(crate::t(modes[d.mode.min(modes.len() - 1)]))
                     .show_combo(ui, |ui| {
-                        for (i, label) in RECORDING_MODES.into_iter().enumerate() {
+                        for (i, label) in modes.iter().copied().enumerate() {
                             ui.fc_value(&mut d.mode, i, crate::t(label));
                         }
                     });
@@ -520,7 +526,7 @@ impl App {
                                 w::wrap(ui,p,crate::t("Дорожка недоступна. Начни разбор заново."),w::T_HINT,true);
                             }
                         }
-                        let mut text=crate::tf!("До {} клипов · {} с до и {} с после",d.cfg.vod_top,d.cfg.pre,d.cfg.post);
+                        let mut text=crate::tf!("Лимит клипов · {} · {} с до и {} с после",d.cfg.vod_top,d.cfg.pre,d.cfg.post);
                         if let Some(i)=voice {text.push_str(&crate::tf!(" · дорожка {}",i+1));}
                         if d.cfg.smart_selection {text.push_str(" · Qwen");}
                         w::wrap(ui,p,text,w::T_HINT,true);
@@ -529,13 +535,15 @@ impl App {
                     w::wrap(ui,p,crate::t("Новый разбор заменит сохранённый прогресс. Уже готовые клипы останутся."),w::T_HINT,true);
                 }
                 d.voice_picker(ui, p);
-                ui.horizontal_wrapped(|ui|{
-                    let map = w::button_dim(ui, p, "Тепловая карта", Kind::Soft, d.probe.is_none(), false)
-                        .on_disabled_hover_text(crate::t("Проверяю звуковые дорожки…"))
-                        .on_hover_text(crate::t("Пики, отметки и выделение диапазона. Для онлайн-записи нужен звук."));
-                    if d.probe.is_none() && map.clicked() { activity=Some(false); }
-                    if w::button(ui,p,"Добавить в индекс",Kind::Soft).on_hover_text(crate::t("Искать фразы в этой и других записях")).clicked(){activity=Some(true);}
-                });
+                if !d.from_queue {
+                    ui.horizontal_wrapped(|ui|{
+                        let map = w::button_dim(ui, p, "Тепловая карта", Kind::Soft, d.probe.is_none(), false)
+                            .on_disabled_hover_text(crate::t("Проверяю звуковые дорожки…"))
+                            .on_hover_text(crate::t("Пики, отметки и выделение диапазона. Для онлайн-записи нужен звук."));
+                        if d.probe.is_none() && map.clicked() { activity=Some(false); }
+                        if w::button(ui,p,"Добавить в индекс",Kind::Soft).on_hover_text(crate::t("Искать фразы в этой и других записях")).clicked(){activity=Some(true);}
+                    });
+                }
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(90.0);
                 let label_width = recording_label_width(ui, d.mode, online);
                 let cfg = &mut d.cfg;
@@ -619,12 +627,23 @@ impl App {
             });
             ui.add_space(gap);
             if online { ready &= d.transfer_hint(ui,p); }
-            if d.mode == 0 && d.probe.is_some() { ready = false; }
-            if busy {
+            let probing = d.mode == 0 && d.probe.is_some();
+            let queued_mode = matches!(d.mode, 0 | 1);
+            if queued_mode && self.export_panel.recordings.contains(&d.source) {
+                ready = false;
+                w::wrap(ui, p, crate::t("Эта запись уже в очереди."), w::T_HINT, true);
+            } else if probing {
+                ready = false;
+                w::wrap(ui, p, crate::t("Проверяю звуковые дорожки…"), w::T_HINT, true);
+            } else if busy && queued_mode {
+                w::wrap(ui, p, self.export_panel.recordings.next_hint(d.from_queue), w::T_HINT, true);
+            } else if worker_busy {
+                ready = false;
                 w::wrap(ui, p, crate::t("Дождись завершения текущей задачи."), w::T_HINT, true);
             }
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let action = match d.mode {
+                    0 | 1 if busy || d.from_queue => "В очередь",
                     0 if d.continuing => "Продолжить разбор",
                     0 if d.pending.is_some() => "Начать заново",
                     0 => "Найти моменты",
@@ -664,23 +683,16 @@ impl App {
             self.say(crate::t("Открываю полную запись…"));
             crate::full_recording::open(&self.eng, d.source, d.cfg);
         } else if go {
-            if !matches!(d.source, RecordingSource::Twitch(_)) {
-                self.show_video_clips(ORIGINAL);
+            if let Err(message) = self.queue_recording(&d, track) {
+                self.say_err(message);
+                self.recording_dlg = Some(d);
+            } else if d.from_queue {
+                self.export_panel.focus_recordings();
             }
-            self.say(if d.mode == 0 {
-                crate::t("Ищу лучшие моменты…")
-            } else {
-                crate::t("Готовлю видео к нарезке…")
-            });
-            let resume = if d.mode == 0 && d.continuing {
-                d.pending
-            } else {
-                None
-            };
-            self.eng
-                .start_recording(d.source, d.cfg, (d.mode == 1).then_some(d.seconds), track, resume);
         } else if !cancel && !modal.should_close() {
             self.recording_dlg = Some(d);
+        } else if d.from_queue {
+            self.export_panel.focus_recordings();
         }
     }
 }

@@ -477,6 +477,10 @@ fn local_clip_rating_inference() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(21491),
     );
+    // A scratch profile can also carry the verified pack. Keep its temporary
+    // loopback host alive through the async queue, as the application does.
+    let session = portable::Session::open(local, &stop).unwrap();
+    let local = session.model;
     local.ready().unwrap();
     let t = Instant::now();
     let base = local.review(&sample, true, &stop).unwrap();

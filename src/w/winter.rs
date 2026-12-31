@@ -114,6 +114,15 @@ pub(crate) fn suspend(ctx: &egui::Context) {
 }
 
 pub(crate) fn page(ui: &mut Ui, now: f64, dark: bool) {
+    weather(ui, now, dark, false);
+}
+
+/// Fullscreen playback keeps the weather but never handles a snow gesture.
+pub(crate) fn sky_only(ui: &mut Ui, now: f64, dark: bool) {
+    weather(ui, now, dark, true);
+}
+
+fn weather(ui: &mut Ui, now: f64, dark: bool, sky_only: bool) {
     let ctx = ui.ctx();
     let field = ctx.content_rect();
     let floor = field.bottom();
@@ -130,7 +139,7 @@ pub(crate) fn page(ui: &mut Ui, now: f64, dark: bool) {
         i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true),
         i.pointer.interact_pos(),
     ));
-    let active = active && !hidden && ctx.memory(|m| m.top_modal_layer().is_none());
+    let active = active && !hidden && !sky_only && ctx.memory(|m| m.top_modal_layer().is_none());
     if !active {
         snow.wind_point = None;
         snow.press = None;
@@ -175,6 +184,15 @@ pub(crate) fn page(ui: &mut Ui, now: f64, dark: bool) {
     let p = ctx.layer_painter(ui.layer_id());
     if moving {
         paint::sky(&p, &snow, field, floor, dark);
+    }
+    if sky_only {
+        ctx.data_mut(|d| {
+            d.remove::<shelves::Layout>(id);
+            d.remove::<clearance::Footprints>(id.with("bounds"));
+            d.insert_temp(id, snow);
+        });
+        if moving { ctx.request_repaint_after(std::time::Duration::from_millis(33)); }
+        return;
     }
     let bed = Rect::from_min_max(pos2(field.left() - 16., floor), field.right_bottom() + vec2(16., 5.));
     paint::surface(&p, &snow, bed, field, dark, moving);

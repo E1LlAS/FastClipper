@@ -33,6 +33,7 @@ fn dimensions(model: Model, h: u32, w: u32) -> Option<(usize, usize, [i64; 4])> 
     let (channels, outputs) = match model {
         Model::Voice if (h, w) == (2048, 512) => (4, 4 * 2048 * 512),
         Model::Yamnet if (h, w) == (96, 64) => (1, 521),
+        Model::Speaker if (48..=300).contains(&h) && w == 80 => (1, 256),
         Model::UltraFace if (h, w) == (480, 640) => (3, 17640 * 6),
         Model::Person if (h, w) == (416, 416) => (3, 3549 * 85),
         Model::Portrait
@@ -100,6 +101,7 @@ fn local(mut input: impl Read, output: &mut impl Write) -> Result<()> {
         2 => Model::Voice,
         3 => Model::Yamnet,
         4 => Model::UltraFace,
+        5 => Model::Speaker,
         _ => return Err(INVALID.into()),
     };
     let device = number(&mut input)?;
@@ -295,6 +297,7 @@ impl Worker {
                         Model::Voice => 2,
                         Model::Yamnet => 3,
                         Model::UltraFace => 4,
+                        Model::Speaker => 5,
                     };
                     write_u32(&mut input, model)?;
                     write_u32(&mut input, device)?;

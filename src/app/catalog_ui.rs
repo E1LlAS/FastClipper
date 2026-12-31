@@ -215,7 +215,41 @@ impl App {
         }
     }
 
-    pub(super) fn library_header(&mut self, ui: &mut Ui, p: &Pal, mode: usize, gallery: bool) {
+    pub(super) fn library_header(&mut self, ui: &mut Ui, p: &Pal, mode: usize, gallery: bool) -> bool {
+        let paused = self.lists[mode].paused_review.as_ref().map(|r| (r.position(), r.finished()));
+        let can_review = paused.is_some() || self.lists[mode].can_review;
+        let mut start = false;
+        let mut reset = false;
+        let mut review = |ui: &mut Ui| {
+            if let Some(((at, total), complete)) = paused {
+                let (label, tip) = if complete {
+                    ("Итоги отбора", crate::t("Посмотреть итог и применить выбор.").to_owned())
+                } else {
+                    ("Продолжить отбор", crate::tf!("Вернуться к клипу {at} из {total}. Предыдущие решения сохранены."))
+                };
+                let resume = w::button(ui, p, label, Kind::Soft).on_hover_text(tip).clicked();
+                let discard = w::button_compact(ui, p, "Сбросить отбор", Kind::Soft, true);
+                egui::Popup::menu(&discard).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                    ui.set_width(230.);
+                    w::title(ui, p, crate::t("Сбросить отбор?"), w::T_HEAD);
+                    w::wrap(ui, p, crate::t("Клипы и черновики останутся."), w::T_TEXT, false);
+                    ui.horizontal_wrapped(|ui| {
+                        if w::button(ui, p, "Отмена", Kind::Soft).clicked() {
+                            ui.close();
+                        }
+                        if w::button(ui, p, "Сбросить", Kind::Danger).clicked() {
+                            reset = true;
+                            ui.close();
+                        }
+                    });
+                });
+                resume
+            } else {
+                w::button(ui, p, "Отбор", Kind::Soft)
+                    .on_hover_text(crate::t("Посмотреть клипы по порядку и выбрать лучшие. Пропущенные останутся в библиотеке."))
+                    .clicked()
+            }
+        };
         let library = mode == 0;
         let key = Id::unique("show_clip_import_url");
         let mut show_link =
@@ -232,9 +266,14 @@ impl App {
                     },
                     22.,
                 );
+                if can_review { start = review(ui); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if library {
-                        let narrow = ui.available_width() < 504.;
+                        let gap = ui.spacing().item_spacing.x;
+                        let link = if show_link { "Свернуть" } else { "По ссылке" };
+                        let room = ui.available_width() - w::button_width(ui, link)
+                            - w::button_width(ui, "Добавить клип") - 2. * gap;
+                        let narrow = room < w::button_width(ui, "Ещё");
                         let import = if show_link { Kind::Soft } else { Kind::Accent };
                         if w::button_compact(ui, p, "Добавить клип", import, narrow)
                             .on_hover_text(crate::t("Импортировать одно или несколько видео с компьютера"))
@@ -271,14 +310,28 @@ impl App {
                                 .filter(|s| !crate::youtube_live::is(&s.login))
                                 .count()
                         });
-                        if collect > 1
-                            || (collect > 0 && streamers_use_overlay(ui.ctx().content_rect().width()))
-                        {
-                            let small = ui.available_width()
-                                < w::button_width(ui, "Клипы зрителей")
-                                    + w::button_width(ui, "Метки чата")
-                                    + 12.;
-                            if w::button_compact(ui, p, "Клипы зрителей", Kind::Soft, small)
+                        let viewer_clips = collect > 1
+                            || (collect > 0 && streamers_use_overlay(ui.ctx().content_rect().width()));
+                        let full = w::button_width(ui, "Метки чата") + if viewer_clips {
+                            w::button_width(ui, "Клипы зрителей") + gap
+                        } else { 0. };
+                        if ui.available_width() < full {
+                            let more = w::button(ui,p,"Ещё",Kind::Soft);
+                            egui::Popup::menu(&more).align(egui::RectAlign::BOTTOM_END).show(|ui|{
+                                ui.set_width(194.);
+                                if viewer_clips && w::menu_icon_label(ui,p,false,"Клипы зрителей").clicked() {
+                                    self.ask_ready(None);
+                                    ui.close();
+                                }
+                                if w::menu_icon_label(ui,p,false,"Метки чата").clicked() {
+                                    self.activity.open_marks(&self.eng);
+                                    ui.close();
+                                }
+                            });
+                            return;
+                        }
+                        if viewer_clips {
+                            if w::button(ui, p, "Клипы зрителей", Kind::Soft)
                                 .on_hover_text(crate::t("Выбрать каналы и период, за который скачать клипы зрителей"))
                                 .clicked()
                             {
@@ -291,8 +344,18 @@ impl App {
                     }
                 });
             });
+        } else if can_review {
+            ui.horizontal_wrapped(|ui| {
+                start=review(ui);
+                if !library {self.video.source.picker(ui);}
+            });
         } else if !library {
             self.video.source.picker(ui);
+        }
+        if reset {
+            self.lists[mode].paused_review = None;
+            start = false;
+            ui.ctx().request_repaint();
         }
         if library {
             self.recent_projects(ui, p);
@@ -363,6 +426,7 @@ impl App {
             );
         });
         ui.add_space(w::GAP_XS);
+        start
     }
 }
 
@@ -823,7 +887,7 @@ impl App {
         };
         let ready = self.vod_job.is_none();
         let button = ready && (self.vod_login.is_empty() || self.vods_failed);
-        let link = ready && !cfg!(fc_creator) && !self.busy;
+        let link = ready && !cfg!(fc_creator);
         let mut actions_height = if button { w::CTL_H } else { 0. };
         if link {
             let text = crate::t("Найти запись на YouTube");

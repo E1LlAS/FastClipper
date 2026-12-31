@@ -27,6 +27,22 @@ pub(super) fn plan() -> Option<&'static [S]> {
 }
 
 pub(crate) fn track(ctx: &Context, label: &str, rect: Rect) {
+    static REVIEW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(super::review::enabled);
+    if *REVIEW {
+        let key = match label {
+            "Добавить запись" => "review-add",
+            "Выделить в списке" => "review-apply",
+            "Продолжить отбор" => "review-resume",
+            "Итоги отбора" => "review-results",
+            "Сбросить отбор" => "review-reset",
+            "Сбросить" => "review-confirm-reset",
+            "К отбору" => "review-return",
+            s if s.starts_with("К отбору · ") || s.starts_with("Back to review · ") => "review-return",
+            _ => return,
+        };
+        ctx.data_mut(|d| d.insert_temp(Id::unique(key), rect.center()));
+        return;
+    }
     if scene().is_empty() {
         return;
     }

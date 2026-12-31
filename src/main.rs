@@ -34,6 +34,7 @@ mod moments;
 mod paint;
 mod performance;
 mod player;
+mod clip_player;
 mod proxy;
 mod review;
 mod score;
@@ -96,30 +97,17 @@ struct Root {
 }
 
 impl eframe::App for Root {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app.background_jobs(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         #[cfg(windows)]
         self.display.update_icons(_f, ui.ctx());
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
-        if closing || self.app.closing_after_jobs() {
-            if !self.app.finish_auxiliary_jobs(ui.ctx()) || self.app.editor.batch_running() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if self.app.editor.is_exporting() || self.app.eng.exports.is_busy() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.app.notice_export_before_exit();
-            } else if self.app.update_blocks_shutdown()
-                || !self.app.editor.prepare_close()
-                || !self.app.allow_preferences_exit(ui.ctx())
-                || !self.app.seal_obs_exit(ui.ctx())
-            {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if !closing {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                self.app.editor.seal_exit();
-                // Do not process another click, a periodic write or a new job
-                // after the successful close decision.
-                return;
-            }
+        if (closing || self.app.closing_after_jobs()) && self.app.handle_exit(ui.ctx(), closing) {
+            // Do not process a click or start work after sealing the draft.
+            return;
         }
         if let Some(t) = self.test.as_mut().filter(|t| t.emoji) {
             if selftest::emoji(ui, t) {

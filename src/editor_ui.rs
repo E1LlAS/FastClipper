@@ -54,6 +54,7 @@ mod canvas;
 mod track_selection;
 mod camera_motion;
 mod speech_trim;
+mod speaker_colors;
 mod subtitle_panel;
 mod caption_rows;
 mod scenes;
@@ -453,6 +454,8 @@ pub struct EditorUi {
     cam_job: Option<CamJob>,
     motion_job: Option<camera_motion::MotionJob>,
     trim_job: Option<speech_trim::TrimJob>,
+    speaker_job: Option<speaker_colors::Job>,
+    speaker_note: String,
     /// найденные раскладки по файлам: повторное открытие клипа не ищет заново
     opened_horizontal: bool,
     cam_cache: HashMap<String, ((u64, std::time::SystemTime), crate::camfind::Layout)>,
@@ -492,7 +495,7 @@ pub struct EditorUi {
     /// Увеличенное превью. Исходник — 0, результат — 1. Обычный вид хранится отдельно.
     large_preview: Option<usize>,
     compact_lanes: bool,
-    layout_status: Option<(&'static str, String)>,
+    layout_status: Option<(&'static str, String, String)>,
     stock_img: Option<(usize, usize, Vec<u8>)>,
     stock_tex: Option<TextureHandle>,
     /// СДВГ-видео в окне «Что получится» играет вместе с клипом
@@ -565,6 +568,7 @@ pub struct EditorUi {
     scroll_tools: bool,
     sub_note: (String, bool),
     sub_busy: bool,
+    sub_events: Option<crossbeam_channel::Receiver<Event>>,
     sub_stop: Arc<AtomicBool>,
     sub_request: Option<SpeechRequest>,
     auto_blur: auto_blur::Scan,
@@ -598,6 +602,8 @@ pub struct EditorUi {
     /// нажали «К списку клипов»: приложение должно открыть вкладку «Клипы»
     pub from_desktop:bool,
     pub want_clips: bool,
+    pub(crate) review_position: Option<(usize, usize)>,
+    pub(crate) want_review: bool,
     /// клип только что сохранён и с тех пор не менялся: показываем «Клип сохранён»
     saved_ok: bool,
     /// отпечаток клипа в момент, когда нажали «Сохранить клип»
@@ -769,6 +775,7 @@ fn stamp(e: &Edit) -> String {
     if e.scenes.is_empty() && let Some(rect)=e.alternate_crop {stamp.push_str(&format!("/other-crop/{rect:?}"));}
     if !e.markers.is_empty() {stamp.push_str(&format!("/markers/{:?}", e.markers));}
     if e.mask_subtitles {stamp.push_str("/mask-subtitles");}
+    if e.speaker_colors {stamp.push_str("/speaker-colors");}
     if !e.caption_marks.is_empty() {stamp.push_str(&format!("/caption-marks/{:?}",e.caption_marks));}
     if !e.studio.empty(){stamp.push_str(&format!("/studio/{:016x}",e.studio.fingerprint(false)));}
     if e.output!=Default::default(){stamp.push_str(&format!("/output/{:?}",e.output));}
@@ -929,6 +936,8 @@ impl EditorUi {
             cam_job: None,
             motion_job: None,
             trim_job: None,
+            speaker_job: None,
+            speaker_note: String::new(),
             opened_horizontal: false,
             cam_cache: HashMap::new(),
             queue: vec![],
@@ -1014,6 +1023,7 @@ impl EditorUi {
             scroll_tools: false,
             sub_note: (String::new(), false),
             sub_busy: false,
+            sub_events: None,
             sub_stop: Arc::new(AtomicBool::new(false)),
             sub_request: None,
             auto_blur: Default::default(),
@@ -1044,6 +1054,8 @@ impl EditorUi {
             want_editor: false,
             from_desktop:false,
             want_clips: false,
+            review_position: None,
+            want_review: false,
             saved_ok: false,
             export_stamp: String::new(),
             assets_at: -10.0,
@@ -1372,11 +1384,22 @@ impl EditorUi {
     // ---------- события из фона ----------
 
     fn rechunk(&mut self) {
+        self.rechunk_words(false);
+    }
+
+    fn rechunk_preserving_voices(&mut self) {
+        self.rechunk_words(true);
+    }
+
+    fn rechunk_words(&mut self,keep_voices:bool) {
         let words=self.verified_words();
         if words.is_empty() {
             return;
         }
-        self.e.subs = subs::chunk(words, self.sub_per + 1);
+        let known=if keep_voices { self.e.subs.as_slice() } else { &[] };
+        self.e.subs = subs::chunk_with_voices(words, self.sub_per + 1,known);
+        self.speaker_job=None;
+        self.speaker_note.clear();
         // фраза не висит дольше самого ролика: последней добавляется полсекунды показа, и она выходила за конец
         let end = self.e.dur;
         if end > 0.5 {

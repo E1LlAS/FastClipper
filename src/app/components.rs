@@ -735,6 +735,7 @@ pub(super) struct Panel {
     full: bool,
     download_report: bool,
     individual: bool,
+    programs: Option<(std::time::Instant, downloads::Programs)>,
 }
 impl Panel {
     pub(super) fn tasks(&self)->bool{self.job.is_some()||self.model_active()}
@@ -742,6 +743,7 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         self.download_report=false;
+        self.programs = None;
         self.job = Some((progress.clone(), rx, installing));
         let mut rows = std::mem::take(&mut self.rows);
         self.models.confirm.clear();
@@ -855,6 +857,7 @@ impl Panel {
                     }
                     self.welcome.settle(!stopped && failed == 0 && !rows.is_empty() && ready == rows.len());
                     self.rows = rows;
+                    self.programs = None;
                     self.job = None;
                     refresh = true;
                 }
@@ -1252,7 +1255,7 @@ mod tests {
         );
     }
     #[test]
-    #[ignore = "requires isolated empty profile and Gyan 9.0.2 on PATH"]
+    #[ignore = "requires isolated empty profile and a pinned FFmpeg toolset on PATH"]
     fn one_click_verified_tools() {
         let dir = fixture();
         if std::env::var_os("FC_ONE_CLICK_CHILD").is_none() {

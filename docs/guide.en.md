@@ -1,4 +1,4 @@
-# FastClipper 1.1.2 for Windows
+# FastClipper 1.1.2.2 for Windows
 
 [Home](../README.en.md) · [Speech models](speech.en.md) · [Русский](guide.md)
 
@@ -50,7 +50,37 @@ To make room for more clips, collapse the streamer panel with the arrow beside i
 
 In a narrow window with no channels, click **Streamers** at the top to add your first channel. Use the grid and list icons to change views. Three dots in place of a thumbnail mean the frame is loading.
 
-Click a clip to see its details or double-click to edit it. To select several clips, click the circles on their thumbnails or hold Ctrl while clicking clips. **Open in tabs** gives each clip its own editor tab. In a narrow window this button reads **Open**. **Combine into one video** joins the clips. **Apply template** applies common settings to the selection.
+Click a clip to see its details or double-click to edit it. To select several clips, click the circles on their thumbnails or hold Ctrl while clicking clips. **Open in tabs** gives each clip its own editor tab. In a narrow window this button reads **Open**. **Combine into one video** joins the clips. **Template & export** applies common settings to the selection.
+
+### Review a filtered list
+
+When the list has at least two clips, select **Review** next to its heading. Press Right to keep a clip, Left to skip it, Space to pause or play and Backspace to undo the last decision.
+
+Press Enter to edit the current clip. Select **Back to review** in the editor or **Resume review** in the library. The editor shows your clip number. While FastClipper is open, it keeps your choices and clip order even when editing moves a clip to Drafts.
+
+Press Esc or click outside the window to pause your review. After the last clip, choose **Review results** to return to the summary. Choose **Select in list** on the summary screen. To apply your picks before reaching the last clip, choose **Done** during the review. Your previous selection stays in place until then.
+
+To start over, choose **Reset review** and confirm. Your clips and drafts stay on disk.
+
+### Watch a batch edit before exporting
+
+Select your clips, choose **Template & export**, pick a template and click **Prepare & review**. In **Review edits**, choose **Play** next to a prepared clip. Press Left or Right to switch clips. FastClipper makes a temporary HD preview with your edits, audio and captions. AI upscaling runs during export.
+
+Playback starts muted. The volume control below the video only affects playback. Snow in the winter themes stays in the app.
+
+## Queue multiple recordings
+
+Open **Queue → Recordings → Add recording**. Paste a link and choose **Next**, or choose a local file. Select **Highlights** or **Split evenly**, adjust the settings and click **Queue**. Repeat to add another recording. Use the arrows to reorder waiting jobs.
+
+**Pause after current** lets the active job finish. Adding another recording keeps the queue paused. If one recording fails, the others continue. You can minimize the window while the queue runs.
+
+After restarting, check the list. **Resume queue** starts waiting jobs. For interrupted recordings, choose **Resume analysis** if a saved step is available. If you see **Start over**, check the clips already saved to avoid duplicates.
+
+## Use a different caption color for each speaker
+
+Select a caption and enable **Color by speaker** below its text. You can choose a speaker number manually without installing a model. For automatic detection, choose **Set up speaker detection**, install WeSpeaker, then return to the captions and choose **Detect speakers**. Check brief or overlapping lines by hand. Turning colors off keeps the speaker assignments.
+
+If you close FastClipper during transcription or speaker detection, it waits for the result and saves a draft. To cancel transcription, select **Stop** in **Captions**.
 
 ## Resume an edit
 
@@ -125,7 +155,7 @@ Availability depends on the source. FastClipper checks Collaps, then Turbo if ne
 <details>
 <summary><b>Local processing and manual tool setup</b></summary>
 
-Video and speech processing run on your PC. **Download video tools** installs FFmpeg, FFprobe, FFplay and yt-dlp in the FastClipper profile (up to 144 MB). **All 6 tools** adds Whisper CLI and Real-ESRGAN (up to 198 MB total). The Whisper speech model is optional and separate.
+Video and speech processing run on your PC. **Download video tools** installs FFmpeg, FFprobe, FFplay and yt-dlp in the FastClipper profile (up to 144 MB). **All 6 tools** adds Whisper CLI and Real-ESRGAN (up to 198 MB total). When all four video tools are present, choose **Add 2 more tools**. If only one of the extras is missing, the button shows its name. Once all six are present, select **Verify all 6 tools** to check them. Files that pass verification are kept. You can also choose individual tools. Install a Whisper speech model separately under **AI models**.
 
 Under **Settings → AI models**, find a task on the left and its model on the right. **Semantic search** downloads BGE-M3 with a local Ollama runtime that starts when needed. **2× video upscaling** downloads and extracts Real-ESRGAN. Upscaling requires a GPU with Vulkan support.
 

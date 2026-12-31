@@ -1,6 +1,7 @@
 //! Распознавание речи на компьютере. TinyASR поставляется отдельной программой
 //! с собственными весами. Для Whisper нужны whisper.cpp и файл модели.
 pub(crate) mod tiny;
+pub(crate) mod speakers;
 
 use crate::ff;
 use crate::store::tools_dir;
@@ -83,10 +84,15 @@ pub struct Word {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Phrase {
+    /// Local voice within this edit. Zero inherits the caption style.
+    #[serde(default, skip_serializing_if = "no_speaker")]
+    pub(crate) speaker: u8,
     pub t0: f64,
     pub t1: f64,
     pub text: String,
 }
+
+fn no_speaker(value: &u8) -> bool { *value == 0 }
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -783,32 +789,44 @@ pub fn title_from(words: &[Word]) -> Option<String> {
 }
 
 pub fn chunk(words: &[Word], per: usize) -> Vec<Phrase> {
+    chunk_with_voices(words,per,&[])
+}
+
+/// Keep hand-corrected voice boundaries when the user changes words per line.
+/// Fresh recognition deliberately starts with no reference to the old audio.
+pub(crate) fn chunk_with_voices(words:&[Word],per:usize,old:&[Phrase])->Vec<Phrase>{
     let gap = 0.7;
+    let mut speaker=0;
     let mut out: Vec<Phrase> = vec![];
     let mut cur: Vec<&Word> = vec![];
-    let close = |cur: &mut Vec<&Word>, out: &mut Vec<Phrase>| {
+    let close = |cur: &mut Vec<&Word>, out: &mut Vec<Phrase>, speaker:u8| {
         if cur.is_empty() {
             return;
         }
         let text = cur.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         let text = text.trim_end_matches(['.', ',', ';', ':']).trim().to_string();
         if !text.is_empty() {
-            out.push(Phrase { t0: cur[0].t0, t1: cur[cur.len() - 1].t1, text });
+            out.push(Phrase { speaker, t0: cur[0].t0, t1: cur[cur.len() - 1].t1, text });
         }
         cur.clear();
     };
     for w in words {
+        let middle=(w.t0+w.t1)*0.5;
+        let voice=old.partition_point(|p|p.t0<=middle).checked_sub(1)
+            .and_then(|i|old.get(i)).filter(|p|p.t1>middle)
+            .map_or(0,|p|p.speaker);
         if let Some(last) = cur.last() {
             // последнее слово предложения не остаётся одно на отдельной фразе: «как он не / умер»
             // при одном слове во фразе правило не действует: там каждое слово и так отдельно
             let orphan = per >= 2 && cur.len() <= per && ends_sentence(&w.text) && w.t0 - last.t1 <= gap && !ends_sentence(&last.text);
-            if (cur.len() >= per && !orphan) || w.t0 - last.t1 > gap || ends_sentence(&last.text) || (cur.len() >= 2 && last.text.ends_with(',') && !orphan) {
-                close(&mut cur, &mut out);
+            if voice!=speaker || (cur.len() >= per && !orphan) || w.t0 - last.t1 > gap || ends_sentence(&last.text) || (cur.len() >= 2 && last.text.ends_with(',') && !orphan) {
+                close(&mut cur, &mut out, speaker);
             }
         }
+        speaker=voice;
         cur.push(w);
     }
-    close(&mut cur, &mut out);
+    close(&mut cur, &mut out, speaker);
     // фраза висит до следующей, если пауза короткая; после длинной паузы ещё полсекунды;
     // и не меньше 0,8 с, чтобы её успели прочитать, а не мелькнула
     let n = out.len();
@@ -820,6 +838,19 @@ pub fn chunk(words: &[Word], per: usize) -> Vec<Phrase> {
         out[i].t1 = (t1.min(next) * 100.0).round() / 100.0;
     }
     out
+}
+
+#[test]
+fn changing_words_per_phrase_keeps_voice_changes_and_manual_corrections() {
+    let words=(0..4).map(|i|Word{t0:i as f64,t1:i as f64+0.9,text:format!("word{i}"),alignment:None}).collect::<Vec<_>>();
+    let mut old=chunk(&words,2);
+    old[0].speaker=2;
+    old[1].speaker=1;
+    let many=chunk_with_voices(&words,5,&old);
+    assert_eq!(many,old);
+    let one=chunk_with_voices(&words,1,&old);
+    assert_eq!(one.iter().map(|p|p.speaker).collect::<Vec<_>>(),[2,2,1,1]);
+    assert!(chunk(&words,5).iter().all(|p|p.speaker==0));
 }
 
 pub fn stamp(sec: f64) -> String {

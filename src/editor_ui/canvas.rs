@@ -398,7 +398,7 @@ impl EditorUi {
             .sub_state(&ph, if moving { Some(pos - ph.t0) } else { None });
         let sw = (w * 2.0).clamp(200.0, 1080.0) as u32;
         let s = &self.e.sub;
-        let key = format!("sub:{}:{s:?}:{:?}:{sw}", self.e.caption_text(&ph), st.key());
+        let key = format!("sub:{}:{s:?}:{:?}:{sw}:{}", self.e.caption_text(&ph), st.key(), self.e.caption_color(ph.speaker));
         if let Some((id, sz, rgba)) = tex_in(&self.ctx, &mut self.textures, &key, || {
             Some(self.e.sub_image(&ph, sw, st))
         }) {

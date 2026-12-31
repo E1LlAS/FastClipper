@@ -590,13 +590,22 @@ mod tests {
 
     #[cfg(not(fc_creator))]
     #[test]
-    #[ignore = "требуются рабочий интернет и открытый публичный чат эфира Cornell Bird Cams"]
+    #[ignore = "нужна действующая трансляция с открытым чатом YouTube, ID можно передать в FC_TEST_YOUTUBE_CHAT_ID"]
     fn public_youtube_chat_cursor() {
-        let page = get_page(&agent(), &format!("{HOME}/live_chat?v=x10vL6_47Dw&hl=en"))
+        // A live feed can stay online with chat turned off (e.g. bird cameras).
+        let id = std::env::var("FC_TEST_YOUTUBE_CHAT_ID").unwrap_or_else(|_| "gjYTAQ42Mrc".into());
+        assert!(video_id(&id), "expected a public YouTube video ID");
+        let page = get_page(&agent(), &format!("{HOME}/live_chat?v={id}&hl=en"))
             .expect("открыть публичный чат YouTube").expect("чат существует");
         let (token, _, _) = initial_chat(&page).expect("прочитать публичный чат").expect("чат открыт для чтения");
         assert!(!token.is_empty());
     }
+    #[test]
+    fn gate31_live_feed_without_chat_skips_listening() {
+        let page = r#"var ytInitialData = {"contents":{"messageRenderer":{"text":{"simpleText":"Chat is disabled."}}}};"#;
+        assert!(initial_chat(page).unwrap().is_none());
+    }
+
     #[test]
     fn resolves_only_supported_youtube_urls() {
         for url in [

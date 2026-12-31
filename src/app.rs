@@ -19,11 +19,11 @@ pub(crate) const VIDEO_TAB: usize = 3;
 pub(crate) const DESKTOP_TAB: usize = 4;
 const SETTINGS_TAB: usize = 5;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SettingsAnchor { #[default] Gpu, VideoTools, Speech, SubtitleSearch, Upscale, Review }
+pub(crate) enum SettingsAnchor { #[default] Gpu, VideoTools, Speech, Speaker, SubtitleSearch, Upscale, Review }
 
 impl SettingsAnchor {
     fn page(self) -> usize {
-        match self { Self::Gpu => 0, Self::VideoTools => 3, Self::Speech | Self::SubtitleSearch | Self::Upscale | Self::Review => 4 }
+        match self { Self::Gpu => 0, Self::VideoTools => 3, Self::Speech | Self::Speaker | Self::SubtitleSearch | Self::Upscale | Self::Review => 4 }
     }
 }
 
@@ -115,6 +115,7 @@ struct ReadyDlg {
 }
 
 struct RecordingDlg {
+    from_queue: bool,
     pending: Option<crate::engine::Resume>,
     continuing: bool,
     source: RecordingSource,
@@ -482,6 +483,8 @@ enum Col {
 
 #[derive(Default)]
 struct ClipList {
+    can_review: bool,
+    paused_review: Option<Box<quick_review::Review>>,
     rows: bool,
     moments: moments::View,
     kind: usize,
@@ -494,9 +497,12 @@ struct ClipList {
 
 mod window;
 mod catalog;
+mod quick_review;
 use catalog::library_clips;
 mod open;
 mod recording_dialogs;
+mod recording_queue;
+pub(crate) use recording_queue::RecordingQueue;
 mod jobs;
 pub(crate) mod task;
 mod qa;
@@ -636,6 +642,7 @@ pub struct App {
     vod_job: Option<task::Job<Vec<Vod>>>,
     vods_failed: bool,
     clip_hover: Option<catalog::HoverPreview>,
+    quick_review: Option<quick_review::Review>,
     /// Кадры клипов для полосы просмотра: по номеру клипа.
     thumbs: std::collections::HashMap<String, Thumb>,
     thumb_lru: std::collections::VecDeque<String>,
@@ -720,7 +727,9 @@ impl App {
             preference_exit: Default::default(),
             studio_link,
             obs_quick: Default::default(),
-            export_panel: Default::default(),
+            export_panel: crate::export_queue::Panel::with_recordings(RecordingQueue::load(
+                store::app_dir().join("recording-queue.bin"),
+            )),
             store,
             eng,
             rx,
@@ -800,6 +809,7 @@ impl App {
             vod_job: None,
             vods_failed: false,
             clip_hover: None,
+            quick_review: None,
             thumbs: Default::default(),
             thumb_lru: Default::default(),
             thumb_pending: Default::default(),
@@ -901,6 +911,7 @@ impl App {
         // Signal preview workers before waiting for the engine or persisting
         // settings. Dropping the window afterwards is too late for the workers.
         self.clip_hover = None;
+        self.quick_review = None;
         self.youtube.clear();
         self.vod_job = None;
         self.cancel_editor_open();
@@ -1011,8 +1022,9 @@ impl App {
         let compactness=w::glide(ui,Id::unique("side_hide"),f32::from(hide),0.17);
         // The weather starts at the root of the native window. Reserve the
         // workspace fill here, then set its geometry after the panels lay out.
-        // This leaves a single continuous field behind all the actual controls.
-        let snow = !editing_full && p.festive && self.cfg(|c| c.winter_snow && !c.logo_calm);
+        // The drifts sit on the panel edges. Falling flakes are composited last.
+        let weather = p.festive && self.cfg(|c| c.winter_snow && !c.logo_calm);
+        let snow = weather && !editing_full;
         let winter_background = if snow {
             let painter = ui.ctx().layer_painter(ui.layer_id());
             let window = ui.ctx().content_rect();
@@ -1020,6 +1032,9 @@ impl App {
             let slot = painter.add(egui::Shape::Noop);
             w::winter::page(ui, now, p.dark);
             Some((painter, slot))
+        } else if weather {
+            w::winter::sky_only(ui, now, p.dark);
+            None
         } else {
             w::winter::suspend(ui.ctx());
             None
@@ -1028,7 +1043,12 @@ impl App {
         // Both workspace cards use the space left by this frame's header and footer.
         if !editing_full {
             self.main_navigation(ui,&p,now,streamer_overlay,chrome);
-            if self.editor.stale_layout_status(&self.status) { self.status.clear(); }
+            if !self.status.is_empty()
+                && (self.editor.stale_layout_status(&self.status)
+                    || self.tab != 1 && self.editor.is_layout_status(&self.status))
+            {
+                self.status.clear();
+            }
             self.statusbar(ui, &p, minimal || self.tab==1, snow);
         } else {
             // The hidden header must not hold an old clip, decoder or cursor gesture.
@@ -1103,6 +1123,7 @@ impl App {
                                 && let Some(clips) = TABS.iter().position(|tab| *tab == "Клипы") { self.go_tab(clips, now); }
                         });
                     } else {
+                        self.editor.review_position = self.review_for_editor().map(|(_, at, total)| (at, total));
                         self.editor.show(child, &p, self.cinema.modal || self.export_panel.open || self.opening_editor.is_some() || self.draft_open_choice.is_some() || self.drops.prompting() || self.video_tools.waiting());
                         if self.editor.take_preferences_changed() { self.preferences.request(); }
                     }
@@ -1146,6 +1167,7 @@ impl App {
         self.modals(ui, &p);
         self.editor.export_dialog(ui.ctx(),&p);
         self.editor.batch_dialog(ui.ctx(),&p);
+        self.quick_review_dialog(ui.ctx(), &p, now);
         self.desktop_dialog(ui,&p);
         if self.tab == 1 { self.cinema.dialog(ui,&p,&mut self.editor,&self.eng); }
         self.cinema.finish_sample_frame();
@@ -1161,11 +1183,15 @@ impl App {
                 self.say_err(message);
             }
         }
+        self.handle_recording_picker();
         self.preference_error_dialog(ui.ctx(),&p);
         self.finish_clip_hover(ui);
         self.show_toast(ui.ctx(), &p, now);
         // Сначала сохраняем черновик при уходе из редактора, потом выбираем нужный список.
-        if self.editor.want_clips {
+        if std::mem::take(&mut self.editor.want_review) {
+            self.editor.want_clips = false;
+            self.return_to_review(ui.ctx(), now);
+        } else if self.editor.want_clips {
             self.editor.want_clips = false;
             let tab = if self.editor.from_desktop { DESKTOP_TAB } else { library_tab(self.editor.clip_home()) };
             self.go_tab(tab, now);
@@ -1188,7 +1214,7 @@ impl App {
         let recording=!self.eng.recs.lock().unwrap().is_empty();
         self.busy || self.eng.is_busy() || self.eng.exports.blocks_shutdown()
             || self.preferences.state()!=store::PreferenceState::Clean
-            || recording || self.editor.background_jobs_active()
+            || recording || self.export_panel.recordings.active()>0 || self.quick_review_active() || self.editor.background_jobs_active()
             || self.update_state==UpdateState::Installing || self.external_jobs_active()
     }
 
@@ -1326,7 +1352,10 @@ impl App {
             return;
         }
         let protected=match self.eng.exports.try_protected_paths() {
-            Ok(paths)=>paths,
+            Ok(mut paths)=>{
+                paths.extend(self.export_panel.recordings.local_files());
+                paths
+            },
             Err(reason)=>{
                 self.say_hint(crate::tf!("Удаление отменено. {reason}"));
                 return;
@@ -1436,7 +1465,10 @@ impl App {
             return;
         }
         let protected=match self.eng.exports.try_protected_paths() {
-            Ok(paths)=>paths,
+            Ok(mut paths)=>{
+                paths.extend(self.export_panel.recordings.local_files());
+                paths
+            },
             Err(reason)=>{
                 self.say_hint(crate::tf!("Очистка отменена. {reason}"));
                 return;

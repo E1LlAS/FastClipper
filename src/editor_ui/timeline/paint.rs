@@ -2,6 +2,32 @@
 //! so it follows the pointer while the decoder prepares a new frame.
 use super::*;
 
+/// Preblend before picking ink. Comparing with the original tint misses
+/// the actual light-theme chip colour, particularly in the selected state.
+fn caption_colors(p: &Pal, tint: Color32, selected: bool, hover: bool) -> (Color32, Color32) {
+    let strength = if selected { 1. } else if hover { 0.39 } else { 0.23 };
+    let fill = w::lerp(p.card.to_opaque(), tint.to_opaque(), strength);
+    (fill, w::legible_ink(p.text, fill))
+}
+
+#[test]
+fn gate31_caption_contrast_in_all_solid_themes_and_speaker_colors() {
+    for theme in ["light", "dark", "oled", "ny", "ny_dark"] {
+        let p = w::palette(theme);
+        let edit = Edit { speaker_colors: true, ..Default::default() };
+        for speaker in 0..=subs::speakers::MAX {
+            let [r, g, b] = crate::paint::color(edit.caption_color(speaker));
+            for tint in [p.ok, Color32::from_rgb(r, g, b)] {
+                for (selected, hover) in [(true, false), (false, true), (false, false)] {
+                    let (fill, ink) = caption_colors(&p, tint, selected, hover);
+                    assert_eq!(fill.a(), 255);
+                    assert!(w::contrast_ratio(ink, fill) >= 4.5, "{theme}, {speaker}: {ink:?} / {fill:?}");
+                }
+            }
+        }
+    }
+}
+
 impl EditorUi {
     pub(super) fn draw_ruler(&mut self, ui: &Ui, p: &Pal, frame: &Frame, pinned: Option<&Ui>) -> Option<f64> {
         let output_x = |v| frame.axis.output_x(v);
@@ -592,6 +618,12 @@ impl EditorUi {
             let sr = frame.captions.rect(i, lane_s, frame.bars.subtitles[i]);
             let on = frame.bars.selected_sub == Some(i);
             let hot = hover.is_some_and(|h| sr.expand(2.0).contains(h));
+            let tint = if self.e.speaker_colors && ph.speaker > 0 {
+                let [r, g, b] = crate::paint::color(self.e.caption_color(ph.speaker));
+                Color32::from_rgb(r, g, b)
+            } else {
+                p.ok
+            };
             let ink = if p.glass {
                 w::glass_piece(
                     track_painter,
@@ -605,24 +637,13 @@ impl EditorUi {
                     } else {
                         0.16
                     },
-                    Some(p.ok),
+                    Some(tint),
                 );
                 p.text
             } else {
-                track_painter.rect_filled(
-                    sr,
-                    CornerRadius::same(5),
-                    if on {
-                        p.ok
-                    } else {
-                        w::lerp(p.ok.gamma_multiply(0.55), p.ok, if hot { 0.4 } else { 0.0 })
-                    },
-                );
-                if !on && p.dark {
-                    Color32::from_gray(241)
-                } else {
-                    Color32::from_rgb(10, 30, 20)
-                }
+                let (fill, ink) = caption_colors(p, tint, on, hot);
+                track_painter.rect_filled(sr, CornerRadius::same(5), fill);
+                ink
             };
             if track_painter.clip_rect().intersects(sr) {
                 lane_label(track_painter, sr, &self.e.caption_text(ph), ink);
@@ -642,7 +663,7 @@ impl EditorUi {
                     frame.bars.subtitles[i],
                     frame.axis.left,
                     frame.axis.right,
-                    p.text,
+                    ink,
                 );
             }
             self.track_selection

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod checkpoint;
 mod completed;
 mod input_jobs;
+mod recording_plan;
+pub(crate) use recording_plan::RecordingPlan;
 mod viewer_jobs;
 pub(crate) use completed::{ClipReport, Destination, Outcome};
 mod recording;
@@ -24,7 +26,7 @@ mod titles;
 pub(crate) use checkpoint::Resume;
 pub(crate) fn pending_recording(source:&RecordingSource)->Option<Resume>{checkpoint::find(source)}
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RecordingSource {
     Twitch(String),
     YouTube(String),

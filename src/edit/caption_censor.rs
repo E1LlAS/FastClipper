@@ -166,6 +166,7 @@ mod tests {
 
     fn cue(text: &str) -> Phrase {
         Phrase {
+            speaker: 0,
             t0: 12.0,
             t1: 14.0,
             text: text.into(),
@@ -195,6 +196,7 @@ mod tests {
         assert_eq!(e.caption_text(&cue("Ну, исправлено.")), "Ну, исправлено.");
         assert_eq!(
             e.caption_text(&Phrase {
+                speaker: 0,
                 t0: 14.,
                 t1: 15.,
                 ..original.clone()

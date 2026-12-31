@@ -62,7 +62,7 @@ mod input_tests {
             ed.e.dur=12.; ed.e.b=12.; ed.player.pos=0.2; ed.compact_lanes=true;
             // Ordinary app input: subtitle phrases are stored in time order.
             for (a,b) in [(1.,2.5),(4.,5.5),(7.,8.5)] {
-                ed.e.subs.push(subs::Phrase{t0:a,t1:b,text:format!("Реплика {a}")});
+                ed.e.subs.push(subs::Phrase{speaker: 0, t0:a,t1:b,text:format!("Реплика {a}")});
             }
             for (a,b) in [(2.8,3.8),(9.0,10.4)] {
                 ed.e.ranges.push(edit::Range{t0:a,t1:b,cut:false,beep:0.,sound:Default::default()});

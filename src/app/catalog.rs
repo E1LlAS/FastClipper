@@ -193,7 +193,7 @@ fn batch_toolbar(ui: &mut Ui, p: &Pal, count: usize, remove: &str) -> Option<Bat
         if cost <= budget { budget -= cost; long } else { brief }
     };
     let open = if count > 1 { expand("Открыть", "Открыть во вкладках") } else { "Открыть" };
-    let template = expand("Шаблон", "Применить шаблон");
+    let template = expand("Шаблон", "Шаблон и экспорт");
     let combine = expand("Склеить", "Собрать в один ролик");
     let [short_open, short_join, short_template, short_pin] = compact_actions(ui, [(open, 3), (combine, 2), (template, 2), (PIN, 1)]);
     ui.horizontal(|ui| {
@@ -206,7 +206,7 @@ fn batch_toolbar(ui: &mut Ui, p: &Pal, count: usize, remove: &str) -> Option<Bat
             action = Some(BatchAction::Combine);
         }
         if w::button_compact(ui, p, template, Kind::Soft, short_template)
-            .on_hover_text(crate::t("Настроить перенос, проверить каждый клип и сохранить отдельные проекты")).clicked() {
+            .on_hover_text(crate::t("Применить шаблон, проверить каждый клип и сохранить черновики или отправить в очередь экспорта")).clicked() {
             action = Some(BatchAction::Template);
         }
         if w::button_compact(ui, p, PIN, Kind::Soft, short_pin)
@@ -228,7 +228,7 @@ impl App {
     // egui's modal layer describes the previous pass. These dialogs are
     // drawn after the library, so also guard the frame in which they open.
     fn library_dialog_pending(&self) -> bool {
-        self.export_panel.open || self.compact_streamers_open || self.speech_setup
+        self.quick_review_active() || self.export_panel.open || self.compact_streamers_open || self.speech_setup
             || self.confirm_delete.is_some() || self.confirm_uninstall.is_some()
             || self.remove_group.is_some() || !self.live_dialogs.is_empty()
             || self.ready_dlg.is_some() || self.recording_dlg.is_some() || self.transcript_dlg.is_some()
@@ -252,6 +252,7 @@ impl App {
         }
         let live = mode == 1;
         let li = mode;
+        let mut start_review = false;
         let gallery = !live && ui.available_width() >= 490. && ui.available_height() >= 330.;
         if live {
             let status = self.eng.status.lock().unwrap().clone();
@@ -290,7 +291,7 @@ impl App {
                 });
             });
         } else {
-            self.library_header(ui, p, mode, gallery);
+            start_review = self.library_header(ui, p, mode, gallery);
         }
         let projection = self.lists[li].moments.project(self.filtered_clips(mode));
         if self.lists[li].moments.toolbar(ui, p, mode, &projection) {
@@ -299,6 +300,13 @@ impl App {
             ui.ctx().request_repaint();
         }
         let clips = projection.clips;
+        if !live && self.lists[li].can_review != (clips.len() >= 2) {
+            self.lists[li].can_review = clips.len() >= 2;
+            ui.ctx().request_repaint();
+        }
+        if start_review && !self.library_dialog_pending() {
+            self.begin_quick_review(ui.ctx(), li, &clips);
+        }
         let selected = clips
             .iter()
             .filter(|c| self.lists[li].sel.contains(&c.id))
@@ -1223,7 +1231,7 @@ mod selection_tests {
             let count = cap(&crate::tf!("Выбрано клипов · {}", 2));
             let clear = cap(w::icon_parts("Снять выделение").1);
             let reset = cap(w::icon_parts(remove).1);
-            let template = cap(w::icon_parts("Применить шаблон").1);
+            let template = cap(w::icon_parts("Шаблон и экспорт").1);
             let combine = cap(w::icon_parts("Собрать в один ролик").1);
             let open = cap(w::icon_parts("Открыть во вкладках").1);
             assert!((count - clear).abs() <= 1. && (count - reset).abs() <= 1.,
@@ -1241,7 +1249,7 @@ mod selection_tests {
             ("Скопировать описание", 1), ("Выбрать все", 1), ("Удалить", 2),
         ];
         let batch = [
-            ("Открыть", 3), ("Собрать в один ролик", 2), ("Применить шаблон", 2), (PIN, 1),
+            ("Открыть", 3), ("Собрать в один ролик", 2), ("Шаблон и экспорт", 2), (PIN, 1),
         ];
         let ctx = egui::Context::default();
         let p = w::palette("dark");
@@ -1279,7 +1287,7 @@ mod selection_tests {
             for (target, action) in [
                 ("Открыть", BatchAction::Open),
                 ("Собрать в один ролик", BatchAction::Combine),
-                ("Применить шаблон", BatchAction::Template),
+                ("Шаблон и экспорт", BatchAction::Template),
                 (PIN, BatchAction::Pin),
                 ("Выбрать все", BatchAction::SelectAll),
                 ("Снять выделение", BatchAction::Clear),
@@ -1308,7 +1316,7 @@ mod selection_tests {
                 let button = |label: &str| w::test_button_rect(&ctx, label)
                     .or_else(|| w::test_button_rect(&ctx, crate::t(label)))
                     .or_else(|| match label {
-                        "Применить шаблон" => w::test_button_rect(&ctx, "Шаблон"),
+                        "Шаблон и экспорт" => w::test_button_rect(&ctx, "Шаблон"),
                         "Собрать в один ролик" => w::test_button_rect(&ctx, "Склеить"),
                         "Открыть" => w::test_button_rect(&ctx, "Открыть во вкладках"),
                         _ => None,
@@ -1316,7 +1324,7 @@ mod selection_tests {
                     .unwrap_or_else(|| panic!("missing {label}"));
                 let open = button("Открыть");
                 let combine = button("Собрать в один ролик");
-                let template = button("Применить шаблон");
+                let template = button("Шаблон и экспорт");
                 let clear = button("Снять выделение");
                 let remove = button("Удалить");
                 assert!(clear.right() < remove.left() && remove.bottom() < template.top());
@@ -1325,7 +1333,7 @@ mod selection_tests {
                 assert_eq!(open.center().y, template.center().y);
                 assert!(template.width() >= w::CTL_H - 1.);
                 if width >= 480. {
-                    let label = if w::test_button_rect(&ctx, "Применить шаблон").is_some() { "Применить шаблон" } else { "Шаблон" };
+                    let label = if w::test_button_rect(&ctx, "Шаблон и экспорт").is_some() { "Шаблон и экспорт" } else { "Шаблон" };
                     let name = w::icon_parts(label).1.to_owned();
                     let line = ctx.fonts_mut(|f| f.layout_no_wrap(name, w::fb(w::T_TEXT), p.text));
                     assert!(template.width() >= line.size().x + 22.);

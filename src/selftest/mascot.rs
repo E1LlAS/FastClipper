@@ -160,10 +160,13 @@ impl Stage {
                         eye = Some(r.rect.center());
                     }
                     paper |= r.fill == white;
-                    blanket |= r.fill == Color32::from_rgb(118, 190, 255);
                 }
                 Shape::Circle(c) => lens |= c.fill == white,
                 Shape::Path(p) => {
+                    // The cuff stays rounded even when one corner is lifted.
+                    blanket |= p.fill == Color32::from_rgb(118, 190, 255)
+                        && p.points.len() == 22
+                        && Rect::from_points(&p.points).width() > size * 0.9;
                     laptop |= p.fill == Color32::from_rgb(89, 101, 135);
                     sparkle |= p.fill
                         == if self.pal.dark {
@@ -342,7 +345,7 @@ fn fastik_motion() {
             // hardware speed guarantee. Verify content and requested wakeups.
             if evidence == 0
                 || (scene != Calm && changed < 3)
-                || (matches!(scene, Calm | Work | Game) && evidence != n)
+                || (matches!(scene, Calm | Work | Game | Sleep) && evidence != n)
                 || (scene == Gaze && span < size * 0.05)
                 || gaze_stalled
                 || (matches!(scene, Sleep | Work | Export | Analysis | Highlight) && delay > 34.)

@@ -29,7 +29,25 @@ pub(super) struct Settings {
     track: Option<usize>,
 }
 impl Settings {
-    fn new(cfg: &store::Config, track: Option<usize>) -> Self {
+    pub(super) fn apply(&self, cfg: &mut store::Config) -> Option<usize> {
+        let s = self;
+        cfg.vod_top = s.count;
+        cfg.pre = s.pre;
+        cfg.post = s.post;
+        cfg.min_score = s.threshold;
+        cfg.sensitivity = s.sensitivity;
+        cfg.quality = s.quality;
+        cfg.format = s.format.clone();
+        cfg.vertical_mode = s.vertical.clone();
+        cfg.use_audio = s.audio;
+        cfg.use_chat = s.chat;
+        cfg.yt_chat = s.screen_chat;
+        cfg.yt_chat_rect = s.region;
+        cfg.context = s.context;
+        cfg.smart_selection = s.smart;
+        s.track
+    }
+    pub(super) fn new(cfg: &store::Config, track: Option<usize>) -> Self {
         Self {
             count: cfg.vod_top,
             pre: cfg.pre,
@@ -48,7 +66,12 @@ impl Settings {
             track,
         }
     }
-    fn valid(&self) -> bool {
+    pub(super) fn summary(&self) -> String {
+        let mut text = crate::tf!("Лимит клипов · {} · {} с до и {} с после",self.count,self.pre,self.post);
+        if let Some(n) = self.track { text.push_str(&crate::tf!(" · дорожка {}",n+1)); }
+        text
+    }
+    pub(super) fn valid(&self) -> bool {
         (1..=100).contains(&self.count)
             && self.pre <= 300
             && self.post <= 300
@@ -108,23 +131,10 @@ impl Resume {
         )
     }
     pub(crate) fn apply(&self, cfg: &mut store::Config) -> Option<usize> {
-        let s = &self.options;
-        cfg.vod_top = s.count;
-        cfg.pre = s.pre;
-        cfg.post = s.post;
-        cfg.min_score = s.threshold;
-        cfg.sensitivity = s.sensitivity;
-        cfg.quality = s.quality;
-        cfg.format = s.format.clone();
-        cfg.vertical_mode = s.vertical.clone();
-        cfg.use_audio = s.audio;
-        cfg.use_chat = s.chat;
-        cfg.yt_chat = s.screen_chat;
-        cfg.yt_chat_rect = s.region;
-        cfg.context = s.context;
-        cfg.smart_selection = s.smart;
-        s.track
+        self.options.apply(cfg)
     }
+    pub(super) fn run_id(&self) -> u64 { self.run }
+    pub(super) fn compatible(&self, options:&Settings) -> bool { self.options == *options }
     fn read(path: &Path, key: &str) -> Option<Self> {
         if !regular_file(path) || path.metadata().ok()?.len() > HEADER_LIMIT {
             return None;
@@ -165,7 +175,7 @@ fn safe_dir(path: &Path) -> bool {
 fn root() -> PathBuf {
     store::app_dir().join("recording-progress")
 }
-fn source_key(source: &RecordingSource) -> Result<String, String> {
+pub(super) fn source_key(source: &RecordingSource) -> Result<String, String> {
     use crate::transcript::Source;
     let version = match source {
         RecordingSource::Twitch(v) => Source::Twitch(v.clone()),
@@ -426,6 +436,32 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gate31_clip_limit_in_resume_is_count_neutral_in_both_languages() {
+        use crate::i18n::{self, Language};
+
+        let mut cfg = store::Config {
+            pre: 5,
+            post: 14,
+            ..Default::default()
+        };
+        for limit in [1, 2, 5, 11, 21, 22, 25, 100] {
+            cfg.vod_top = limit;
+            let saved = Settings::new(&cfg, Some(1));
+            i18n::set(Language::Ru);
+            assert_eq!(
+                saved.summary(),
+                format!("Лимит клипов · {limit} · 5 с до и 14 с после · дорожка 2")
+            );
+            i18n::set(Language::En);
+            assert_eq!(
+                saved.summary(),
+                format!("Clip limit · {limit} · 5 s before and 14 s after · track 2")
+            );
+        }
+        i18n::set(Language::Ru);
+    }
+
     #[test]
     fn recording_checkpoint_rejects_a_foreign_source_and_reuses_only_intact_chunks() {
         let root = std::env::temp_dir().join(format!("fc-resume-{:016x}", rand::random::<u64>()));

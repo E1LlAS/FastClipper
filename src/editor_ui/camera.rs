@@ -163,20 +163,28 @@ impl EditorUi {
         self.report_layout(status);
     }
 
+    pub(super) fn portrait_hint() -> &'static str {
+        crate::t("Вертикальный ролик открыт в исходных пропорциях.")
+    }
+
+    pub(super) fn portrait_at_original_size(&self) -> bool {
+        self.e.mode == "frame" && self.e.size.1 > self.e.size.0 && self.e.crop.is_none()
+    }
+
     pub(super) fn report_layout(&mut self, status: &'static str) {
-        self.layout_status = Some((status, self.e.mode.clone()));
+        self.layout_status = Some((status, self.e.mode.clone(), self.e.path.clone()));
         self.say(status);
     }
 
     pub fn is_layout_status(&self, status: &str) -> bool {
-        self.layout_status
-            .as_ref()
-            .is_some_and(|(text, _)| *text == status)
+        status == Self::portrait_hint()
+            || self.layout_status.as_ref().is_some_and(|(text, _, _)| *text == status)
     }
 
     pub fn stale_layout_status(&self, status: &str) -> bool {
-        self.layout_status
-            .as_ref()
-            .is_some_and(|(text, mode)| *text == status && *mode != self.e.mode)
+        (status == Self::portrait_hint() && !self.portrait_at_original_size())
+            || self.layout_status.as_ref().is_some_and(|(text, mode, path)| {
+                *text == status && (*mode != self.e.mode || *path != self.e.path)
+            })
     }
 }

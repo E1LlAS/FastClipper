@@ -68,7 +68,7 @@ fn hidden_subtitle_layer_keeps_its_stack_slot_when_visible_tracks_move() {
     };2];
     edit.track_order=vec![V::Banner(1),V::Subs,V::Banner(0)];
     edit.track_order=preserve_hidden_track(&edit,vec![V::Banner(0),V::Banner(1)]);
-    edit.subs.push(crate::subs::Phrase{t0:0.,t1:1.,text:"Test".into()});
+    edit.subs.push(crate::subs::Phrase{speaker: 0, t0:0.,t1:1.,text:"Test".into()});
     assert_eq!(edit.video_tracks(),[V::Banner(0),V::Subs,V::Banner(1)]);
 }
 

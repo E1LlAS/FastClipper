@@ -50,6 +50,7 @@ impl EditorUi {
         self.poll_cam();
         self.poll_camera_motion();
         self.poll_speech_trim();
+        self.poll_speakers();
         self.poll_pause_search();
         self.poll_duplicate_review();
         self.poll_auto_blur();
@@ -541,7 +542,23 @@ impl EditorUi {
                 return false;
             }
         }
+        let review = self.review_position;
+        let mut resume = false;
         let title_row = |ui: &mut Ui| {
+            if let Some((at, total)) = review {
+                let text = crate::tf!("К отбору · {at}/{total}");
+                let label = if w::button_width(ui, &text) <= ui.available_width() {
+                    text.as_str()
+                } else {
+                    "К отбору"
+                };
+                resume = w::button(ui, p, label, Kind::Soft)
+                    .on_hover_text(crate::t("Сохранить черновик и продолжить с этого клипа"))
+                    .clicked();
+                if ui.available_width() < 36. {
+                    return;
+                }
+            }
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(title.as_str())
@@ -569,6 +586,10 @@ impl EditorUi {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), title_row);
                 },
             );
+        }
+        if resume {
+            self.want_review = true;
+            return false;
         }
         if let Some(job) = self.exporting.clone().or_else(|| {
             self.clip

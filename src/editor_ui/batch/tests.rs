@@ -22,7 +22,7 @@ fn modal_layout_shows_the_whole_preview_and_actions_after_preparation() {
     let list=(0..2).map(|_|Item{input:Input{clip:request.clip.clone(),draft:None},include:true,
         stage:String::new(),error:String::new(),output:None}).collect();
     let mut batch=Batch{list,templates:vec![Preset::default()],selected:0,settings:settings(Preset::default()),
-        job:None,report:String::new(),inspected:None,configured:true};
+        job:None,report:String::new(),inspected:None,playback:None,configured:true};
     let mut frame=|batch:&mut Batch,width,height| {
         let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height));
         let input=egui::RawInput{screen_rect:Some(rect),..Default::default()};
@@ -158,7 +158,7 @@ fn only_unaccepted_batch_rows_are_resubmitted_after_partial_failure() {
         }
     }).collect();
     let mut batch=Batch{list,templates:vec![],selected:0,settings:settings(Preset::default()),job:None,
-        report:String::new(),inspected:None,configured:false};
+        report:String::new(),inspected:None,playback:None,configured:false};
     batch.list[3].output.as_mut().unwrap().privacy_review=true;
     batch.list[3].include=true;
     batch.send_to(&queue);

@@ -76,6 +76,7 @@ impl Revision {
             Model::Person => "YOLOX Tiny · 0.1.1rc0",
             Model::Portrait => "MODNet · Photographic Portrait",
             Model::Voice => "MDX-Net A · Vocals",
+            Model::Speaker => "WeSpeaker · ResNet34 LM",
             Model::Yamnet => "YAMNet · FP16",
             Model::UltraFace => "UltraFace RFB 640",
         };

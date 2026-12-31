@@ -84,6 +84,7 @@ impl Batch {
                 for row in &mut self.list {row.include=include;}
             }
         });
+        let mut play=None;
         let list_height=if self.configured {128.}
             else if self.inspected.and_then(|i|self.list.get(i)).is_some_and(|row|row.output.is_some()) {
                 // The header, report and wrapped footer have already taken their share.
@@ -97,6 +98,14 @@ impl Batch {
             .auto_shrink([false,true]).show(ui,|ui|{
                 for (i,row) in self.list.iter_mut().enumerate() {
                     ui.push_id(i,|ui|{
+                        let narrow=ui.available_width()<480.;
+                        let state=row.output.as_ref().and_then(|r| match (r.ticket.is_some(),r.saved,r.sent) {
+                            (true,_,_)=>Some(crate::t("Передаю…")),
+                            (_,true,true)=>Some(crate::t("Черновик + очередь")),
+                            (_,true,false)=>Some(crate::t("Черновик сохранён")),
+                            (_,false,true)=>Some(crate::t("В очереди")),
+                            _=>None,
+                        });
                         ui.horizontal(|ui|{
                             let title=if row.input.clip.title.is_empty(){crate::tf!("Клип {}",i+1)}else{row.input.clip.title.clone()};
                             let enabled=!busy && (self.configured || row.output.is_some());
@@ -107,21 +116,29 @@ impl Batch {
                             let selected=self.inspected==Some(i);
                             let name=RichText::new(&title).color(p.text).font(if selected{w::fb(w::T_TEXT)}else{w::f(w::T_TEXT)});
                             let label=egui::Label::new(name).truncate().sense(egui::Sense::click());
-                            let width=(ui.available_width()-if row.output.is_some() {164.} else {8.}).max(60.);
-                            if ui.add_sized([width,25.],label).on_hover_text(title).clicked(){
+                            let watch_width=w::button_width(ui,"Смотреть");
+                            let state_width=if state.is_some() && !narrow {158.} else {0.};
+                            let width=(ui.available_width()-if row.output.is_some() {watch_width+state_width+ui.spacing().item_spacing.x*2.} else {8.}).max(44.);
+                            let name_response=ui.allocate_ui_with_layout(egui::vec2(width,w::CTL_H),
+                                egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                    ui.set_width(width);
+                                    ui.add(label.halign(egui::Align::Min))
+                                }).inner;
+                            if name_response.on_hover_text(title).clicked(){
                                 if row.output.is_some() {self.inspected=Some(i);}
                                 else if enabled {row.include = !row.include;}
                             }
-                            if let Some(result)=row.output.as_ref() {
-                                let label=if result.ticket.is_some() {crate::t("Передаю…")} else {match (result.saved,result.sent) {
-                                    (true,true)=>crate::t("Черновик + очередь"),
-                                    (true,false)=>crate::t("Черновик сохранён"),
-                                    (false,true)=>crate::t("В очереди"),
-                                    (false,false)=>crate::t("Посмотреть кадр"),
-                                }};
-                                if ui.link(label).clicked(){self.inspected=Some(i);}
+                            if row.output.is_some() {
+                                if !narrow && let Some(label)=state {
+                                    ui.add_sized([state_width,w::CTL_H],egui::Label::new(RichText::new(label).color(p.muted).font(w::f(w::T_HINT))).truncate()).on_hover_text(label);
+                                }
+                                if w::button_dim(ui,p,"Смотреть",Kind::Soft,!busy,false)
+                                    .on_hover_text(crate::t("Проверить монтаж до экспорта. Звук можно включить под видео.")).clicked() {
+                                    play=Some(i);
+                                }
                             }
                         });
+                        if narrow && let Some(label)=state { w::label(ui,p,label,w::T_HINT,true); }
                         if row.output.as_ref().is_some_and(|item| item.privacy_review && !item.sent) {
                             ui.add(egui::Label::new(RichText::new(crate::t("Проверь маски личных данных в редакторе.")).font(w::f(w::T_HINT)).color(p.danger)).wrap());
                         }
@@ -135,6 +152,7 @@ impl Batch {
                     });
                 }
             });
+        if let Some(i)=play {self.play_clip(ui.ctx(),i);}
     }
 
     fn preview_ui(&mut self,ui:&mut Ui,p:&Pal) {
@@ -167,6 +185,10 @@ impl Batch {
     }
 
     pub(super) fn show(&mut self,ctx:&Context,p:&Pal,editor:&mut EditorUi)->bool {
+        if self.playback.is_some() {
+            self.show_playback(ctx,p);
+            return false;
+        }
         let mut close=false;
         let busy=self.busy();
         let response=egui::Modal::new(egui::Id::unique("batch_templates")).backdrop_color(w::backdrop(p))
@@ -184,7 +206,10 @@ impl Batch {
                 };
                 w::modal_scroll((bounds.y-70.-footer).max(90.)).id_salt(("batch_body",self.configured))
                     .auto_shrink([false,true]).show(ui,|ui|{
-                    w::title(ui,p,crate::t("Применить шаблон"),w::T_TITLE);
+                    let heading = if self.configured { crate::t("Шаблон и экспорт") }
+                        else if self.job.as_ref().is_some_and(|job| !job.saving) { crate::t("Обрабатываю клипы") }
+                        else { crate::t("Проверка монтажа") };
+                    w::title(ui, p, heading, w::T_TITLE);
                     if self.configured {
                         w::wrap(ui,p,crate::t("Оригиналы и прежние черновики сохранятся. Время и рамки пересчитаются для каждого клипа."),w::T_HINT,true);
                         let before=self.selected;

@@ -23,20 +23,23 @@ pub(crate) enum Model {
     Voice,
     Yamnet,
     UltraFace,
+    Speaker,
 }
-pub(crate) const ALL: &[Model] = &[Model::Person, Model::Portrait, Model::Voice];
+pub(crate) const ALL: &[Model] = &[Model::Speaker, Model::Person, Model::Portrait, Model::Voice];
 impl Model {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Person => "YOLOX Tiny",
             Self::Portrait => "MODNet",
             Self::Voice => "MDX-Net A",
+            Self::Speaker => "WeSpeaker · ResNet34",
             Self::Yamnet => "YAMNet",
             Self::UltraFace => "UltraFace",
         }
     }
     pub(crate) fn description(self) -> &'static str {
         match self {
+            Self::Speaker => crate::t("Цвет субтитров по голосу · CPU"),
             Self::Person => crate::t("Поиск людей и автокадрирование · DirectX или CPU"),
             Self::Portrait => crate::t("Удаление фона вебки без хромакея · DirectX или CPU"),
             Self::Voice => crate::t("Разделение голоса и фонового звука · DirectX или CPU"),
@@ -49,6 +52,7 @@ impl Model {
             Self::Person => "yolox-tiny.onnx",
             Self::Portrait => "modnet.onnx",
             Self::Voice => "mdx-vocals.onnx",
+            Self::Speaker => "wespeaker_en_voxceleb_resnet34_LM.onnx",
             Self::Yamnet => crate::moments::yamnet::FILE,
             Self::UltraFace => "ultraface-rfb640-8f4c6592.onnx",
         }
@@ -58,6 +62,7 @@ impl Model {
             Self::Person => 20_219_662,
             Self::Portrait => 25_888_640,
             Self::Voice => 29_703_204,
+            Self::Speaker => 26_530_589,
             Self::Yamnet => crate::moments::yamnet::SIZE,
             Self::UltraFace => 1_588_012,
         }
@@ -72,6 +77,7 @@ impl Model {
                 "https://huggingface.co/DavG25/modnet-pretrained-models/resolve/main/models/modnet_photographic_portrait_matting.onnx"
             }
             Self::Yamnet => crate::moments::yamnet::URL,
+            Self::Speaker => "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
             Self::Voice => {
                 "https://media.githubusercontent.com/media/kuielab/mdx-net-submission/master/onnx_A/vocals.onnx"
             }
@@ -82,6 +88,7 @@ impl Model {
             Self::Person => "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
             Self::Portrait => "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9",
             Self::Voice => "daba83c2ee1afee9139766ad64c9b6808d6b6f092fff04bed3338be50baac721",
+            Self::Speaker => "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b",
             Self::Yamnet => crate::moments::yamnet::SHA256,
             Self::UltraFace => "8f4c659275977e7a3bfbfa339a9c769ad793df50f9c0baa8c14b11baa1646430",
         }
@@ -242,6 +249,7 @@ impl Native {
             let (input_name, output_name, dims) = match self.kind {
                 Model::Person => ("images", "output", &shape[..]),
                 Model::Yamnet => ("patches", "scores", &shape[1..]),
+                Model::Speaker => ("feats", "embs", &shape[1..]),
                 Model::UltraFace => ("input", "scores", &shape[..]),
                 _ => ("input", "output", &shape[..]),
             };

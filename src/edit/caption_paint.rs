@@ -188,12 +188,22 @@ impl Edit {
             && let Some(font) = paint::font(&self.sub.font)
             && let Some(plan) = self.caption_plan(&font, &text, w)
         {
-            return self.paint_caption(&font, &plan, w, state);
+            return self.paint_caption(&font, &plan, w, state, phrase.speaker);
         }
         RgbaImage::new(w, self.sub_strip_h(w))
     }
 
-    pub(super) fn paint_caption(&self, font: &FontVec, plan: &Layout<'_>, w: u32, state: SubSt) -> RgbaImage {
+    pub(crate) fn caption_color(&self, speaker: u8) -> &str {
+        const COLORS: [&str; crate::subs::speakers::MAX as usize] =
+            ["#65D7FF", "#FF8FC5", "#9EEF8E", "#FFB66C", "#C7A4FF", "#54EFDA"];
+        if self.speaker_colors && speaker > 0
+            && let Some(color) = COLORS.get(usize::from(speaker - 1)) {
+            return color;
+        }
+        &self.sub.color
+    }
+
+    pub(super) fn paint_caption(&self, font: &FontVec, plan: &Layout<'_>, w: u32, state: SubSt, speaker: u8) -> RgbaImage {
         let SubSt {
             scale,
             alpha,
@@ -206,7 +216,7 @@ impl Edit {
         let mut image = RgbaImage::new(w, height);
         let base = plan.size;
         let size = (base * scale).max(0.5);
-        let fill = paint::color(&self.sub.color);
+        let fill = paint::color(self.caption_color(speaker));
         let dark = if fill == [0, 0, 0] {
             [255, 255, 255]
         } else {
@@ -397,6 +407,7 @@ mod tests {
                     .eq(text.split_whitespace())
             );
             let cue = Phrase {
+                speaker: 0,
                 t0: 0.,
                 t1: 6.,
                 text: text.clone(),
@@ -408,7 +419,7 @@ mod tests {
             }
             for at in [0.2, 4.5, 5.9] {
                 let state = e.sub_state(&cue, Some(at));
-                let img = e.paint_caption(&font, &plan, 480, state);
+                let img = e.paint_caption(&font, &plan, 480, state, cue.speaker);
                 let mut visible = 0;
                 for (x, y, p) in img.enumerate_pixels() {
                     if p[3] < 30 {
@@ -423,6 +434,37 @@ mod tests {
                 assert!(visible > 0);
             }
         }
+    }
+
+    #[test]
+    fn speaker_color_changes_actual_pixels_and_preserves_old_projects() {
+        let old = r#"{"t0":0.0,"t1":4.0,"text":"Hello"}"#;
+        let mut cue: Phrase = serde_json::from_str(old).unwrap();
+        assert_eq!(cue.speaker, 0);
+        assert_eq!(serde_json::to_string(&cue).unwrap(), old);
+        let Some((mut edit, _)) = small_frame() else { return };
+        let state = edit.sub_state(&cue, None);
+        let plain = edit.sub_image(&cue, 720, state);
+        cue.speaker = 1;
+        assert_eq!(edit.sub_image(&cue, 720, state), plain);
+        edit.speaker_colors = true;
+        let mut seen = std::collections::HashSet::new();
+        for n in 1..=crate::subs::speakers::MAX {
+            cue.speaker = n;
+            let fill = paint::color(edit.caption_color(n));
+            assert!(seen.insert(fill));
+            let img = edit.sub_image(&cue, 720, state);
+            assert!(img.pixels().any(|px| px[3] > 200 && px.0[..3] == fill));
+        }
+        edit.subs = vec![cue.clone()];
+        let mut copy: Edit = serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+        assert!(copy.speaker_colors);
+        copy.speaker_colors = false;
+        assert_eq!(copy.subs, vec![cue.clone()]);
+        assert_eq!(copy.sub_image(&cue,720,state), plain);
+        copy.speaker_colors = true;
+        cue.speaker = u8::MAX;
+        assert_eq!(copy.sub_image(&cue,720,state), plain);
     }
 
     #[test]
@@ -454,6 +496,7 @@ mod tests {
         edit.sub.size = 72.;
         edit.sub.upper = false;
         let p = Phrase {
+            speaker: 0,
             t0: 0.,
             t1: 3.,
             text: "AA\nAA".into(),

@@ -16,6 +16,7 @@ fn timeline_pointer_moves_and_resizes() {
     ed.e.dur = 10.0;
     ed.e.b = 10.0;
     ed.e.subs = vec![subs::Phrase {
+        speaker: 0,
         t0: 2.0,
         t1: 4.0,
         text: "Фраза".into(),
@@ -341,6 +342,7 @@ fn long_recording_keeps_tiny_bodies_and_trim_separate() {
     ed.e.dur = 600.0;
     ed.e.b = 600.0;
     ed.e.subs = vec![subs::Phrase {
+        speaker: 0,
         t0: 120.0,
         t1: 120.5,
         text: "Слово".into(),

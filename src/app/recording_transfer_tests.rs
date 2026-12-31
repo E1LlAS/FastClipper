@@ -2,6 +2,7 @@ use super::*;
 
 fn dialog(mode: usize) -> RecordingDlg {
     RecordingDlg {
+        from_queue: false,
         pending: None,
         continuing: false,
         source: RecordingSource::YouTube("https://example.invalid/video".into()),

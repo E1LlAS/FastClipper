@@ -147,6 +147,15 @@ pub(super) fn draw(g: &Pen<'_>, code: u16, t: f32) -> bool {
                 0.5,
             );
         }
+        0xe184 => {
+            let press = pulse(t);
+            g.circle(center, 9. - 0.4 * press);
+            g.weight(1.05).soft(&[
+                (7.5, 12.2 + 0.6 * press),
+                (10.6, 15.2 + 0.75 * press),
+                (16.7 + 0.65 * k, 9.0 - 0.6 * k + press),
+            ], 0.45);
+        }
         0xe196 => {
             let feed = part(t, 0.1, 0.83);
             let press = pulse(part(t, 0.21, 0.91));

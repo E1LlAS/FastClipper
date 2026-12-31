@@ -107,6 +107,10 @@ impl App {
         });
         section(ui, p, crate::t("Звук и монтаж"), |ui| {
             crate::moments::model_controls(ui, p, &self.eng, active);
+            if self.settings_anchor == Some(SettingsAnchor::Speaker) {
+                self.settings_anchor = None;
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+            }
             self.storage_panel.model_controls(ui, p, active, enabled);
         });
         section(

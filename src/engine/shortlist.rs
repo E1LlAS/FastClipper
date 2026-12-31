@@ -427,7 +427,7 @@ impl Selection<'_> {
         drop(model.take());
         let assessed = rows.iter().filter(|r| r.review.is_some()).count();
         if cfg.smart_selection && !e.stopped() {
-            e.log(crate::tf!("Qwen · оценено {assessed} из {n}. Сохраняю до {target} лучших. Для неоценённых доступен первичный балл."));
+            e.log(crate::tf!("Qwen · оценено {assessed} из {n}. Лимит клипов · {target}. Для неоценённых использую первичный балл."));
         }
         rows.sort_by_key(|r| Reverse(order(r.score, r.review.as_ref())));
         // A crash between publication and the checkpoint write must not result

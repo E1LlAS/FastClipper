@@ -49,13 +49,17 @@ impl ClipReport {
         }
     }
 
-    pub(super) fn finish(mut self, engine: &Engine, result: Result<(), String>) {
+    pub(super) fn finish(self, engine: &Engine, result: Result<(), String>) {
+        engine.emit(Event::ClipJobFinished(self.resolved(engine, result)));
+    }
+
+    pub(super) fn resolved(mut self, engine: &Engine, result: Result<(), String>) -> Self {
         if engine.stopped() {
             self.outcome = Outcome::Stopped;
         } else if let Err(error) = result {
             self.outcome = Outcome::Failed(error);
         }
-        engine.emit(Event::ClipJobFinished(self));
+        self
     }
 }
 

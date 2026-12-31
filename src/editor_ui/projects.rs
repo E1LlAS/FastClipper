@@ -199,6 +199,10 @@ impl EditorUi {
         })
     }
 
+    pub(crate) fn current_clip_id(&self) -> Option<&str> {
+        self.clip.as_ref().map(|clip| clip.id.as_str())
+    }
+
     pub fn clip_home(&self) -> &'static str {
         self.clip.as_ref().map(Clip::home).unwrap_or("Клипы")
     }
@@ -339,6 +343,8 @@ impl EditorUi {
             self.cam_job = None;
             self.motion_job = None;
             self.trim_job = None;
+            self.speaker_job = None;
+            self.speaker_note.clear();
             self.leave();
             self.e = Edit::default();
             self.active_source = None;
@@ -365,6 +371,7 @@ impl EditorUi {
             || self.cam_job.is_some()
             || self.motion_job.is_some()
             || self.trim_job.is_some()
+            || self.speaker_job.is_some()
             || self.pause_scan.is_some()
             || self.semantic_scan.is_some()
             || self.duplicate_scan.is_some()
@@ -472,7 +479,9 @@ impl EditorUi {
             self.ctx.request_repaint();
             return false;
         }
-        // The studio may have completed while another tab was visible.
+        // A task may have completed while another tab was visible.
+        self.poll_transcription();
+        self.poll_speakers();
         self.poll_studio();
         if !self.asset_snapshot_ready() {
             self.draft_exit_once = None;
@@ -483,6 +492,8 @@ impl EditorUi {
             self.remember_draft(true);
         }
         if self.studio_running()
+            || self.sub_busy
+            || self.speaker_job.is_some()
             || self.batch_running()
             || self.previews.writing()
             || !self.pending_exports.is_empty()
@@ -569,6 +580,8 @@ impl EditorUi {
     }
 
     pub fn leave(&mut self) {
+        self.poll_transcription();
+        self.poll_speakers();
         if let Some(board) = &mut self.board {
             board.suspend();
         }

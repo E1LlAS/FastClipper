@@ -10,6 +10,9 @@ impl App {
         while let Ok(e) = self.rx.try_recv() {
             self.dispatch(e, now);
         }
+        if let Some(report) = self.poll_recording_queue() {
+            self.show_clip_report(report);
+        }
         self.poll_thumbnails();
         // стример из приветственного окна добавлен: как только всё готово к работе, собираем у него клипы зрителей
         if let Some(l) = self.collect_after.clone()
@@ -203,6 +206,7 @@ impl App {
                 }
             }
             Event::Progress(stage) => {
+                self.recording_progress(&stage);
                 self.progress = stage.overall;
                 if let Some(data) = stage.download {
                     self.status.clear();

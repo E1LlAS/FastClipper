@@ -903,6 +903,8 @@ pub struct Edit {
     pub stock: Option<String>,
     pub stock_size: (u32, u32),
     pub subs: Vec<Phrase>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) speaker_colors: bool,
     pub words: Vec<Word>,
     /// Old projects without this key keep their original, audio-only edits.
     #[serde(default)]
@@ -963,6 +965,7 @@ impl Default for Edit {
             stock: None,
             stock_size: (16, 9),
             subs: vec![],
+            speaker_colors: false,
             words: vec![],
             mask_subtitles: true,
             caption_marks: vec![],

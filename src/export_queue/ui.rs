@@ -50,12 +50,27 @@ fn warning(ui:&mut Ui,p:&Pal,message:&str){
 }
 
 fn dialog(ctx:&Context,p:&Pal,id:&'static str,width:f32,contents:impl FnOnce(&mut Ui,f32))->bool {
-    egui::Modal::new(egui::Id::unique(id)).backdrop_color(w::backdrop(p))
-        .frame(w::card(p).inner_margin(18)).show(ctx,|ui|{
-            let bounds=ctx.content_rect().size();
-            ui.set_width(width.min((bounds.x-62.).max(200.)));
-            contents(ui,(bounds.y-74.).max(100.));
-        }).should_close()
+    placed_dialog(ctx, p, id, width, None, contents).0
+}
+
+fn placed_dialog(
+    ctx: &Context, p: &Pal, id: &'static str, width: f32, top: Option<f32>,
+    contents: impl FnOnce(&mut Ui, f32),
+) -> (bool, f32) {
+    let area_id = egui::Id::unique(id);
+    let bounds = ctx.content_rect();
+    let mut area = egui::Modal::default_area(area_id);
+    let mut height = bounds.height() - 74.;
+    if let Some(y) = top {
+        area = area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0., y - bounds.top()));
+        height = height.min(bounds.bottom() - y - 56.);
+    }
+    let modal = egui::Modal::new(area_id).area(area).backdrop_color(w::backdrop(p))
+        .frame(w::card(p).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(width.min((bounds.width() - 62.).max(200.)));
+            contents(ui, height.max(100.));
+        });
+    (modal.should_close(), modal.response.rect.top())
 }
 
 fn modal(ctx:&Context,p:&Pal,id:&'static str,width:f32,contents:impl FnOnce(&mut Ui))->bool {
@@ -260,7 +275,7 @@ impl Preflight {
                 }
                 self.review_masks(ui,p);
                 if status.paused || status.recovery {
-                    w::wrap(ui,p,crate::t("Очередь на паузе. Нажми «Очередь → Продолжить очередь»."),w::T_HINT,false);
+                    w::wrap(ui,p,crate::t("Для запуска выбери «Очередь → Экспорт → Продолжить очередь»."),w::T_HINT,false);
                 }
                 self.checks_passed(ui,p)
             }).inner;
@@ -346,9 +361,23 @@ impl DiscardCheck {
     }
 }
 
+// Keep the window and list anchored while the active batch finishes.
+// A new visit, batch, screen size or row count gets a fresh centered layout.
+#[derive(Clone, Copy)]
+struct ExportPlacement {
+    screen: egui::Rect,
+    batch: u64,
+    count: usize,
+    top: f32,
+    header: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     pub open:bool,
+    pub(crate) recordings:crate::app::RecordingQueue,
+    show_recordings:bool,
+    placement: Option<ExportPlacement>,
     recovery_shown:bool,
     confirm_cancel:bool,
     discard:Option<DiscardCheck>,
@@ -361,6 +390,24 @@ pub(crate) struct Panel {
 
 impl Panel {
     pub const NAV_WIDTH:f32=66.;
+
+    pub(crate) fn with_recordings(recordings:crate::app::RecordingQueue)->Self {
+        Self{recordings,..Self::default()}
+    }
+
+    pub(crate) fn focus_recordings(&mut self) {
+        self.open = true;
+        self.show_recordings = true;
+        self.placement = None;
+        self.confirm_cancel = false;
+    }
+
+    pub(crate) fn focus_exports(&mut self) {
+        self.open = true;
+        self.show_recordings = false;
+        self.placement = None;
+        self.recordings.clear_picker();
+    }
 
     // Both sizes are stable across changes to the task count. The smaller
     // one can trade the decorative icon for the full text and counter.
@@ -385,12 +432,12 @@ impl Panel {
 
     pub fn nav(&mut self,ui:&mut Ui,p:&Pal,queue:&Queue,width:f32) {
         let data=queue.dashboard();
-        let count=data.active();
+        let count=data.active().saturating_add(self.recordings.active());
         let label = Self::nav_caption(count, width <= Self::NAV_WIDTH);
         let (rect,response)=ui.allocate_exact_size(egui::vec2(width,w::CTL_H),egui::Sense::click());
-        w::paint_named_button_frame(ui,p,rect,&response,&crate::tf!("Очередь экспорта, задач {count}"),Kind::Soft,true);
+        w::paint_named_button_frame(ui,p,rect,&response,&crate::tf!("Очередь, задач {count}"),Kind::Soft,true);
         let rect=w::painted_rect(ui,p,&response,rect);
-        let ink=if !data.warning.is_empty() || data.recovery {p.danger} else {p.text};
+        let ink=if !data.warning.is_empty() || data.recovery || self.recordings.needs_attention() {p.danger} else {p.text};
         let text=ui.painter().layout_no_wrap(label,w::fb(w::T_HINT),ink);
         let show_icon=text.mesh_bounds.width()+38. <= width;
         // The translucent toolbar follows its label ink, independent of the wallpaper.
@@ -405,9 +452,20 @@ impl Panel {
         let offset=if show_icon {12.} else {0.};
         ui.painter().galley(egui::pos2(rect.center().x+offset-text.mesh_bounds.center().x,top),text,ink);
         if response.on_hover_ui(|ui|{
+            if self.recordings.visible() {
+                w::title(ui,p,crate::t("Очередь записей"),w::T_TEXT);
+                w::wrap(ui,p,self.recordings.summary(),w::T_HINT,false);
+                ui.add_space(w::GAP_S);
+            }
             w::title(ui,p,crate::t("Очередь экспорта"),w::T_TEXT);
             w::wrap(ui,p,data.summary(),w::T_HINT,false);
-        }).clicked() {self.open=true;}
+        }).clicked() {
+            self.open=true;
+            self.placement = None;
+            self.show_recordings = !data.recovery && data.warning.is_empty()
+                && (self.recordings.active() > 0 || data.rows.is_empty()
+                    || self.recordings.visible() && data.active() == 0);
+        }
     }
 
     pub fn completed(&mut self,succeeded:usize,failed:usize) {
@@ -439,7 +497,8 @@ impl Panel {
 
     pub fn show(&mut self,ctx:&Context,p:&Pal,queue:&Queue)->bool {
         let data=queue.dashboard();
-        if data.recovery && !self.recovery_shown {self.open=true;}
+        if data.recovery && !self.recovery_shown { self.focus_exports(); }
+        if self.recordings.active()>0 {self.shutdown=false;}
         self.recovery_shown=data.recovery;
         if let Some(start)=self.countdown {
             let mut cancel=queue.blocks_shutdown() || self.epoch!=queue.view.shutdown_epoch.load(Ordering::Acquire);
@@ -454,7 +513,13 @@ impl Panel {
             else {ctx.request_repaint_after(Duration::from_millis(250));}
             return false;
         }
-        if !self.open { self.discard=None; self.confirm_cancel=false; return false; }
+        if !self.open {
+            self.placement = None;
+            self.discard = None;
+            self.confirm_cancel = false;
+            self.recordings.clear_picker();
+            return false;
+        }
         if let Some(check)=self.discard {
             if let Some(row)=check.record(&data) {
                 if let Some(confirmed)=check.confirm(ctx,p,row) {
@@ -469,83 +534,158 @@ impl Panel {
             }
             self.discard=None;
         }
-        if data.active()>0 {ctx.request_repaint_after(Duration::from_millis(350));}
+        let active = data.active() > 0;
+        if active || self.recordings.active()>0 {ctx.request_repaint_after(Duration::from_millis(350));}
+        if !active { self.confirm_cancel = false; }
+        let screen = ctx.content_rect();
+        let held = self.placement.filter(|last| !self.show_recordings && !active
+            && last.screen == screen && last.batch == data.batch && last.count == data.rows.len());
         let mut action=None;
-        let close=modal(ctx,p,"export_queue",740.,|ui|{
-            // Keep the header and first row stationary as meters and actions
-            // appear and disappear between render stages.
-            if !data.rows.is_empty() {
-                let height = 172. + 142. * data.rows.len().min(5) as f32;
-                ui.set_min_height(height.min((ctx.content_rect().height()-74.).max(100.)));
-            }
-            ui.horizontal_wrapped(|ui|{
-                w::title(ui,p,crate::t("Очередь экспорта"),w::T_TITLE);
+        let mut header = 0.;
+        let (close, top) = placed_dialog(ctx, p, "export_queue", 740., held.map(|last| last.top), |ui,height|{
+            // Only the list scrolls. Adding work and switching queues stay
+            // available even at the bottom of a long history.
+            let top = ui.cursor().top();
+            let tabs = ["Записи", "Экспорт"];
+            let wide = w::seg_width(ui, &tabs) + w::button_width(ui, "Добавить запись")
+                + w::button_width(ui, "Закрыть") + 2. * ui.spacing().item_spacing.x <= ui.available_width();
+            ui.horizontal(|ui|{
+                let mut tab = usize::from(!self.show_recordings);
+                if w::seg_stationary(ui, p, "queue_kind", &tabs, &mut tab, 12.) {
+                    self.show_recordings = tab == 0;
+                    self.confirm_cancel = false;
+                    self.recordings.clear_picker();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if w::button(ui,p,"Закрыть",Kind::Soft).clicked(){self.open=false;}
+                    if self.show_recordings && wide { self.recordings.add_button(ui, p); }
                 });
             });
-            w::wrap(ui,p,data.summary(),w::T_TEXT,false);
-            if !data.warning.is_empty() {
-                warning(ui,p,&data.warning);
-                let retry=if data.unread {crate::t("Повторить чтение")} else {crate::t("Повторить сохранение")};
-                if w::button(ui,p,retry,Kind::Soft).clicked() {action=Some(Action::RetryStorage);}
-                if data.unread {return;}
-            }
-            if data.recovery {
-                w::wrap(ui,p,crate::t("FastClipper закрылся во время экспорта. Выбери действие для каждой прерванной задачи. Остальная очередь ждёт."),w::T_TEXT,false);
-            }
-            if data.rows.is_empty() {
-                ui.add_space(w::GAP_L);
-                w::wrap(ui,p,crate::t("Открой клип в редакторе и нажми «Экспорт». Пока видео сохраняется, можно продолжать монтаж."),w::T_TEXT,true);
-                return;
-            }
-            ui.horizontal_wrapped(|ui|{
-                if data.active()>0 {
-                    if w::button(ui,p,if data.paused {"Продолжить очередь"} else {"Пауза очереди"},Kind::Soft).clicked(){
-                        action=Some(Action::PauseAll(!data.paused));
+            if self.show_recordings && !wide { self.recordings.add_button(ui, p); }
+            if self.show_recordings { self.recordings.picker_row(ui, p); }
+            let remaining = (height - (ui.cursor().top() - top)).max(48.);
+            w::modal_scroll(remaining).id_salt(("queue_rows", self.show_recordings))
+                .auto_shrink([false,true]).show(ui, |ui| {
+                    if self.show_recordings {
+                        if self.recordings.active() > 0 {
+                            let h = 98. + 70. * self.recordings.active().min(6) as f32;
+                            ui.set_min_height(h.min(remaining));
+                        }
+                        self.recordings.ui(ui,p);
+                        return;
                     }
-                    if w::button(ui,p,"Отменить все",Kind::Danger).clicked(){self.confirm_cancel=true;}
-                }
-                if data.rows.iter().any(|r|matches!(r.record.status,Status::Done|Status::Cancelled))
-                    && w::button(ui,p,"Убрать завершённые",Kind::Soft).on_hover_text(crate::t("Файлы останутся на диске")).clicked() {action=Some(Action::Clear);}
-            });
-            if data.active()>0 && data.warning.is_empty() && data.rejected==0 {
-                ui.horizontal_wrapped(|ui|{
-                    let before=self.shutdown;
-                    w::toggle(ui,p,&mut self.shutdown);
-                    if self.shutdown && !before {self.epoch=queue.view.shutdown_epoch.load(Ordering::Acquire);}
-                    w::label(ui,p,crate::t("Выключить ПК после успешного экспорта"),w::T_HINT,false);
-                });
-                if self.shutdown {
-                    w::wrap(ui,p,crate::t("После завершения будет 60 секунд на отмену. Сохрани работу в других программах."),w::T_HINT,true);
-                }
-            }
-            if self.confirm_cancel {
-                w::wrap(ui,p,crate::t("Отменить обработку всех клипов? Проверенные фрагменты будут удалены. Исходники и готовые файлы останутся."),w::T_TEXT,false);
-                ui.horizontal_wrapped(|ui|{
-                    if w::button(ui,p,"Остановить очередь",Kind::Danger).clicked(){
-                        action=Some(Action::CancelAll);self.confirm_cancel=false;
+                    const HEADER: f32 = 100.;
+                    const ROW: f32 = 98.;
+                    let summary_top = ui.cursor().top();
+                    if active {
+                        let h = HEADER + ROW * data.rows.len().min(5) as f32;
+                        ui.set_min_height(h.min(remaining));
                     }
-                    if w::button(ui,p,"Продолжать работу",Kind::Soft).clicked(){self.confirm_cancel=false;}
+                    let can_clear = data.rows.iter().any(|r| matches!(r.record.status, Status::Done | Status::Cancelled));
+                    if !active && can_clear && !data.unread {
+                        ui.horizontal_wrapped(|ui| {
+                            w::label(ui, p, data.summary(), w::T_TEXT, false);
+                            if clear_finished(ui, p) { action = Some(Action::Clear); }
+                        });
+                        // Finish the visible progress track before returning to compact history.
+                        if held.is_some() && data.warning.is_empty() && data.rejected == 0
+                            && data.rows.iter().any(|r| r.record.batch == data.batch)
+                            && data.rows.iter().filter(|r| r.record.batch == data.batch).all(|r| r.record.status == Status::Done)
+                        {
+                            ui.horizontal(|ui| {
+                                w::label(ui, p, "100%", w::T_HINT, true);
+                                w::queue_progress(ui, p, 1.);
+                            });
+                            ui.add_space(w::GAP_XS);
+                        }
+                    } else {
+                        w::wrap(ui,p,data.summary(),w::T_TEXT,false);
+                    }
+                    if !data.warning.is_empty() {
+                        warning(ui,p,&data.warning);
+                        let retry=if data.unread {crate::t("Повторить чтение")} else {crate::t("Повторить сохранение")};
+                        if w::button(ui,p,retry,Kind::Soft).clicked() {action=Some(Action::RetryStorage);}
+                        if data.unread {return;}
+                    }
+                    if data.recovery {
+                        w::wrap(ui,p,crate::t("FastClipper закрылся во время экспорта. Выбери действие для каждой прерванной задачи. Остальная очередь ждёт."),w::T_TEXT,false);
+                    }
+                    if data.rows.is_empty() {
+                        ui.add_space(w::GAP_L);
+                        w::wrap(ui,p,crate::t("Открой клип в редакторе и нажми «Экспорт». Пока видео сохраняется, можно продолжать монтаж."),w::T_TEXT,true);
+                        return;
+                    }
+                    if active {
+                        ui.horizontal_wrapped(|ui| {
+                            let (label, kind) = if data.paused { ("Продолжить очередь", Kind::Accent) }
+                                else { ("Пауза очереди", Kind::Soft) };
+                            let width = w::button_width(ui, "Продолжить очередь").max(w::button_width(ui, "Пауза очереди"));
+                            if w::button_sized(ui, p, label, kind, width).clicked() {
+                                action = Some(Action::PauseAll(!data.paused));
+                            }
+                            if w::button(ui,p,"Отменить все",Kind::Danger).clicked(){self.confirm_cancel=true;}
+                            if can_clear && clear_finished(ui, p) { action = Some(Action::Clear); }
+                        });
+                    }
+                    if data.active()>0 && self.recordings.active()>0 {
+                        w::wrap(ui,p,crate::t("Автовыключение недоступно, пока в очереди есть записи."),w::T_HINT,true);
+                    } else if data.active()>0 && data.warning.is_empty() && data.rejected==0 {
+                        ui.horizontal_wrapped(|ui|{
+                            let before=self.shutdown;
+                            w::toggle(ui,p,&mut self.shutdown);
+                            if self.shutdown && !before {self.epoch=queue.view.shutdown_epoch.load(Ordering::Acquire);}
+                            w::label(ui,p,crate::t("Выключить ПК после успешного экспорта"),w::T_HINT,false);
+                        });
+                        if self.shutdown {
+                            w::wrap(ui,p,crate::t("После завершения будет 60 секунд на отмену. Сохрани работу в других программах."),w::T_HINT,true);
+                        }
+                    }
+                    header = ui.cursor().top() - summary_top;
+                    if let Some(before) = held.filter(|_| data.warning.is_empty() && data.rejected == 0) {
+                        ui.add_space((before.header - header).clamp(0., w::CTL_H));
+                    }
+                    if self.confirm_cancel {
+                        w::wrap(ui,p,crate::t("Отменить обработку всех клипов? Проверенные фрагменты будут удалены. Исходники и готовые файлы останутся."),w::T_TEXT,false);
+                        ui.horizontal_wrapped(|ui|{
+                            if w::button(ui,p,"Остановить очередь",Kind::Danger).clicked(){
+                                action=Some(Action::CancelAll);self.confirm_cancel=false;
+                            }
+                            if w::button(ui,p,"Продолжать работу",Kind::Soft).clicked(){self.confirm_cancel=false;}
+                        });
+                    }
+                    let mut previous=false;
+                    let mut following=data.rows.iter().filter(|r|r.record.status==Status::Waiting).count();
+                    self.missing_outputs.retain(|id|data.rows.iter().any(|r|r.record.id==*id));
+                    // If the whole batch fits, completed items need not jump past their neighbours.
+                    // Keep interrupted work first and favour running jobs in long lists.
+                    let batch_len = data.rows.iter().filter(|r| r.record.batch == data.batch).count();
+                    let keep_batch = (active || held.is_some()) && HEADER + ROW * batch_len as f32 <= remaining;
+                    let current = |r: &Row| r.record.status.live() || (keep_batch && r.record.batch == data.batch);
+                    for row in data.rows.iter().filter(|r|r.record.status==Status::Interrupted)
+                        .chain(data.rows.iter().filter(|r|current(r) && r.record.status!=Status::Interrupted))
+                        .chain(data.rows.iter().rev().filter(|r|!current(r))) {
+                        if row.record.status==Status::Waiting {following-=1;}
+                        ui.separator();
+                        // A press on pause must not be released as a click on Open.
+                        ui.push_id((row.record.id, row.record.status.live()),|ui|{
+                            if let Some(choice)=row_ui(ui,p,row,&data.history,previous,following>0,&mut self.missing_outputs){action=Some(choice);}
+                        });
+                        previous|=row.record.status==Status::Waiting;
+                    }
                 });
-            }
-            let mut previous=false;
-            let mut following=data.rows.iter().filter(|r|r.record.status==Status::Waiting).count();
-            self.missing_outputs.retain(|id|data.rows.iter().any(|r|r.record.id==*id));
-            // The interrupted rows stay visible above the rest of the queue.
-            for row in data.rows.iter().filter(|r|r.record.status==Status::Interrupted)
-                .chain(data.rows.iter().filter(|r|r.record.status.live() && r.record.status!=Status::Interrupted))
-                .chain(data.rows.iter().rev().filter(|r|!r.record.status.live())) {
-                if row.record.status==Status::Waiting {following-=1;}
-                ui.separator();
-                ui.push_id(row.record.id,|ui|{
-                    if let Some(choice)=row_ui(ui,p,row,&data.history,previous,following>0,&mut self.missing_outputs){action=Some(choice);}
-                });
-                previous|=row.record.status==Status::Waiting;
-            }
         });
         if close {self.open=false;}
-        if !self.open {self.confirm_cancel=false;self.discard=None;return false;}
+        self.placement = if self.show_recordings || !self.open {
+            None
+        } else if active {
+            Some(ExportPlacement { screen, batch: data.batch, count: data.rows.len(), top, header })
+        } else { held };
+        if !self.open {
+            self.confirm_cancel=false;
+            self.discard=None;
+            self.recordings.clear_picker();
+            return false;
+        }
         if let Some(action)=action {
             if let Some(check)=DiscardCheck::for_action(&data,action) {
                 self.discard=Some(check);
@@ -576,6 +716,83 @@ fn jobs_use_a_stable_number_until_the_file_has_a_version() {
     assert_eq!(row_title("",0,None),"Без названия");
 }
 
+fn stage_has_progress(s: &Snapshot) -> bool {
+    s.stage == Stage::Encode || s.fraction > 0. || s.frames.is_some()
+}
+
+#[test]
+fn gate31_encoding_progress_is_visible_before_the_first_frame() {
+    let progress = Progress::default();
+    assert!(!stage_has_progress(&progress.snapshot()));
+    progress.begin(Stage::Encode);
+    assert!(stage_has_progress(&progress.snapshot()));
+    progress.begin(Stage::Verify);
+    assert!(!stage_has_progress(&progress.snapshot()));
+    progress.fraction(0.25);
+    assert!(stage_has_progress(&progress.snapshot()));
+}
+
+fn clear_finished(ui: &mut Ui, p: &Pal) -> bool {
+    trailing_button(ui, p, "Убрать завершённые", Kind::Soft)
+        .on_hover_text(crate::t("Файлы останутся на диске"))
+        .clicked()
+}
+
+/// Keep dismissal away from playback, pause and reorder targets. On a
+/// very narrow window the wrapped layout can still move it to a new line.
+fn trailing_button(ui: &mut Ui, p: &Pal, label: &str, kind: Kind) -> egui::Response {
+    let space = ui.available_size_before_wrap().x - w::button_width(ui, label);
+    if space > 0. { ui.add_space(space.floor()); }
+    w::button(ui, p, label, kind)
+}
+
+/// Share the action line with progress. Reserve room for cancellation before
+/// drawing the bar, so updates cannot push other controls into the next row.
+fn running_progress(ui: &mut Ui, p: &Pal, row: &Row, status: &str, measured: Option<&Snapshot>, cancel: bool) {
+    let gap = ui.spacing().item_spacing.x;
+    let reserve = if cancel { w::button_width(ui, "Отменить") + gap } else { 0. };
+    let width = (ui.available_size_before_wrap().x - reserve - 1.).floor();
+    // In a very narrow window keep the controls usable and the stage visible.
+    if width < 24. {
+        return;
+    }
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(egui::vec2(width, w::CTL_H), layout, |ui| {
+        if let Some(snapshot) = measured {
+            let fraction = if snapshot.stage == Stage::Encode {
+                row.encoded(Some(snapshot))
+            } else {
+                snapshot.fraction
+            };
+            let percent = (fraction * 100.).floor().clamp(0., 99.);
+            let label = format!("{percent:.0}%");
+            let hint = if fraction >= 0.99 {
+                let caption = status;
+                crate::tf!("{caption} · завершаю")
+            } else {
+                format!("{status} · {label}")
+            };
+            let font = w::f(w::T_HINT);
+            let number = ui.painter().layout_no_wrap("99%".into(), font.clone(), p.muted).size().x.ceil() + 4.;
+            if width >= number + gap + 28. {
+                ui.add_sized(egui::vec2(number, w::CTL_H),
+                    egui::Label::new(RichText::new(label).font(font).color(p.muted)).truncate()
+                ).on_hover_text(hint);
+                w::queue_progress(ui, p, fraction.min(0.99) as f32);
+            } else {
+                ui.add(egui::Label::new(RichText::new(label).font(font).color(p.muted)).truncate())
+                    .on_hover_text(hint);
+            }
+        } else {
+            ui.add(egui::Spinner::new().size(14.).color(w::mark(p)));
+            if ui.available_width() > 24. {
+                ui.add(egui::Label::new(RichText::new(status).font(w::f(w::T_HINT)).color(p.muted)).truncate())
+                    .on_hover_text(status);
+            }
+        }
+    });
+}
+
 fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:bool,
     missing_outputs:&mut std::collections::HashSet<u64>)->Option<Action>{
     let r=&row.record;
@@ -586,7 +803,12 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
     let title=row_title(&r.title,r.ordinal,r.published_path());
     ui.add(egui::Label::new(RichText::new(&title).font(w::fb(w::T_TEXT)).color(p.text)).truncate()).on_hover_text(title);
     let status=snap.as_ref().filter(|_|r.status==Status::Running).map(|p|p.stage.title()).unwrap_or_else(||r.status.title());
-    let mut info=format!("{status} · {} · {} × {} · {}",spec.format.extension().to_uppercase(),spec.size.0,spec.size.1,crate::app::media_duration(spec.duration));
+    let measured = snap.as_ref().filter(|s| stage_has_progress(s));
+    let waiting_for_measurement = r.status.running() && measured.is_none();
+    let mut info=format!("{} · {} × {} · {}",spec.format.extension().to_uppercase(),spec.size.0,spec.size.1,crate::app::media_duration(spec.duration));
+    if !waiting_for_measurement {
+        info = format!("{status} · {info}");
+    }
     if let Some(s)=snap.as_ref() {
         if let Some(part)=s.fragment {info+=&crate::tf!(" · фрагмент {}/{}",part.index+1,part.count);}
         if let Some((frame,count))=s.frames {info+=&crate::tf!(" · кадр {frame}/{count}");}
@@ -602,24 +824,15 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
         let estimate=history.estimate(spec);
         info+=&format!(" · ≈ {} · ≈ {}",size(estimate.bytes),clock(estimate.seconds));
     }
-    w::wrap(ui,p,info,w::T_HINT,true);
-    if let Some(snapshot)=&snap && (snapshot.fraction>0. || snapshot.frames.is_some()) {
-        let fraction=if snapshot.stage==Stage::Encode {row.encoded(Some(snapshot))} else {snapshot.fraction};
-        let caption=match snapshot.stage {
-            Stage::Encode => crate::t("Видео"),
-            Stage::Analyze => crate::t("Анализ"),
-            Stage::Captions => crate::t("Субтитры"),
-            Stage::Verify => crate::t("Проверка"),
-            _ => crate::t("Этап"),
-        };
-        let label=if fraction>=0.99 {crate::tf!("{caption} · завершаю")} else {format!("{caption} · {:.0}%",(fraction*100.).floor())};
-        ui.horizontal(|ui|{
-            w::label(ui,p,label,w::T_HINT,true);
-            ui.add(egui::ProgressBar::new(fraction as f32).desired_width(ui.available_width()).desired_height(5.).fill(w::mark(p)));
+    if r.status == Status::Paused {
+        info.push_str(" · ");
+        info.push_str(if r.resumable() {
+            crate::t("При продолжении проверю готовые фрагменты")
+        } else {
+            crate::t("Кодирование начнётся заново")
         });
-    } else if r.status.running() {
-        ui.add_space(ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
     }
+    w::wrap(ui,p,info,w::T_HINT,true);
     if !r.error.is_empty(){warning(ui,p,&r.error);}
     let can_review = r.status == Status::Failed && !r.missing.is_empty();
     let needs_media = can_review && (r.approved.is_empty() || r.review.is_some());
@@ -631,21 +844,28 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
             }
         }
     }
-    if matches!(r.status,Status::Interrupted|Status::Paused|Status::Failed){
+    if matches!(r.status,Status::Interrupted|Status::Failed){
         let hint=if r.resumable() {
             crate::t("Проверю сохранённые фрагменты. Повреждённые или незаконченные участки обработаю заново.")
         } else {crate::t("Один проход. Придётся заново закодировать клип. Монтаж и результаты анализа сохранены.")};
         w::wrap(ui,p,hint,w::T_HINT,true);
     }
     ui.horizontal_wrapped(|ui|{
+        let slot = w::button_width(ui, "Пауза").max(w::button_width(ui, "Продолжить"));
         match r.status {
             Status::Running if snap.as_ref().is_some_and(|s|s.stage!=Stage::Publish)=>{
-                if w::button(ui,p,"Пауза",Kind::Soft).on_hover_text(if r.resumable() {crate::t("Сохранятся проверенные фрагменты")} else {crate::t("Возобновление запустит кодирование с начала")}).clicked(){choice=Some(Action::Pause(id));}
+                if w::button_sized(ui,p,"Пауза",Kind::Soft,slot).on_hover_text(if r.resumable() {crate::t("Сохранятся проверенные фрагменты")} else {crate::t("Возобновление запустит кодирование с начала")}).clicked(){choice=Some(Action::Pause(id));}
             }
             Status::Waiting=>{
-                if up && w::button(ui,p,"Выше",Kind::Soft).clicked(){choice=Some(Action::Move(id,true));}
-                if down && w::button(ui,p,"Ниже",Kind::Soft).clicked(){choice=Some(Action::Move(id,false));}
-                if w::button(ui,p,"Пауза",Kind::Soft).clicked(){choice=Some(Action::Pause(id));}
+                if w::button_sized(ui,p,"Пауза",Kind::Soft,slot).clicked(){choice=Some(Action::Pause(id));}
+                if up || down {
+                    if w::button_dim(ui,p,"↑",Kind::Soft,up,true).on_hover_text(crate::t("Выше")).clicked() && up {
+                        choice=Some(Action::Move(id,true));
+                    }
+                    if w::button_dim(ui,p,"↓",Kind::Soft,down,true).on_hover_text(crate::t("Ниже")).clicked() && down {
+                        choice=Some(Action::Move(id,false));
+                    }
+                }
             }
             Status::Failed if needs_media=>{
                 if w::button(ui,p,"Проверить файлы",Kind::Soft).clicked(){choice=Some(Action::ReviewMedia(id));}
@@ -657,11 +877,11 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
                 if can_review && w::button(ui,p,"Проверить файлы",Kind::Soft).clicked() {
                     choice=Some(Action::ReviewMedia(id));
                 }
-                if r.resumable() && w::button(ui,p,if r.status==Status::Failed{"Повторить"}else{"Продолжить"},Kind::Accent).clicked(){
+                if r.resumable() && w::button_sized(ui,p,if r.status==Status::Failed{"Повторить"}else{"Продолжить"},Kind::Accent,slot).clicked(){
                     choice=Some(Action::Continue(id));
                 }
                 let restart=if r.status==Status::Failed && !r.resumable() {crate::t("Повторить")} else {crate::t("С начала")};
-                if w::button(ui,p,restart,if r.resumable(){Kind::Soft}else{Kind::Accent})
+                if w::button_sized(ui,p,restart,if r.resumable(){Kind::Soft}else{Kind::Accent},if r.resumable(){0.}else{slot})
                     .on_hover_text(crate::t("Обработать весь клип за один проход")).clicked(){choice=Some(Action::Restart(id));}
             }
             Status::Done|Status::FileOnly=>if let Some(file)=r.output.as_ref() {
@@ -681,10 +901,14 @@ fn row_ui(ui:&mut Ui,p:&Pal,row:&Row,history:&forecast::History,up:bool,down:boo
             },
             _=>{}
         }
-        if matches!(r.status,Status::Waiting|Status::Running|Status::Paused|Status::Pausing) &&
-            !snap.as_ref().is_some_and(|s|s.stage==Stage::Publish) &&
-            w::button(ui,p,"Отменить",Kind::Danger).on_hover_text(crate::t("Не затрагивает исходник или готовые файлы")).clicked(){choice=Some(Action::Cancel(id));}
-        if r.status.removable() && w::button(ui,p,if r.status==Status::Interrupted{"Удалить задачу"}else{"Убрать"},Kind::Soft)
+        let cancel = matches!(r.status,Status::Waiting|Status::Running|Status::Paused|Status::Pausing)
+            && !snap.as_ref().is_some_and(|s|s.stage==Stage::Publish);
+        if r.status.running() {
+            running_progress(ui, p, row, status, measured, cancel);
+        }
+        if cancel &&
+            trailing_button(ui,p,"Отменить",Kind::Danger).on_hover_text(crate::t("Не затрагивает исходник или готовые файлы")).clicked(){choice=Some(Action::Cancel(id));}
+        if r.status.removable() && trailing_button(ui,p,if r.status==Status::Interrupted{"Удалить задачу"}else{"Убрать"},Kind::Soft)
             .on_hover_text(crate::t("Удалить запись и временные фрагменты. Готовые видео останутся")).clicked(){choice=Some(Action::Remove(id));}
     });
     if missing_outputs.contains(&id){warning(ui,p,crate::t("Файл недоступен. Проверь диск или папку экспорта."));}
@@ -940,10 +1164,130 @@ mod tests {
             }
             for _ in 0..2 {frame(&mut list);}
             let out=frame(&mut list);
-            for label in ["Очередь экспорта","Продолжить очередь","№1 · Первая задача","№2 · Вторая задача"] {visible(&out,label);}
+            for label in ["Записи", "Экспорт", "Закрыть", "Продолжить очередь",
+                "№1 · Первая задача", "№2 · Вторая задача"] {
+                visible(&out, label);
+            }
         }
         drop(queue);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn gate31_queue_buttons_and_short_batch_stay_in_place_until_closed() {
+        let dir = testkit::temporary();
+        let (source, worker) = testkit::held_queue(&dir.0.join("queue"));
+        source.pause_all(true);
+        source.submit(["Первый", "Второй"].map(|name| {
+            let mut job = testkit::request(&dir.0, name);
+            job.clip.title = name.into();
+            job
+        }).into()).unwrap();
+        testkit::settle(&source);
+        let mut data = (*source.dashboard()).clone();
+        drop(source);
+        worker.join().unwrap();
+        assert_eq!(data.rows.len(), 2);
+
+        // Drive only the view. Hand-off times do not depend on disk or codec speed.
+        let queue = Queue::default();
+        for (width, height) in [(920., 610.), (1480., 900.)] {
+            let ctx = Context::default();
+            let p = w::palette("dark");
+            w::setup_fonts(&ctx);
+            w::apply_style(&ctx, &p);
+            let mut panel = Panel { open: true, ..Default::default() };
+            let render = |panel: &mut Panel, snapshot: &Dashboard| {
+                *queue.view.current.lock().unwrap() = std::sync::Arc::new(snapshot.clone());
+                let mut out = egui::FullOutput::default();
+                for _ in 0..4 {
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+                    out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                        panel.show(&ctx, &p, &queue);
+                    });
+                    out.textures_delta.clear();
+                }
+                out
+            };
+            let button = |label| w::test_button_rect(&ctx, label).unwrap_or_else(|| panic!("missing {label}"));
+            let order = |out: &egui::FullOutput| {
+                let position = |name| out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == name => Some(t.pos.y),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {name}"));
+                position("№1 · Первый") < position("№2 · Второй")
+            };
+            data.paused = true;
+            for row in &mut data.rows {
+                row.record.status = Status::Waiting;
+                row.progress = None;
+            }
+            assert!(order(&render(&mut panel, &data)));
+            let close = button("Закрыть");
+            let resume = button("Продолжить очередь");
+            let cancel = button("Отменить все");
+            let single = button("Отменить");
+            let pause = button("Пауза");
+            let click_again = |panel: &mut Panel, expected_pause: bool| {
+                let pos = egui::pos2(resume.right() - 8., resume.center().y);
+                for pressed in [true, false] {
+                    let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    }];
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+                    let input = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+                    ctx.run_ui(input, |_| { panel.show(&ctx, &p, &queue); }).textures_delta.clear();
+                }
+                assert!(!panel.confirm_cancel);
+                let cmd = queue.rx.lock().unwrap().as_ref().unwrap().try_recv().unwrap();
+                assert!(matches!(cmd, Command::Control(Action::PauseAll(state)) if state == expected_pause));
+                queue.view.pending.fetch_sub(1, Ordering::AcqRel);
+            };
+            click_again(&mut panel, false);
+            data.paused = false;
+            data.rows[0].record.status = Status::Running;
+            let progress = std::sync::Arc::new(Progress::default());
+            data.rows[0].progress = Some(progress.clone());
+            render(&mut panel, &data);
+            assert_eq!(single, button("Отменить"), "starting a stage must not move the next action");
+            progress.begin(Stage::Encode);
+            progress.fraction(0.42);
+            let active = render(&mut panel, &data);
+            assert!(active.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.job.text == "42%")));
+            assert_eq!(resume, button("Пауза очереди"));
+            assert_eq!(cancel, button("Отменить все"));
+            assert!(!resume.intersects(button("Отменить все")));
+            click_again(&mut panel, true);
+            assert_eq!(single, button("Отменить"));
+            assert_eq!(pause, button("Пауза"));
+            assert_eq!(close, button("Закрыть"));
+            data.rows[0].record.status = Status::Paused;
+            data.rows[0].progress = None;
+            assert!(order(&render(&mut panel, &data)));
+            assert_eq!(single, button("Отменить"), "an individual pause must not move the next action");
+            assert_eq!(pause, button("Пауза"));
+            data.rows[0].record.status = Status::Done;
+            data.rows[1].record.status = Status::Running;
+            data.rows[1].progress = Some(progress);
+            assert!(order(&render(&mut panel, &data)));
+            assert_eq!(single, button("Отменить"));
+            assert_eq!(pause, button("Пауза"));
+            panel.confirm_cancel = true;
+            data.rows[1].record.status = Status::Done;
+            data.rows[1].progress = None;
+            assert!(order(&render(&mut panel, &data)));
+            assert_eq!(single.y_range(), button("Убрать").y_range());
+            assert_eq!(single.right(), button("Убрать").right());
+            assert!(!panel.confirm_cancel);
+            assert_eq!(close, button("Закрыть"));
+            assert!(!resume.intersects(button("Убрать завершённые")));
+            panel.open = false;
+            render(&mut panel, &data);
+            panel.focus_exports();
+            assert!(!order(&render(&mut panel, &data)), "reopened history lists recent exports first");
+            assert!(button("Закрыть").top() > close.top());
+        }
     }
 
     fn armed(queue:&Queue)->Panel {

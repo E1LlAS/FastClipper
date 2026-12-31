@@ -56,13 +56,51 @@ impl Scene {
     }
 }
 
+// These samples contain only the built-in illustration. A second click
+// releases the first prop without blinking the entire mascot out of view.
+#[derive(Clone, Copy)]
+struct Sample {
+    scene: Scene,
+    started: f64,
+    shown: f64,
+    next: Option<(Scene, f64)>,
+}
+
+impl Sample {
+    fn update(old: Option<Self>, clicked: Option<Scene>, now: f64) -> Option<Self> {
+        let Some(mut sample) = old.filter(|s| now >= s.started) else {
+            return clicked.map(|scene| Self { scene, started: now, shown: now, next: None });
+        };
+        if let Some((scene, at)) = sample.next && now >= at {
+            sample.scene = scene;
+            sample.started = at;
+            sample.next = None;
+        }
+        let end = sample.started + SCENE_SECONDS;
+        if now >= end { return Self::update(None, clicked, now); }
+        if let Some(scene) = clicked {
+            let at = sample.next.map_or((now + 0.18).min(end), |(_, at)| at);
+            sample.next = Some((scene, at));
+        }
+        Some(sample)
+    }
+
+    fn visibility(&self, now: f64) -> (f32, f32) {
+        let end = self.started + SCENE_SECONDS;
+        let intro = smooth(((now - self.shown) / 0.15) as f32);
+        let outro = smooth(((end - now) / 0.15) as f32);
+        let Some((_, at)) = self.next else { return (intro * outro, 1.); };
+        (intro, smooth(((at - now) / 0.18) as f32))
+    }
+}
+
 pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePrefs, scenes: &[Scene]) {
     let group = ui.scope_id().with("job_scene_options");
     let now = ui.input(|i| i.time);
     let allowed = !scenes.contains(&Scene::Shield) || prefs.helper;
     let top = ui.next_widget_position().y;
     let mut right = ui.next_widget_position().x;
-    let mut started_here = false;
+    let mut clicked = None;
     for &scene in scenes {
         ui.push_id(scene as u8, |ui| {
             let play = ui.add_enabled_ui(allowed, |ui| {
@@ -87,14 +125,20 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePref
                 }).inner
             }).inner;
             if play && allowed {
-                started_here = true;
-                ui.ctx().data_mut(|d| d.insert_temp(group, (scene, now)));
+                clicked = Some(scene);
             }
         });
     }
-    let demo = ui.ctx().data(|d| d.get_temp::<(Scene,f64)>(group));
-    if let Some((scene, started)) = demo.filter(|(_, t)| (0.0..SCENE_SECONDS).contains(&(now - t)))
-        && scenes.contains(&scene) && allowed {
+    let demo = ui.ctx().data_mut(|d| {
+        let old = d.get_temp::<Sample>(group);
+        let next = Sample::update(old, clicked, now).filter(|s| allowed && scenes.contains(&s.scene));
+        if let Some(sample) = next { d.insert_temp(group, sample); }
+        else if old.is_some() { d.remove::<Sample>(group); }
+        next
+    });
+    if let Some(sample) = demo {
+        let (opacity, presence) = sample.visibility(now);
+        let scene = sample.scene;
         // Keep the settings controls stationary. On small windows use a single
         // area below the group instead of inserting rows between buttons.
         let room = ui.max_rect().right() - right - 16.;
@@ -103,17 +147,28 @@ pub(crate) fn settings(ui: &mut Ui, p: &Pal, prefs: &mut crate::store::ScenePref
         } else {
             ui.allocate_exact_size(vec2(ui.available_width().min(160.),76.),Sense::hover()).0
         };
-        if started_here { ui.scroll_to_rect(area,None); }
+        if clicked.is_some() { ui.scroll_to_rect(area,None); }
         if ui.is_rect_visible(area) {
             // The rigid headband needs a little extra headroom while it is
             // lifted. Keep the same size, not a rescaled prop.
             let offset=vec2(-10.,-2.);
             let r=Rect::from_center_size(area.center()+offset,Vec2::splat(40.));
-            let painter = ui.painter().with_clip_rect(area);
+            let mut painter = ui.painter().with_clip_rect(area);
+            painter.multiply_opacity(opacity);
             painter.rect_filled(area,8,p.field);
             let st=State::default();
-            let elapsed = (now-started) as f32;
-            if let Some(body) = st.paint_acting(&painter,r,r.width(),p,p.festive,acting(scene,elapsed)) {
+            let elapsed = (now-sample.started) as f32;
+            let face = acting(scene, elapsed).map(|a| Acting {
+                gaze: a.gaze * presence,
+                shut: a.shut * presence,
+                squint: a.squint * presence,
+                smile: a.smile * presence,
+                brow: a.brow * presence,
+                squash: a.squash * presence,
+                lean: a.lean * presence,
+            });
+            if let Some(body) = st.paint_acting(&painter,r,r.width(),p,p.festive,face) {
+                painter.multiply_opacity(presence);
                 draw_scene(&painter,r,body,p,scene,None,elapsed);
             }
             request_motion_frame(ui, 1. / 30.);
@@ -133,6 +188,54 @@ struct Notice {
     at: Instant,
     kind: Scene,
     file: Option<std::path::PathBuf>,
+    started: bool,
+    next: Option<(Scene, Option<std::path::PathBuf>)>,
+}
+
+impl Notice {
+    fn new(at: Instant, kind: Scene, file: Option<std::path::PathBuf>) -> Self {
+        Self { at, kind, file, started: false, next: None }
+    }
+
+    fn post(slot: &mut Option<Self>, now: Instant, kind: Scene, file: Option<&std::path::Path>) {
+        if let Some(active) = slot && !active.expired(now) {
+            // Several files can finish within milliseconds. Never rewind a
+            // scene in progress; at most one different event can follow it.
+            if active.kind != kind {
+                active.next = Some((kind, file.map(ToOwned::to_owned)));
+            }
+            return;
+        }
+        *slot = Some(Self::new(now, kind, file.map(ToOwned::to_owned)));
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at).as_secs_f64() >= SCENE_SECONDS
+    }
+
+    fn advance(slot: &mut Option<Self>, now: Instant, prefs: crate::store::ScenePrefs, release: bool) {
+        let Some(n) = slot else { return };
+        if !n.kind.enabled(prefs) {
+            *slot = None;
+            return;
+        }
+        if n.next.as_ref().is_some_and(|(kind,_)| !kind.enabled(prefs)) {
+            n.next = None;
+        }
+        if n.expired(now) {
+            let Some((kind, file)) = n.next.take() else {
+                *slot = None;
+                return;
+            };
+            *n = Self::new(now, kind, file);
+        }
+        if !n.started {
+            n.started = true;
+            if release {
+                n.at = now + Duration::from_secs_f32(activities::RELEASE);
+            }
+        }
+    }
 }
 
 fn permissions(p: crate::store::ScenePrefs, focused: bool, calm: bool) -> usize {
@@ -149,7 +252,7 @@ fn notice(kind: Scene, flag: usize, file: Option<&std::path::Path>) {
     if CALM.load(Ordering::Relaxed) { return; }
     let mut slot = NOTICE.lock().unwrap();
     if READY.load(Ordering::Acquire) & flag == 0 { return; }
-    *slot = Some(Notice { at: Instant::now(), kind, file: file.map(|p| p.to_owned()) });
+    Notice::post(&mut slot, Instant::now(), kind, file);
     drop(slot);
     wake();
 }
@@ -176,7 +279,7 @@ pub(super) struct Cue {
 
 /// Called even in calm mode and on hidden frames so an earlier export cannot
 /// resurface after re-enabling a setting or switching back to this window.
-pub(super) fn prepare(ui: &Ui, p: &Pal, now: f64) -> Option<Cue> {
+pub(super) fn prepare(ui: &Ui, p: &Pal, now: f64, release: bool) -> Option<Cue> {
     *CTX.lock().unwrap() = Some(ui.ctx().clone());
     let focused = super::interactive(ui) && !crate::performance::gaming()
         && ui.style().animation_time > 0.;
@@ -184,7 +287,9 @@ pub(super) fn prepare(ui: &Ui, p: &Pal, now: f64) -> Option<Cue> {
     let allowed = focused && !calm;
     let mut slot = NOTICE.lock().unwrap();
     READY.store(permissions(p.scenes, focused, calm), Ordering::Release);
-    if slot.as_ref().is_some_and(|n| !allowed || !n.kind.enabled(p.scenes) || n.at.elapsed() >= Duration::from_secs_f64(SCENE_SECONDS)) {
+    if allowed {
+        Notice::advance(&mut slot, Instant::now(), p.scenes, release);
+    } else {
         *slot = None;
     }
     let notice = slot.as_ref().map(|n| (n.kind,n.at));
@@ -202,17 +307,66 @@ pub(super) fn prepare(ui: &Ui, p: &Pal, now: f64) -> Option<Cue> {
     Some(Cue {kind,elapsed,movie})
 }
 
-pub(super) fn cue_acting(cue: &Cue) -> Option<Acting> { acting(cue.kind,cue.elapsed) }
+pub(super) fn cue_acting(cue: &Cue) -> Option<Acting> {
+    if cue.elapsed <= 0. { return None; }
+    acting(cue.kind,cue.elapsed)
+}
 
 pub(super) fn paint(ui: &Ui, r: Rect, body: Silhouette, p: &Pal, cue: &Cue) {
     // Stay on the mascot's own layer, below modal windows.
     let painter = ui.painter().with_clip_rect(r.expand(r.width() * 0.62).intersect(ui.ctx().content_rect()));
-    draw_scene(&painter,r,body,p,cue.kind,cue.movie.as_ref(),cue.elapsed);
-        request_motion_frame(ui, 1. / 30.);
+    if cue.elapsed > 0. {
+        draw_scene(&painter,r,body,p,cue.kind,cue.movie.as_ref(),cue.elapsed);
+    }
+    request_motion_frame(ui, 1. / 30.);
 }
 
 mod art;
 use art::draw_scene;
+
+#[test]
+fn rapidly_replaying_a_sample_preserves_the_body_and_releases_only_the_old_prop() {
+    let demo = Sample::update(None, Some(Scene::Shield), 0.).unwrap();
+    assert_eq!(demo.visibility(0.), (0., 1.));
+    let swap = Sample::update(Some(demo), Some(Scene::Screening), 1.).unwrap();
+    assert_eq!(swap.scene, Scene::Shield);
+    assert_eq!(swap.visibility(1.), (1., 1.));
+    let swap = Sample::update(Some(swap), Some(Scene::Screening), 1.09).unwrap();
+    assert!((swap.visibility(1.09).1 - 0.5).abs() < 0.001);
+    let next = Sample::update(Some(swap), None, 1.19).unwrap();
+    assert_eq!(next.scene, Scene::Screening);
+    assert_eq!(next.visibility(1.19), (1., 1.));
+    assert!(next.visibility(5.14).0 < 0.25);
+    assert!(Sample::update(Some(next), None, 5.19).is_none());
+}
+
+#[test]
+fn repeated_events_do_not_restart_a_scene_or_hold_disabled_media() {
+    let mut slot = None;
+    let start = Instant::now();
+    let prefs = crate::store::ScenePrefs::default();
+    Notice::post(&mut slot, start, Scene::Shield, None);
+    Notice::advance(&mut slot, start, prefs, true);
+    let first = slot.as_ref().unwrap().at;
+    assert!(first > start);
+    let later = first + Duration::from_secs(2);
+    Notice::post(&mut slot, later, Scene::Shield, None);
+    Notice::advance(&mut slot, later, prefs, false);
+    assert_eq!(slot.as_ref().unwrap().at, first);
+    let file = std::path::Path::new("synthetic.mp4");
+    Notice::post(&mut slot, later, Scene::Screening, Some(file));
+    assert_eq!(slot.as_ref().unwrap().kind, Scene::Shield);
+    let mut disabled = prefs;
+    disabled.screening = false;
+    Notice::advance(&mut slot, later, disabled, false);
+    assert!(slot.as_ref().unwrap().next.is_none());
+    Notice::post(&mut slot, later, Scene::Screening, Some(file));
+    Notice::advance(&mut slot, first + Duration::from_secs(4), prefs, false);
+    assert_eq!(slot.as_ref().unwrap().kind, Scene::Screening);
+    assert_eq!(slot.as_ref().unwrap().file.as_deref(), Some(file));
+    Notice::advance(&mut slot, first + Duration::from_secs(5), disabled, false);
+    assert!(slot.is_none());
+}
 
 #[test]
 fn no_private_media_when_hidden_disabled_or_calm() {

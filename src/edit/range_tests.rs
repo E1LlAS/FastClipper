@@ -910,6 +910,7 @@ fn banner_blur_follows_track_order_on_adjacent_pauses() {
         ],
         texts: vec![label(0.25), label(0.75)],
         subs: vec![Phrase {
+            speaker: 0,
             t0: 0.,
             t1: 1.2,
             text: "SUB".into(),
@@ -1500,6 +1501,7 @@ fn speed_export_audio_video() {
             length: Some(2.0),
         });
         e.subs.push(crate::subs::Phrase {
+            speaker: 0,
             t0: 1.0,
             t1: 3.0,
             text: "Проверка".into(),
@@ -1525,6 +1527,7 @@ fn caption_generation_reports_real_visible_frames_and_accepts_cancellation() {
     };
     for (t0, t1) in [(0., 1.5), (2.5, 3.8), (3.5, 3.9), (5., 6.)] {
         edit.subs.push(crate::subs::Phrase {
+            speaker: 0,
             t0,
             t1,
             text: "Кадр".into(),

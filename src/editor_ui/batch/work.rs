@@ -197,7 +197,7 @@ mod tests {
     fn batch_thumbnail_shows_each_projects_own_phrase_at_output_speed() {
         for (a,b,t0,t1,speed) in [(0.,24.,1.,2.8,1.),(0.995,6.005,2.41,3.91,2.),(5.,80.,65.,67.,0.5)] {
             let source=Edit {a,b,dur:b,speed,src_ss:Some(0.),
-                subs:vec![Phrase{t0,t1,text:"Проверка стиля".into()}],..Default::default()};
+                subs:vec![Phrase{speaker: 0, t0,t1,text:"Проверка стиля".into()}],..Default::default()};
             let (edit,pos)=preview_window(&source);
             let source_time=edit.a+pos*speed;
             assert!((t0..t1).contains(&source_time) && pos<edit.out_dur(),"{source_time}");
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn batch_thumbnail_without_a_visible_phrase_keeps_the_early_frame() {
-        let e=Edit {a:1.,b:20.,dur:20.,subs:vec![Phrase{t0:0.,t1:1.,text:"За границей".into()}],..Default::default()};
+        let e=Edit {a:1.,b:20.,dur:20.,subs:vec![Phrase{speaker: 0, t0:0.,t1:1.,text:"За границей".into()}],..Default::default()};
         let (edit,pos)=preview_window(&e);
         assert_eq!((edit.a,edit.b,pos),(1.,9.,0.75));
     }

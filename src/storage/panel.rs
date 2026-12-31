@@ -607,6 +607,7 @@ impl Panel {
                     Model::Person=>crate::t("Автокадрирование по человеку"),
                     Model::Portrait=>crate::t("Удаление фона вебки"),
                     Model::Voice=>crate::t("Отделение голоса"),
+                    Model::Speaker=>crate::t("Цвет субтитров по голосу"),
                     Model::Yamnet=>crate::t("Распознавание звуков"),
                     Model::UltraFace=>crate::t("Поиск вебки на видеокарте"),
                 };

@@ -12,6 +12,8 @@ pub(crate) mod usability;
 mod mascot;
 #[cfg(debug_assertions)]
 mod interaction;
+#[cfg(debug_assertions)]
+mod review;
 
 pub struct Test {
     pub dir: std::path::PathBuf,
@@ -74,6 +76,8 @@ enum S {
     Do(fn(&mut App, &egui::Context, &mut Vec<String>)),
     WaitExport,
     WaitBatch,
+    #[cfg(debug_assertions)]
+    WaitMovie,
     WaitSubmission,
     Pointer(f32,f32,Option<bool>),
     CtrlPointer(f32,f32,Option<bool>),
@@ -656,12 +660,12 @@ const PLAN: &[S] = &[
         log.push(format!("доли: {:?} высоты {:?}", e.shares().iter().map(|x| x.round()).collect::<Vec<_>>(), e.heights(1920)));
         e.texts.push(crate::edit::Text { text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), out: "Без анимации".into(), at: 0.0, length: None });
         e.subs = vec![
-            crate::subs::Phrase { t0: 0.5, t1: 2.0, text: "Привет, чат".into() },
-            crate::subs::Phrase { t0: 2.0, t1: 4.0, text: "сегодня мы играем".into() },
+            crate::subs::Phrase { speaker: 0, t0: 0.5, t1: 2.0, text: "Привет, чат".into() },
+            crate::subs::Phrase { speaker: 0, t0: 2.0, t1: 4.0, text: "сегодня мы играем".into() },
         ];
         for k in 0..10 {
             let t0 = 4.2 + k as f64 * 0.55;
-            e.subs.push(crate::subs::Phrase { t0, t1: t0 + 0.5, text: format!("фраза номер {}", k + 3) });
+            e.subs.push(crate::subs::Phrase { speaker: 0, t0, t1: t0 + 0.5, text: format!("фраза номер {}", k + 3) });
         }
         e.sub.anim = "Подсветка слова".into();
         e.sub.plate = true;
@@ -993,7 +997,7 @@ const DRAFT_PLAN: &[S] = &[
         if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("create") {
             a.editor.e.volume = 0.63;
             a.editor.e.speed = 1.25;
-            a.editor.e.subs = vec![crate::subs::Phrase { t0: 0.2, t1: 1.8, text: "Субтитры в черновике".into() }];
+            a.editor.e.subs = vec![crate::subs::Phrase { speaker: 0, t0: 0.2, t1: 1.8, text: "Субтитры в черновике".into() }];
             a.editor.seek_test(0.7);
         }
     }),
@@ -1165,8 +1169,8 @@ const RECORDING_PLAN: &[S] = &[
         a.open_editor(Some(clip), a.now());
         a.editor.e.b = a.editor.e.dur.min(8.0);
         a.editor.e.subs = vec![
-            crate::subs::Phrase { t0: 0.5, t1: 2.0, text: "Субтитры можно править здесь".into() },
-            crate::subs::Phrase { t0: 2.6, t1: 3.8, text: "Начало и конец рядом с фразой".into() },
+            crate::subs::Phrase { speaker: 0, t0: 0.5, t1: 2.0, text: "Субтитры можно править здесь".into() },
+            crate::subs::Phrase { speaker: 0, t0: 2.6, t1: 3.8, text: "Начало и конец рядом с фразой".into() },
         ];
         let _ = a.editor.sub_drag_test();
         a.editor.tool_top_test(2);
@@ -1273,6 +1277,8 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
     let plan = if hover::active() { hover::PLAN } else { plan };
     #[cfg(debug_assertions)]
     let plan = usability::plan().unwrap_or(plan);
+    #[cfg(debug_assertions)]
+    let plan = if review::enabled() { review::PLAN } else { plan };
     let action = plan.get(t.step);
     #[cfg(debug_assertions)]
     let action = if std::env::var_os("FC_TEST_LOCALE").is_some() {
@@ -1391,6 +1397,16 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
                 t.wait_until=now+0.12;
                 return false;
             }
+        }
+        #[cfg(debug_assertions)]
+        S::WaitMovie=>{
+            if !app.editor.test_movie_ready() {
+                let started=*t.editor_wait_started.get_or_insert(now);
+                assert!(now-started<90.,"Preview render timed out");
+                t.wait_until=now+0.12;
+                return false;
+            }
+            t.editor_wait_started=None;
         }
         S::WaitBatch=>{
             if app.editor.batch_running() {t.wait_until=now+0.15;return false;}

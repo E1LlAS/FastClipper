@@ -1,8 +1,26 @@
 //! Субтитры, оформление фраз и запуск распознавания.
 use super::*;
 
+// Measure against the unscrolled inspector. Reading the current screen edge
+// directly would move controls while the user is scrolling between groups.
+fn keep_model_row_together(ui: &mut Ui) {
+    let Some(area) = ui.stack().iter().find(|ancestor| {
+        ancestor.kind() == Some(egui::UiKind::ScrollArea)
+    }) else {
+        return;
+    };
+    let remaining = area.max_rect.top() + ui.clip_rect().height() - ui.cursor().top();
+    if remaining > 0. && remaining < w::CTL_H + 1. {
+        ui.add_space(remaining + 1.);
+    }
+}
+
 impl EditorUi {
     pub(super) fn tool_subs(&mut self, ui: &mut Ui, p: &Pal) {
+        let top = ui.cursor().top();
+        if ui.clip_rect().height() < 440. {
+            ui.spacing_mut().item_spacing.y = 5.;
+        }
         let requested = std::mem::take(&mut self.scroll_tools);
         let reveal = ui
             .scope(|ui| {
@@ -137,7 +155,7 @@ impl EditorUi {
             w::wrap(ui, p, crate::t("Подходящих фраз не найдено."), w::T_HINT, true);
         }
         if !self.e.subs.is_empty() {
-            self.phrase_list(ui, p, &indices, reveal);
+            self.phrase_list(ui, p, &indices, reveal, top);
             w::line(ui, p);
         }
         if !self.sub_note.0.is_empty() {
@@ -198,7 +216,12 @@ impl EditorUi {
             } else {
                 ("Распознать речь", crate::t("Распознать речь в выбранном отрезке и расставить фразы по времени"))
             };
-            if w::button(ui, p, action, Kind::Accent).on_hover_text(hint).clicked() {
+            let blocked = (ready && self.speaker_job.is_some())
+                .then(|| crate::t("Дождись разметки голосов или нажми «Стоп» рядом с её прогрессом."));
+            let transcribe = w::feature_button(ui, p, action, Kind::Accent, blocked).on_hover_text(hint);
+            #[cfg(test)]
+            super::subtitle_panel::record(ui, "transcribe", &transcribe);
+            if transcribe.clicked() {
                 // Recheck on click in case an external runtime changed since the UI probe.
                 if !self.sub_busy && (!store::neural() || !subs::ready(model)) {
                     crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
@@ -216,14 +239,18 @@ impl EditorUi {
                 });
         });
         {
-            ui.horizontal_wrapped(|ui| {
+            keep_model_row_together(ui);
+            let model_picker = ui.horizontal_wrapped(|ui| {
                 w::form_label(ui, p, "Модель", (TOOL_LABEL - 30.).min(66.), true);
                 let previous = self.sub_quality;
                 w::speech_picker(ui, p, "subq", &mut self.sub_quality);
                 if previous != self.sub_quality && !self.sub_busy && self.sub_note.1 {
                     self.sub_note = (String::new(), false);
                 }
-            });
+            }).response;
+            #[cfg(test)]
+            super::subtitle_panel::record(ui, "model_picker", &model_picker);
+            let _ = model_picker;
             {
                 let (name, _, _, _) = subs::MODELS[self.sub_quality];
                 let what = if !store::neural() {
@@ -258,7 +285,7 @@ impl EditorUi {
             if !self.verified_words().is_empty() && w::button(ui, p, "Пересобрать", Kind::Soft)
                 .on_hover_text(crate::t("Заменяет текущие фразы текстом распознавания и сбрасывает ручные правки. Можно отменить.")).clicked()
             {
-                self.rechunk();
+                self.rechunk_preserving_voices();
             }
         });
         self.censor_controls(ui, p);
@@ -312,6 +339,7 @@ impl EditorUi {
         self.e.subs.insert(
             at,
             Phrase {
+                speaker: 0,
                 t0: pos,
                 t1: end,
                 text: crate::t("текст").into(),
@@ -357,7 +385,7 @@ impl EditorUi {
                 });
                 // кружки переносятся на вторую строку под первой, а не под подписью
                 ui.horizontal(|ui| {
-                    lab(ui, crate::t("Цвет"));
+                    lab(ui, if self.e.speaker_colors {crate::t("Общий цвет")} else {crate::t("Цвет")});
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             tools::swatch_grid(ui, paint::COLORS.len() + 1);
@@ -476,10 +504,39 @@ impl EditorUi {
         self.start_recognition(false);
     }
 
+    /// Results belong to this editor request. A minimized window can close
+    /// without running the application's foreground event dispatcher.
+    pub(crate) fn poll_transcription(&mut self) -> bool {
+        while let Some(events) = self.sub_events.as_ref() {
+            let event = match events.try_recv() {
+                Ok(event) => event,
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    break;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => Event::Subs(
+                    Err(crate::t("Распознавание прервалось. Попробуй ещё раз.").into()),
+                    self.sub_stop.clone(),
+                    false,
+                ),
+            };
+            let _ = self.event(event);
+            if !self.sub_busy {
+                self.sub_events = None;
+                self.remember_draft(false);
+                break;
+            }
+        }
+        self.sub_busy
+    }
+
     pub(super) fn cancel_recognition(&mut self) {
+        self.speaker_job = None;
+        self.speaker_note.clear();
         self.sub_stop.store(true, Ordering::SeqCst);
         self.sub_stop = Arc::new(AtomicBool::new(false));
         self.sub_busy = false;
+        self.sub_events = None;
         self.sub_request = None;
     }
 
@@ -487,6 +544,10 @@ impl EditorUi {
         if self.sub_busy {
             self.sub_stop.store(true, Ordering::SeqCst);
             self.sub_note = (crate::t("Останавливаю…").into(), false);
+            return;
+        }
+        if !find_only && self.speaker_job.is_some() {
+            self.sub_note = (crate::t("Дождись разметки голосов или нажми «Стоп» рядом с её прогрессом.").into(), false);
             return;
         }
         let Some(origin) = SpeechOrigin::capture(&self.e) else {
@@ -509,15 +570,26 @@ impl EditorUi {
         let track = self.e.audio_track;
         let q = subs::MODELS[self.sub_quality].0.to_string();
         let l = subs::LANGS[self.sub_lang].0.to_string();
-        let tx = self.eng.tx.clone();
-        std::thread::spawn(move || {
-            let tx2 = tx.clone();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        self.sub_events = Some(rx);
+        let ctx = self.ctx.clone();
+        let launch = std::thread::Builder::new().name("fc-transcribe".into()).spawn(move || {
             let step = |t: String, _progress: f64| {
-                let _ = tx2.send(Event::SubsStep(t, stop.clone()));
+                let _ = tx.send(Event::SubsStep(t, stop.clone()));
             };
             let r = subs::transcribe_track(&path, a, b, &q, &l, &stop, &step, track);
-            let _ = tx.send(Event::Subs(r, stop, find_only));
+            if tx.send(Event::Subs(r, stop, find_only)).is_ok() {
+                ctx.request_repaint();
+            }
         });
+        if let Err(e) = launch {
+            self.sub_events = None;
+            self.sub_busy = false;
+            self.sub_request = None;
+            self.sub_note = (crate::tf!("Не получилось: {e}"), true);
+            return;
+        }
+        self.ctx.request_repaint();
         self.sub_note = (crate::t("Готовлю распознавание…").into(), false);
     }
 }

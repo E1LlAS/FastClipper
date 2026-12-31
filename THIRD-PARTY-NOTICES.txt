@@ -69,6 +69,10 @@ Optional models for the editor and audio event detection
   https://github.com/tensorflow/models/tree/master/research/audioset/yamnet
   Audio JS converted the model to ONNX with float16 weights.
   https://huggingface.co/audiojs/yamnet
+- WeSpeaker ResNet34 LM (wespeaker_en_voxceleb_resnet34_LM.onnx).
+  Optional speaker embeddings for caption colors, downloaded separately.
+  https://github.com/wenet-e2e/wespeaker
+  https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
 - Windows ML and Windows OCR are system APIs provided by Microsoft.
   Windows OCR uses language components installed on the device.
   https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr

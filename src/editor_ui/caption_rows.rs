@@ -143,6 +143,7 @@ mod tests {
     use super::*;
     fn cue(t0: f64, t1: f64) -> Phrase {
         Phrase {
+            speaker: 0,
             t0,
             t1,
             text: "Фраза".into(),

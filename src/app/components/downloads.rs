@@ -5,6 +5,63 @@ use crate::review::install as pack;
 
 const VIDEO: &[&str] = &[pack::VIDEO, pack::LINKS];
 const ALL: &[&str] = &[pack::VIDEO, pack::LINKS, pack::SPEECH, pack::UPSCALE];
+
+/// A presence check for labels only. The installer checks hashes in its worker
+/// even if these files are already on disk. Never run or trust a file here.
+#[derive(Clone, Copy)]
+pub(super) struct Programs([bool; 4]);
+
+impl Programs {
+    fn read(root: &Path) -> Self {
+        let list = specs();
+        Self(std::array::from_fn(|i| {
+            let key = ALL[i];
+            if pack::installed(root, key).is_some() {
+                return true;
+            }
+            let mut imported = list
+                .iter()
+                .filter(|s| pack::package_for(s.name) == Some(key))
+                .peekable();
+            imported.peek().is_some()
+                && imported.all(|s| {
+                    let folder = s.target(root);
+                    let file = folder.join(s.name);
+                    local(&folder)
+                        && local(&file)
+                        && file.is_file()
+                        && (s.name != REAL || REAL_FILES.iter().all(|f| folder.join(f).is_file()))
+                })
+        }))
+    }
+
+    fn hint(self) -> &'static str {
+        match self.0 {
+            [true, true, true, true] => {
+                "Найдены все 6 программ. Исправные файлы повторно не скачиваются."
+            }
+            [true, true, false, false] => {
+                "Найдены все 4 программы для видео. Дополнительно доступны Whisper CLI для речи и Real-ESRGAN для повышения чёткости."
+            }
+            [true, true, true, false] => {
+                "Для повышения чёткости можно добавить Real-ESRGAN · 46 МБ."
+            }
+            [true, true, false, true] => {
+                "Для распознавания речи можно добавить Whisper CLI · 10 МБ. Модель выбирается в «Нейросетях»."
+            }
+            [true, false, ..] => {
+                "Для видео по ссылке не хватает yt-dlp · 24 МБ. Исправные файлы повторно не скачиваются."
+            }
+            [false, true, ..] => {
+                "Для работы с видео нужен комплект FFmpeg, FFprobe и FFplay · 120 МБ. yt-dlp уже есть."
+            }
+            _ => {
+                "Для видео — FFmpeg, FFprobe, FFplay и yt-dlp, до 144 МБ. Все 6 программ — ещё Whisper CLI и Real-ESRGAN, до 198 МБ суммарно."
+            }
+        }
+    }
+}
+
 fn packages(root: &Path, selection: &[&str], progress: &Progress, ctx: &egui::Context) -> Vec<Row> {
     let mut rows: Vec<_> = specs()
         .into_iter()
@@ -72,6 +129,7 @@ impl Panel {
         }
         self.job = Some((progress.clone(), rx, true));
         self.download_report = true;
+        self.programs = None;
         self.summary.clear();
         self.rows.clear();
         self.models.confirm.clear();
@@ -124,10 +182,45 @@ impl Panel {
         self.progress_ui(ui, p, true)
     }
     pub(super) fn quick_choices(&mut self, ui: &mut Ui, p: &Pal) {
+        // Cache file metadata across repaints. Installing and rescanning invalidate it immediately.
+        let found = match self.programs {
+            Some((when, status)) if when.elapsed().as_secs() < 2 => status,
+            _ => {
+                let status = Programs::read(&store::tools_dir());
+                self.programs = Some((std::time::Instant::now(), status));
+                status
+            }
+        };
+        let Programs([video, links, speech, upscale]) = found;
         ui.horizontal_wrapped(|ui| {
-            self.basic_button(ui, p, false);
-            if w::button(ui, p, "Все 6 программ", Kind::Soft).clicked() {
-                self.fetch(ui.ctx(), ALL);
+            if video && links {
+                let label = match (speech, upscale) {
+                    (false, false) => "Добавить ещё 2 программы",
+                    (true, false) => "Добавить Real-ESRGAN",
+                    (false, true) => "Добавить Whisper CLI",
+                    (true, true) => "Проверить все 6 программ",
+                };
+                let kind = if speech && upscale {
+                    Kind::Soft
+                } else {
+                    Kind::Accent
+                };
+                if w::button(ui, p, label, kind).clicked() {
+                    self.fetch(ui.ctx(), ALL);
+                }
+                if !(speech && upscale)
+                    && w::button(ui, p, "Проверить файлы", Kind::Soft)
+                        .on_hover_text(crate::t("Проверить FFmpeg, FFprobe, FFplay и yt-dlp."))
+                        .clicked()
+                {
+                    self.fetch(ui.ctx(), VIDEO);
+                }
+            } else {
+                self.basic_button(ui, p, false);
+                if !(speech && upscale) && w::button(ui, p, "Все 6 программ", Kind::Soft).clicked()
+                {
+                    self.fetch(ui.ctx(), ALL);
+                }
             }
             if w::setup_link(
                 ui,
@@ -143,22 +236,42 @@ impl Panel {
                 self.individual = !self.individual;
             }
         });
-        w::wrap(
-            ui,
-            p,
-            crate::t(
-                "Для видео — FFmpeg, FFprobe, FFplay и yt-dlp, до 144 МБ. Все 6 программ — ещё Whisper CLI и Real-ESRGAN, до 198 МБ суммарно.",
-            ),
-            w::T_HINT,
-            true,
-        );
+        w::wrap(ui, p, crate::t(found.hint()), w::T_HINT, true);
         if self.individual {
             ui.horizontal_wrapped(|ui| {
                 for (title, pkg) in [
-                    ("FFmpeg · 120 МБ", &[pack::VIDEO] as &'static [&'static str]),
-                    ("yt-dlp · 24 МБ", &[pack::LINKS]),
-                    ("Whisper CLI · 10 МБ", &[pack::SPEECH]),
-                    ("Real-ESRGAN · 46 МБ", &[pack::UPSCALE]),
+                    (
+                        if video {
+                            "Проверить FFmpeg"
+                        } else {
+                            "FFmpeg · 120 МБ"
+                        },
+                        &[pack::VIDEO] as &'static [&'static str],
+                    ),
+                    (
+                        if links {
+                            "Проверить yt-dlp"
+                        } else {
+                            "yt-dlp · 24 МБ"
+                        },
+                        &[pack::LINKS],
+                    ),
+                    (
+                        if speech {
+                            "Проверить Whisper CLI"
+                        } else {
+                            "Whisper CLI · 10 МБ"
+                        },
+                        &[pack::SPEECH],
+                    ),
+                    (
+                        if upscale {
+                            "Проверить Real-ESRGAN"
+                        } else {
+                            "Real-ESRGAN · 46 МБ"
+                        },
+                        &[pack::UPSCALE],
+                    ),
                 ] {
                     if w::button(ui, p, title, Kind::Soft).clicked() {
                         self.fetch(ui.ctx(), pkg);
@@ -197,8 +310,8 @@ mod tests {
         let mut panel = Panel::default();
         for (label, expected, created) in [
             ("Скачать для видео", 4, 4),
-            ("Все 6 программ", 6, 2),
-            ("Все 6 программ", 6, 0),
+            ("Добавить ещё 2 программы", 6, 2),
+            ("Проверить все 6 программ", 6, 0),
         ] {
             let frame = |panel: &mut Panel, events| {
                 let mut out = ctx.run_ui(
@@ -271,6 +384,92 @@ mod tests {
             assert!(!crate::review::EmbeddingSession::installed());
             eprintln!("{label} · {}", panel.summary);
         }
+    }
+
+    #[test]
+    fn gate31_existing_programs_change_actions_without_hiding_verification() {
+        for (found, primary, hidden) in [
+            ([false; 4], "Скачать для видео", "Проверить все 6 программ"),
+            (
+                [true, false, false, false],
+                "Скачать для видео",
+                "Добавить ещё 2 программы",
+            ),
+            (
+                [true, true, false, false],
+                "Добавить ещё 2 программы",
+                "Скачать для видео",
+            ),
+            (
+                [true, true, true, false],
+                "Добавить Real-ESRGAN",
+                "Скачать для видео",
+            ),
+            (
+                [true, true, false, true],
+                "Добавить Whisper CLI",
+                "Скачать для видео",
+            ),
+            ([true; 4], "Проверить все 6 программ", "Скачать для видео"),
+        ] {
+            let ctx = egui::Context::default();
+            w::setup_fonts(&ctx);
+            let pal = w::palette("dark");
+            w::apply_style(&ctx, &pal);
+            let mut panel = Panel {
+                programs: Some((std::time::Instant::now(), Programs(found))),
+                individual: true,
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(520., 440.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| panel.quick_choices(ui, &pal),
+            );
+            frame.textures_delta.clear();
+            let area = w::test_button_rect(&ctx, primary).expect(primary);
+            assert!(area.right() <= 520.);
+            assert!(w::test_button_rect(&ctx, hidden).is_none());
+            assert!(
+                w::test_button_rect(
+                    &ctx,
+                    if found[0] {
+                        "Проверить FFmpeg"
+                    } else {
+                        "FFmpeg · 120 МБ"
+                    }
+                )
+                .is_some()
+            );
+            assert_eq!(
+                w::test_button_rect(&ctx, "Проверить yt-dlp").is_some(),
+                found[1]
+            );
+            assert!(!panel.tasks() && panel.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn gate31_partial_import_keeps_offer_and_presence_never_authorizes_a_tool() {
+        let home = crate::live::SessionDir::new("program-choices").unwrap();
+        let root = home.0.join("tools");
+        for name in ["ffmpeg", "ffprobe", "ffplay", "yt-dlp"] {
+            let target = root.join("imported").join(name);
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join(format!("{name}.exe")), b"not a program").unwrap();
+            let Programs([video, links, ..]) = Programs::read(&root);
+            assert_eq!(video, matches!(name, "ffplay" | "yt-dlp"));
+            assert_eq!(links, name == "yt-dlp");
+        }
+        // The labels only reflect presence. Installation always makes the full checks.
+        assert!(!Row::new(specs()[0], &root, &Progress::default()).installed);
+        fs::remove_file(root.join("imported/ffplay/ffplay.exe")).unwrap();
+        assert_eq!(Programs::read(&root).0, [false, true, false, false]);
     }
 
     #[test]

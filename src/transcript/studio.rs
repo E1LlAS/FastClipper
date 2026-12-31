@@ -469,12 +469,15 @@ impl Studio {
             _ => (),
         }
     }
+    pub(crate) fn open_marks(&mut self, eng: &Engine) {
+        self.switch(eng, MARKS);
+    }
     pub fn marks_button(&mut self, ui: &mut Ui, p: &Pal, eng: &Engine) {
         if w::button(ui, p, "Метки чата", Kind::Soft)
             .on_hover_text(crate::t("Команды зрителей, сохранившие отметку или клип"))
             .clicked()
         {
-            self.switch(eng, MARKS);
+            self.open_marks(eng);
         }
     }
     pub fn bar(&mut self, ui: &mut Ui, p: &Pal, eng: &Engine, vods: &[twitch::Vod]) {

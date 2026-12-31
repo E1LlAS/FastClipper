@@ -308,7 +308,7 @@ struct State {
     pl_hit: bool,    // курсор так и стоял – попал
     pl_rev: bool,    // месть после взрыва: щурится злее
     pl_trick: u8,    // фигура в полёте: 0 дуга, 1 петля, 2 бочка, 3 змейка, 4 горка с пике, 5 спираль у цели
-    pl_top: f32,     // выше этой линии самолётик не поднимается (верх окна)
+    flight_room: Option<Rect>, // безопасный размах виражей внутри текущего окна
     pl_chase: bool,  // месть: самолётик гонится за живым курсором
     pl_end: u8,      // чем кончилось: 0 попал, 1 промах, 2 выдохся, 3 стукнулся о край окна
     ch_p: Pos2,      // погоня: где самолётик
@@ -409,7 +409,8 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     let game = crate::performance::gaming();
     let frame = ui.ctx().cumulative_frame_nr();
     let mut s = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_default();
-    let cue = job.and_then(|_| job_scenes::prepare(ui, p, now));
+    let release = s.activity.playing() || s.activity.sleeping() || s.activity.settling();
+    let cue = job.and_then(|_| job_scenes::prepare(ui, p, now, release));
     s.job_active = cue.is_some();
     // Повторный проход того же кадра: только рисуем, иначе клик посчитался бы дважды.
     if !(s.init && s.frame == frame) {
@@ -455,12 +456,13 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
             let job_scene = s.job_active;
             let show_work = busy && focused;
             s.activity.step(now, show_work, clip, free && !job_scene, !inp.busy && !game, s.still_t, inp.seed, s.mode == Mode::Asleep, !inp.hovered);
+            if calm || !focused { s.activity.clear_departure(); }
             let visible = focused && !calm && !game && !demo_on();
             let occupied = job_scene || s.pl || s.dn || s.ht || s.wk || s.burst || s.rage > 0
                 || s.hands > 0.01 || matches!(s.mode, Mode::Asleep | Mode::Drowsy);
             let expressive = free && !s.activity.playing();
             let reacting = s.reaction.step(now, visible, occupied, expressive);
-            if s.activity.playing() || reacting { s.wake = s.wake.min(FRAME); }
+            if s.activity.playing() || s.activity.settling() || reacting { s.wake = s.wake.min(FRAME); }
         }
     }
     // ui.painter() сам умножает цвета на прозрачность ui, поэтому затухание работает.
@@ -471,8 +473,9 @@ fn draw(ui: &mut Ui, p: &Pal, size: f32, now: f64, job: Option<(bool, Option<f64
     } else if job.is_some() && !s.burst {
         s.reaction.paint(ui.painter(), r, p);
     }
-    if !s.job_active && (demo_on() || !s.quiet)
-        && (s.pl && s.pl_t >= T_THROW || s.dn || s.mode == Mode::Asleep) {
+    let sleep_air = s.activity.sleep_air().is_some();
+    if (!s.job_active || sleep_air) && (demo_on() || !s.quiet)
+        && (s.pl && s.pl_t >= T_THROW || s.dn || sleep_air || s.mode == Mode::Asleep) {
         // самолётик, ноты и «z z z» летят поверх всего интерфейса; слой только рисует и ввод не перехватывает
         let fx = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id.with("fx")));
         if s.pl && s.pl_t >= T_THROW {
@@ -566,11 +569,11 @@ pub fn preview(ui: &mut Ui, p: &Pal) {
         *a
     });
     response.on_hover_text(crate::t("Нажми, чтобы посмотреть следующую сценку"));
+    st.pose.shut = st.activity.preview_shut();
     if st.activity.sleeping() {
-        st.pose.shut = 1.;
         if st.activity.playing() || !CALM.load(Ordering::Relaxed) { sleep_repaint(ui); }
     }
-    else if st.activity.playing() { request_motion_frame(ui,FRAME); }
+    else if st.activity.playing() || st.activity.settling() { request_motion_frame(ui,FRAME); }
     st.paint(ui.painter(), r, PREVIEW_SIZE, p, p.festive);
 }
 
@@ -969,6 +972,7 @@ impl State {
             self.hover_t = 0.0;
             let crossing_logo = i.hovered || self.was_hov;
             self.was_hov = i.hovered;
+            self.flight_room = Some(flight_room(i));
             let stirred = moved || left || i.clicked || i.down || i.ptr.is_none();
             if before < T_THROW {
                 // месть не отменяется от движения: целится в живой курсор. Обычный номер – только в стоящий
@@ -1580,7 +1584,7 @@ impl State {
         self.pl_rev = rev;
         self.pl_chase = rev;
         self.pl_target = target;
-        self.pl_top = i.win.top() + 8.0;
+        self.flight_room = Some(flight_room(i));
         self.pl_th = if dir.x < 0.0 { -1.0 } else { 1.0 };
         // Точка старта — центр сложенного самолётика в ладони в момент выпуска.
         // Тот же вектор используется на замахе, поэтому крыло не перескакивает.
@@ -1612,7 +1616,19 @@ impl State {
         let d = (to.y.atan2(to.x) - self.ch_a + PI).rem_euclid(TAU) - PI;
         self.ch_a += d.clamp(-turn, turn);
         let speed = 300.0 + 160.0 * (self.ch_t / 0.6).min(1.0);
-        self.ch_p += vec2(self.ch_a.cos(), self.ch_a.sin()) * (speed * dt);
+        let mut step = vec2(self.ch_a.cos(), self.ch_a.sin()) * (speed * dt);
+        if let Some(area) = self.flight_room {
+            // Let the nose reach a cursor on the border, but slow an outward
+            // turn before the rest of the plane can disappear during a chase.
+            let toward = |pos: f32, d: f32, min: f32, max: f32| {
+                let room = if d > 0. { max-pos } else { pos-min };
+                d * (room / 12.).clamp(0.,1.)
+            };
+            let edge = area.expand(7.);
+            step.x = toward(self.ch_p.x,step.x,edge.left(),edge.right());
+            step.y = toward(self.ch_p.y,step.y,edge.top(),edge.bottom());
+        }
+        self.ch_p += step;
         self.ch_t += dt;
         self.ch_acc += dt;
         if self.ch_acc >= 0.03 {
@@ -1686,15 +1702,20 @@ impl State {
             }
             _ => bez(arc, b, e),
         };
-        // У низкой шапки верхняя часть дуги плавно уплощается. Жёсткое
-        // ограничение высоты обрезало петлю длинным горизонтальным отрезком.
-        let baseline = lerp(a.y, b.y, e).max(self.pl_top);
-        let room = baseline - self.pl_top;
-        let rise = baseline - p.y;
-        if rise > 0.65*room {
-            let extra = (rise-0.65*room).max(0.);
-            let span = 0.35*room;
-            p.y = self.pl_top + span*span/(span + extra).max(0.001);
+        // Compress only the part of a loop that approaches the window edge.
+        // The chord still begins at the hand and ends at the original target.
+        if let Some(bounds) = self.flight_room {
+            let axis = |value: f32, base: f32, min: f32, max: f32| {
+                let d = value - base;
+                let room = if d < 0. { base - min } else { max - base }.max(0.);
+                let extra = d.abs() - 0.65 * room;
+                if extra <= 0. { return value; }
+                let span = 0.35 * room;
+                base + d.signum() * (room - span * span / (span + extra).max(0.001))
+            };
+            let base = a.lerp(b, e);
+            p.x = axis(p.x, base.x, bounds.left(), bounds.right());
+            p.y = axis(p.y, base.y, bounds.top(), bounds.bottom());
         }
         p
     }
@@ -2373,6 +2394,11 @@ impl State {
         pose.happy = pose.happy.max(action.smile);
         let p = &pose;
         let show_other_props = acting.is_none();
+        let (activity, presence) = self.activity.presentation();
+        let mut props = pnt.clone();
+        if presence < 1. {
+            props.multiply_opacity(presence);
+        }
         // ярость: краснеет и раздувается, как шарик перед тем как лопнуть. Цвет идёт впереди размера:
         // уже на второй ступени тело почти красное
         let (base, size0) = (bg, size);
@@ -2439,7 +2465,7 @@ impl State {
         // При потягивании нижняя грань остаётся на месте. Вверх тянется
         // только верх корпуса, все остальные позы сохраняют квадрат.
         let b = self.bounce_a * rebound(self.bounce_t)
-            + if show_other_props { self.activity.stretch() } else { 0. };
+            + if show_other_props { activity.stretch() * presence } else { 0. };
         let sigh = if self.sigh_t < SIGH { (std::f32::consts::PI * (self.sigh_t / SIGH).powf(0.7)).sin().powi(2) } else { 0.0 };
         let lb = self.laugh_beat();
         let dance = if show_other_props { self.dance() } else { DancePose::default() };
@@ -2458,7 +2484,7 @@ impl State {
         let kick = self.kick * ((self.kick_t * 30.0).min(1.0) * (-7.0 * self.kick_t).exp());
         let shake = (self.shake_t * 34.0).sin() * self.shake_a * (-5.0 * self.shake_t).exp();
         let wobble = self.spin_ph.sin() * 0.025 * p.spin;
-        let routine = if show_other_props { self.activity.pose_offset() } else { Vec2::ZERO };
+        let routine = if show_other_props { activity.pose_offset() * presence } else { Vec2::ZERO };
         let off = (routine + action.lean + vec2(kick.x + shake + wobble, kick.y + 0.84*load - 0.071*lb - 0.5*stretch)
             + tremble + dance.offset) * size + vec2(0.0, yoff);
         let mut center = r.center() + off;
@@ -2485,7 +2511,7 @@ impl State {
                 paint_heart_paper(pnt, body.center() + c * size, size, stage, sc, sq);
             }
         }
-        if show_other_props { self.activity.paint_layer(pnt, r, size, base, None, pal); }
+        if show_other_props { activity.paint_layer(&props, r, size0, base, None, pal); }
         // Рамка стекла совпадает с видимым контуром во всех позах.
         let radius = silhouette.1;
         let glass = pal.glass && crate::w::paint_glass_mascot(pnt, pal, body, radius as f32);
@@ -2495,7 +2521,7 @@ impl State {
         } else {
             moving_rect(pnt, body, radius, bg);
         }
-        if show_other_props { self.activity.screen_light(pnt, body, (!glass).then_some(bg)); }
+        if show_other_props { activity.screen_light(&props, body, (!glass).then_some(bg)); }
         if hat {
             // новогодняя тема: гирлянда обвивает тело, сверху колпак, всё двигается вместе с лого
             // The navigation mascot is only 32 pt. Keep its silhouette and
@@ -2520,10 +2546,11 @@ impl State {
             1.0
         }
         .min(1.0 - p.shut)
-            .min(if show_other_props { self.activity.lid_open() } else { 1. }) * (1.0 - 0.25 * sigh); // моргания не усиливают друг друга
+            .min(if show_other_props { lerp(1., activity.lid_open(), presence) } else { 1. }) * (1.0 - 0.25 * sigh); // моргания не усиливают друг друга
         let (gaze, smile) = acting.map_or_else(|| {
-            let (gaze, smile) = self.activity.expression(self.gaze);
-            (self.reaction.direct_gaze(gaze,action.gaze), smile)
+            let (gaze, smile) = activity.expression(self.gaze);
+            let gaze = self.gaze + (gaze - self.gaze) * presence;
+            (self.reaction.direct_gaze(gaze,action.gaze), smile * presence)
         }, |a|(a.gaze,0.));
         let ha = p.happy.max(smile);
         // закрытый глаз – горизонтальная чёрточка 5.8 x 2.3 px, а не точка: так сон и моргание читаются в 32 px
@@ -2556,7 +2583,7 @@ impl State {
             else if self.pl { 0.117 * gesture(self.pl_t, PL_OUT-0.1, PL_FRONT, PL_RAISE, PL_AIM) }
             else if self.ht { 0.12 * gesture(self.ht_t, HT_OUT-0.1, HT_FRONT, HT_RAISE, HT_SHOW)
                 * (1.-smooth((self.ht_t-self.ht_hide)/0.28)) }
-            else { self.activity.lift() };
+            else { activity.lift() * presence };
         for (k, fx) in [0.38_f32, 0.64].into_iter().enumerate() {
             let side = if k == 0 { -1.0 } else { 1.0 };
             // подмигивает правым: он сжимается в чёрточку
@@ -2585,30 +2612,33 @@ impl State {
             let edge = if glass { 0.43 } else { 0.52 * flash };
             let shade = if eye_ink.r() > 127 { Color32::BLACK } else { Color32::WHITE };
             if ha > 0.19 {
-                // Один силуэт улыбки во всех темах, без заплатки цветом корпуса.
-                let arc = smooth((ha-0.19)/0.55);
-                let half = size * 0.088*arc;
-                let lift = size * 0.053*arc;
-                let path: Vec<_> = (0..=8).map(|i| {
-                    let u = i as f32/4. - 1.;
-                    pos2(c.x+u*half,c.y+lift*(1.55*u*u-0.62))
-                }).collect();
-                // Капсула закрывается, а её концы расходятся в улыбку.
-                // Оба силуэта непрозрачны даже в середине перехода.
-                let thick = lerp(w, (size*0.068).max(1.25), smooth(arc));
-                let pill = Rect::from_center_size(c-vec2(0.,lift*0.62),
-                    vec2(thick,lerp(h,thick,smooth(arc/0.55))));
-                let rr = (thick*0.5).ceil() as u8;
-                if edge > 0.01 {
-                    if arc < 0.55 { moving_rect(pnt, pill.expand(0.65), rr+1, shade.gamma_multiply(edge)); }
-                    if half > 0.18 {
-                        pnt.add(Shape::line(path.clone(), Stroke::new(thick+1.4, shade.gamma_multiply(edge))));
+                // Close the vertical capsule before curving it into a smile.
+                // A short, thick polyline used to leave wedges at both ends.
+                let arc = smooth((ha - 0.19) / 0.55);
+                let width = lerp(w, (size * 0.068).max(1.25), smooth(arc));
+                let span = smooth((arc - 0.32) / 0.68);
+                let half = size * 0.075 * span;
+                let rise = size * 0.047 * span * span;
+                let center = c - vec2(0., rise * 0.62);
+                let height = lerp(h, width, smooth(arc / 0.48));
+                let stroke = |pad: f32, ink| {
+                    let diameter = width + pad;
+                    let radius = diameter * 0.5;
+                    if arc < 0.48 || half < 0.12 {
+                        let pill = Rect::from_center_size(center, vec2(diameter, height + pad));
+                        moving_rect(pnt, pill, radius.ceil() as u8, ink);
                     }
-                }
-                if arc < 0.55 { moving_rect(pnt, pill, rr, eye_ink); }
-                if half > 0.18 {
-                    pnt.add(Shape::line(path,Stroke::new(thick,eye_ink)));
-                }
+                    if half >= 0.12 {
+                        let at = |u: f32| center + vec2(u * half, rise * 1.55 * u * u);
+                        let path = (0..=8).map(|i| at(i as f32 / 4. - 1.)).collect();
+                        pnt.add(Shape::line(path, Stroke::new(diameter, ink)));
+                        for tip in [at(-1.), at(1.)] {
+                            pnt.circle_filled(tip, radius, ink);
+                        }
+                    }
+                };
+                if edge > 0.01 { stroke(1.3, shade.gamma_multiply(edge)); }
+                stroke(0., eye_ink);
                 continue;
             }
             let radius = lerp(w.min(h) * 0.5, 0.8, p.squint).ceil() as u8;
@@ -2718,7 +2748,7 @@ impl State {
                 }
             }
         }
-        if show_other_props { self.activity.paint_layer(pnt, r, size0, base, Some(silhouette), pal); }
+        if show_other_props { activity.paint_layer(&props, r, size0, base, Some(silhouette), pal); }
         Some(silhouette)
     }
 
@@ -2751,10 +2781,15 @@ impl State {
                 paint_note(pnt, pos, size * 0.067, side*(0.15-0.28*a), double, light, alpha);
             }
         }
-        if self.mode == Mode::Asleep {
+        // The header's first puff always starts at the face. The separate
+        // emoji renderer has a scripted clock and no interactive routine.
+        let breath = self.activity.sleep_air().or_else(|| {
+            (self.mode == Mode::Asleep && !self.activity.settling()).then_some((self.last_now, 1.))
+        });
+        if let Some((time, opacity)) = breath {
             // Два выдоха, затем тишина. Каждая буква успевает уйти до края окна.
             for (at, span, radius) in [(0.,1.72,2.4), (1.18,2.01,3.8)] {
-                let a = (self.last_now-at).rem_euclid(4.65) as f32 / span;
+                let a = (time-at).rem_euclid(4.65) as f32 / span;
                 if !(0.0..1.0).contains(&a) {
                     continue;
                 }
@@ -2764,7 +2799,7 @@ impl State {
                     lerp(0.21*size, -clearance, a));
                 let (sn, cs) = (-0.12 - 0.14*a).sin_cos();
                 let at = |x: f32, y: f32| pos + vec2(x * cs - y * sn, x * sn + y * cs);
-                let alpha = 0.75 * smooth(a / 0.12) * (1.0 - smooth((a - 0.65) / 0.35));
+                let alpha = opacity * 0.75 * smooth(a / 0.12) * (1.0 - smooth((a - 0.65) / 0.35));
                 let zig = vec![at(-h * 0.8, -h), at(h * 0.8, -h), at(-h * 0.8, h), at(h * 0.8, h)];
                 if !p.dark {
                     pnt.add(Shape::line(zig.clone(), Stroke::new(3.0, Color32::from_black_alpha((70.0 * alpha) as u8))));
@@ -2809,7 +2844,7 @@ impl State {
                 return;
             }
         } else {
-            let tan = self.plane_path(1.0) - self.plane_path(0.97);
+            let tan = self.plane_path(1.0) - self.plane_path(0.988);
             (end, end_ang) = (self.pl_target, tan.y.atan2(tan.x));
             if t < self.pl_dur {
                 let e = self.plane_e();
@@ -2845,8 +2880,12 @@ impl State {
             // выдохся: задирает нос, зависает и, покачиваясь, падает
             let u = (tt / 0.7).clamp(0.0, 1.0);
             if u < 1.0 {
-                let pos = end + dir * (10.0 * (1.0 - (1.0 - u).powi(2))) + vec2((tt * 9.0).sin() * 7.0 * u, 54.0 * u * u);
-                paint_plane(pnt, pos, len, end_ang - 0.5 * (1.0 - u) + (tt * 8.0).sin() * 0.5 * u + 1.2 * u, 1.0 - u * u, 1.0);
+                // 'end' tracks the tip, not the centre of the paper.
+                let pitch = smooth(u / 0.22);
+                let along = 10.0 * (1.0 - (1.0 - u).powi(2)) - len * 0.5 * (1. - pitch);
+                let pos = end + dir * along + vec2((tt * 9.0).sin() * 7.0 * u, 54.0 * u * u);
+                let ang = end_ang - 0.5 * (1.0 - u) * pitch + (tt * 8.0).sin() * 0.5 * u + 1.2 * u;
+                paint_plane(pnt, pos, len, ang, 1.0 - u * u, 1.0);
             }
             return;
         }
@@ -3249,6 +3288,11 @@ const PAPER_LINE: Color32 = Color32::from_rgb(0x29, 0x3b, 0x68);
 const PAPER_AT: Vec2 = Vec2::new(0., 318. / 1000.);
 fn plane_length(size: f32) -> f32 { (size * 0.46).max(16.) }
 
+fn flight_room(i: &Inp) -> Rect {
+    let margin = plane_length(i.size)*0.60 + 1.;
+    i.win.shrink(margin.min(i.win.width().min(i.win.height()).max(0.)*0.25))
+}
+
 /// Ладонь и самолётик идут вбок на уровне груди, затем вверх у края корпуса.
 /// Крылья проходят мимо глаз и остаются в руке вплоть до выпуска.
 fn plane_lift(t: f32) -> (f32, f32) {
@@ -3408,10 +3452,19 @@ fn paint_plane(pnt: &Painter, c: Pos2, len: f32, ang: f32, alpha: f32, flat: f32
     // У самолётика есть киль. На ребре остаётся читаемая плоскость даже
     // над белой страницей, пока само крыло поворачивается в «бочке».
     let profile = flat.max(0.52);
-    let at = |x: f32, y: f32| {
+    let rotate = |x: f32, y: f32| {
         let (x, y) = (x * h * (0.79 + 0.21 * profile), y * h * profile);
-        pos2(c.x + x * cs - y * sn, c.y + x * sn + y * cs)
+        vec2(x * cs - y * sn, x * sn + y * cs)
     };
+    // A turn near a corner can leave the wing outside even while the nose
+    // remains inside. Fit the actual rotated outline, including the rebound.
+    let mut c = c;
+    let bounds = pnt.ctx().content_rect().shrink(1.6);
+    if !bounds.shrink(len*0.61).contains(c) && bounds.width() > len*1.25 && bounds.height() > len*1.25 {
+        let hull = Rect::from_points(&[c+rotate(1.,0.),c+rotate(-1.,-0.64),c+rotate(-0.81,0.61)]);
+        c += (bounds.min - hull.min).max(Vec2::ZERO) + (bounds.max - hull.max).min(Vec2::ZERO);
+    }
+    let at = |x: f32, y: f32| c + rotate(x,y);
     let a = |col: Color32| col.gamma_multiply(alpha);
     let (tip, wing, keel, fold) = (at(1.,0.),at(-1.,-0.64),at(-0.81,0.61),at(-0.52,0.02));
     pnt.add(Shape::convex_polygon(vec![tip,keel,fold],a(PAPER_DARK),Stroke::NONE));
@@ -3984,6 +4037,32 @@ mod helper_tests {
     use super::*;
 
     #[test]
+    fn paper_outline_and_fold_stay_inside_each_corner_during_rebound() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024., 640.));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for corner in [screen.min,screen.right_top(),screen.max,screen.left_bottom()] {
+                for i in 0..72 {
+                    for flat in [0.1, 0.75, 1.] {
+                        paint_plane(ui.painter(), corner, plane_length(32.), i as f32 * std::f32::consts::TAU / 72., 1., flat);
+                    }
+                }
+            }
+        });
+        frame.textures_delta.clear();
+        let mut wings = 0;
+        for shape in frame.shapes {
+            if let Shape::Path(path) = shape.shape {
+                wings += 1;
+                for point in path.points {
+                    assert!(point.is_finite() && screen.shrink(1.5).contains(point), "{point:?}");
+                }
+            }
+        }
+        assert!(wings >= 4 * 72 * 3 * 2);
+    }
+
+    #[test]
     fn settings_phone_never_obscures_the_helper_or_caption() {
         let ctx = egui::Context::default();
         let p = crate::w::configured("dark", &crate::store::Config::default());
@@ -4194,7 +4273,8 @@ mod motion_design_tests {
             }
             assert_eq!(last, 3);
         }
-        for target in [pos2(570.,18.),pos2(560.,350.),pos2(12.,370.)] {
+        for target in [pos2(570.,18.), pos2(560.,350.), pos2(12.,370.),
+            pos2(20.,560.), pos2(1010.,782.), pos2(500.,787.), pos2(1001.,14.)] {
             let i = Inp {
                 now: 1., size: 32., c: pos2(32.,27.), ptr: Some(target), hovered: false,
                 clicked: false, down: false, focused: true, busy: false, ppp: 1., seed: 33,
@@ -4210,7 +4290,8 @@ mod motion_design_tests {
                 assert!(target.distance(s.plane_path(1.))<0.01);
                 for j in 0..=90 {
                     let pos = s.plane_path(j as f32/90.);
-                    assert!(pos.is_finite() && pos.y>=s.pl_top-0.01);
+                    assert!(pos.is_finite() && s.flight_room.unwrap().expand(0.01).contains(pos),
+                        "position {pos:?}, target {target:?}, step {j}");
                 }
             }
         }
@@ -4407,9 +4488,9 @@ mod continuity_tests {
             assert!(state.mode==Mode::Asleep && state.activity.sleeping() && state.pose.shut>0.95,"sleep lost on frame {n}");
             assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay>Duration::from_millis(400));
             let y = out.shapes.iter().find_map(|s| match &s.shape {
-                Shape::Rect(r) if r.fill==Color32::from_rgb(118,190,255) => {
-                    assert_eq!(r.round_to_pixels,Some(false));
-                    Some(r.rect.center().y)
+                Shape::Path(r) if r.fill==Color32::from_rgb(118,190,255) => {
+                    assert_eq!(r.points.len(),22);
+                    Some(Rect::from_points(&r.points).center().y)
                 }
                 _=>None,
             }).expect("missing blanket");

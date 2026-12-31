@@ -49,7 +49,7 @@ impl EditorUi {
         let id = self.phrase_id(i);
         let focus = ui.memory(|m| m.has_focus(id));
         let font = w::f(w::T_HEAD);
-        let rows = if ui.clip_rect().height() < 360. { 2 } else { 3 };
+        let rows = if ui.clip_rect().height() < 412. { 2 } else { 3 };
         let height = ui.fonts_mut(|f| f.row_height(&font)).ceil() * rows as f32 + 2.;
         let frame = egui::Frame::new()
             .fill(p.field)
@@ -78,7 +78,14 @@ impl EditorUi {
                 .inner
         });
         #[cfg(test)]
-        record(ui, "text", &text);
+        {
+            record(ui, "text", &text);
+            // TextEdit excludes the input's padding and stroke. Compare the
+            // visible edges of both controls, independently of the caret.
+            let mut field = text.clone();
+            field.rect = frame.outer_rect(text.rect);
+            record(ui, "phrase_field", &field);
+        }
         if inserted {
             // TextEdit surrenders focus on an outside click, including the release
             // on Add. Select the new placeholder only after handling that click.
@@ -111,6 +118,7 @@ impl EditorUi {
                 return true;
             }
             w::wrap(ui, p, crate::t("Перетащи файл SRT или VTT на шкалу времени."), w::T_HINT, true);
+            self.speaker_controls(ui, p);
             return false;
         };
         let count = self.e.subs.len();
@@ -157,6 +165,8 @@ impl EditorUi {
         }
         let i = self.visible_phrase().unwrap_or(i);
         self.phrase_input(ui, p, i, self.e.subs.len() > count);
+        self.speaker_choice(ui, p, i);
+        self.speaker_controls(ui, p);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             if self.subtitle_times(ui, p, i) {
@@ -193,6 +203,7 @@ impl EditorUi {
             if join.clicked() && enabled {
                 let nx = self.e.subs.remove(i + 1);
                 let ph = &mut self.e.subs[i];
+                if ph.speaker!=nx.speaker {ph.speaker=0;}
                 ph.text = format!("{} {}", ph.text, nx.text);
                 ph.t1 = nx.t1;
                 self.choose_phrase(i, false);
@@ -216,16 +227,22 @@ impl EditorUi {
         reveal
     }
 
-    pub(super) fn phrase_list(&mut self, ui: &mut Ui, p: &Pal, indices: &[usize], reveal: bool) {
+    pub(super) fn phrase_list(&mut self, ui: &mut Ui, p: &Pal, indices: &[usize], reveal: bool, top: f32) {
         if indices.is_empty() {
             return;
         }
         let selected = self.visible_phrase();
         let playing = self.e.sub_index_at(self.player.now_pos());
         let pitch = w::CTL_H + 3.;
-        let panel = ui.clip_rect().height();
-        // Keep complete rows under the full-size editor in a short inspector.
-        let limit = (panel - 270.).max(pitch * 2.);
+        // Measure from the start of this inspector, not the scroll viewport.
+        // Scrolling must not change its contents' height. Keep the next action
+        // whole and only offer the resize grip where a third row would fit.
+        let used = ui.cursor().top() - top;
+        let gap = ui.spacing().item_spacing.y;
+        let below = w::CTL_H + 2. * gap + 1. + 10. + 4.;
+        let room = ui.clip_rect().height() - used - below;
+        let grip = indices.len() > 4 && room >= 3. * pitch + 12. + gap;
+        let limit = (room - if grip { 12. + gap } else { 0. }).max(2. * pitch);
         let available = self.sub_list_h.min(limit);
         let rows = ((available / pitch).floor() as usize).max(2).min(indices.len());
         let height = rows as f32 * pitch - 3.;
@@ -282,8 +299,19 @@ impl EditorUi {
                         w::f(w::T_HINT),
                         if on { p.text } else { p.muted },
                     );
-                    let left = (time.right() + 10.).max(r.left() + 54.);
+                    let mut left = (time.right() + 10.).max(r.left() + 54.);
+                    if self.e.speaker_colors {
+                        let [red,green,blue]=paint::color(self.e.caption_color(ph.speaker));
+                        let color=Color32::from_rgb(red,green,blue);
+                        ui.painter().circle(pos2(left+4., r.center().y),4.,color,Stroke::new(1.,p.border));
+                        left+=16.;
+                    }
                     let visible = self.e.caption_text(ph);
+                    let hover=if self.e.speaker_colors {
+                        let n=ph.speaker;
+                        let name=if n==0 {crate::t("Общий цвет").to_owned()}else{crate::tf!("Голос {n}")};
+                        format!("{name} · {visible}")
+                    } else { visible.to_string() };
                     let mut job = egui::text::LayoutJob::simple_singleline(
                         visible.replace(['\r', '\n'], " "),
                         w::f(w::T_TEXT),
@@ -300,12 +328,12 @@ impl EditorUi {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             response.enabled(),
-                            crate::tf!("Фраза {} · {}", i + 1, visible),
+                            crate::tf!("Фраза {} · {}", i + 1, hover),
                         )
                     });
                     if response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(visible.as_ref())
+                        .on_hover_text(hover)
                         .clicked()
                     {
                         pick = Some(i);
@@ -316,7 +344,7 @@ impl EditorUi {
         if let Some(i) = pick {
             self.choose_phrase(i, true);
         }
-        if indices.len() > 4 {
+        if grip {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 12.), Sense::drag());
             let hot = resp.hovered() || resp.dragged();
             ui.painter().rect_filled(
@@ -362,7 +390,7 @@ mod tests {
             ed.e.subs = (0..count)
                 .map(|i| {
                     let t0 = 3.1 + 3. * i as f64;
-                    Phrase { t0, t1: t0 + 1.15, text: format!("Реплика {}", i + 1) }
+                    Phrase { speaker: 0, t0, t1: t0 + 1.15, text: format!("Реплика {}", i + 1) }
                 })
                 .collect();
             ed.sub_sel = (count > 0).then_some(0);
@@ -418,6 +446,67 @@ mod tests {
         fn click(&mut self, name: &str) {
             self.click_and_release(name);
             self.settle();
+        }
+    }
+
+    #[test]
+    fn gate31_model_picker_starts_whole_or_below_the_inspector() {
+        for (height, colors) in [(394., true), (420., false), (478., true), (510., false)] {
+            let mut panel = Panel::new("ny_dark", 280., height, 3);
+            panel.ed.e.has_audio = true;
+            panel.ed.e.speaker_colors = colors;
+            panel.settle();
+            panel.visible("transcribe");
+            let id = egui::Id::unique("caption_probe").with("model_picker");
+            let (r, clip) = panel.ed.ctx.data(|d| d.get_temp::<(Rect, Rect)>(id)).unwrap();
+            assert!(r.top() >= clip.bottom() || clip.expand(1.).contains_rect(r),
+                "model picker {r:?} cut by {clip:?}, panel {height}, voices {colors}");
+        }
+    }
+
+    #[test]
+    fn gate31_short_inspector_keeps_transcription_action_whole() {
+        for height in [374., 384., 404., 412., 445., 510.] {
+            let mut panel = Panel::new("ny_dark", 262., height, 12);
+            panel.ed.e.has_audio = true;
+            panel.ed.e.speaker_colors = true;
+            panel.settle();
+            panel.visible("selected");
+            let action = panel.visible("transcribe");
+            assert!(action.bottom() + 2. <= height, "{height}: {action:?}");
+        }
+    }
+
+    #[test]
+    fn gate31_voice_toggle_and_manual_choice_fit_and_support_undo() {
+        for theme in ["light", "ny_dark", "glass_light", "dark"] {
+            for (width, height) in [(262., 338.), (295., 510.)] {
+                let mut panel = Panel::new(theme, width, height, 12);
+                panel.ed.e.has_audio = true;
+                panel.ed.e.subs[0].speaker = 2;
+                panel.settle();
+                let text = panel.visible("text");
+                let toggle = panel.visible("voice_toggle");
+                assert!(text.bottom() < toggle.top());
+                assert!(!panel.ed.e.speaker_colors);
+                panel.click_and_release("voice_toggle");
+                panel.settle();
+                assert!(panel.ed.e.speaker_colors);
+                let choice = panel.visible("voice_choice");
+                let setup = panel.visible("voice_auto");
+                assert!(toggle.right() < choice.left());
+                assert!((toggle.center().y - choice.center().y).abs() <= 1.);
+                assert!(setup.top() > choice.bottom());
+                let field = panel.visible("phrase_field");
+                assert!((choice.right() - field.right()).abs() <= 1.,
+                    "{theme} {width} {height}: choice {choice:?}, field {field:?}");
+                assert!(panel.visible("selected").top() > setup.bottom());
+                panel.ed.undo_step();
+                assert!(!panel.ed.e.speaker_colors);
+                assert_eq!(panel.ed.e.subs[0].speaker, 2);
+                panel.ed.redo_step();
+                assert!(panel.ed.e.speaker_colors && panel.ed.e.subs[0].speaker == 2);
+            }
         }
     }
 

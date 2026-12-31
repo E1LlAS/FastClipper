@@ -309,6 +309,20 @@ impl Player {
         self.volume.store(v.clamp(0.0, 3.0).to_bits(), Ordering::Relaxed);
     }
 
+    /// The ffplay fallback cannot change its gain in-place. Restart at the
+    /// current clock once the user releases the slider (mute immediately).
+    pub(crate) fn set_preview_volume(&mut self, value: f32, commit: bool) {
+        self.set_volume(value);
+        if self.spare.is_some() && (commit || value == 0.) {
+            if self.playing {
+                let at = self.now_pos();
+                self.play(at, self.end);
+            } else {
+                self.stop();
+            }
+        }
+    }
+
     pub fn sound_edits(&mut self, start: f64, edits: &[crate::edit::Range]) {
         if self.range_start == start && self.sound_edits == edits { return; }
         self.range_start = start;

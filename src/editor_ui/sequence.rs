@@ -811,7 +811,7 @@ mod tests {
             (12., 15., "third"),
             (15.98, 17.48, "manual"),
             (21., 23., "outside"),
-        ].into_iter().map(|(t0,t1,text)|crate::subs::Phrase{t0,t1,text:text.into()}).collect();
+        ].into_iter().map(|(t0,t1,text)|crate::subs::Phrase{speaker: 0, t0,t1,text:text.into()}).collect();
         let line = Line::new(&edit, id, 11.);
         (edit, line)
     }
@@ -1008,7 +1008,7 @@ mod tests {
     #[test]
     fn insertion_splits_a_crossing_caption_and_never_extends_it_over_new_footage() {
         let (mut edit, mut line) = caption_fixture();
-        edit.subs = vec![crate::subs::Phrase {t0:9., t1:14., text:"a".into()}];
+        edit.subs = vec![crate::subs::Phrase {speaker: 0, t0:9., t1:14., text:"a".into()}];
         let mut added = line.parts[0].clone();
         added.len = frame(7.);
         added.old = None;
@@ -1021,7 +1021,7 @@ mod tests {
     #[test]
     fn caption_times_follow_reordered_trimmed_sections_and_clip_at_edges() {
         let (mut edit, mut line) = caption_fixture();
-        edit.subs = vec![crate::subs::Phrase{t0:2.,t1:4.,text:"left".into()},crate::subs::Phrase{t0:17.,t1:22.,text:"right".into()}];
+        edit.subs = vec![crate::subs::Phrase{speaker: 0, t0:2.,t1:4.,text:"left".into()},crate::subs::Phrase{speaker: 0, t0:17.,t1:22.,text:"right".into()}];
         line.split();
         line.reorder(0);
         remap(&mut edit, &line);
@@ -1073,6 +1073,7 @@ mod tests {
     fn plate_styles_roundtrip_and_resize() {
         let mut e = Edit::default();
         let ph = Phrase {
+            speaker: 0,
             t0: 0.,
             t1: 2.,
             text: "Клип".into(),
@@ -1136,6 +1137,7 @@ mod tests {
         e.a = 0.;
         e.b = 2.;
         e.subs.push(Phrase {
+            speaker: 0,
             t0: 0.6,
             t1: 1.6,
             text: "Тест".into(),

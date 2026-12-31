@@ -19,6 +19,33 @@ pub(super) fn editor() -> EditorUi {
 }
 
 #[test]
+fn gate31_close_cannot_drop_active_transcription() {
+    let mut ed = editor();
+    ed.sub_busy = true;
+    assert!(!ed.prepare_close(), "a pending transcript would be discarded");
+    assert!(!ed.sub_stop.load(Ordering::Relaxed));
+    ed.cancel_recognition();
+    assert!(ed.prepare_close());
+}
+
+#[test]
+fn gate31_layout_note_belongs_to_the_current_clip_and_crop() {
+    let mut ed = editor();
+    ed.e.path = "portrait.mp4".into();
+    ed.e.mode = "frame".into();
+    ed.e.size = (1080, 1920);
+    let note = crate::t("Вертикальный ролик открыт в исходных пропорциях.");
+    assert!(ed.is_layout_status(note));
+    assert!(!ed.stale_layout_status(note));
+    ed.e.size = (1920, 1080);
+    assert!(ed.stale_layout_status(note));
+    assert!(!ed.stale_layout_status("Проверяю исходник…"));
+    ed.report_layout("Камера");
+    ed.e.path = "other.mp4".into();
+    assert!(ed.stale_layout_status("Камера"));
+}
+
+#[test]
 fn disabled_or_uncertain_camera_search_keeps_one_view_without_stale_messages() {
     let mut ed = editor();
     let path = "test-no-camera";
@@ -414,6 +441,7 @@ fn recheck_updates_signal_times_without_changing_captions() {
     ed.e.words = vec![word(11.)];
     ed.e.speech_origin = SpeechOrigin::capture(&ed.e);
     ed.e.subs = vec![Phrase {
+        speaker: 0,
         t0: 11.,
         t1: 12.8,
         text: "Моя фраза".into(),
@@ -480,6 +508,7 @@ fn recognition_does_not_cross_voice_trim_source_or_manual_edits() {
     }];
     ed.e.speech_origin = SpeechOrigin::capture(&ed.e);
     ed.e.subs = vec![Phrase {
+        speaker: 0,
         t0: 11.,
         t1: 12.,
         text: "Ручная фраза".into(),

@@ -25,65 +25,75 @@ impl Engine {
         resume: Option<Resume>,
     ) {
         self.start(move |e| {
-            #[cfg(fc_creator)]
-            if let Err(message) = source.check_import() {
-                e.log(message);
-                e.emit(Event::Notice(Notice::Error(message.into())));
-                return;
-            }
-            if let Some(seconds) = part_seconds {
-                e.slice_recording(source, &cfg, seconds);
-                return;
-            }
-            let mut report = ClipReport::new(Destination::for_source(&source));
-            let began = Instant::now();
-            let work = store::tmp_dir()
-                .join("recording")
-                .join(format!("{:032x}", rand::random::<u128>()));
-            let outcome = (|| -> Result<usize, String> {
-                std::fs::create_dir_all(&work).map_err(|why| store::disk_hint(&why))?;
-                let continuing = resume.is_some();
-                let mut cp = checkpoint::Checkpoint::begin(&source, &cfg, track, resume)?;
-                if continuing {
-                    e.log(crate::t("Продолжаю разбор записи с сохранённого этапа."));
-                }
-                let before = cp.count();
-                let result = match &source {
-                    RecordingSource::Twitch(id) => recording::vod(&e, id, &cfg, &mut cp, &work),
-                    RecordingSource::YouTube(url) => recording::youtube(&e, url, &cfg, &mut cp, &work),
-                    RecordingSource::FileOrUrl(path) => {
-                        recording::movie(&e, path, &cfg, track, &mut cp, &work)
-                    }
-                };
-                // A resumed analysis can already own clips from an earlier run.
-                report.saved = cp.count().saturating_sub(before);
-                let count = result?;
-                if e.stopped() {
-                    return Err("остановлено".into());
-                }
-                cp.complete()?;
-                Ok(count)
-            })();
-            let _ = std::fs::remove_dir_all(&work);
-            match &outcome {
-                Ok(count) => {
-                    e.log(crate::tf!("Разбор завершён. Сохранено клипов: {count}."));
-                    crate::logo::milestones::analyzed(began.elapsed());
-                }
-                Err(_) if e.stopped() => {
-                    if checkpoint::find(&source).is_some() {
-                        e.log(crate::t("Разбор остановлен. Открой эту запись и нажми «Продолжить разбор»."));
-                    }
-                }
-                Err(reason) => {
-                    e.log(crate::tf!("Не удалось завершить разбор. {reason}"));
-                }
-            }
-            report.finish(&e, outcome.map(|_| ()));
+            let report = e.run_recording(source, cfg, part_seconds, track, resume);
+            e.emit(Event::ClipJobFinished(report));
         });
     }
 
+    pub(super) fn run_recording(&self, source: RecordingSource, cfg: store::Config,
+        part_seconds: Option<u32>, track: Option<usize>, resume: Option<Resume>) -> ClipReport {
+        let e = self;
+        #[cfg(fc_creator)]
+        if let Err(message) = source.check_import() {
+            e.log(message);
+            return ClipReport::new(Destination::for_source(&source)).resolved(e, Err(message.into()));
+        }
+        if let Some(seconds) = part_seconds {
+            return self.slice_report(source, &cfg, seconds);
+        }
+        let mut report = ClipReport::new(Destination::for_source(&source));
+        let began = Instant::now();
+        let work = store::tmp_dir()
+            .join("recording")
+            .join(format!("{:032x}", rand::random::<u128>()));
+        let outcome = (|| -> Result<usize, String> {
+            std::fs::create_dir_all(&work).map_err(|why| store::disk_hint(&why))?;
+            let continuing = resume.is_some();
+            let mut cp = checkpoint::Checkpoint::begin(&source, &cfg, track, resume)?;
+            if continuing {
+                e.log(crate::t("Продолжаю разбор записи с сохранённого этапа."));
+            }
+            let before = cp.count();
+            let result = match &source {
+                RecordingSource::Twitch(id) => recording::vod(e, id, &cfg, &mut cp, &work),
+                RecordingSource::YouTube(url) => recording::youtube(e, url, &cfg, &mut cp, &work),
+                RecordingSource::FileOrUrl(path) => {
+                    recording::movie(e, path, &cfg, track, &mut cp, &work)
+                }
+            };
+            // A resumed analysis can already own clips from an earlier run.
+            report.saved = cp.count().saturating_sub(before);
+            let count = result?;
+            if e.stopped() {
+                return Err("остановлено".into());
+            }
+            cp.complete()?;
+            Ok(count)
+        })();
+        let _ = std::fs::remove_dir_all(&work);
+        match &outcome {
+            Ok(count) => {
+                e.log(crate::tf!("Разбор завершён. Сохранено клипов: {count}."));
+                crate::logo::milestones::analyzed(began.elapsed());
+            }
+            Err(_) if e.stopped() => {
+                if checkpoint::find(&source).is_some() {
+                    e.log(crate::t("Разбор остановлен. Открой эту запись и нажми «Продолжить разбор»."));
+                }
+            }
+            Err(reason) => {
+                e.log(crate::tf!("Не удалось завершить разбор. {reason}"));
+            }
+        }
+        report.resolved(e, outcome.map(|_| ()))
+    }
+
     pub(crate) fn slice_recording(&self, source: RecordingSource, cfg: &store::Config, seconds: u32) {
+        let report = self.slice_report(source, cfg, seconds);
+        self.emit(Event::ClipJobFinished(report));
+    }
+
+    fn slice_report(&self, source: RecordingSource, cfg: &store::Config, seconds: u32) -> ClipReport {
         let mut report = ClipReport::new(Destination::for_source(&source));
         let batch = format!("{:016x}", rand::random::<u64>());
         let work = store::tmp_dir().join("slice").join(&batch);
@@ -98,7 +108,7 @@ impl Engine {
             self.log(err);
         }
         let _ = std::fs::remove_dir_all(&work);
-        report.finish(self, result);
+        report.resolved(self, result)
     }
 
     fn report_slice_error(&self, report: &mut ClipReport, detail: String) {

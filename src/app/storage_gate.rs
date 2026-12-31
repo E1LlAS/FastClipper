@@ -7,6 +7,8 @@ impl App {
         self.busy
             || self.eng.is_busy()
             || self.eng.exports.is_busy()
+            || self.quick_review_active()
+            || self.export_panel.recordings.blocks_exit()
             || self.eng.exports.active_count() > 0
             || self.editor.background_jobs_active()
             || self.eng.reviews.snapshot().running
@@ -40,6 +42,7 @@ impl App {
         }
         self.check_media_references()?;
         let mut paths = self.eng.exports.try_protected_paths()?;
+        paths.extend(self.export_panel.recordings.local_files());
         {
             let state = self
                 .store
@@ -132,6 +135,55 @@ impl App {
         }
     }
 
+    // A minimized or fully covered eframe window can receive a native close
+    // without an App::ui pass. Use the same save and cancellation gates there.
+    pub(crate) fn background_jobs(&mut self, ctx: &egui::Context) {
+        self.editor.poll_transcription();
+        self.editor.poll_voice_draft();
+        let (hidden, closing) = ctx.input(|i| {
+            (i.viewport().visible() == Some(false), i.viewport().close_requested())
+        });
+        if !hidden {
+            return;
+        }
+        if closing || self.closing_after_jobs() {
+            if !self.handle_exit(ctx, closing) && closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.request_repaint();
+            }
+            return;
+        }
+        self.poll_minimized_recordings(ctx);
+    }
+
+    /// Return true only on the native close pass that has sealed the draft.
+    pub(crate) fn handle_exit(&mut self, ctx: &egui::Context, closing: bool) -> bool {
+        self.editor.stop_batch_preview();
+        let blocked = if !self.finish_auxiliary_jobs(ctx)
+            || self.editor.batch_running()
+            || self.notice_recording_before_exit()
+        {
+            true
+        } else if self.editor.is_exporting() || self.eng.exports.is_busy() {
+            self.notice_export_before_exit();
+            true
+        } else {
+            self.update_blocks_shutdown()
+                || !self.editor.prepare_close()
+                || !self.allow_preferences_exit(ctx)
+                || !self.seal_obs_exit(ctx)
+        };
+        if blocked {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if closing {
+            self.editor.seal_exit();
+            return true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        false
+    }
+
     pub(crate) fn closing_after_jobs(&self) -> bool {
         self.draining_auxiliary
     }
@@ -143,8 +195,15 @@ impl App {
             self.say_hint(crate::t("Завершаю сохранение повтора и настроек OBS перед выходом…"));
         }
         let importing = self.poll_desktop_import();
+        let speech = self.editor.poll_transcription();
+        let voices = self.editor.poll_voice_close();
+        if speech && !self.draining_auxiliary {
+            self.say_hint(crate::t("Завершаю распознавание речи перед выходом. Чтобы прервать, нажми «Остановить» в «Субтитрах»."));
+        } else if voices && !self.draining_auxiliary {
+            self.say_hint(crate::t("Завершаю распознавание голосов перед выходом…"));
+        }
         self.draining_auxiliary =
-            importing || saving_obs || !activity || self.storage_panel.active() || self.drops.preparing();
+            speech || voices || importing || saving_obs || !activity || self.storage_panel.active() || self.drops.preparing();
         if self.draining_auxiliary {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }

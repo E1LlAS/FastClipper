@@ -241,6 +241,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Downloads the pinned Qwen package in a disposable FC_TEST_PACKAGES profile only"]
+    fn install_review_model_in_empty_windows_profile() {
+        let base = PathBuf::from(std::env::var_os("FC_TEST_PACKAGES").unwrap());
+        assert!(base.is_absolute() && base.join("synthetic-only.flag").is_file());
+        assert!(std::env::var_os("FC_TEST").is_some());
+        assert_eq!(store::app_dir(), base.join("profile"));
+        let tools = store::tools_dir();
+        let package = dir(&tools, QWEN);
+        assert!(package.starts_with(base.join("profile")) && !package.exists());
+        // This scenario exercises the bundled model, with no external Ollama.
+        drop(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 11434))
+            .expect("Use a test host without another Ollama instance"));
+        let stop = AtomicBool::new(false);
+        let last = std::cell::RefCell::new(String::new());
+        install(&tools, QWEN, &stop, &|message| {
+            last.replace(message);
+        })
+        .unwrap_or_else(|e| panic!("Qwen at {}: {e}", last.borrow()));
+        assert_eq!(installed(&tools, QWEN), Some(bytes(QWEN)));
+        verify_installed(&tools, QWEN, &stop).unwrap();
+        install(&tools, QWEN, &stop, &|message| {
+            assert_eq!(message, crate::t("Проверяю SHA-256"));
+        })
+        .unwrap();
+    }
+
+    #[test]
     #[ignore = "Explicit download test. Requires a disposable profile with FC_TEST_PACKAGES set."]
     fn install_in_empty_windows_profile() {
         let base = PathBuf::from(std::env::var_os("FC_TEST_PACKAGES").unwrap());

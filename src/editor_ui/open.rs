@@ -15,6 +15,13 @@ impl EditorUi {
         if !media.is_current() || (!media.chosen && self.editor_path(c) != Some(media.path())) {
             return Err(crate::t("Исходник изменился во время проверки. Открой его снова.").into());
         }
+        if self.poll_transcription() {
+            return Err(crate::t("Дождись распознавания речи или останови его в субтитрах перед сменой клипа.").into());
+        }
+        self.poll_speakers();
+        if self.speaker_job.is_some() {
+            return Err(crate::t("Дождись распознавания голосов или останови его в субтитрах перед сменой клипа.").into());
+        }
         // If the current editor still has unsaved work, capture its original
         // proof before admitting any other source for the same clip ID.
         self.remember_draft(true);
@@ -300,10 +307,7 @@ impl EditorUi {
         if let Some(n) = note {
             return Ok(Some(n));
         }
-        Ok(
-            (self.e.mode == "frame" && self.e.size.1 > self.e.size.0 && self.e.crop.is_none())
-                .then(|| crate::t("Вертикальный ролик открыт в исходных пропорциях.").into()),
-        )
+        Ok(self.portrait_at_original_size().then(|| Self::portrait_hint().into()))
     }
 
     /// Prepare a selection without changing the open project or its tabs.
