@@ -49,6 +49,8 @@
 
 <p><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="100%" alt="Субтитры в вертикальном превью. Справа можно исправить реплику и время её показа."></a></p>
 
+<p align="center">И ещо многа многа всево...</p>
+
 <hr>
 
 <p align="center">

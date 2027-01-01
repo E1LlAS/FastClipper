@@ -49,6 +49,8 @@
 
 <p><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="100%" alt="A vertical preview with captions next to controls for editing the words and timing."></a></p>
 
+<p align="center">And lots n lots more...</p>
+
 <hr>
 
 <p align="center">
