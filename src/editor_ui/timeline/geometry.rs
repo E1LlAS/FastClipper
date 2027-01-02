@@ -59,6 +59,7 @@ type Span = (f32, f32);
 pub(super) struct Bars {
     pub audio: Vec<Span>,
     pub texts: Vec<Span>,
+    chat_groups: Vec<bool>,
     pub blurs: Vec<Span>,
     pub subtitles: Vec<Span>,
     pub banners: Vec<Span>,
@@ -69,6 +70,12 @@ pub(super) struct Bars {
     pub selected_blur: Option<usize>,
     pub selected_sub: Option<usize>,
     pub selected_range: Option<usize>,
+}
+
+impl Bars {
+    pub(super) fn is_chat(&self, kind: Lane, i: usize) -> bool {
+        kind == Lane::Text && self.chat_groups.get(i).copied().unwrap_or(false)
+    }
 }
 
 impl EditorUi {
@@ -142,6 +149,7 @@ impl EditorUi {
         Bars {
             audio,
             texts,
+            chat_groups: self.e.texts.iter().map(|t| t.chat.is_some()).collect(),
             blurs,
             subtitles,
             banners,
@@ -256,6 +264,8 @@ impl Frame {
                     rr,
                 )
             {
+                // A chat's boundaries come from its messages, not resize grips.
+                let mode = if b.is_chat(row.kind, i) { 0 } else { mode };
                 return Some((row.kind, i, mode));
             }
         }

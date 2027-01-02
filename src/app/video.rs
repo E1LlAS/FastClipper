@@ -58,6 +58,7 @@ pub(super) struct State {
     pub(super) input: String,
     pub(super) results: bool,
     pub(super) source: Filter,
+    focus_input: bool,
     error: Option<&'static str>,
     entry: Entry,
 }
@@ -229,6 +230,9 @@ fn classify(input: &str) -> Entry {
         if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
             return Entry::Invalid(crate::t("Подходит ссылка на видео по HTTP или HTTPS."));
         }
+        if crate::channel_filter::blocked(url.as_str()) {
+            return Entry::Invalid(crate::channel_filter::message());
+        }
         let host = url.host_str().unwrap_or("");
         if domain(host, "t.me") || domain(host, "telegram.me") {
             return Entry::Invalid(crate::t("Скачай видео в Telegram и открой его через «Выбрать файл»."));
@@ -275,6 +279,15 @@ fn video_input_row(
 }
 
 impl App {
+    pub(super) fn open_video_source(&mut self, pick_file: bool, now: f64) {
+        self.go_tab(VIDEO_TAB, now);
+        if self.tab == VIDEO_TAB {
+            self.cinema.visible = false;
+            self.desk.pick = pick_file;
+            self.video.focus_input = !pick_file;
+        }
+    }
+
     pub(super) fn show_video_clips(&mut self, kind: usize) {
         self.cinema.visible = false;
         self.video.results = false;
@@ -282,6 +295,11 @@ impl App {
         self.video.error = None;
         self.lists[VIDEO_LIST].kind = kind;
         self.lists[VIDEO_LIST].search.clear();
+    }
+
+    fn can_return_to_search(&self) -> bool {
+        matches!(self.video.entry, Entry::Query)
+            && self.youtube.can_resume_search(self.video.input.trim().trim_matches('"'), self.video.results)
     }
 
     pub(super) fn submit_video(&mut self, ctx: &egui::Context) {
@@ -336,6 +354,9 @@ impl App {
                     self.submit_video(ctx);
                 } else if cfg!(fc_creator) {
                     self.video.error = Some(crate::t("Вставь прямую ссылку с поддерживаемой площадки или выбери файл с компьютера."));
+                } else if self.can_return_to_search() {
+                    // Keep the selected row, thumbnails and scroll ID when returning.
+                    self.video.results = true;
                 } else if !self.youtube.loading {
                     self.video.results = true;
                     self.youtube.lookup(text, ctx);
@@ -348,15 +369,18 @@ impl App {
         let (mut go, mut file, mut clear) = (false, false, false);
         let mut pick = std::mem::take(&mut self.desk.pick);
         let text = !self.video.input.is_empty();
+        let resume = self.can_return_to_search();
         let action = if crate::cinema::catalog::title_link(&self.video.input).is_some() {
             "Открыть в кинотеке"
         } else {
             match &self.video.entry {
+                Entry::Query if resume => "К результатам",
                 Entry::Empty | Entry::Query if self.youtube.loading => "Ищу…",
                 Entry::Empty | Entry::Query if cfg!(fc_creator) => "Открыть",
                 Entry::Empty => "Открыть",
                 Entry::StreamLink(target) => target.label(),
                 Entry::Vod(_) => "Открыть запись",
+                Entry::Query if self.video.results => "Повторить поиск",
                 Entry::Query => "Найти на YouTube",
                 Entry::YouTube(_) if self.youtube.loading => "Проверяю…",
                 Entry::YouTube(_) if self.youtube.error.is_some() => "Повторить",
@@ -364,8 +388,8 @@ impl App {
                 _ => "Разобрать видео",
             }
         };
-        let enabled =
-            !self.youtube.loading && !matches!(self.video.entry, Entry::Empty | Entry::Invalid(_));
+        let enabled = resume
+            || (!self.youtube.loading && !matches!(self.video.entry, Entry::Empty | Entry::Invalid(_)));
         let hint = if cfg!(fc_creator) {
             crate::t("Ссылка на видео или путь к файлу")
         } else if ui.available_width() < 740. {
@@ -386,6 +410,9 @@ impl App {
                 clear = w::clear_button(ui, p, crate::t("Очистить поле и закрыть результаты")).clicked();
             }
         });
+        if std::mem::take(&mut self.video.focus_input) {
+            r.request_focus();
+        }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if clear {
             self.video.input.clear();
@@ -552,6 +579,65 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_reveal_the_actual_target_after_a_tab_switch() {
+        isolated_app(|mut app, _| {
+            app.go_tab(2, 1.);
+            assert!(app.streamers_in_drawer(1024.));
+            assert!(!app.streamers_in_drawer(1360.));
+            app.desk.focus = true;
+            app.reveal_requested_channel_field(false, app.streamers_in_drawer(1024.));
+            assert!(app.compact_streamers_open && app.desk.focus);
+            app.compact_streamers_open = false;
+            app.set_cfg(|c| c.streamers_collapsed = true);
+            app.reveal_requested_channel_field(false, app.streamers_in_drawer(1360.));
+            assert!(!app.cfg(|c| c.streamers_collapsed));
+            app.cinema.visible = true;
+            app.open_video_source(true, 2.);
+            assert_eq!(app.tab, VIDEO_TAB);
+            assert!(!app.cinema.visible && app.desk.pick && !app.video.focus_input);
+            app.go_tab(2, 3.);
+            app.cinema.visible = true;
+            app.open_video_source(false, 4.);
+            assert!(!app.cinema.visible && !app.desk.pick && app.video.focus_input);
+        });
+    }
+
+    #[test]
+    fn blocklist_app_errors_preserve_input_and_never_schedule_work() {
+        isolated_app(assert_unavailable);
+    }
+
+    fn assert_unavailable(mut app: App, ctx: egui::Context) {
+        let initial = app.cfg(|c| c.streamers.len());
+        for lang in [crate::i18n::Language::Ru, crate::i18n::Language::En] {
+            crate::i18n::set(lang);
+            let error = crate::channel_filter::message();
+            for login in ["whylollycry", "EnZZai@kick", "yt:@Whylollycry"] {
+                app.status.clear();
+                app.add_streamer(login.into());
+                assert_eq!(app.status, error);
+                app.status.clear();
+                app.open_live_player(login);
+                assert_eq!(app.status, error);
+                assert!(app.live_player.is_none());
+            }
+            for link in ["https://twitch.tv/ENZZAI", "https://kick.com/whylollycry", "https://youtube.com/@enzzai"] {
+                app.status.clear();
+                app.clip_link = link.into();
+                assert!(!app.submit_target(&ctx, link_input::target(link).unwrap(), true));
+                assert_eq!(app.clip_link, link);
+                assert_eq!(app.status, error);
+                app.video.set_input(link.to_owned());
+                app.submit_video(&ctx);
+                assert_eq!(app.video.error, Some(error));
+            }
+        }
+        assert!(!app.eng.is_busy() && app.live_dialogs.is_empty());
+        assert_eq!(app.cfg(|c| c.streamers.len()), initial);
+        assert!(app.eng.watchers.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn video_input_keeps_focus_when_results_open_and_close() {

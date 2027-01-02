@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
+    Unavailable,
     Clip(String),
     Recording(String),
     Channel(String),
@@ -13,6 +14,7 @@ pub(super) enum Target {
 impl Target {
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::Unavailable => "Открыть",
             Self::Clip(_) => "Скачать клип",
             Self::Recording(_) => "Открыть запись",
             Self::Channel(_) => "Добавить канал",
@@ -22,6 +24,7 @@ impl Target {
 
     fn hint(&self) -> &'static str {
         crate::t(match self {
+            Self::Unavailable => crate::channel_filter::message(),
             Self::Clip(_) => "Скачать видео и добавить в «Исходные»",
             Self::Recording(_) => "Открыть запись по ссылке для разбора",
             Self::Channel(_) => "Сначала проверим канал. Автоклипы включатся после подтверждения настроек.",
@@ -118,6 +121,9 @@ pub(super) fn target(text: &str) -> Option<Target> {
     if path.is_empty() {
         return None;
     }
+    if crate::channel_filter::blocked(normalized) {
+        return Some(Target::Unavailable);
+    }
     match host {
         "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "clips.twitch.tv" | "kick.com"
         | "www.kick.com" => {
@@ -186,6 +192,14 @@ pub(super) fn target(text: &str) -> Option<Target> {
 }
 
 pub(super) const LINK_HINT: &str = "Вставь ссылку на видео YouTube, клип, запись или канал";
+pub(super) const CLIP_PANEL: &str = "show_clip_import_url";
+pub(super) const RECORDING_PANEL: &str = "show_recording_import_url";
+
+pub(super) struct PendingClip {
+    slug: String,
+    link: String,
+    recordings: bool,
+}
 
 pub(super) fn link_placeholder(ui: &Ui, action: &str) -> &'static str {
     let room = ui.available_width() - w::button_width(ui, action) - ui.spacing().item_spacing.x - 24.;
@@ -197,6 +211,35 @@ pub(super) fn link_placeholder(ui: &Ui, action: &str) -> &'static str {
 }
 
 impl App {
+    fn remember_clip_link(&mut self, slug: &str) {
+        let recordings = self.tab == 2;
+        // The Video tab keeps its own input, including direct links and retries.
+        self.pending_clip_link = (self.tab != VIDEO_TAB).then(|| PendingClip {
+            slug: slug.to_owned(),
+            link: if recordings { self.vod_url.clone() } else { self.clip_link.clone() },
+            recordings,
+        });
+    }
+
+    // Busy and ClipAdded are shared by several workers. Only a committed clip
+    // with the requested slug may consume the original, still unchanged field.
+    pub(super) fn finish_clip_link(&mut self) {
+        let Some(pending) = self.pending_clip_link.take() else { return };
+        let (link, target, panel) = if pending.recordings {
+            (&mut self.vod_url, &mut self.vod_target, RECORDING_PANEL)
+        } else {
+            (&mut self.clip_link, &mut self.clip_target, CLIP_PANEL)
+        };
+        if *link == pending.link
+            && self.store.lock().unwrap().clips.iter().any(|c| c.slug == pending.slug)
+        {
+            link.clear();
+            *target = None;
+            self.editor.ctx().data_mut(|d| d.insert_temp(Id::unique(panel), false));
+        }
+    }
+
+    // True means the caller can clear its input immediately.
     pub(super) fn submit_target(
         &mut self,
         ctx: &egui::Context,
@@ -210,7 +253,35 @@ impl App {
             return false;
         }
         match target {
+            Target::Unavailable => {
+                self.say_err(crate::channel_filter::message());
+                return false;
+            }
             Target::Clip(slug) => {
+                let existing = self.store.lock().unwrap().clips.iter().find(|c| c.slug == slug).cloned();
+                if let Some(clip) = existing.as_ref().filter(|c| self.editor.editor_path(c).is_some()) {
+                    self.go_tab(0, self.now());
+                    self.reveal_existing_clip(clip);
+                    self.say_hint(crate::t("Этот клип уже в списке."));
+                    return true;
+                }
+                if !self.video_tools.available() {
+                    if self.video_tools.missing() {
+                        self.video_tools_hint(if existing.is_some() {
+                            crate::t("Файл клипа не найден. Для восстановления нужен FFmpeg.")
+                        } else {
+                            crate::t("Чтобы скачать клип, нужен FFmpeg. Ссылка останется в поле.")
+                        });
+                    } else {
+                        self.say_hint(crate::t("Проверяю FFmpeg…"));
+                    }
+                    return false;
+                }
+                if let Some(clip) = existing {
+                    self.open_editor(Some(clip), self.now());
+                    return false;
+                }
+                self.remember_clip_link(&slug);
                 self.go_tab(0, self.now());
                 self.eng.add_twitch_clip(slug);
                 if !library || self.lists[0].kind != ALL {
@@ -218,6 +289,7 @@ impl App {
                 }
                 self.lists[0].search.clear();
                 self.say(crate::t("Скачиваю клип в «Исходные»…"));
+                return false;
             }
             Target::Recording(id) => self.start_vod(id),
             Target::Channel(login) => self.add_streamer(login),
@@ -292,6 +364,93 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_link_checks_tools_before_download_and_distinguishes_local_and_missing_copies() {
+        isolated_app(|mut app, ctx| {
+            let link = "https://clips.twitch.tv/FunnySlug-abc123";
+            let slug = "FunnySlug-abc123";
+            app.go_tab(2, 1.);
+            app.vod_url = link.into();
+            app.vod_target = target(link);
+            app.lists[0].search = "round".into();
+            app.lists[0].kind = DRAFT;
+            app.video_tools = Default::default();
+            assert!(!app.submit_target(&ctx, target(link).unwrap(), false));
+            assert_eq!(app.status, crate::t("Проверяю FFmpeg…"));
+            app.video_tools = video_tools::VideoTools::missing_for_test();
+            assert!(!app.submit_target(&ctx, target(link).unwrap(), false));
+            assert!(matches!(app.toast.as_ref().and_then(|t| t.action.as_ref()), Some(ToastAction::VideoTools)));
+            assert_eq!((app.tab, app.lists[0].kind, app.lists[0].search.as_str()), (2, DRAFT, "round"));
+            assert_eq!(app.vod_url, link);
+            assert_eq!(app.vod_target, target(link));
+            assert!(!app.eng.is_busy() && app.pending_clip_link.is_none());
+
+            let path = store::app_dir().join("downloaded.mp4");
+            app.store.lock().unwrap().clips.push(Clip {
+                id: "local".into(), slug: slug.into(), source: "Клип зрителей".into(),
+                title: "Турнир".into(),
+                src: path.to_string_lossy().into_owned(), ..Default::default()
+            });
+            assert!(!app.submit_target(&ctx, target(link).unwrap(), false));
+            assert_eq!(app.status, crate::t("Файл клипа не найден. Для восстановления нужен FFmpeg."));
+            assert!(app.restore.is_none() && !app.eng.is_busy());
+            std::fs::create_dir_all(store::app_dir()).unwrap();
+            std::fs::write(&path, b"local fixture").unwrap();
+            assert!(app.submit_target(&ctx, target(link).unwrap(), false));
+            assert_eq!(app.status, crate::t("Этот клип уже в списке."));
+            assert!(app.lists[0].sel.contains("local") && !app.eng.is_busy());
+            assert!(app.lists[0].search.is_empty() && app.lists[0].reveal.is_some());
+            app.lists[0].search = "турнир".into();
+            assert!(app.submit_target(&ctx, target(link).unwrap(), true));
+            assert_eq!(app.lists[0].search, "турнир");
+            assert!(app.visible(0).iter().any(|c| c.id == "local"));
+        });
+    }
+
+    #[test]
+    fn clip_completion_only_consumes_the_unchanged_submitted_field_after_publication() {
+        isolated_app(|mut app, _| {
+            let link = "https://clips.twitch.tv/FunnySlug-abc123";
+            let next = "https://twitch.tv/another_channel";
+            let slug = "FunnySlug-abc123";
+            app.go_tab(0, 1.);
+            app.clip_link = link.into();
+            app.clip_target = target(link);
+            app.remember_clip_link(slug);
+            app.finish_clip_link();
+            assert_eq!(app.clip_link, link, "failed download stays editable");
+            app.remember_clip_link(slug);
+            app.clip_link = next.into();
+            app.clip_target = target(next);
+            app.store.lock().unwrap().clips.push(Clip { slug: slug.into(), ..Default::default() });
+            app.finish_clip_link();
+            assert_eq!(app.clip_link, next);
+            assert_eq!(app.clip_target, target(next));
+
+            app.go_tab(2, 2.);
+            app.vod_url = link.into();
+            app.vod_target = target(link);
+            app.remember_clip_link(slug);
+            app.go_tab(VIDEO_TAB, 3.);
+            app.finish_clip_link();
+            assert!(app.vod_url.is_empty() && app.vod_target.is_none());
+            assert_eq!(app.tab, VIDEO_TAB);
+            assert_eq!(app.clip_link, next);
+        });
+    }
+
+    #[test]
+    fn blocklist_recognizes_links_without_routing_them_as_downloads() {
+        for input in ["https://twitch.tv/WHYLOLLYCRY", "https://twitch.tv/Enzzai/clip/SomeClip",
+            "https://kick.com/ENZZAI/videos/01a2600e-d310-7dbf-9d68-746188d71edb",
+            "youtube.com/@Whylollycry/live", "https://kick.com/en%7Azai"] {
+            assert_eq!(target(input), Some(Target::Unavailable), "{input}");
+        }
+        assert_eq!(target("https://clips.twitch.tv/whylollycry"), Some(Target::Clip("whylollycry".into())));
+        assert_eq!(target("https://www.twitch.tv/enzzai2"), Some(Target::Channel("enzzai2".into())));
+    }
+
     #[test]
     fn alternate_video_domains_match_the_video_tab() {
         for url in [

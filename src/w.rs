@@ -34,7 +34,7 @@ mod icon_transition;
 mod symbols;
 mod icon_ink;
 pub(crate) use glass::{glass_motion_picker, glass_card_mark, glass_progress, glass_interval, glass_pan, glass_piece};
-pub(crate) use glass::{paint_glass_mascot, paint_overlay_surfaces, glass_nav, shutdown_glass, wall_picker, number, glass_group, input_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
+pub(crate) use glass::{paint_glass_mascot, paint_overlay_surfaces, glass_nav, shutdown_glass, wall_picker, number, range_slider, glass_group, input_group, light_action, choice_face, paint_control_surface, paint_glass_backdrop, paint_main_surface, section_frame, GlassCombo, GlassUi};
 
 #[derive(Clone, Copy)]
 pub struct Pal {
@@ -838,7 +838,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "По оценке" => '\u{e444}',
         "Нейросети" | "Оценка ИИ" | "Оценить с ИИ" | "ИИ" => '\u{e74e}',
         "По ссылке" => '\u{e2e2}',
-        "Метки чата" => '\u{e178}',
+        "Метки чата" | "Чат" => '\u{e178}',
         "Индекс" | "Расшифровки" | "Добавить в индекс" => '\u{eb50}',
         "Вид" => '\u{e6d6}',
         "В окно" => '\u{e09e}',
@@ -908,7 +908,7 @@ pub fn icon_for(text: &str) -> Option<char> {
         "Начать" => '\u{e06c}',
         "Вернуть родные цвета" | "Сбросить" | "Сбросить отбор" => '\u{e038}',
         "Палитра" => '\u{e6c8}',
-        "Где взять токен" => '\u{e2d6}',
+        "Войти через Twitch" | "Войти снова" => '\u{e5ce}',
         "Свой ключ на dev.twitch.tv" => '\u{e2d6}',
         "Распознать речь" => '\u{e326}',
         "Скачать сток" | "Скачать видео" | "Скачать набор" => '\u{e20c}',
@@ -1410,7 +1410,7 @@ pub(crate) fn glass_text_limit(p:&Pal)->Color32 {
     if glass::active(p) {glass::room_bounds(p.dark)[usize::from(p.dark)]} else {p.card}
 }
 
-fn link_ink(p: &Pal) -> Color32 {
+pub(crate) fn link_ink(p: &Pal) -> Color32 {
     // Links may sit on the panel, card, text field, or tinted hover surface.
     // Keep the theme's hue and change only as much as the contrast requires.
     let room = if glass::active(p) { glass::room_bounds(p.dark) } else { [p.bg, p.card] };
@@ -2209,16 +2209,6 @@ pub fn input_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: i
         ui.scope(buttons);
         let w = ui.available_width();
         input(ui, p, text, hint, w)
-    })
-    .inner
-}
-
-/// Ряд «поле и кнопки» для пароля или токена: текст в поле скрыт точками.
-pub fn secret_row(ui: &mut Ui, p: &Pal, text: &mut String, hint: &str, buttons: impl FnOnce(&mut Ui)) -> Response {
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.scope(buttons);
-        let w = ui.available_width();
-        input_ex(ui, p, text, hint, w, true, true)
     })
     .inner
 }

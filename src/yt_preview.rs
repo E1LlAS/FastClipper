@@ -52,6 +52,7 @@ enum Message {
 #[derive(Default)]
 pub struct Preview {
     rows: Vec<YtVideo>,
+    search: Option<String>,
     selected: Option<String>,
     covers: HashMap<String, egui::TextureHandle>,
     rx: Option<crossbeam_channel::Receiver<Message>>,
@@ -76,6 +77,11 @@ impl Preview {
         self.generation = next;
     }
 
+    pub(crate) fn can_resume_search(&self, query: &str, visible: bool) -> bool {
+        !visible && !self.direct && self.error.is_none() && (self.loading || !self.rows.is_empty())
+            && self.search.as_deref() == Some(query.trim())
+    }
+
     pub fn lookup(&mut self, input: &str, ctx: &egui::Context) {
         self.clear();
         if cfg!(fc_creator) {
@@ -84,12 +90,17 @@ impl Preview {
         }
         let query = input.trim().to_owned();
         if query.is_empty() { return; }
+        if query.contains('/') && crate::channel_filter::blocked(&query) {
+            self.error = Some(crate::channel_filter::message().into());
+            return;
+        }
         let id = video_id(&query).map(str::to_owned);
         self.direct = id.is_some();
         if !self.direct && (query.starts_with("https://") || query.starts_with("http://")) {
             self.error = Some(crate::t("Нужна ссылка на конкретный ролик YouTube или запись эфира.").into());
             return;
         }
+        self.search = (!self.direct).then(|| query.clone());
         let (tx, rx) = crossbeam_channel::unbounded();
         self.rx = Some(rx);
         self.loading = true;
@@ -111,23 +122,17 @@ impl Preview {
                     ctx.request_repaint();
                 }
             };
-            std::thread::scope(|scope| {
-                if let Some(key) = &id {
-                    scope.spawn(|| fetch(key));
-                }
-                let result = if let Some(key) = &id {
-                    extra::yt_preview_info(key, &stop).map(|v| vec![v])
-                } else {
-                    extra::yt_search_with_stop(&query, 12, Some(&stop))
-                };
-                if stop.load(Ordering::Relaxed) { return; }
-                let ids: Vec<_> = result.iter().flatten().map(|v| v.id.clone()).collect();
-                let _ = tx.send(Message::Videos(result));
-                ctx.request_repaint();
-                if id.is_none() {
-                    extra::par_map(&ids, 3, fetch);
-                }
-            });
+            let result = if let Some(key) = &id {
+                extra::yt_preview_info(key, &stop).map(|v| vec![v])
+            } else {
+                extra::yt_search_with_stop(&query, 12, Some(&stop))
+            };
+            if stop.load(Ordering::Relaxed) { return; }
+            let ids: Vec<_> = result.iter().flatten().map(|v| v.id.clone()).collect();
+            let _ = tx.send(Message::Videos(result));
+            ctx.request_repaint();
+            // Do not request a cover until the matching video's metadata is ready.
+            extra::par_map(&ids, 3, fetch);
         });
     }
 
@@ -143,6 +148,11 @@ impl Preview {
                             self.rows = rows;
                         }
                         Err(e) => {
+                            if crate::channel_filter::is_error(&e) {
+                                self.selected = None;
+                                self.chat_frame = None;
+                                self.rows.clear();
+                            }
                             self.error = Some(e);
                             if let Some(v) = self.rows.first_mut() {
                                 v.title = crate::t("Не удалось получить данные ролика").into();
@@ -166,7 +176,7 @@ impl Preview {
     }
 
     pub fn request_chat_frame(&mut self, ctx: &egui::Context) -> bool {
-        if cfg!(fc_creator) { return false; }
+        if cfg!(fc_creator) || !self.ready() { return false; }
         let Some(url) = self.selected().map(|video| video.url.clone()) else { return false };
         if !self.loading_chat_frame() {
             self.chat_frame = Some(Job::run(ctx, move |stop| extra::yt_frame(&url, stop)));
@@ -355,6 +365,49 @@ fn clip_row(ui: &mut Ui, p: &Pal, clip: &Clip, idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_search_keeps_selection_and_scroll_but_visible_search_refreshes() {
+        let mut preview = Preview::default();
+        preview.search = Some("third round".into());
+        preview.generation = 17;
+        preview.loading = true;
+        assert!(preview.can_resume_search("third round", false));
+        preview.loading = false;
+        assert!(!preview.can_resume_search("third round", false), "empty result can be retried");
+        preview.rows = (0..10).map(|i| YtVideo { id: format!("video-{i}"), ..Default::default() }).collect();
+        preview.selected = Some("video-7".into());
+        assert!(preview.can_resume_search("third round", false));
+        assert_eq!(preview.selected().unwrap().id, "video-7");
+        assert_eq!(preview.generation, 17);
+        assert!(!preview.can_resume_search("third round", true));
+        assert!(!preview.can_resume_search("next round", false));
+        preview.error = Some("offline".into());
+        assert!(!preview.can_resume_search("third round", false));
+        preview.error = None;
+        preview.direct = true;
+        assert!(!preview.can_resume_search("third round", false));
+        preview.clear();
+        assert!(!preview.can_resume_search("third round", false));
+    }
+
+    #[test]
+    fn blocklist_preview_cancels_a_late_frame_and_cannot_use_a_placeholder() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::default();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        preview.rx = Some(rx);
+        preview.rows.push(YtVideo { id: "example_id1".into(), ..Default::default() });
+        preview.selected = Some("example_id1".into());
+        preview.loading = true;
+        assert!(!preview.request_chat_frame(&ctx));
+        preview.chat_frame = Some(Job::run(&ctx, |_| Err("late".into())));
+        tx.send(Message::Videos(Err(crate::channel_filter::message().into()))).unwrap();
+        preview.poll(&ctx);
+        assert!(!preview.ready() && !preview.loading_chat_frame());
+        assert!(preview.rows.is_empty() && preview.selected().is_none());
+        assert!(preview.take_chat_frame().is_none());
+    }
 
     #[test]
     fn replacing_a_video_cancels_the_frame_and_rejects_late_replies() {

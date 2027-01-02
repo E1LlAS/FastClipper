@@ -31,6 +31,7 @@ fn find(d: &Path, depth: u8) -> Option<PathBuf> {
                 return Some(x);
             }
         } else if kind.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EXE))
+            && crate::ff::executable(&p)
             && p.parent().is_some_and(|base| ["realesr-animevideov3-x2.param", "realesr-animevideov3-x2.bin"]
                 .iter().all(|model| base.join("models").join(model).is_file()))
         {
@@ -44,7 +45,7 @@ pub fn exe() -> Option<PathBuf> {
     let exe = crate::ff::imported(EXE);
     if exe.is_file() && let Some(base)=exe.parent() && let Some(found)=find(base,2) { return Some(found); }
     find(&dir(), 8).or_else(||{
-        let owned=crate::review::install::tool(EXE)?;
+        let owned=crate::review::install::tool(EXE).filter(|p|crate::ff::executable(p))?;
         let base=owned.parent()?;
         ["realesr-animevideov3-x2.param","realesr-animevideov3-x2.bin"].iter()
             .all(|m|base.join("models").join(m).is_file()).then_some(owned)

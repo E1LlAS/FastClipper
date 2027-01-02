@@ -10,7 +10,7 @@
   <a href="README.md"><img src="docs/img/111/ru.svg" width="80" height="43" alt="Рус — Читать на русском"></a>
 </p>
 <p align="center">
-  <a href="docs/guide.en.md">Get&nbsp;started</a> · <a href="docs/CHANGELOG.md#1122">v1.1.2.2&nbsp;(RU)</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
+  <a href="docs/guide.en.md">Get&nbsp;started</a> · <a href="docs/CHANGELOG.md#113">v1.1.3&nbsp;(RU)</a> · <a href="https://t.me/FastClipperApp">Telegram</a>
 </p>
 
 <p>

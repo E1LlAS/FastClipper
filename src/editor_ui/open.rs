@@ -1,7 +1,91 @@
 //! Загрузка проекта и переходы по очереди доступных источников.
 use super::*;
 
+#[test]
+fn queue_tab_restores_only_the_last_available_export_of_its_project() {
+    let temp = crate::live::SessionDir::new("editor-project-exports").unwrap();
+    let mut editor = super::responsive_editor_tests::test_editor();
+    let render = |project: &str, name: &str| {
+        let file = temp.0.join(name);
+        std::fs::write(&file, b"export").unwrap();
+        let mut clip = Clip {
+            id: format!("export-{name}"),
+            title: "Same title".into(),
+            source: "Редактор".into(),
+            files: vec![file.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        clip.rest.insert("project_id".into(), project.into());
+        clip.claim_created_file(&file).unwrap();
+        clip
+    };
+    let a = Clip { id: "project-a".into(), ..Default::default() };
+    let b = Clip { id: "project-b".into(), ..Default::default() };
+    let old = render(&a.id, "old.mp4");
+    let new = render(&a.id, "latest.mkv");
+    let other = render(&b.id, "other.mov");
+    editor.store.lock().unwrap().clips = vec![other.clone(), new.clone(), old.clone()];
+    editor.queue = vec![a.clone(), b.clone()];
+    editor.clip = Some(b.clone());
+    editor.restore_last_export(&b.id);
+    assert_eq!(editor.exported_file(), Some(other.files[0].as_str()));
+    editor.saved_ok = true;
+    editor.clip = Some(a.clone());
+    editor.restore_last_export(&a.id);
+    assert_eq!(editor.exported_file(), Some(new.files[0].as_str()));
+    assert!(!editor.saved_ok);
+
+    std::fs::rename(&new.files[0], temp.0.join("moved.mkv")).unwrap();
+    editor.restore_last_export(&a.id);
+    assert_eq!(editor.exported_file(), Some(old.files[0].as_str()));
+    std::fs::write(&new.files[0], b"unrelated replacement").unwrap();
+    std::fs::remove_file(&old.files[0]).unwrap();
+    editor.saved_ids.insert(a.id.clone());
+    editor.restore_last_export(&a.id);
+    assert!(editor.exported_file().is_none());
+    assert!(!editor.saved_ids.contains(&a.id));
+}
+
 impl EditorUi {
+    // Exported clips are inserted at the front of the catalog, including jobs
+    // completed while another tab was active. Never infer a link from the name.
+    pub(super) fn restore_last_export(&mut self, project: &str) {
+        let candidates: Vec<_> = self.store.lock().unwrap().clips.iter()
+            .filter(|clip| clip.project_id() == Some(project))
+            .filter_map(|clip| Some((
+                clip.tracked_video()?.clone(),
+                clip.video_revision().map(str::to_owned),
+                clip.owned_media(),
+            )))
+            .collect();
+        // Check files outside the catalog lock. Another file may have taken
+        // the place of a renamed export, even under the same version number.
+        self.last_saved = candidates.into_iter().find_map(|(file, revision, receipts)| {
+            let path = Path::new(&file);
+            let ext = path.extension()?.to_str()?;
+            if !path.is_absolute() || !store::ExportFormat::ALL.iter().any(|f| ext.eq_ignore_ascii_case(f.extension())) {
+                return None;
+            }
+            if !receipts.is_empty() || revision.is_some() {
+                let actual = store::OwnedMedia::inspect(path).ok()?;
+                if !receipts.is_empty() {
+                    if !receipts.contains(&actual) { return None; }
+                } else if revision? != actual.video_revision() {
+                    return None;
+                }
+            } else if !path.is_file() {
+                return None;
+            }
+            Some(file)
+        });
+        // A catalog entry proves that a file was exported, not that it matches
+        // the current draft. Only the matching queue completion sets saved_ok.
+        self.saved_ok = false;
+        if self.last_saved.is_none() {
+            self.saved_ids.remove(project);
+        }
+    }
+
     /// Synchronous entry point for the isolated scripted editor checks.
     pub fn load(&mut self, c: &Clip) -> Result<Option<String>, String> {
         let path = self
@@ -17,6 +101,10 @@ impl EditorUi {
         }
         if self.poll_transcription() {
             return Err(crate::t("Дождись распознавания речи или останови его в субтитрах перед сменой клипа.").into());
+        }
+        self.poll_translation();
+        if self.translating() {
+            return Err(crate::t("Дождись перевода или останови его в субтитрах перед сменой клипа.").into());
         }
         self.poll_speakers();
         if self.speaker_job.is_some() {
@@ -72,6 +160,8 @@ impl EditorUi {
         }
         let path = media.path().to_owned();
         let source = media.source().clone();
+        let bound = c.chat_for_media(media.media_revision().as_deref(), media.duration());
+        let c = bound.as_ref();
         let binding = crate::cinema::Binding::from_clip(c);
         let horizontal = self.store.lock().unwrap().cfg.format == "horizontal";
         if gate == DraftGate::Ready
@@ -82,6 +172,17 @@ impl EditorUi {
             && self.cinema_key() == binding
             && !self.saved_ok
         {
+            // A byte-identical copy has the same draft digest, but may be
+            // a different file for chat purposes. Keep the in-progress edit.
+            if self.clip.as_ref().is_some_and(|previous| {
+                previous.chat_current() != c.chat_current()
+                    || previous.video_revision() != c.video_revision()
+                    || previous.rest.get("chat_lines") != c.rest.get("chat_lines")
+            }) {
+                self.chat.refresh_source(c, &self.e);
+                self.clip = Some(c.clone());
+            }
+            self.restore_last_export(&c.id);
             if let Some(key) = binding.as_ref() {
                 self.shelf.mark_open(key, c);
                 self.remember_episode(true);
@@ -103,7 +204,7 @@ impl EditorUi {
         self.opened_horizontal = horizontal;
         let clean = media.clean;
         let (opened, voices) = (media.opened, media.voices);
-        self.active_source = Some(source);
+        self.active_source = Some(source.clone());
         censor::stop_audition();
         self.player.stop();
         self.timeline_tools = TimelineTools::default();
@@ -145,9 +246,7 @@ impl EditorUi {
         self.desc = c.desc.clone();
         self.sub_sel = None;
         self.sub_note = (String::new(), false);
-        self.saved_ok = false;
-        // у нового клипа нет ни сохранённого файла, ни начатых перетаскиваний прежнего
-        self.last_saved = None;
+        self.restore_last_export(&c.id);
         self.grab = None;
         self.bn_hold = None;
         self.last_hold_end = None;
@@ -174,9 +273,11 @@ impl EditorUi {
         let mut resume = None;
         if let Some(d) = draft {
             let (size, dur, has_audio) = (self.e.size, self.e.dur, self.e.has_audio);
+            self.draft_baseline = d.opened_baseline();
             self.e = d.edit;
             if let Some(reel) = &mut self.e.reel {
-                reel.original = path.clone();
+                reel.relocate_original(&path, &source);
+                sequence::refresh_chat_lengths(&mut self.e);
                 self.voices.clear();
             } else {
                 self.e.path = path.clone();
@@ -209,7 +310,6 @@ impl EditorUi {
             }
             self.desc = d.desc;
             self.sub_per = d.sub_per;
-            self.draft_baseline = d.baseline;
             resume = Some(d.position.clamp(0.0, self.e.dur.max(0.0)));
             self.stock_tex = None;
             self.stock_img = None;
@@ -240,6 +340,7 @@ impl EditorUi {
                 note = Some(crate::t("Рамки вебки взяты из сцен OBS").into());
             }
         }
+        self.chat = super::chat::Panel::for_source(c, &self.e);
         self.beep_sound = self
             .e
             .ranges

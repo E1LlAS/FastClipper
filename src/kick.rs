@@ -3,7 +3,7 @@
 //! Стример с Kick хранится в программе под логином «ник@kick», клип – под слагом «kick:clip_…».
 //! Так он не путается с тёзкой на Twitch, а остальной код различает площадки по одному признаку.
 //! Функции модуля `twitch` сами передают сюда такие логины и слаги.
-use crate::twitch::{TopClip, UserInfo, Vod, R};
+use crate::twitch::{LiveChatEvent, TopClip, UserInfo, Vod, R};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -151,9 +151,14 @@ fn get_json(url: &str) -> R<Value> {
 }
 
 fn channel(login: &str) -> R<Option<Value>> {
+    crate::channel_filter::check(login)?;
     let (code, text) = get_text(&format!("{API}/channels/{}", slug(login)))?;
     match code {
-        200 => serde_json::from_str(&text).map(Some).map_err(|_| crate::t("Kick ответил не тем, что ожидалось").to_string()),
+        200 => {
+            let channel: Value = serde_json::from_str(&text).map_err(|_| crate::t("Kick ответил не тем, что ожидалось"))?;
+            check_channel(&channel)?;
+            Ok(Some(channel))
+        }
         404 => Ok(None),
         403 | 429 => Err(crate::tf!("Kick временно не отвечает ({code}), попробуй позже")),
         _ => Err(crate::tf!("Kick ответил {code}")),
@@ -194,6 +199,7 @@ pub fn live_master(login: &str) -> R<String> {
 
 /// Самые просматриваемые клипы зрителей. period – как у Twitch: LAST_DAY, LAST_WEEK, LAST_MONTH, ALL_TIME.
 pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
+    crate::channel_filter::check(login)?;
     let time = match period {
         "LAST_DAY" => "day",
         "LAST_WEEK" => "week",
@@ -201,7 +207,9 @@ pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
         _ => "all",
     };
     let d = get_json(&format!("{API}/channels/{}/clips?sort=view&time={time}", slug(login)))?;
-    Ok(d["clips"].as_array().cloned().unwrap_or_default().iter().take(count as usize).map(|x| clip(x, slug(login))).collect())
+    Ok(d["clips"].as_array().into_iter().flatten()
+        .filter(|row| check_channel(&row["channel"]).is_ok())
+        .take(count as usize).map(|x| clip(x, slug(login))).collect())
 }
 
 fn clip(x: &Value, nick: &str) -> TopClip {
@@ -232,12 +240,19 @@ pub fn parse_clip_slug(text: &str) -> Option<String> {
     regex::Regex::new(r"(clip_[A-Za-z0-9]{8,})").unwrap().captures(t).map(|m| format!("{CLIP_PREFIX}{}", &m[1]))
 }
 
+fn check_channel(channel: &Value) -> R<()> {
+    let owner = channel["slug"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| channel["user"]["username"].as_str()).unwrap_or_default();
+    crate::channel_filter::check(owner)
+}
+
 fn clip_raw(slug: &str) -> R<Option<Value>> {
     let id = slug.strip_prefix(CLIP_PREFIX).unwrap_or(slug);
     let (code, text) = get_text(&format!("{API}/clips/{id}"))?;
     match code {
         200 => {
             let d: Value = serde_json::from_str(&text).map_err(|_| crate::t("Kick ответил не тем, что ожидалось").to_string())?;
+            check_channel(&d["clip"]["channel"])?;
             Ok(Some(d["clip"].clone()).filter(|c| c.is_object()))
         }
         404 => Ok(None),
@@ -299,7 +314,7 @@ pub fn download_hls(url: &str, path: &std::path::Path, stop: Option<&AtomicBool>
 // ---------- живой чат ----------
 
 /// Чтение чата эфира в отдельном потоке. on_message вызывается на каждое сообщение.
-pub fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, online:std::sync::Arc<AtomicBool>, on_message: impl Fn(&str, &str, bool) + Send + 'static) {
+pub(crate) fn live_chat(login: String, stop: std::sync::Arc<AtomicBool>, online:std::sync::Arc<AtomicBool>, on_message: impl Fn(LiveChatEvent) + Send + 'static) {
     std::thread::spawn(move || {
         // (номер канала, номер комнаты чата)
         let mut ids = (0u64, 0u64);
@@ -414,7 +429,7 @@ fn ws_take(buf: &mut Vec<u8>) -> Option<(u8, bool, Vec<u8>)> {
 }
 
 /// Автор и текст сообщения чата из одной строки сервера. Смайлики Kick «[emote:123:имя]» превращаются в «имя».
-fn chat_message(line: &str, room: u64) -> Option<(String, String, bool)> {
+fn chat_message(line: &str, room: u64) -> Option<LiveChatEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     if v["push"]["channel"] != format!("chatrooms.{room}.v2") { return None; }
     let ev = &v["push"]["pub"]["data"];
@@ -430,13 +445,19 @@ fn chat_message(line: &str, room: u64) -> Option<(String, String, bool)> {
         .trim().to_string();
     let sender = &d["sender"];
     let id = n(sender, "id");
-    let author = if id != 0 { id.to_string() } else { s(sender, "username") };
+    let name = s(sender, "username");
+    let author = if id != 0 { id.to_string() } else { name.clone() };
     let moderator=sender["identity"]["badges"].as_array().is_some_and(|badges|
         badges.iter().any(|b|matches!(b["type"].as_str(),Some("moderator"|"broadcaster"))));
-    (!text.is_empty()).then_some((author, text, moderator))
+    (!text.is_empty()).then_some(LiveChatEvent {
+        author, name, text, moderator,
+        color: sender["identity"]["color"].as_str().and_then(crate::twitch::chat_color),
+        sent_ms: d["created_at"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok())
+            .map(|t|t.timestamp_millis()),
+    })
 }
 
-fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str, &str, bool)) -> std::io::Result<()> {
+fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(LiveChatEvent)) -> std::io::Result<()> {
     let bad = |m: &str| std::io::Error::other(m.to_string());
     if crate::proxy::configured() {
         return Err(bad(crate::t("чат Kick не поддерживает прокси; прямое соединение отключено")));
@@ -499,9 +520,9 @@ fn chat_loop(channel_id: u64, room: u64, stop: &AtomicBool, online:&AtomicBool, 
                             }
                             if line.trim() == "{}" {
                                 ws_send(&mut tls, 1, b"{}")?;
-                            } else if let Some((author, m, moderator)) = chat_message(line,room) {
+                            } else if let Some(msg) = chat_message(line,room) {
                                 online.store(true,Ordering::Release);
-                                on_message(&author, &m, moderator);
+                                on_message(msg);
                             }
                         }
                     }
@@ -582,13 +603,16 @@ mod tests {
     #[test]
     fn chat_message_text() {
         let line = r#"{"push":{"channel":"chatrooms.1.v2","pub":{"data":{"event":"App\\Events\\ChatMessageEvent","data":"{\"content\":\"gg [emote:37226:KEKW] wp\"}"}}}}"#;
-        assert_eq!(chat_message(line,1), Some((String::new(), "gg KEKW  wp".into(), false)));
+        assert_eq!(chat_message(line,1), Some(LiveChatEvent { text:"gg KEKW  wp".into(), ..Default::default() }));
         assert!(chat_message(line,2).is_none());
-        assert!(!chat_message(&line.replace("gg [emote:37226:KEKW]","[emote:1:!clip]"),1).unwrap().1.starts_with('!'));
+        assert!(!chat_message(&line.replace("gg [emote:37226:KEKW]","[emote:1:!clip]"),1).unwrap().text.starts_with('!'));
         let named = line.replace(r#"\"content\""#, r#"\"sender\":{\"username\":\"abc\"},\"content\""#);
-        assert_eq!(chat_message(&named,1).unwrap().0, "abc");
-        let identified = named.replace(r#"\"username\""#, r#"\"id\":42,\"username\""#);
-        assert_eq!(chat_message(&identified,1).unwrap().0, "42");
+        assert_eq!(chat_message(&named,1).unwrap().author, "abc");
+        let identified = named.replace(r#"\"username\""#, r##"\"id\":42,\"identity\":{\"color\":\"#123456\"},\"username\""##)
+            .replace(r#"\"content\""#,r#"\"created_at\":\"2023-11-14T22:13:20.123Z\",\"content\""#);
+        let event = chat_message(&identified,1).unwrap();
+        assert_eq!((event.author.as_str(),event.name.as_str()), ("42","abc"));
+        assert_eq!((event.color,event.sent_ms), (Some([18,52,86]),Some(1700000000123)));
         assert_eq!(chat_message("{}",1), None);
         assert_eq!(chat_message(r#"{"push":{"pub":{"data":{"event":"Other","data":"{}"}}}}"#,1), None);
     }
@@ -684,6 +708,7 @@ pub fn playlist(url: &str) -> R<String> {
 }
 
 fn public_vod(row: &Value, login: &str) -> Option<Vod> {
+    check_channel(&row["channel"]).ok()?;
     let video = &row["video"];
     let uuid = video["uuid"].as_str()?;
     if !valid_vod_uuid(uuid)
@@ -715,6 +740,7 @@ fn public_vod(row: &Value, login: &str) -> Option<Vod> {
 }
 
 fn vod_rows(login: &str) -> R<Vec<Value>> {
+    crate::channel_filter::check(login)?;
     let Some(rows) = public_vod_json(&format!("{API}/channels/{login}/videos"), None)?
     else { return Ok(Vec::new()); };
     match rows {
@@ -739,7 +765,11 @@ pub fn vod_info(id: &str) -> R<Option<Vod>> {
 }
 
 pub fn vod_master(id: &str) -> R<String> {
+    crate::channel_filter::check(id)?;
     let (_, uuid) = vod_parts(id).ok_or(crate::t("Некорректная ссылка на запись Kick"))?;
+    // The playback endpoint uses only the UUID. Confirm it belongs to the
+    // requested channel even for downloads initiated by history or transcripts.
+    vod_info(id)?.ok_or(crate::channel_filter::message())?;
     let url = format!("https://web.kick.com/api/v1/stream/{uuid}/playback");
     let body = serde_json::json!({
         "video_player": {"player": {}},
@@ -771,6 +801,15 @@ mod vod_tests {
         let master = vod_master(&id).expect("получить публичный плейлист Kick");
         crate::youtube_live::assert_public_sample(&master, None);
     }
+    #[test]
+    fn blocklist_channel_slug_is_the_owner_and_ignores_the_clip_creator() {
+        assert!(check_channel(&json!({"slug":"EnZzAI"})).is_err());
+        assert!(check_channel(&json!({"user":{"username":"whylollycry"}})).is_err());
+        assert!(check_channel(&json!({"slug":"someone", "creator":{"username":"ENZZAI"}})).is_ok());
+        let row = json!({"channel":{"slug":"ENZZAI"}, "video":{"uuid":UUID}});
+        assert!(public_vod(&row, "other").is_none());
+    }
+
     #[test]
     fn parses_only_kick_vod_urls() {
         let link = format!("https://kick.com/Test-Nick/videos/{UUID}?ref=test");

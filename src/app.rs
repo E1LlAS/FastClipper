@@ -32,6 +32,13 @@ pub(crate) fn request_dependency_settings(ctx: &egui::Context, anchor: SettingsA
     ctx.request_repaint();
 }
 
+pub(crate) fn request_speech_install(ctx: &egui::Context, index: usize) {
+    if index < crate::subs::MODELS.len() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("speech_install_request"), index));
+        ctx.request_repaint();
+    }
+}
+
 pub(crate) fn request_gpu_settings(ctx: &egui::Context) {
     request_dependency_settings(ctx, SettingsAnchor::Gpu);
 }
@@ -86,16 +93,20 @@ struct Toast {
 }
 enum ToastAction {
     Tab(&'static str, usize),
+    VideoTools,
     Replay(String),
     RestoreObsButton,
     ShowExport(String),
+    ExportQueue,
 }
 impl ToastAction {
     fn label(&self) -> &'static str {
         match self {
             Self::Tab(label, _) => label,
+            Self::VideoTools => crate::t("Настроить FFmpeg"),
             Self::Replay(_) => crate::t("Открыть клип"),
             Self::ShowExport(_) => crate::t("В папке"),
+            Self::ExportQueue => crate::t("Очередь"),
             Self::RestoreObsButton => crate::t("Вернуть"),
         }
     }
@@ -508,6 +519,8 @@ mod recording_dialogs;
 mod recording_queue;
 pub(crate) use recording_queue::RecordingQueue;
 mod jobs;
+mod twitch_account;
+mod speech_install;
 pub(crate) mod task;
 mod qa;
 mod components;
@@ -531,6 +544,7 @@ mod moments;
 mod project_strip;
 mod catalog_ui;
 mod channels;
+mod live_player;
 mod recordings;
 mod live_options;
 pub(crate) mod desktop;
@@ -554,6 +568,7 @@ pub struct App {
     live_dialogs: std::collections::VecDeque<live_options::Dialog>,
     pub store: Shared,
     pub eng: Engine,
+    live_player: Option<live_player::LivePlayer>,
     rx: Receiver<Event>,
     pub pal: Pal,
     theme: String,
@@ -606,6 +621,7 @@ pub struct App {
     /// Проверяем формат ссылки только при изменении поля, а не в каждом кадре.
     clip_link: String,
     clip_target: Option<link_input::Target>,
+    pending_clip_link: Option<link_input::PendingClip>,
     /// Новая версия из GitHub, если она вышла.
     update: Option<crate::update::Release>,
     update_state: UpdateState,
@@ -624,9 +640,8 @@ pub struct App {
     history: History,
     restore: Option<history::Confirm>,
     chat_pick: Option<(egui::TextureHandle, [f32; 4], Option<egui::Pos2>)>,
-    token_input: String,
+    account: twitch_account::Connection,
     token_state: (String, bool),
-    token_checking: bool,
     pub editor: EditorUi,
     t_start: std::time::Instant,
     /// Плашка с итогом последнего действия.
@@ -636,6 +651,7 @@ pub struct App {
     /// Ник из приветственного окна и стример, у которого надо собрать клипы зрителей сразу после добавления.
     setup_models: bool,
     speech_setup: bool,
+    speech_install: Option<speech_install::Dialog>,
     setup_nick: String,
     collect_after: Option<String>,
     /// Стример, у которого нажали крестик, и когда: второй клик за три секунды убирает его из списка.
@@ -714,8 +730,7 @@ impl App {
             st.cfg.last_seen = now;
         }
         w::apply_style(&cc.egui_ctx, &pal);
-        let first = store.lock().unwrap().cfg.streamers.iter().find(|s| !crate::youtube_live::is(&s.login)).map(|s| s.login.clone()).unwrap_or_default();
-        let has_token = !store.lock().unwrap().cfg.token.is_empty();
+        let first = store.lock().unwrap().cfg.streamers.iter().find(|s| crate::twitch::has_catalog(&s.login)).map(|s| s.login.clone()).unwrap_or_default();
         let editor = EditorUi::new(store.clone(), eng.clone(), cc.egui_ctx.clone());
         // при первом запуске спрашиваем, где завести папку FastClipper; при самопроверке окно не мешает (FC_SETUP его включает)
         let setup_dir = {
@@ -738,6 +753,7 @@ impl App {
             )),
             store,
             eng,
+            live_player: None,
             rx,
             pal,
             theme,
@@ -783,6 +799,7 @@ impl App {
             cinema: cinema_ui::State::default(),
             clip_link: String::new(),
             clip_target: None,
+            pending_clip_link: None,
             update: None,
             update_state: UpdateState::Idle,
             opening_editor: None,
@@ -797,15 +814,15 @@ impl App {
             history: History::load(),
             restore: None,
             chat_pick: None,
-            token_input: String::new(),
-            token_state: (String::new(), has_token),
-            token_checking: false,
+            account: Default::default(),
+            token_state: Default::default(),
             editor,
             t_start: std::time::Instant::now(),
             toast: None,
             card_x: (0.0, 0.0),
             setup_models:false,
             speech_setup:false,
+            speech_install: None,
             setup_nick: String::new(),
             collect_after: None,
             remove_group: None,
@@ -829,7 +846,6 @@ impl App {
             test_setup_go: false,
         };
         app.preferences.request();
-        app.token_state.0 = app.token_text();
         // обновления проверяются один раз при запуске, в фоне; в режиме самопроверки сеть не трогаем
         if std::env::var("FC_TEST").is_err() {
             if let Some(message)=crate::update::previous_attempt(){app.say_hint(message);}
@@ -872,6 +888,13 @@ impl App {
         let t = t.into();
         self.pop(t.clone(), 0, None);
         self.status = t;
+    }
+
+    fn video_tools_hint(&mut self, message: &str) {
+        self.say_hint(message);
+        if let Some(toast) = &mut self.toast {
+            toast.action = Some(ToastAction::VideoTools);
+        }
     }
 
     fn show_notice(&mut self, notice: Notice) {
@@ -920,6 +943,7 @@ impl App {
     }
 
     pub(crate) fn begin_exit(&mut self) {
+        self.live_player=None;
         // Signal preview workers before waiting for the engine or persisting
         // settings. Dropping the window afterwards is too late for the workers.
         self.clip_hover = None;
@@ -937,6 +961,9 @@ impl App {
     pub fn go_tab(&mut self, i: usize, now: f64) {
         if i != self.tab {
             if self.tab==1 && !self.editor.can_leave_board() {return;}
+            if self.live_player.as_ref().is_some_and(|viewer| !viewer.pinned) {
+                self.close_live_player();
+            }
             self.cancel_editor_open();
             if TABS[self.tab] == "Редактор" {
                 if self.editor.queue.len() > 1 && self.status == self.opened_tabs_hint() {
@@ -954,20 +981,6 @@ impl App {
             self.tab = i;
             self.tab_t0 = now;
         }
-    }
-
-    fn token_text(&self) -> String {
-        self.cfg(|cfg| {
-            if let Some(notice) = cfg.twitch_storage_notice() {
-                notice.into()
-            } else if !cfg.token.is_empty() {
-                crate::tf!("Подключён аккаунт {}. Токен защищён для этого пользователя Windows и этого профиля FastClipper.", cfg.token_login)
-            } else if cfg.twitch_connect_available() {
-                crate::t("Аккаунт не подключён. Windows защитит токен в этом профиле. Он нужен только для создания клипов на Twitch.").into()
-            } else {
-                crate::t("Для сохранения токена Twitch нужен защищённый профиль Windows. Локальные клипы работают без аккаунта.").into()
-            }
-        })
     }
 
     // ---------- события ----------
@@ -1003,6 +1016,7 @@ impl App {
         let now = self.t_start.elapsed().as_secs_f64();
         self.events(now);
         self.video_tools_tick(ui, now);
+        self.take_speech_request(ui.ctx());
         if let Some(anchor)=ui.ctx().data_mut(|d| d.remove_temp::<SettingsAnchor>(egui::Id::unique("dependency_settings_link"))) {
             if anchor == SettingsAnchor::Speech && ui.ctx().memory(|m| m.top_modal_layer().is_some()) {
                 // Keep the stream or recording dialog intact while setting up speech.
@@ -1024,6 +1038,7 @@ impl App {
         let minimal=self.first_home()||matches!(self.tab,DESKTOP_TAB|VIDEO_TAB|SETTINGS_TAB|HISTORY_TAB);
         let viewport=ui.available_size();
         let narrow_streamers = self.streamers_in_drawer(viewport.x);
+        self.reveal_requested_channel_field(minimal, narrow_streamers);
         let streamer_overlay=!minimal && matches!(self.tab,0|2)
             && (narrow_streamers || self.cfg(|c| c.streamers_collapsed));
         if !streamer_overlay || !narrow_streamers {
@@ -1176,6 +1191,7 @@ impl App {
             }
         });
         if self.compact_streamers_open { self.compact_streamers(ui,&p,now); }
+        self.live_player_frame(ui, &p);
         self.modals(ui, &p);
         self.editor.export_dialog(ui.ctx(),&p);
         self.editor.batch_dialog(ui.ctx(),&p);
@@ -1223,7 +1239,7 @@ impl App {
     }
 
     fn export_shutdown_blocked(&self)->bool {
-        let recording=self.eng.live_work() || self.eng.titles_running();
+        let recording=self.live_player.is_some() || self.eng.live_work() || self.eng.titles_running();
         self.busy || self.eng.is_busy() || self.eng.exports.blocks_shutdown()
             || self.preferences.state()!=store::PreferenceState::Clean
             || recording || self.export_panel.recordings.active()>0 || self.quick_review_active() || self.editor.background_jobs_active()
@@ -1235,7 +1251,21 @@ impl App {
     fn streamers_in_drawer(&self, width: f32) -> bool {
         streamers_use_overlay(width)
             || (width < STREAMER_WIDTH + 4. * w::GAP_L + 3. * 275.
-                && self.cfg(|c| c.streamers.is_empty()))
+                && self.cfg(|c| !c.streamers.iter().any(|s| crate::youtube_live::can_watch(&s.login))))
+    }
+
+    // Consume the same focus request as the field itself, after switching
+    // tabs and before laying out the sidebar. A click inside another modal
+    // must not dismiss a new drawer in the very frame that opened it.
+    fn reveal_requested_channel_field(&mut self, minimal: bool, drawer: bool) {
+        if minimal || !matches!(self.tab, 0 | 2) || !self.desk.focus {
+            return;
+        }
+        if drawer {
+            self.compact_streamers_open = true;
+        } else if self.cfg(|c| c.streamers_collapsed) {
+            self.set_cfg(|c| c.streamers_collapsed = false);
+        }
     }
 
     fn collapse_streamers(&self, ui:&mut Ui, p:&Pal) {
@@ -1313,6 +1343,10 @@ impl App {
     }
 
     fn add_streamer(&mut self, login: String) {
+        if crate::channel_filter::blocked(&login) {
+            self.say_err(crate::channel_filter::message());
+            return;
+        }
         if !crate::youtube_live::can_watch(&login) {
             self.say_hint(crate::youtube_live::import_disabled());
             return;
@@ -1328,6 +1362,7 @@ impl App {
             let r = match twitch::user_info(&login) {
                 Ok(Some(u)) => Ok(u),
                 Ok(None) => Err(crate::tf!("Канал {} на {site} не найден.", crate::kick::slug(&login))),
+                Err(e) if crate::channel_filter::is_error(&e) => Err(e),
                 Err(e) => Err(crate::tf!("{site} не ответил: {e}")),
             };
             let _ = tx.send(Event::Added(r));
@@ -1445,7 +1480,7 @@ impl App {
             self.say_hint(crate::tf!("Очистка отменена. {reason}"));
             return;
         }
-        if self.editor.is_exporting() || self.eng.exports.active_count()>0 || self.eng.exports.is_busy() || self.eng.is_busy() {
+        if self.editor.is_exporting() || self.eng.exports.active_count()>0 || self.eng.exports.is_busy() || self.eng.is_busy() || self.eng.replay.saving() {
             self.say_hint(crate::t("Дождись завершения экспорта или другой задачи либо останови её перед удалением."));
             return;
         }
@@ -1460,6 +1495,7 @@ impl App {
             return;
         }
         self.cancel_editor_open();
+        self.close_live_player();
         self.eng.stop_all();
         // Drain before any removal. Successful cleanup exits without running
         // destructors. A cancelled or failed attempt must resume both services.
@@ -1558,6 +1594,10 @@ impl App {
     // ---------- записи ----------
 
     fn start_vod(&mut self, id: String) {
+        if crate::channel_filter::blocked(&id) {
+            self.say_err(crate::channel_filter::message());
+            return;
+        }
         let (title, duration) = self.vods.iter().find(|v| v.id == id)
             .map(|v| (v.title.clone(), Some(v.length as f64)))
             .unwrap_or_else(|| (if crate::kick::is_vod(&id) { crate::t("Запись Kick").into() } else { crate::tf!("Запись Twitch · {id}") }, None));
@@ -2060,9 +2100,6 @@ pub fn human(n: u64) -> String {
     }
 }
 
-/// Сайт, где выпускают токен Twitch с нужным правом (автор — swiftyspiffy, он же автор TwitchLib).
-pub const TOKEN_SITE: &str = "https://twitchtokengenerator.com/";
-
 /// Telegram-канал приложения: кнопка под названием и в настройках.
 pub const TG_CHANNEL: &str = "https://t.me/FastClipperApp";
 
@@ -2264,6 +2301,27 @@ fn uninstall_plain_dir(path: &Path) -> bool {
         }
         metadata.is_dir()
     })
+}
+
+#[cfg(test)]
+fn isolated_app(run: impl FnOnce(App, egui::Context)) {
+    const CHILD: &str = "FC_UI_ISOLATED";
+    let Some(folder) = std::env::var_os(CHILD) else {
+        let dir = crate::export_queue::testkit::temporary();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, &dir.0)
+            .env("FC_PROFILE_DIR", dir.0.join("profile"))
+            .env("FC_TEST", &dir.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    assert_eq!(store::app_dir(), std::path::Path::new(&folder).join("profile"));
+    let ctx = egui::Context::default();
+    let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+    run(app, ctx);
 }
 
 #[cfg(test)]

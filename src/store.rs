@@ -119,8 +119,8 @@ where D: serde::Deserializer<'de> {
 
 fn deserialize_config_rest<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Map<String, Value>, D::Error> {
     let mut rest = Map::<String, Value>::deserialize(de)?;
-    // Drop only the retired top-level switch, preserving other versions' fields.
-    rest.remove("glass_opaque");
+    // Preserve other versions' fields, excluding retired and credential keys.
+    rest.retain(|key, _| key != "glass_opaque" && !credential::reserved(key));
     Ok(rest)
 }
 
@@ -136,6 +136,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if="std::collections::BTreeSet::is_empty")]
     pub folded_cards: std::collections::BTreeSet<String>,
     pub live_first: bool,
+    /// Length of a manual replay from a channel, independent of OBS.
+    pub replay_minute: bool,
     pub out_dir: String,
     pub edited_dir: String,
     pub format: String,
@@ -188,6 +190,10 @@ pub struct Config {
     pub token_login: String,
     #[serde(skip_serializing)]
     pub token_client: String,
+    #[serde(skip)]
+    pub(crate) token_refresh: String,
+    #[serde(skip)]
+    pub(crate) token_user_id: String,
     #[serde(skip)]
     pub(crate) twitch_storage: credential::Status,
     pub twitch_clips: bool,
@@ -252,6 +258,7 @@ impl Default for Config {
             desktop:Default::default(),
             folded_cards: Default::default(),
             live_first: true,
+            replay_minute: false,
             out_dir: out.to_string_lossy().into(),
             edited_dir: String::new(),
             format: "vertical".into(),
@@ -287,6 +294,8 @@ impl Default for Config {
             token: String::new(),
             token_login: String::new(),
             token_client: String::new(),
+            token_refresh: String::new(),
+            token_user_id: String::new(),
             twitch_storage: Default::default(),
             twitch_clips: true,
             theme: "dark".into(),
@@ -389,12 +398,16 @@ impl Config {
         let (status, login) = credential::load(path, &mut raw, protection);
         let mut cfg = Self::decode(raw, path);
         cfg.twitch_storage = status;
-        if let Some(login) = login {
-            cfg.token = login.token;
-            cfg.token_login = login.login;
-            cfg.token_client = login.client;
-        }
+        cfg.apply_twitch_login(login.unwrap_or_default());
         cfg
+    }
+
+    fn apply_twitch_login(&mut self, login: credential::Login) {
+        self.token = login.token;
+        self.token_login = login.login;
+        self.token_client = login.client;
+        self.token_refresh = login.refresh;
+        self.token_user_id = login.user_id;
     }
 
     fn save_config(&self, path: &Path) -> io::Result<()> {
@@ -403,7 +416,9 @@ impl Config {
 
     fn config_document(&self) -> io::Result<Value> {
         // A runtime token can only be committed through set_twitch_at.
-        if !self.token.is_empty() && !matches!(self.twitch_storage, credential::Status::Saved(_)) {
+        if (!self.token.is_empty() || !self.token_refresh.is_empty() || !self.token_user_id.is_empty())
+            && !matches!(self.twitch_storage, credential::Status::Saved(_))
+        {
             return Err(credential::unavailable());
         }
         // Сохраняем неизвестный формат до явной замены значения пользователем.
@@ -426,19 +441,21 @@ impl Config {
     fn set_twitch_at(&mut self, path: &Path, login: Option<credential::Login>, protection: &impl credential::Protector) -> io::Result<()> {
         if matches!(self.twitch_storage, credential::Status::Blocked) { return Err(credential::unavailable()); }
         let mut next = self.clone();
-        if let Some(login) = login {
+        if let Some(login) = &login {
             let profile = path.parent().ok_or_else(credential::unavailable)?;
-            let envelope = credential::seal(protection, profile, &login)?;
+            let envelope = credential::seal(protection, profile, login)?;
             next.twitch_storage = credential::Status::Saved(envelope);
-            next.token = login.token;
-            next.token_login = login.login;
-            next.token_client = login.client;
         } else {
             next.twitch_storage = credential::Status::Empty;
-            next.token.clear();
-            next.token_login.clear();
-            next.token_client.clear();
         }
+        next.apply_twitch_login(login.unwrap_or_default());
+        // A renamed account keeps its choice across token rotation. A matching
+        // login alone cannot transfer consent from a legacy or disconnected profile.
+        let same_account = matches!(self.twitch_storage, credential::Status::Saved(_))
+            && !self.token_user_id.is_empty()
+            && self.token_user_id == next.token_user_id
+            && self.token_client == next.token_client;
+        next.twitch_clips = same_account && self.twitch_clips;
         next.save_config(path)?;
         *self = next;
         Ok(())
@@ -490,6 +507,10 @@ pub struct Clip {
     pub slug: String,
     pub url: String,
     pub edit_url: String,
+    // Transient UI intent carried by the individual editor-open request.
+    // Saved metadata must never be able to request a remote chat download.
+    #[serde(skip)]
+    pub(crate) open_chat: Option<crate::chat_lines::ReadFrom>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -510,6 +531,7 @@ pub(crate) fn publication_link(value:&str)->String {
 }
 
 const VIDEO_REVISION_KEY: &str = "local_media_revision";
+pub(crate) const CHAT_REVISIONS: &str = "chat_media_revisions";
 const OWNED_MEDIA_KEY: &str = "fastclipper_created_files_v1";
 
 /// Ownership is explicit, never inferred from filenames, output folders,
@@ -682,6 +704,13 @@ impl Clip {
     }
 
     pub(crate) fn replace_editor_source(&mut self, path: &str) {
+        // Changing src can detach the tracked file from this editor copy.
+        // Preserve the original receipts before that lookup becomes impossible.
+        if self.src != path && !self.rest.contains_key(CHAT_REVISIONS)
+            && self.has_chat_origin() && let Some(keys) = self.chat_revisions()
+        {
+            self.rest.insert(CHAT_REVISIONS.into(), keys.into());
+        }
         if self.rest.get("source_path").and_then(Value::as_str) != Some(path) {
             self.rest.remove("source_audio_track");
             self.rest.remove("recording_revision");
@@ -703,6 +732,9 @@ impl Clip {
 
     /// Call only after a producer has successfully published a new file.
     pub(crate) fn clear_ownership(&mut self) {
+        if self.chat_current() {
+            self.rest.remove(CHAT_REVISIONS);
+        }
         self.rest.remove(OWNED_MEDIA_KEY);
         self.rest.remove(VIDEO_REVISION_KEY);
     }
@@ -813,6 +845,16 @@ impl Clip {
         self.rest.get("compilation").and_then(Value::as_bool) == Some(true)
     }
 
+    pub(crate) fn moment_trigger(&self) -> Option<&str> {
+        let signal = self.rest.get("moment_trigger").and_then(Value::as_str);
+        if signal == Some("manual_replay")
+            || self.rest.get("manual_replay").and_then(Value::as_bool) == Some(true)
+        {
+            return Some(crate::t("Сохранено вручную"));
+        }
+        signal
+    }
+
     pub fn moment_label(&self) -> Option<String> {
         if self.is_full_recording() || self.is_compilation() {return None;}
         let clock = |sec: u64| format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60);
@@ -838,7 +880,7 @@ impl Clip {
         } else {
             return None;
         };
-        if let Some(trigger) = self.rest.get("moment_trigger").and_then(Value::as_str) {
+        if let Some(trigger) = self.moment_trigger() {
             label.push_str(" · ");
             label.push_str(trigger);
         }
@@ -923,6 +965,70 @@ impl Clip {
     pub(crate) fn video_revision(&self) -> Option<&str> {
         self.rest.get(VIDEO_REVISION_KEY)?.as_str()
     }
+
+    // Both shapes recorded from the same timeline are valid. A replacement
+    // with an identical name and duration is not proof of the same timeline.
+    // This reads the receipts once when opening a clip, never on a UI timer.
+    pub(crate) fn chat_revisions(&self) -> Option<Vec<String>> {
+        if let Some(known) = self.rest.get(CHAT_REVISIONS) {
+            return Some(known.as_array().into_iter().flatten().take(2)
+                .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect());
+        }
+        fn path_tag(s: &str) -> String {
+            #[cfg(windows)]
+            return s.strip_prefix(r"\\?\").unwrap_or(s).replace('/', "\\").to_lowercase();
+            #[cfg(not(windows))]
+            s.to_owned()
+        }
+        let main = path_tag(self.tracked_video()?);
+        let other = self.alternate_video().map(|p| path_tag(p));
+        let original: Vec<_> = self.owned_media().into_iter()
+            .filter(|file| {
+                let key = path_tag(&file.path);
+                key == main || other.as_ref() == Some(&key)
+            })
+            .map(|file| file.video_revision()).take(2).collect();
+        if !original.is_empty() { return Some(original); }
+        self.video_revision().map(|key| vec![key.to_owned()])
+    }
+
+    pub(crate) fn chat_current(&self) -> bool {
+        self.rest.get(CHAT_REVISIONS).is_none_or(|known| {
+            self.video_revision().is_some_and(|key| known.as_array().is_some_and(|keys|
+                keys.iter().take(2).any(|v| v.as_str() == Some(key))))
+        })
+    }
+
+    fn has_chat_origin(&self) -> bool {
+        self.rest.contains_key("chat_lines") || crate::chat_lines::load::available(self)
+    }
+
+    /// Also used by direct editor opens before the library watcher runs.
+    pub(crate) fn chat_for_media(&self, revision: Option<&str>, duration: f64) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        // Archive availability itself depends on chat_current(). A card whose
+        // path was reused can still have a valid archive for the old video.
+        if !self.rest.contains_key(CHAT_REVISIONS) && !self.has_chat_origin() {
+            return Cow::Borrowed(self);
+        }
+        let Some(keys) = self.chat_revisions() else { return Cow::Borrowed(self) };
+        let Some(key) = revision.filter(|r| keys.iter().any(|k| k.as_str() == *r)) else {
+            let mut hidden = self.clone();
+            hidden.rest.insert(CHAT_REVISIONS.into(), Value::Array(Vec::new()));
+            return Cow::Owned(hidden);
+        };
+        // Bind only the editor copy to the file actually opened. The library
+        // continues to describe whatever currently occupies the old path.
+        let adjust = duration.is_finite() && duration > 0. && duration != self.duration;
+        if self.video_revision() == Some(key) && !adjust {
+            return Cow::Borrowed(self);
+        }
+        let mut bound = self.clone();
+        bound.rest.insert(VIDEO_REVISION_KEY.into(), key.into());
+        if adjust { bound.duration = duration; }
+        Cow::Owned(bound)
+    }
     /// Ownership is independent of observed revisions. Replacing a render
     /// never grants the application permission to delete the replacement.
     fn playback_changed(&self, key: &str, duration: f64) -> bool {
@@ -953,6 +1059,12 @@ impl Clip {
             return false;
         }
         if changed {
+            // Keep the original data for a restored file, but never let a
+            // later library refresh attach it to the replacement.
+            if !self.rest.contains_key(CHAT_REVISIONS) && self.has_chat_origin() {
+                let keys = self.chat_revisions().unwrap_or_default();
+                self.rest.insert(CHAT_REVISIONS.into(), keys.into());
+            }
             // Both the first pass and the model describe the previous video.
             // Clearing only the model would reveal the old audio score again.
             self.score = 0;
@@ -1700,6 +1812,7 @@ fn create_publication(dir: &Path, clip: &Clip) -> io::Result<()> {
         OWNED_MEDIA_KEY | VIDEO_REVISION_KEY | "source_path" | "recording_revision" | "source_offset" | "source_length" | "source_clock"
         | "recording_quality" | "recording_duration" | "moment_offset" | "moment_clock"
         | "moment_trigger" | "voice_command" | "chat_command" | "clip_clock"
+        | "chat_lines" | "chat_start_ms" | "chat_channel_id" | "manual_replay" | "chat_native_clip" | CHAT_REVISIONS
         | "viewer_mark" | "viewer_mark_id" | "viewer_votes" | "views" | "download_bytes"
         | "slice_batch" | "movie" | "home" | "compilation" | "speech_fast" | "recording_id" | "broadcast_start"
         | "full_recording" | "obs" | "obs_tracks" | "search_text" | "obs_webcam_source" | "obs_scenes_v1" | "sidecar_pending"));
@@ -1965,6 +2078,13 @@ impl Store {
         next.source=clip.source;
         next.title=clip.title;
         next.rest.remove(VIDEO_REVISION_KEY);
+        if clip.rest.get("chat_native_clip").and_then(Value::as_bool)==Some(true) {
+            next.slug=clip.slug.clone();
+            for key in ["chat_lines","chat_start_ms","chat_channel_id",CHAT_REVISIONS] {
+                next.rest.remove(key);
+            }
+            next.rest.insert("chat_native_clip".into(), true.into());
+        }
         for key in ["download_bytes", "recording_revision", OWNED_MEDIA_KEY, VIDEO_REVISION_KEY] {
             if let Some(value)=clip.rest.get(key) {next.rest.insert(key.into(),value.clone());}
         }
@@ -2080,9 +2200,7 @@ impl Store {
 
     pub(crate) fn connect_twitch(&mut self, info: crate::twitch::TokenInfo) -> io::Result<()> {
         self.ensure_saving()?;
-        self.cfg.set_twitch_at(&app_dir().join("config.json"), Some(credential::Login {
-            token: info.token, login: info.login, client: info.client_id,
-        }), &credential::System)
+        self.cfg.set_twitch_at(&app_dir().join("config.json"), Some(info.into()), &credential::System)
     }
 
     pub(crate) fn disconnect_twitch(&mut self) -> io::Result<()> {

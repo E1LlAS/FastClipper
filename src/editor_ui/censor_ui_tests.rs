@@ -441,6 +441,7 @@ fn recheck_updates_signal_times_without_changing_captions() {
     ed.e.words = vec![word(11.)];
     ed.e.speech_origin = SpeechOrigin::capture(&ed.e);
     ed.e.subs = vec![Phrase {
+        translation: None,
         speaker: 0,
         t0: 11.,
         t1: 12.8,
@@ -508,6 +509,7 @@ fn recognition_does_not_cross_voice_trim_source_or_manual_edits() {
     }];
     ed.e.speech_origin = SpeechOrigin::capture(&ed.e);
     ed.e.subs = vec![Phrase {
+        translation: None,
         speaker: 0,
         t0: 11.,
         t1: 12.,

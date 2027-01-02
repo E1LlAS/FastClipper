@@ -85,6 +85,7 @@ pub(crate) struct Preflight {
     pub request:Request,
     receiver:Receiver<Precheck>,
     checked:Option<Precheck>,
+    translation_gaps:usize,
     privacy_review:bool,
     privacy_checked:bool,
     details:bool,
@@ -94,7 +95,8 @@ impl Preflight {
     pub fn new(request:Request,queue:&Queue)->Self {
         let receiver=Self::check(&request,queue);
         let privacy_review=request.edit.privacy_needs_review();
-        Self{request,receiver,checked:None,privacy_review,privacy_checked:false,details:false}
+        let translation_gaps=request.edit.exported_translation_gaps();
+        Self{request,receiver,checked:None,translation_gaps,privacy_review,privacy_checked:false,details:false}
     }
 
     fn check(request:&Request,queue:&Queue)->Receiver<Precheck>{
@@ -205,13 +207,13 @@ impl Preflight {
         }
     }
 
-    pub fn show(&mut self,ctx:&Context,p:&Pal,queue:&Queue)->Option<bool>{
+    pub fn show(&mut self,ctx:&Context,p:&Pal,queue:&Queue,duplicate:bool)->Option<bool>{
         self.poll_check(ctx);
         let status=queue.dashboard();
         let queued=status.paused || status.recovery || status.limit==0 || status.active()!=0 || queue.is_busy();
         let mut answer=None;
         let close=dialog(ctx,p,"export_preflight",510.,|ui,height|{
-            let caption=submit_title(self.request.edit.output.format,queued,self.request.paired);
+            let caption=if duplicate {"Уже в очереди"} else {submit_title(self.request.edit.output.format,queued,self.request.paired)};
             let footer=w::modal_footer_space(ui,&[crate::t(caption),crate::t("Проверить заново"),crate::t("Отмена")]);
             let can_start=w::modal_scroll((height-footer).max(64.)).id_salt("export_preflight")
                 .auto_shrink([false,true]).show(ui,|ui|{
@@ -273,16 +275,25 @@ impl Preflight {
                         w::wrap(ui,p,note,w::T_HINT,true);
                     }
                 }
+                if self.translation_gaps > 0 {
+                    let n = self.translation_gaps;
+                    warning(ui,p,&crate::tf!("Без перевода · {n}. В этих фразах на видео будет оригинал."));
+                }
                 self.review_masks(ui,p);
-                if status.paused || status.recovery {
+                if status.recovery {
+                    w::wrap(ui,p,crate::t("Открой «Очередь → Экспорт» и выбери действие для каждой прерванной задачи."),w::T_HINT,false);
+                } else if status.paused {
                     w::wrap(ui,p,crate::t("Для запуска выбери «Очередь → Экспорт → Продолжить очередь»."),w::T_HINT,false);
                 }
                 self.checks_passed(ui,p)
             }).inner;
             ui.add_space(w::GAP_S);
             ui.horizontal_wrapped(|ui|{
-                let title=submit_title(self.request.edit.output.format,queued,self.request.paired);
-                if ui.add_enabled_ui(self.can_enqueue(can_start),|ui|w::button(ui,p,title,Kind::Accent)).inner.clicked(){answer=Some(true);}
+                let title=if duplicate {"Уже в очереди"} else {submit_title(self.request.edit.output.format,queued,self.request.paired)};
+                let submit=ui.add_enabled_ui(!duplicate && self.can_enqueue(can_start),|ui|w::button(ui,p,title,Kind::Accent)).inner;
+                if duplicate {
+                    submit.on_disabled_hover_text(crate::t("Такая задача уже есть в очереди."));
+                } else if submit.clicked() {answer=Some(true);}
                 if !can_start && self.checked.is_some() && w::button(ui,p,"Проверить заново",Kind::Soft).clicked(){
                     self.recheck(ctx,queue);
                 }
@@ -311,7 +322,10 @@ impl DiscardCheck {
         };
         let row=&data.rows.iter().find(|row|row.record.id==id)?.record;
         let interrupted=matches!(row.status,Status::Interrupted|Status::Paused|Status::Failed);
-        if !row.resumable() || !(interrupted || (row.status==Status::Waiting && row.saved_frames>0)) {
+        // The worker can commit a segment before the counter on this
+        // snapshot advances. A cancellation discards it even while pausing.
+        let in_flight = kind == Discard::Cancel && matches!(row.status, Status::Running | Status::Pausing);
+        if !row.resumable() || !(interrupted || in_flight || (row.status==Status::Waiting && row.saved_frames>0)) {
             return None;
         }
         Some(Self {id,ordinal:row.ordinal,status:row.status,kind})
@@ -437,7 +451,8 @@ impl Panel {
         let (rect,response)=ui.allocate_exact_size(egui::vec2(width,w::CTL_H),egui::Sense::click());
         w::paint_named_button_frame(ui,p,rect,&response,&crate::tf!("Очередь, задач {count}"),Kind::Soft,true);
         let rect=w::painted_rect(ui,p,&response,rect);
-        let ink=if !data.warning.is_empty() || data.recovery || self.recordings.needs_attention() {p.danger} else {p.text};
+        let export_issue = data.needs_attention();
+        let ink=if export_issue || self.recordings.needs_attention() {p.danger} else {p.text};
         let text=ui.painter().layout_no_wrap(label,w::fb(w::T_HINT),ink);
         let show_icon=text.mesh_bounds.width()+38. <= width;
         // The translucent toolbar follows its label ink, independent of the wallpaper.
@@ -462,8 +477,8 @@ impl Panel {
         }).clicked() {
             self.open=true;
             self.placement = None;
-            self.show_recordings = !data.recovery && data.warning.is_empty()
-                && (self.recordings.active() > 0 || data.rows.is_empty()
+            self.show_recordings = !export_issue
+                && (self.recordings.needs_attention() || self.recordings.active() > 0 || data.rows.is_empty()
                     || self.recordings.visible() && data.active() == 0);
         }
     }
@@ -955,7 +970,7 @@ mod tests {
         let root=original.directory.clone();
         let (sender,receiver)=crossbeam_channel::bounded(1);
         let mut pre=Preflight {
-            request:original.clone(), receiver, checked:Some(Err("previous disk".into())),
+            request:original.clone(), receiver, checked:Some(Err("previous disk".into())),translation_gaps:0,
             privacy_review:true,privacy_checked:false,details:false,
         };
         let ctx=Context::default();
@@ -1020,8 +1035,24 @@ mod tests {
         data.rows[0].record.status=Status::Paused;
         assert!(check.record(&data).is_none());
         assert!(DiscardCheck::for_action(&data,Action::Cancel(2)).is_some());
+        for state in [Status::Running, Status::Pausing] {
+            data.rows[0].record.status=state;
+            assert_eq!(data.rows[0].record.saved_frames, 0);
+            let prompt = DiscardCheck::for_action(&data,Action::Cancel(2)).unwrap();
+            assert!(prompt.record(&data).is_some());
+            data.rows[0].record.status=Status::Done;
+            assert!(prompt.record(&data).is_none());
+        }
+        assert!(!data.needs_attention());
+        for state in [Status::Failed, Status::FileOnly] {
+            data.rows[0].record.status=state;
+            assert!(data.needs_attention());
+        }
+        data.rows[0].record.status=Status::Paused;
         data.rows[0].record.single_pass=true;
         assert!(DiscardCheck::for_action(&data,Action::Restart(2)).is_none());
+        data.rows[0].record.status=Status::Running;
+        assert!(DiscardCheck::for_action(&data,Action::Cancel(2)).is_none());
     }
 
     #[test]
@@ -1075,12 +1106,52 @@ mod tests {
     }
 
     #[test]
+    fn translation_gaps_preflight_warns_about_visible_lines_and_skips_trimmed_captions() {
+        let dir = testkit::temporary();
+        let queue = Queue::default();
+        let ctx = Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("glass_dark");
+        w::apply_style(&ctx, &p);
+        let mut request = testkit::request(&dir.0, "translation");
+        let edit = &mut request.edit;
+        edit.dur = 10.;
+        edit.a = 0.;
+        edit.b = 4.;
+        edit.caption_language = "en".into();
+        edit.subs = [0.2, 5.2].into_iter().map(|t0| crate::subs::Phrase {
+            t0, t1: t0 + 1., text: "Привет".into(), speaker: 0, translation: None,
+        }).collect();
+
+        for (mode, warn) in [(crate::edit::CaptionMode::Both, true),
+                             (crate::edit::CaptionMode::Original, false)] {
+            let mut r = request.clone();
+            r.edit.caption_mode = mode;
+            let mut check = Preflight::new(r, &queue);
+            let mut found = false;
+            for _ in 0..5 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.,610.))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |_| { check.show(&ctx, &p, &queue, false); });
+                out.textures_delta.clear();
+                let n = 1;
+                let label = crate::tf!("Без перевода · {n}. В этих фразах на видео будет оригинал.");
+                found = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == label && s.clip_rect.expand(2.).contains_rect(t.visual_bounding_rect())));
+            }
+            assert_eq!(found, warn, "{mode:?}");
+        }
+    }
+
+    #[test]
     fn local_export_requires_disk_space_and_reviewed_masks() {
         let request=testkit::request(Path::new("local"),"preflight");
         let spec=forecast::Spec::from(&request);
         let estimate=forecast::History::default().estimate(&spec);
         let (sender,receiver)=crossbeam_channel::bounded(1);
-        let mut pre=Preflight{request,receiver,checked:None,privacy_review:true,privacy_checked:false,details:false};
+        let mut pre=Preflight{request,receiver,checked:None,translation_gaps:0,privacy_review:true,privacy_checked:false,details:false};
         let ctx=Context::default();
         let p=w::palette("dark");
         let ready=|pre:&mut Preflight| {
@@ -1115,7 +1186,7 @@ mod tests {
         let mut request=testkit::request(&dir.0,"preflight");
         request.clip.title="Проверка экспорта".into();
         let (sender,receiver)=crossbeam_channel::bounded(1);
-        let mut check=Preflight{request,receiver,checked:None,privacy_review:false,privacy_checked:false,details:false};
+        let mut check=Preflight{request,receiver,checked:None,translation_gaps:0,privacy_review:false,privacy_checked:false,details:false};
         for (i,(width,height,theme)) in [(920.,610.,"glass_dark"),(1100.,680.,"ny_dark"),(1480.,900.,"glass_light")].into_iter().enumerate() {
             let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height));
             let p=w::palette(theme);
@@ -1136,7 +1207,7 @@ mod tests {
                 }),"{theme} clipped {label}");
             };
             check.privacy_review = i > 0;
-            let mut export=||{check.show(&ctx,&p,&queue);};
+            let mut export=||{check.show(&ctx,&p,&queue,false);};
             for _ in 0..3 {frame(&mut export);}
             if i==0 {
                 let spec=forecast::Spec::from(&testkit::request(&dir.0,"preflight"));
@@ -1150,6 +1221,9 @@ mod tests {
             visible(&out,"Изменить");
             visible(&out,"Дополнительно");
             visible(&out,"Отмена");
+            let mut duplicate=||{assert_ne!(check.show(&ctx,&p,&queue,true),Some(true));};
+            for _ in 0..2 {frame(&mut duplicate);}
+            visible(&frame(&mut duplicate),"Уже в очереди");
             let mut list=||{panel.show(&ctx,&p,&queue);};
             for _ in 0..3 {frame(&mut list);}
             if i==0 {

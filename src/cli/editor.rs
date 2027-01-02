@@ -46,6 +46,7 @@ pub(super) fn edit_test(video: &str, dir: &std::path::Path) {
     let anims = ["Выскакивает", "Печатается", "Выезжает сбоку", "Пульсирует"];
     for (k, a) in anims.iter().enumerate() {
         e.texts.push(Text {
+            chat: None,
             text: format!("{a} ТЕСТ"),
             font: pick(["Times New Roman", "Georgia", "Impact", "Comic"][k]),
             size: 80.0,
@@ -62,12 +63,14 @@ pub(super) fn edit_test(video: &str, dir: &std::path::Path) {
     e.sub.font = pick("Georgia");
     e.subs = vec![
         crate::subs::Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.3,
             t1: 2.5,
             text: "привет это печатается".into(),
         },
         crate::subs::Phrase {
+            translation: None,
             speaker: 0,
             t0: 2.5,
             t1: 5.0,
@@ -226,12 +229,14 @@ pub(super) fn edit_test(video: &str, dir: &std::path::Path) {
     let mut e4 = e3.clone();
     e4.subs = vec![
         crate::subs::Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.2,
             t1: 1.0,
             text: "до вырезки".into(),
         },
         crate::subs::Phrase {
+            translation: None,
             speaker: 0,
             t0: 4.2,
             t1: 5.5,

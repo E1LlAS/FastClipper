@@ -250,6 +250,64 @@ fn template_does_not_transplant_detections_or_erase_destination_masks_and_keys()
 }
 
 #[test]
+fn saved_batch_baseline_does_not_pin_a_regular_autosave() {
+    let edit = Edit::from_probe("source.mp4", (7., (320,180), vec![])).0;
+    let mut draft = Draft {
+        recording: Some(Clip { id: "ordinary".into(), ..Default::default() }),
+        source: None, baseline: draft_stamp(&edit, ""), edit, desc: String::new(),
+        position: 0., sub_per: 2,
+    };
+    assert!(!draft.baseline.is_empty());
+    assert_eq!(draft.opened_baseline(), draft.baseline);
+    draft.desc = "Новая подпись".into();
+    assert_eq!(draft.opened_baseline(), draft.baseline);
+    draft.recording.as_mut().unwrap().id = crate::editor_ui::new_clean_project_id();
+    assert_eq!(draft.opened_baseline(), draft.baseline);
+    draft.desc.clear();
+    assert_eq!(draft.opened_baseline(), draft_stamp(&draft.edit, &draft.desc));
+}
+
+#[test]
+fn unchanged_saved_batch_copy_survives_leave_and_restart() {
+    saved_batch_copy_round_trip(false);
+}
+
+#[test]
+fn legacy_saved_batch_copy_survives_reverting_description_and_restart() {
+    saved_batch_copy_round_trip(true);
+}
+
+fn saved_batch_copy_round_trip(revert_description: bool) {
+    let Some(_) = crate::editor_ui::isolated_draft_test() else { return };
+    let id = String::from("local-project-saved-copy");
+    let clip = Clip { id: id.clone(), source: "Файл".into(), ..Default::default() };
+    let edit = Edit::from_probe("source.mp4", (7., (320,180), vec![])).0;
+    let desc = String::from("Копия с тем же шаблоном");
+    let draft = Draft { baseline: draft_stamp(&edit, &desc), recording: Some(clip.clone()),
+        source: None, edit, desc: if revert_description { "Новая подпись".into() } else { desc.clone() },
+        position: 0., sub_per: 2 };
+    work::save(&draft).unwrap();
+    store::verify_project_files(&store::app_dir()).unwrap();
+
+    let mut ed = crate::editor_ui::censor_ui_tests::editor();
+    let saved = ed.drafts.get(&id).unwrap().clone();
+    ed.draft_baseline = saved.opened_baseline();
+    ed.clip = Some(clip);
+    ed.e = saved.edit;
+    ed.desc = saved.desc;
+    ed.draft_last = draft_stamp(&ed.e, &ed.desc);
+    assert_eq!(ed.draft_last != saved.baseline, revert_description);
+    ed.desc = desc.clone();
+    ed.remember_draft(true);
+    assert!(draft_path(&id).is_file(), "leaving an explicitly saved copy removed its file");
+    drop(ed);
+    let reopened = crate::editor_ui::censor_ui_tests::editor();
+    assert_eq!(reopened.drafts[&id].desc, desc);
+    assert!(reopened.drafts[&id].baseline.is_empty());
+    assert!(reopened.recording_drafts().any(|clip| clip.id == id));
+}
+
+#[test]
 #[ignore = "requires isolated FC_PROFILE_DIR"]
 fn batch_draft_can_be_edited_immediately_without_adopting_an_external_file() {
     use crate::editor_ui::autosave;

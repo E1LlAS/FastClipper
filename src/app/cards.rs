@@ -7,6 +7,16 @@ const COLUMN_GAP: f32 = 8.;
 const ROW_GAP: f32 = 8.;
 const CAPTION: f32 = 54.;
 const MEDIA_INSET: f32 = 4.;
+const EDIT_MARK: f32 = 16.;
+
+pub(super) fn draft_duration_hint(clip: &crate::store::Clip, duration: f64) -> Option<String> {
+    if clip.edited() || !clip.duration.is_finite() || clip.duration <= 0. || clip.duration == duration {
+        return None;
+    }
+    let source = media_duration(clip.duration);
+    let edit = media_duration(duration);
+    (source != edit).then(|| format!("{} {edit} · {} {source}", crate::t("Монтаж"), crate::t("Исходник")))
+}
 
 pub(super) fn media_rect(rect: Rect) -> Rect {
     Rect::from_min_size(
@@ -415,12 +425,13 @@ impl ScoreBadge {
 
 impl Card<'_> {
     pub fn draw(self, ui: &mut Ui, p: &Pal, rect: Rect) -> (egui::Response, Option<Rect>) {
-        self.draw_with_selection(ui, p, rect, false)
+        let (resp, score, _) = self.draw_with_selection(ui, p, rect, false, false);
+        (resp, score)
     }
 
     pub fn draw_with_selection(
-        self, ui: &mut Ui, p: &Pal, rect: Rect, selecting: bool,
-    ) -> (egui::Response, Option<Rect>) {
+        self, ui: &mut Ui, p: &Pal, rect: Rect, selecting: bool, edited_time: bool,
+    ) -> (egui::Response, Option<Rect>, Rect) {
         let resp = ui
             .interact(rect, self.id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -429,8 +440,8 @@ impl Card<'_> {
         });
         let show_other_marks = selecting && self.multi_select;
         if p.glass {
-            let score_zone = self.glass_card(ui, p, rect, &resp, show_other_marks);
-            return (resp, score_zone);
+            let (score_zone, time_zone) = self.glass_card(ui, p, rect, &resp, show_other_marks, edited_time);
+            return (resp, score_zone, time_zone);
         }
         let Self {
             title,
@@ -515,15 +526,21 @@ impl Card<'_> {
         if viewer_mark {
             chat_marker(&paint, rect, frame);
         }
+        let mut time_zone = Rect::NOTHING;
         if duration.is_finite() && duration > 0. {
             let label = paint.layout_no_wrap(media_duration(duration), w::fb(12.), Color32::WHITE);
+            let mark = if edited_time { EDIT_MARK } else { 0. };
             let badge = Rect::from_min_max(
-                media.max - label.size() - vec2(19., 13.),
+                media.max - label.size() - vec2(19. + mark, 13.),
                 media.max - vec2(7., 7.),
             );
             if paint.clip_rect().contains_rect(badge) {
+                time_zone = badge;
                 paint.rect_filled(badge, 5, Color32::from_black_alpha(205));
-                paint.galley(badge.min + vec2(6., 3.), label, Color32::WHITE);
+                if edited_time {
+                    w::icon(ui, badge.left_center() + vec2(12., 0.), '\u{e3b4}', 13., Color32::WHITE);
+                }
+                paint.galley(badge.min + vec2(6. + mark, 3.), label, Color32::WHITE);
             }
         }
         let at = pos2(frame.left(), rect.bottom() - 35.);
@@ -537,7 +554,7 @@ impl Card<'_> {
                 p.text,
             );
         }
-        if !line_visible(paint.clip_rect(), at.y + 20., 9.) { return (resp, None); }
+        if !line_visible(paint.clip_rect(), at.y + 20., 9.) { return (resp, None, time_zone); }
         let neutral = rating_ink(p.muted, caption_bg);
         let score_width = score.map(|badge| {
             badge.draw(ui, &paint, pos2(frame.right(), at.y + 20.), 13.,
@@ -555,10 +572,12 @@ impl Card<'_> {
             );
         }
         let score_zone = score_width.map(|width| score_zone(rect, width));
-        (resp, score_zone)
+        (resp, score_zone, time_zone)
     }
 
-    fn glass_card(&self, ui: &Ui, p: &Pal, rect: Rect, resp: &egui::Response, selecting: bool) -> Option<Rect> {
+    fn glass_card(
+        &self, ui: &Ui, p: &Pal, rect: Rect, resp: &egui::Response, selecting: bool, edited_time: bool,
+    ) -> (Option<Rect>, Rect) {
         let paint = ui.painter_at(rect);
         let active = item_hovered(ui, resp);
         let focus = resp.has_focus() && !active;
@@ -608,10 +627,16 @@ impl Card<'_> {
             }
         };
         let y = rect.bottom() - 35.;
+        let mut time_zone = Rect::NOTHING;
         if line_visible(paint.clip_rect(), y, 10.) {
             let time_width = if self.duration.is_finite() && self.duration > 0. {
-                paint.text(pos2(right, y), Align2::RIGHT_CENTER, media_duration(self.duration),
-                    w::fb(w::T_HINT), ink.secondary).width() + 9.
+                time_zone = paint.text(pos2(right, y), Align2::RIGHT_CENTER, media_duration(self.duration),
+                    w::fb(w::T_HINT), ink.secondary);
+                if edited_time {
+                    time_zone.min.x -= EDIT_MARK;
+                    w::icon(ui, time_zone.left_center() + vec2(6., 0.), '\u{e3b4}', 13., ink.secondary);
+                }
+                time_zone.width() + 9.
             } else { 0. };
             caption(y, self.title, w::fb(14.5), p.text, time_width, true);
         }
@@ -619,7 +644,7 @@ impl Card<'_> {
             chat_marker(&paint, rect, media);
         }
         let y = rect.bottom() - 15.;
-        if !line_visible(paint.clip_rect(), y, 9.) { return None; }
+        if !line_visible(paint.clip_rect(), y, 9.) { return (None, time_zone); }
         let score_width = self.score.map(|badge| {
             badge.draw(ui, &paint, pos2(right, y), w::T_HINT,
                 (rating_ink(badge.color, ink.limit), ink.secondary),
@@ -629,7 +654,7 @@ impl Card<'_> {
         if focus {
             paint.hline(left..=right, rect.bottom() - 1., Stroke::new(1.5, p.text));
         }
-        score_width.map(|width| score_zone(rect, width))
+        (score_width.map(|width| score_zone(rect, width)), time_zone)
     }
 }
 
@@ -660,6 +685,57 @@ pub(super) fn metadata_zone(rect: Rect, clip: Rect, score: Option<Rect>) -> Rect
     let right = score.map_or(frame.right(), |s| s.left() - 3.);
     if right - frame.left() < 18. { return Rect::NOTHING; }
     Rect::from_min_max(pos2(frame.left(), y - 9.), pos2(right, y + 9.)).intersect(clip)
+}
+
+#[test]
+fn draft_time_compares_visible_lengths_and_skips_export_cards() {
+    let mut clip = crate::store::Clip { source: "Файл".into(), duration: 4., ..Default::default() };
+    assert_eq!(
+        draft_duration_hint(&clip, 3.),
+        Some(format!("{} 0:03 · {} 0:04", crate::t("Монтаж"), crate::t("Исходник")))
+    );
+    assert!(draft_duration_hint(&clip, 3.96).is_none());
+    clip.source = "Редактор".into();
+    assert!(draft_duration_hint(&clip, 3.).is_none());
+    clip.source = "Файл".into();
+    clip.duration = 0.;
+    assert!(draft_duration_hint(&clip, 3.).is_none());
+}
+
+#[test]
+fn draft_time_mark_fits_narrow_cards_and_reserves_the_title_or_preview_space() {
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    let card = Rect::from_min_size(pos2(32., 16.), vec2(216., 175.));
+    for theme in ["dark", "glass_light", "glass_dark", "ny"] {
+        let p = w::palette(theme);
+        w::apply_style(&ctx, &p);
+        let mut plain = Rect::NOTHING;
+        for edited in [false, true] {
+            let mut zone = Rect::NOTHING;
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                zone = Card {
+                    id: ui.scope_id().with("draft-duration"), title: "Test with a very long title for a narrow card", meta: "studio",
+                    score: None, viewer_mark: false, multi_select: true, duration: 3603., selected: false,
+                    cover: None, cover_failed: false,
+                }.draw_with_selection(ui, &p, card, false, edited).2;
+            });
+            frame.textures_delta.clear();
+            assert!(zone.is_positive() && card.contains_rect(zone), "{theme} {zone:?}");
+            assert_eq!(media_rect(card).contains_rect(zone), !p.glass);
+            assert!(!zone.intersects(metadata_zone(card, card, None)));
+            if edited {
+                assert!((zone.width() - plain.width() - EDIT_MARK).abs() < 0.1);
+                assert_eq!(zone.right(), plain.right());
+            }
+            plain = zone;
+            let title = frame.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None };
+                t.galley.job.text.starts_with("Test").then(|| t.visual_bounding_rect())
+            }).expect("visible title");
+            assert!(!title.intersects(zone), "{theme} {title:?} {zone:?}");
+        }
+    }
 }
 
 #[test]

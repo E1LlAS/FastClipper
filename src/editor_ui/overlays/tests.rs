@@ -99,6 +99,42 @@ fn lane_y(ed: &EditorUi, kind: Lane, index: usize) -> f32 {
 }
 
 #[test]
+fn chat_both_edges_and_middle_move_the_whole_group() {
+    use crate::chat_lines::{ChatGroup, ChatLine};
+    let mut ed = editor();
+    let mut group = ChatGroup { seconds: 2., ..Default::default() };
+    for at in [1., 2.] {
+        let line = ChatLine::new(at, "Guest", "Hello", None).unwrap();
+        assert!(group.push(&mut ed.e.texts[0].at, at, line));
+    }
+    ed.e.texts[0].length = Some(group.length());
+    ed.e.texts[0].chat = Some(group.clone());
+    let draw = |ed:&mut EditorUi, ui:&mut Ui| ed.timeline(ui, &w::palette("dark"), 516.);
+    let y = lane_y(&ed, Lane::Text, 0);
+    let point = |second: f32| pos2(8. + 50. * second, y);
+    // 1..4 → 3..6 → 4..7 → 2..5. Edges must not resize the group.
+    for (from, to, start) in [(1., 3., 3.), (6., 7., 4.), (5., 3., 2.)] {
+        drag(&mut ed, draw, point(from), point(to));
+        let text = &ed.e.texts[0];
+        assert_eq!(ed.e.layer, Some(Layer::Text(0)));
+        assert_eq!(text.at, start);
+        assert_eq!(text.length, Some(3.));
+        assert_eq!(text.chat.as_ref(), Some(&group));
+    }
+}
+
+#[test]
+fn moving_a_clipped_chat_preserves_the_hidden_part_and_full_duration() {
+    let timing = Timing { at: -2., length: Some(5.) };
+    assert_eq!(timing.move_chat(0., 10.), timing);
+    assert_eq!(timing.move_chat(1., 10.), Timing { at: -1., ..timing });
+    assert_eq!(timing.move_chat(9., 10.), Timing { at: 5., ..timing });
+    let long = Timing { at: 0., length: Some(14.) };
+    assert_eq!(long.move_chat(-2., 10.), Timing { at: -2., ..long });
+    assert_eq!(long.move_chat(-9., 10.), Timing { at: -4., ..long });
+}
+
+#[test]
 fn move_resize_overlay_zoom_trim_and_undo() {
     let mut ed = editor();
     ed.add_blur([0.,0.,0.4,0.6]);
@@ -147,7 +183,7 @@ fn adjacent_lane_boundaries_never_pick_another_layers_index() {
     let at = |y|pos2(108.,y);
     drag(&mut ed,draw,at(100.),pos2(158.,100.));
     assert_eq!(ed.e.texts[0].at,2.);
-    ed.e.subs.push(subs::Phrase {speaker: 0, text:"Фраза".into(), t0:1., t1:4.});
+    ed.e.subs.push(subs::Phrase {translation: None, speaker: 0, text:"Фраза".into(), t0:1., t1:4.});
     drag(&mut ed,draw,at(136.),pos2(158.,136.));
     assert_eq!(ed.e.subs[0].t0,2.);
     ed.e.texts.clear();
@@ -183,7 +219,7 @@ fn track_grip_reorders_without_retiming_and_restores() {
     use edit::VideoTrack::*;
     let mut ed = editor();
     ed.e.banners.push(ed.bn_next.clone());
-    ed.e.subs.push(subs::Phrase{speaker: 0, t0:1.,t1:4.,text:"Фраза".into()});
+    ed.e.subs.push(subs::Phrase{translation: None, speaker: 0, t0:1.,t1:4.,text:"Фраза".into()});
     ed.add_blur([0.,0.,0.4,0.6]);
     ed.commit_step();
     let draw = |ed:&mut EditorUi,ui:&mut Ui| ed.timeline_panel(ui,&w::palette("dark"),516.);
@@ -225,7 +261,7 @@ fn dragging_blur_above_text_keeps_an_empty_subtitle_slot() {
     let draw = |ed:&mut EditorUi,ui:&mut Ui| ed.timeline_panel(ui,&w::palette("dark"),516.);
     drag(&mut ed,draw,pos2(10.,blur_y),pos2(10.,first));
     assert_eq!(ed.e.video_tracks(),[Blur(0),Banner(0),Subs,Text(0)]);
-    ed.e.subs.push(subs::Phrase{speaker: 0, t0:1.,t1:4.,text:"Фраза".into()});
+    ed.e.subs.push(subs::Phrase{translation: None, speaker: 0, t0:1.,t1:4.,text:"Фраза".into()});
     let area = Rect::from_min_size(Pos2::ZERO,vec2(516.,ed.line_h()));
     assert!(matches!(ed.video_rows(area)[2].kind,Lane::Sub));
 }
@@ -255,7 +291,7 @@ fn compact_timeline_omits_only_placeholder_rows() {
     assert_eq!(ed.line_h(), regular_height - 28.);
     assert_eq!(rows.len(), 1);
     assert!(matches!(rows[0].kind, Lane::Text));
-    ed.e.subs.push(crate::subs::Phrase{speaker: 0, t0:1.,t1:2.,text:"Тест".into()});
+    ed.e.subs.push(crate::subs::Phrase{translation: None, speaker: 0, t0:1.,t1:2.,text:"Тест".into()});
     assert_eq!(ed.line_h(), regular_height - 28. + 36.);
     assert!(matches!(ed.video_rows(area)[1].kind, Lane::Sub));
     ed.e.subs.clear();
@@ -332,7 +368,7 @@ fn selected_subtitle_has_inline_times_in_a_short_panel() {
 #[test]
 fn snap_body_both_edges_resize_and_release() {
     let mut ed = editor();
-    ed.e.subs = vec![subs::Phrase {speaker: 0, t0:5.125,t1:7.,text:"стык".into()}];
+    ed.e.subs = vec![subs::Phrase {translation: None, speaker: 0, t0:5.125,t1:7.,text:"стык".into()}];
     let layer = Layer::Text(0);
     let draw = |ed:&mut EditorUi,ui:&mut Ui| ed.timeline(ui,&w::palette("dark"),516.);
     let pt = |t:f32|pos2(8.+50.*t,86.);
@@ -381,7 +417,7 @@ fn magnet_respects_trim_paused_banners_and_subtitle_limits() {
     ed.e.a = 1.;
     ed.e.banners = vec![Banner {t:1.,d:2.,pause:true,..ed.bn_next.clone()},
                         Banner {t:4.,d:0.75,pause:false,..ed.bn_next.clone()}];
-    ed.e.subs = vec![subs::Phrase {speaker: 0, t0:3.,t1:4.,text:"1".into()},subs::Phrase {speaker: 0, t0:5.,t1:6.,text:"2".into()}];
+    ed.e.subs = vec![subs::Phrase {translation: None, speaker: 0, t0:3.,t1:4.,text:"1".into()},subs::Phrase {translation: None, speaker: 0, t0:5.,t1:6.,text:"2".into()}];
     let pauses=ed.e.pauses();
     let d = LineDrag::Sub(0,2,0.);
     ed.magnet = ed.drag_marks(d);
@@ -423,7 +459,7 @@ fn magnet_respects_trim_paused_banners_and_subtitle_limits() {
 #[test]
 fn stretching_a_pause_skips_targets_that_move_with_it() {
     let mut ed = editor();
-    ed.e.subs = vec![subs::Phrase {speaker: 0, t0:5.,t1:6.,text:"после".into()}];
+    ed.e.subs = vec![subs::Phrase {translation: None, speaker: 0, t0:5.,t1:6.,text:"после".into()}];
     ed.e.banners = vec![Banner {t:1.,d:2.,max:8.,pause:true,..ed.bn_next.clone()}];
     let d = LineDrag::Banner(0,2,3.,0.,0.02);
     let pauses=ed.e.pauses();
@@ -496,7 +532,7 @@ fn keyboard_delete_only_changes_current_layout() {
 #[test]
 fn drag_left_subtitle_time() {
     let mut ed=editor();
-    ed.e.subs=vec![subs::Phrase{speaker: 0, t0:2.,t1:4.,text:"тест".into()}];
+    ed.e.subs=vec![subs::Phrase{translation: None, speaker: 0, t0:2.,t1:4.,text:"тест".into()}];
     drag(&mut ed,|ed,ui|{ui.horizontal(|ui|{ed.subtitle_times(ui,&w::palette("dark"),0);});},
          pos2(15.,12.),pos2(45.,12.));
     assert!(ed.e.subs[0].t0>2.);

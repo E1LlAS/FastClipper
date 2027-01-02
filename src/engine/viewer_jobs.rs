@@ -159,7 +159,7 @@ impl Engine {
                     None,
                     None,
                 ) {
-                    Ok((files, src)) => {
+                    Ok((files, src, seconds)) => {
                         let desc = extra::describe(&login, &login, &c.game, &c.title, &c.slug);
                         let mut clip = Clip {
                             files,
@@ -169,14 +169,13 @@ impl Engine {
                             source: "Клип зрителей".into(),
                             neural_review,
                             title: c.title.clone(),
-                            duration: c.duration.round(),
                             score: sc,
                             why,
                             slug: c.slug.clone(),
                             url: c.url.clone(),
                             ..Default::default()
                         };
-                        add_viewer_time(&mut clip, &c);
+                        add_viewer_time(&mut clip, &c, seconds);
                         clip.rest.insert("views".into(), c.views.into());
                         if let Ok(meta) = path.metadata() {
                             clip.rest.insert("download_bytes".into(), meta.len().into());
@@ -255,7 +254,7 @@ impl Engine {
         }
         self.progress(crate::tf!("Клип {site}: сохраняю"), 0.85);
         let tag = crate::kick::file_tag(&c.created, &c.slug);
-        let (files, src) = Self::save_clip_with_config(
+        let (files, src, seconds) = Self::save_clip_with_config(
             &self.cfg(),
             &path.to_string_lossy(),
             &self.out_base("Клипы", &login, &store::safe_name(&tag)),
@@ -277,14 +276,13 @@ impl Engine {
             login: login.clone(),
             source: "Клип зрителей".into(),
             title: c.title.clone(),
-            duration: c.duration.round(),
             score: sc,
             why,
             slug: c.slug.clone(),
             url: c.url.clone(),
             ..Default::default()
         };
-        add_viewer_time(&mut clip, &c);
+        add_viewer_time(&mut clip, &c, seconds);
         clip.rest.insert("views".into(), c.views.into());
         if let Ok(meta) = path.metadata() {
             clip.rest.insert("download_bytes".into(), meta.len().into());

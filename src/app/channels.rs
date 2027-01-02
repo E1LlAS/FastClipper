@@ -40,6 +40,69 @@ fn live_status_and_auto_clips_are_independent() {
     assert_eq!(state_line(&row, Some(&status)), crate::t("Жду эфира"));
 }
 
+#[test]
+fn channel_identity_aligns_live_and_offline_ink_at_each_scale() {
+    use egui::epaint::Shape;
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    let p = w::palette("dark");
+    let row = Streamer { login: "studio_fixture".into(), watch: true, ..Default::default() };
+    for scale in [1., 1.25, 1.5, 2.] {
+        ctx.set_pixels_per_point(scale);
+        for (width, viewers) in [(125., Some(0)), (190., Some(125)), (125., None)] {
+            let mut slot = Rect::NOTHING;
+            let detail = crate::t("Жду эфира");
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let (hit, _) = identity(ui, &p, &row, "Studio Fixture", detail, viewers.is_some(), viewers, width, Some(1.));
+                slot = hit.rect;
+            });
+            out.textures_delta.clear();
+            let mut title = None;
+            let mut status = None;
+            let mut triangle = None;
+            let mut dot = None;
+            let expected = match viewers {
+                Some(0) => crate::t("В эфире").to_owned(),
+                Some(n) => crate::tf!("В эфире · {}", human(n)),
+                None => detail.to_owned(),
+            };
+            for item in &out.shapes {
+                let bounds = item.shape.visual_bounding_rect();
+                match &item.shape {
+                    Shape::Text(line) if line.galley.text().starts_with("Studio") => {
+                        title = Some(line.galley.mesh_bounds.translate(line.pos.to_vec2()));
+                    }
+                    Shape::Text(line) if line.galley.text() == expected => {
+                        status = Some(line.galley.mesh_bounds.translate(line.pos.to_vec2()));
+                    }
+                    Shape::Path(_) if bounds.left() > slot.left() + 26. && bounds.top() > slot.center().y => {
+                        triangle = Some(bounds);
+                    }
+                    Shape::Circle(circle) if circle.fill == p.live => dot = Some(circle.center),
+                    _ => {}
+                }
+            }
+            let title = title.expect("visible streamer name");
+            let status = status.expect("visible channel status");
+            assert!(slot.expand(0.5).contains_rect(title.union(status)));
+            let middle = (title.center().y + status.center().y) * 0.5;
+            assert!((middle - slot.center().y).abs() <= 0.8, "{scale} {title:?} {status:?}");
+            if viewers.is_some() {
+                let dot = dot.expect("online marker");
+                assert!(dot.y < slot.center().y - 5. && dot.x < title.left() - 6.);
+                let triangle = triangle.expect("live player action");
+                assert!((triangle.center().y - status.center().y).abs() <= 0.8, "{scale} {triangle:?} {status:?}");
+                assert!(triangle.right() < status.left());
+                if viewers == Some(0) {
+                    assert!((triangle.union(status).center().x - title.center().x).abs() <= 1.5);
+                }
+            } else {
+                assert!(dot.is_none() && triangle.is_none());
+            }
+        }
+    }
+}
+
 fn watch(ui: &mut Ui, p: &Pal, row: &Streamer) -> Option<(String, bool)> {
     let mut on = row.watch;
     let resp = w::toggle_height(ui, p, &mut on, 30.);
@@ -88,6 +151,21 @@ fn more(ui: &mut Ui, p: &Pal) -> egui::Response {
     resp.on_hover_text(crate::t("Добавить на рабочий стол или убрать канал из списка"))
 }
 
+// Keep the visible letters on the same axis as the transport icon, even
+// when the regular and bold typefaces have different ascenders.
+fn channel_line(
+    paint: &egui::Painter, at: egui::Pos2, label: Arc<egui::Galley>, color: Color32,
+) -> Rect {
+    let ink = if label.mesh_bounds.is_finite() && label.mesh_bounds.is_positive() {
+        label.mesh_bounds
+    } else {
+        label.rect
+    };
+    let origin = at - ink.left_center().to_vec2();
+    paint.galley(origin, label, color);
+    ink.translate(origin.to_vec2())
+}
+
 fn identity(
     ui: &mut Ui,
     p: &Pal,
@@ -95,44 +173,67 @@ fn identity(
     name: &str,
     detail: &str,
     live: bool,
+    viewers: Option<u64>,
     width: f32,
     fold: Option<f32>,
-) -> egui::Response {
+) -> (egui::Response,bool) {
     let mode = if fold.is_some() {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (r, hit) = ui.allocate_exact_size(vec2(width.max(58.), 41.), mode);
+    let (id, r) = ui.allocate_space(vec2(width.max(58.), 41.));
+    let hit = ui.interact(r, id, mode);
     if !ui.is_rect_visible(r) {
-        return hit;
+        return (hit,false);
     }
     let paint = ui.painter_at(r);
     let text_left = r.left() + 29.;
     let right = r.right() - if fold.is_some() { 15. } else { 0. };
     let font = w::fb(w::T_HEAD);
     let text = fit_text(&paint, name, font.clone(), right - text_left, false);
-    let text_bounds = paint.text(
+    let status_y = r.center().y + 9.;
+    let text_bounds = channel_line(
+        &paint,
         pos2(text_left, r.center().y - 9.),
-        Align2::LEFT_CENTER,
-        text,
-        font,
+        paint.layout_no_wrap(text, font, p.text),
         p.text,
     );
-    let font = w::f(w::T_HINT);
-    let sub = fit_text(&paint, detail, font.clone(), r.right() - text_left, false);
-    paint.text(
-        pos2(text_left, r.center().y + 10.),
-        Align2::LEFT_CENTER,
-        sub,
-        font,
-        p.muted,
-    );
+    let mut open=false;
+    if let Some(viewers)=viewers {
+        let line = r.with_min_y(status_y - 11.).with_max_y(status_y + 11.).with_min_x(text_left - 2.);
+        #[cfg(debug_assertions)]
+        crate::selftest::usability::track(ui.ctx(),"ux-live-status",line);
+        let play=ui.interact(line,id.with("watch-live"),Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let color=if play.hovered() || play.has_focus(){p.text}else{w::link_ink(p)};
+        if play.hovered() {paint.rect_filled(line.shrink2(vec2(0.,2.)),5,p.soft_hover);}
+        let font = w::fb(w::T_HINT);
+        let available = r.right() - text_left;
+        let label = (viewers > 0)
+            .then(|| paint.layout_no_wrap(crate::tf!("В эфире · {}", human(viewers)), font.clone(), color))
+            .filter(|g| g.mesh_bounds.width() + 14. <= available)
+            .unwrap_or_else(|| paint.layout_no_wrap(crate::t("В эфире").to_owned(), font, color));
+        let fits = label.mesh_bounds.width() + 14. <= available;
+        let group = if fits { 14. + label.mesh_bounds.width() } else { 12. };
+        let start = text_left + ((text_bounds.width().min(available) - group) * 0.5).max(0.);
+        w::icon(ui, pos2(start + 5., status_y), w::icon_for("Смотреть").unwrap_or_default(), 12., color);
+        if fits {
+            channel_line(&paint, pos2(start + 14., status_y), label, color);
+        }
+        if play.has_focus(){paint.rect_stroke(line,5,Stroke::new(1.,p.accent),StrokeKind::Inside);}
+        play.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,play.enabled(),crate::tf!("Смотреть эфир · {name}")));
+        open=play.on_hover_text(crate::tf!("Смотреть эфир · {name}\n{detail}")).clicked();
+    }else{
+        let font = w::f(w::T_HINT);
+        let sub = fit_text(&paint, detail, font.clone(), r.right() - text_left, false);
+        channel_line(&paint, pos2(text_left, status_y), paint.layout_no_wrap(sub, font, p.muted), p.muted);
+    }
     let icon = Rect::from_center_size(r.left_center() + vec2(10., 0.), Vec2::splat(20.));
     let over = hit.hovered() || hit.has_focus();
     w::paint_platform_hover(ui, icon, crate::kick::site(&row.login), hit.id, over);
     if live {
-        let marker = icon.right_bottom() - vec2(1., 1.);
+        let marker = icon.right_top() + vec2(-1., 2.);
         if w::motion(ui) {
             let t = (ui.input(|i| i.time) * 2.4).sin() as f32 * 0.5 + 0.5;
             paint.circle_filled(marker, 5. + 2. * t, p.live.gamma_multiply(0.24 * (1. - t)));
@@ -160,7 +261,7 @@ fn identity(
             paint.rect_stroke(r.shrink(0.5), 6, Stroke::new(1., p.text), StrokeKind::Inside);
         }
     }
-    hit
+    (hit,open)
 }
 
 impl App {
@@ -243,6 +344,7 @@ impl App {
         let live = |s: &Streamer| status.get(&s.login).is_some_and(|x| x.live);
         let mut toggle = None;
         let mut remove = None;
+        let mut open_live = None;
         for row in &streamers {
             let fill = if p.side == p.card { p.field } else { p.card };
             let frame = egui::Frame::new()
@@ -289,8 +391,10 @@ impl App {
                             29. + 4. + w::CTL_H + 4. + 4. + if others.is_none() { 44. } else { 0. }
                         };
                         let width = ui.available_width() - reserve;
-                        let hit = identity(ui, p, row, name, &detail, group_live, width, Some(expand))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let viewers=status.get(&row.login).filter(|s|s.live && others.is_none()).map(|s|s.viewers);
+                        let (hit,play)=identity(ui,p,row,name,&detail,group_live,viewers,width,Some(expand));
+                        if play { open_live=Some(row.login.clone()); }
+                        let hit=hit.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let action = if closed {
                             crate::t("Развернуть")
                         } else {
@@ -389,11 +493,13 @@ impl App {
                     }
                     let lines = 1 + others.map_or(0, Vec::len);
                     let gap = ui.spacing().item_spacing.y;
+                    let active = |s:&Streamer| status.get(&s.login).is_some_and(|s|s.live && s.rec);
+                    let quick_rows=std::iter::once(row).chain(others.into_iter().flatten()).filter(|s|active(s)).count();
                     let height = if others.is_some() {
                         lines as f32 * (41. + w::CTL_H + 3. * gap) - gap
                     } else {
                         w::CTL_H
-                    };
+                    } + (w::CTL_H + gap)*quick_rows as f32;
                     let (area, _) = ui.allocate_exact_size(
                         vec2(ui.available_width(), (height * expand).round()),
                         Sense::hover(),
@@ -422,13 +528,16 @@ impl App {
                                 let name = crate::kick::slug(&channel.login);
                                 let detail = state_line(channel, status.get(&channel.login));
                                 let width = ui.available_width() - 40. - ui.spacing().item_spacing.x;
-                                identity(ui, p, channel, name, &detail, live(channel), width, None)
-                                    .on_hover_text(format!("{name} · {detail}"));
+                                let viewers=status.get(&channel.login).filter(|s|s.live).map(|s|s.viewers);
+                                let (hit,play)=identity(ui,p,channel,name,&detail,live(channel),viewers,width,None);
+                                if play { open_live=Some(channel.login.clone()); }
+                                hit.on_hover_text(format!("{name} · {detail}"));
                                 if let Some(changed) = watch(ui, p, channel) {
                                     toggle = Some(changed);
                                 }
                             });
                         }
+                        if active(channel) { self.quick_replay(&mut body,p,&channel.login); }
                         self.channel_actions(&mut body, p, channel);
                     }
                 })
@@ -438,6 +547,10 @@ impl App {
                 w::winter::ledge(ui, key, card.inner.response.rect, 12., 4.);
             }
             ui.add_space(2.);
+        }
+        if let Some(login)=open_live {
+            self.compact_streamers_open=false;
+            self.open_live_player(&login);
         }
         if let Some((id, on)) = toggle {
             self.set_cfg(|cfg| {

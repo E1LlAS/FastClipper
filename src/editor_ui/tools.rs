@@ -154,18 +154,19 @@ impl EditorUi {
 
     pub(super) fn tool_texts(&mut self, ui: &mut Ui, p: &Pal) {
         let mut sel_text = match self.e.layer {
-            Some(Layer::Text(i)) if i < self.e.texts.len() => Some(i),
+            Some(Layer::Text(i)) if self.e.texts.get(i).is_some_and(|t| t.chat.is_none()) => Some(i),
             _ => None,
         };
-        if self.e.texts.len() > 1 || (sel_text.is_none() && !self.e.texts.is_empty()) {
+        let plain: Vec<_> = (0..self.e.texts.len()).filter(|&i|self.e.texts[i].chat.is_none()).collect();
+        if plain.len()>1 || (sel_text.is_none() && !plain.is_empty()) {
             let mut selected = sel_text;
-            let name = |i: usize| crate::tf!("{} из {} · {}", i + 1, self.e.texts.len(), self.e.texts[i].text);
+            let name = |i: usize| crate::tf!("{} из {} · {}", plain.iter().position(|&j|j==i).unwrap_or(0) + 1, plain.len(), self.e.texts[i].text);
             egui::ComboBox::from_id_salt("text_items")
                 .selected_text(sel_text.map_or_else(|| crate::t("Выбрать надпись").into(), name))
                 .width(ui.available_width())
                 .truncate()
                 .show_combo(ui, |ui| {
-                    for i in 0..self.e.texts.len() {
+                    for &i in &plain {
                         ui.fc_value(&mut selected, Some(i), name(i));
                     }
                 });

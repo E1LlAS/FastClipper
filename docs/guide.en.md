@@ -1,10 +1,11 @@
-# FastClipper 1.1.2.2 for Windows
+# FastClipper 1.1.3 for Windows
 
 [Home](../README.en.md) · [Speech models](speech.en.md) · [Русский](guide.md)
 
 ## Make your first clip
 
-1. Launch **FastClipper.exe** and choose **English**. If video tools are missing, click **Download and start**. The download size takes installed components into account. FastClipper opens when verification finishes. If everything is ready, click **Get started**. To install later, choose **Continue without downloading**.
+1. Launch **FastClipper.exe** and choose **English**. Click **Get started** if everything is ready or **Download and start** if tools are missing. The button shows the download size (up to 144 MB).<br>
+   To skip setup, choose **Continue without downloading**. You can install the tools later under **Settings → App → Download video tools**.
 2. On the **New clip** screen, click **Open file** and choose a video. If your library already has clips, go to **Video → Videos and files → Choose file**.
 3. Choose **Full recording → Open in editor**. Move the playhead to the first frame and click **Set start**. Move it to the end of the clip and click **Set end**. To remove part of the middle, hover over **Cut section** to preview the range on the timeline, then click. Use **Restore cut** to bring it back.
 4. Click **Export MP4**. Choose a format and quality, then check the estimated size and folder. **Edit** changes the folder for this export only. Open **More options** to set the resolution or save two versions. Confirm the export. When the video is ready, open **Queue** and click **Show in folder**.
@@ -26,9 +27,32 @@ Paste a link on the **New clip** screen or under **Clips** or **Recordings**. If
 
 ## How to save live highlights
 
-On the **New clip** screen, choose **Auto clips from streams**. Enter a username, select one or more platforms and click **Add**. Paste a channel link to detect the platform automatically. Choose what triggers a clip, such as a voice command or a burst of chat activity.
+On the **New clip** screen, choose **Live and auto clips**. Enter a username and pick a platform or paste a channel link. To watch and save clips manually, turn off **Auto clips** before clicking **Add**. Auto clips are on by default.
 
 Under **Streamers**, use the switch next to a channel to turn auto clips on or off. **Waiting for stream** means setup is complete and the channel is offline. With auto clips off, FastClipper still checks whether the channel is live and shows its viewer count. Your existing clips stay in the library.
+
+### Connect Twitch
+
+You can watch streams and save clips to your PC without signing in.
+
+To create clips on Twitch, open **Settings → Live → Sign in with Twitch**. Grant permission in your browser. Back in FastClipper, check your username and turn on **Create Twitch clips with my account**. This option starts off when you first sign in or switch accounts.
+
+**Switch account** keeps your current account connected until you finish signing in. **Disconnect** removes it from this computer. Your saved clips stay in the library.
+
+### Rewind a stream and save a clip without OBS
+
+Click **Live** below a streamer’s name. Playback starts muted. Adjust the volume at the bottom. **Pin** keeps a mini player above the editor. Drag the title bar to move it.
+
+In the expanded player, click **Chat** to read messages alongside the video. Rewind to see the reactions at that point. Click a message to jump to it. Scroll up to read older messages at your own pace, then click **Sync to video** to catch up.
+
+| What to save | How to save it |
+|---|---|
+| The most recent footage | Click **Save last 30 s** on the channel card. Use the arrow beside it to switch between 30 and 60 seconds. |
+| An earlier moment | Pause the player and drag the slider to the end of the moment. Use **‹ ›** to step through frames. The precise timestamp briefly appears beside the pause icon. The highlighted section shows what the clip will include. Click **Save**. |
+
+**Back to live** returns to the latest frames. Playback has a short delay. FastClipper keeps about four minutes of recent footage. With auto clips off, it only buffers video while the player is open. If less footage is available, the button shows how much you can save.
+
+Manual clips go to the library on your computer. You can open them in the editor straight away. OBS is still available for saving a local game or scene with a hotkey.
 
 ## How much is left to download?
 
@@ -56,9 +80,17 @@ Click a clip to see its details or double-click to edit it. To select several cl
 
 When the list has at least two clips, select **Review** next to its heading. Press Right to keep a clip, Left to skip it, Space to pause or play and Backspace to undo the last decision.
 
+If editing changed a clip’s length, hover over the duration with a pencil icon to compare the edit with the source.
+
+If the original clip has saved messages, click **Chat** to read them during review. Click a message to jump to its frame. For clips with drafts, **Source** or **Before new edits** tells you which version is playing. With chat open, press Enter to keep reading at the same point in the editor. If the timeline already combines multiple segments, the editor keeps the saved playhead position. Go back to review to resume the same original clip at the frame you left. A paused video stays paused.
+
+Right-click a source clip’s card or row. **Open chat** shows saved messages. If there are none, supported clips offer **Load chat**. It opens the editor and requests messages for the current time range.
+
 Press Enter to edit the current clip. Select **Back to review** in the editor or **Resume review** in the library. The editor shows your clip number. While FastClipper is open, it keeps your choices and clip order even when editing moves a clip to Drafts.
 
-Press Esc or click outside the window to pause your review. After the last clip, choose **Review results** to return to the summary. Choose **Select in list** on the summary screen. To apply your picks before reaching the last clip, choose **Done** during the review. Your previous selection stays in place until then.
+Click **Resume later** or press Esc to pause. FastClipper keeps your place and choices until you quit the app. To finish early, keep at least one clip and click **Done**.
+
+After the last clip, **Review results** reopens the summary. If you kept at least one clip, choose **Template & export** to review the edits or **Select in list** to select the clips in the library.
 
 To start over, choose **Reset review** and confirm. Your clips and drafts stay on disk.
 
@@ -86,6 +118,26 @@ On Windows, press **×** or **Alt+F4** during an export or recording analysis. F
 
 Use **−** to minimize the window to the taskbar. When nothing is running, **×** closes the app.
 
+## Read chat and add messages to a video
+
+Open **Editor → Chat → From chat**. During playback, the latest message is highlighted. Pause to see later messages too. Scroll up to read at your own pace and click **Sync** or **Sync to video** to follow the video again. Search by name or text across the selected interval. Cutting out a scene hides its messages. Undo the cut to bring them back.
+
+Click a timestamp to jump to the frame. Click a message or its checkbox to add it to the video. Click again to remove it. To write your own, move the playhead to the frame, choose **Custom message**, enter the name and text, then click **Add to video**. Use the pencil to edit your message. Nothing is sent to the streamer’s chat.
+
+Select up to 12 messages per group. Choose **Classic**, **Bubble** or **Big**. Up to four messages can appear at once. **Chat times** preserves the gaps between messages. **Every 1.5 s** spaces the messages evenly. To show one at a time, choose **At once → 1**. Drag the group on the preview to reposition it or on the timeline to shift its timing.
+
+When live chat is available, FastClipper saves up to 400 messages locally with the clip. Stream delay can affect timing. On supported Twitch and Kick clips, click **Load from archive** to look up the archive. [Lurkology](https://lurkology.com/) receives channel or video details and the requested time range only when you choose to load or refresh the archive. Some intervals may be missing. For long videos, move the playhead to the desired frame and refresh the list.
+
+## Translate captions
+
+1. Open **Captions** in the editor. Transcribe the audio, type your captions or drop a subtitle file into the editor. **Spoken language** sets the language of the recording.
+2. Click **Translate…** and choose Russian, English or Ukrainian. Qwen translates the captions on your computer. If the model is missing, click **Set up Qwen**. You can leave clip scoring off.
+3. Select **Translation only** or **Both languages** and click **Translate**. The bilingual layout puts the original above the translation. Each caption keeps its start and end times.
+
+Use the menu next to **Translate…** to switch layouts or return to the original without translating again. To edit a line, select it and switch from the original to the target language above the text box. When you translate into the same language again, FastClipper only updates missing or changed lines. Check **Translate again** to refresh all machine translations. Your edits are kept where the source text is unchanged.
+
+After editing the source, click **Untranslated** to jump to the first line that needs a new translation. The video will show the original text for those lines until you update them.
+
 ## Use a different caption color for each speaker
 
 Select a caption and enable **Color by speaker** below its text. You can choose a speaker number manually without installing a model. For automatic detection, choose **Set up speaker detection**, install WeSpeaker, then return to the captions and choose **Detect speakers**. Check brief or overlapping lines by hand. Turning colors off keeps the speaker assignments.
@@ -98,7 +150,7 @@ If you close FastClipper during transcription or speaker detection, it waits for
 
 Open **In progress** under **Clips** or **Video** to find drafts with separate tracks. **History** lists the videos you’ve opened in the editor.
 
-Double-clicking a clip in **Ready** opens the exported file as a single video. To edit the individual tracks, right-click the clip and choose **Resume project** if the project is available. If you see **Edited since last export**, export again to include your latest changes.
+Double-click a clip in **Ready** to open the exported video. To edit the individual tracks, right-click the clip and choose **Resume project** if the project is available. **Latest available export** shows the saved result. Export again to include new edits.
 
 **Adjust boundaries** makes a new copy from the original recording without applying edits. It keeps both the first clip and its draft.
 
@@ -133,7 +185,7 @@ Drag the edges to trim the new section. You can also move it to the beginning or
 
 ## Add captions
 
-Under **Captions**, choose TinyASR or Whisper. Click **?** next to the model names for a [timing and error comparison](speech.en.md). TinyASR is bundled. Click the grey **Whisper** button, then **Download** next to **Speech in noisy recordings**. A new installation includes the speech module and model.
+Under **Captions**, choose TinyASR or Whisper. Click **?** next to the model names for a [timing and error comparison](speech.en.md). TinyASR is bundled. Click **Whisper** with the download icon in Captions or live settings. Check the download size and disk space, then select **Download and install**. FastClipper includes the speech module if it is missing. Once installed, select **Whisper**. Cancelling leaves your current model selected.
 
 **Bleep profanity** replaces sound in the selected intervals. To mask the corresponding text as well, enable **Hide words in captions**. Check the timing against the preview.
 

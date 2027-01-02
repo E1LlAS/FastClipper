@@ -19,6 +19,7 @@ mod overlay_source;
 mod caption_timing;
 mod caption_paint;
 mod caption_censor;
+mod caption_translation;
 mod blur_sequence;
 mod acceleration;
 pub(crate) mod audio_tools;
@@ -213,6 +214,8 @@ pub struct FrameRect {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Text {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub(crate) chat: Option<crate::chat_lines::ChatGroup>,
     pub text: String,
     pub font: String,
     pub size: f32,
@@ -305,13 +308,23 @@ pub struct TextSt {
     pub dx: f32,
     pub dy: f32,
     pub chars: i32,
+    pub chat_mask: u16,
 }
 
 impl TextSt {
-    pub const REST: TextSt = TextSt { scale: 1.0, alpha: 1.0, dx: 0.0, dy: 0.0, chars: -1 };
-    pub fn key(&self) -> (i32, i32, i32, i32, i32) {
-        ((self.scale * 100.0).round() as i32, (self.alpha * 100.0).round() as i32, (self.dx * 1000.0).round() as i32, (self.dy * 1000.0).round() as i32, self.chars)
+    pub const REST: TextSt = TextSt { scale: 1.0, alpha: 1.0, dx: 0.0, dy: 0.0, chars: -1, chat_mask: 0 };
+    pub fn key(&self) -> (i32, i32, i32, i32, i32, u16) {
+        ((self.scale * 100.0).round() as i32, (self.alpha * 100.0).round() as i32, (self.dx * 1000.0).round() as i32, (self.dy * 1000.0).round() as i32, self.chars, self.chat_mask)
     }
+}
+
+/// The second language has its own cursor on the same cue clock. Offsets
+/// refer to the full layout, including any explicit or wrapped source lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TranslationCursor {
+    first_char: usize,
+    word: i32,
+    chars: i32,
 }
 
 /// Состояние фразы субтитров: масштаб, прозрачность, сдвиг вниз (доли размера), подсвеченное слово, сдвиг вбок (доли ширины), сколько букв видно.
@@ -323,11 +336,13 @@ pub struct SubSt {
     pub word: i32,
     pub dx: f32,
     pub chars: i32,
+    translation: Option<TranslationCursor>,
 }
 
 impl SubSt {
-    pub fn key(&self) -> (i32, i32, i32, i32, i32, i32) {
-        ((self.scale * 100.0) as i32, (self.alpha * 100.0) as i32, (self.drop * 100.0) as i32, self.word, (self.dx * 100.0) as i32, self.chars)
+    pub fn key(&self) -> (i32, i32, i32, i32, i32, i32, Option<TranslationCursor>) {
+        ((self.scale * 100.0) as i32, (self.alpha * 100.0) as i32, (self.drop * 100.0) as i32,
+         self.word, (self.dx * 100.0) as i32, self.chars, self.translation)
     }
 }
 
@@ -557,6 +572,19 @@ pub fn banner_at(anim: &str, out: &str, k: f64, left: f64) -> (f64, f64, f64, f6
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionMode {
+    #[default]
+    Original,
+    Translated,
+    Both,
+}
+
+impl CaptionMode {
+    fn is_original(&self) -> bool { *self == Self::Original }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubStyle {
@@ -746,6 +774,20 @@ impl Preset {
             true
         });
         self.studio.remap_blurs(&map);
+        // Messages, including ones entered manually, belong to this clip.
+        // Remove in reverse order to keep label curves and layer indices paired.
+        for i in (0..self.texts.len()).rev() {
+            if self.texts[i].chat.is_none() { continue; }
+            self.texts.remove(i);
+            self.studio.remove_object(AnimationTarget::Label(i));
+            self.track_order.retain_mut(|track| {
+                if let VideoTrack::Text(index) = track {
+                    if *index == i { return false; }
+                    if *index > i { *index -= 1; }
+                }
+                true
+            });
+        }
     }
 }
 
@@ -903,6 +945,10 @@ pub struct Edit {
     pub stock: Option<String>,
     pub stock_size: (u32, u32),
     pub subs: Vec<Phrase>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption_language: String,
+    #[serde(default, skip_serializing_if = "CaptionMode::is_original")]
+    pub caption_mode: CaptionMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) speaker_colors: bool,
     pub words: Vec<Word>,
@@ -965,6 +1011,8 @@ impl Default for Edit {
             stock: None,
             stock_size: (16, 9),
             subs: vec![],
+            caption_language: String::new(),
+            caption_mode: CaptionMode::Original,
             speaker_colors: false,
             words: vec![],
             mask_subtitles: true,
@@ -1432,7 +1480,7 @@ impl Edit {
     fn apply_preset_settings(&mut self, p: &Preset, audio: bool) -> Vec<String> {
         use studio::keys::Target;
         let cleaned;
-        let p = if p.blurs.iter().any(|area| area.auto) {
+        let p = if p.blurs.iter().any(|area| area.auto) || p.texts.iter().any(|t| t.chat.is_some()) {
             cleaned = {
                 let mut copy = p.clone();
                 copy.retain_manual_regions();
@@ -1482,7 +1530,23 @@ impl Edit {
                 self.sub.font = fonts.first().cloned().unwrap_or_default();
             }
         }
-        self.texts = p.texts.clone();
+        // Keep the destination's messages, including their local animation and
+        // front-to-back order. Load template keys before appending these layers
+        // so even a stale label index in an older preset cannot target a chat.
+        let old_order = if self.texts.iter().any(|t| t.chat.is_some()) {
+            self.video_tracks()
+        } else {
+            Vec::new()
+        };
+        let mut own_chats = Vec::new();
+        let mut chat_map = vec![None; self.texts.len()];
+        for (i, text) in self.texts.drain(..).enumerate() {
+            if text.chat.is_some() {
+                chat_map[i] = Some(p.texts.len() + own_chats.len());
+                own_chats.push(text);
+            }
+        }
+        self.texts.clone_from(&p.texts);
         // Preserve the destination clip's detections and associated curves.
         // Rechecking is required after a template can change frame geometry.
         let mut own_regions = Vec::new();
@@ -1495,9 +1559,13 @@ impl Edit {
             }
         }
         let own_keys: Vec<_> = self.studio.tracks.iter().filter_map(|t| {
-            let Target::Blur(i) = t.target else { return None };
+            let target = match t.target {
+                Target::Blur(i) => Target::Blur((*own_map.get(i)?)?),
+                Target::Label(i) => Target::Label((*chat_map.get(i)?)?),
+                _ => return None,
+            };
             let mut curve = t.clone();
-            curve.target = Target::Blur((*own_map.get(i)?)?);
+            curve.target = target;
             Some(curve)
         }).collect();
         self.blurs.clone_from(&p.blurs);
@@ -1527,6 +1595,18 @@ impl Edit {
             VideoTrack::Banner(i) => indices.get(i).copied().flatten().map(VideoTrack::Banner),
             other => Some(other),
         }).collect();
+        if !own_chats.is_empty() {
+            // Reinsert into the old slots where possible. If the replacement
+            // has fewer layers, the remaining groups stack in the same order.
+            let mut order = self.video_tracks();
+            for (slot, track) in old_order.into_iter().enumerate() {
+                if let VideoTrack::Text(i) = track && let Some(j) = chat_map[i] {
+                    order.insert(slot.min(order.len()), VideoTrack::Text(j));
+                }
+            }
+            self.texts.extend(own_chats);
+            self.track_order = order;
+        }
         if self.banners.len() < p.banners.len() {
             miss.push(crate::t("часть медиа").into());
         }
@@ -1772,10 +1852,66 @@ fn export_error(stderr: &[u8]) -> String {
 mod range_tests;
 
 #[test]
+fn applying_a_preset_keeps_only_the_clips_own_chat_layers_and_curves() {
+    use crate::chat_lines::{ChatGroup, ChatLine};
+    use studio::keys::{Curve, Key, Param, Target, Track};
+    use VideoTrack::{Subs, Text as Row};
+
+    fn label(name: &str, chat: bool) -> Text {
+        let mut t = Text {
+            chat: None, text: name.into(), font: "Segoe UI Bold".into(), size: 52.,
+            color: "#ffffff".into(), x: 0.4, y: 0.7, anim: no_anim(), out: no_anim(),
+            at: 2., length: Some(3.),
+        };
+        if chat {
+            let mut group = ChatGroup::default();
+            let mut line = ChatLine::new(2., "Guest", name, Some([41, 52, 63])).unwrap();
+            line.manual = name == "own-2";
+            assert!(group.push(&mut t.at, 2., line));
+            t.length = Some(group.length());
+            t.chat = Some(group);
+        }
+        t
+    }
+    let curve = |index, value| Track {
+        target: Target::Label(index),
+        param: Param::Opacity,
+        keys: vec![Key { at: 1.25, value, curve: Curve::Hold }],
+    };
+    let mut edit = Edit {
+        b: 10., dur: 10.,
+        texts: vec![label("old", false), label("own-1", true), label("old-2", false), label("own-2", true)],
+        track_order: vec![Row(1), Subs, Row(3), Row(2), Row(0)],
+        ..Default::default()
+    };
+    edit.studio.tracks = vec![curve(0, 10.), curve(1, 21.), curve(3, 43.)];
+    let first = edit.texts[1].chat.clone();
+    let second = edit.texts[3].chat.clone();
+    let mut preset = edit.to_preset("template");
+    // Simulate an older template with a foreign chat and an orphan label key.
+    preset.texts = vec![label("foreign", true), label("new", false)];
+    preset.track_order = vec![Row(0), Subs, Row(1), Row(2)];
+    preset.studio.tracks = vec![curve(0, 90.), curve(1, 60.), curve(2, 80.)];
+    for _ in 0..2 {
+        edit.apply_preset_in_editor(&preset);
+        assert_eq!(edit.texts.len(), 3);
+        assert_eq!(edit.texts[0].text, "new");
+        assert_eq!(edit.texts[1].chat, first);
+        assert_eq!(edit.texts[2].chat, second);
+        assert_eq!(edit.video_tracks(), [Row(1), Subs, Row(2), Row(0)]);
+        assert_eq!(edit.studio.tracks, [curve(0, 60.), curve(1, 21.), curve(2, 43.)]);
+    }
+    let exported = edit.to_preset("clean");
+    assert_eq!(exported.texts.len(), 1);
+    assert_eq!(exported.studio.tracks, [curve(0, 60.)]);
+    assert_eq!(exported.track_order, [Subs, Row(0)]);
+}
+
+#[test]
 fn text_overlay_distinguishes_hidden_from_failed_preparation() {
     let mut edit = Edit { b: 2., ..Default::default() };
     let hidden = std::env::temp_dir().join(format!("fc-overlay-no-parent-{:016x}", rand::random::<u64>()));
-    edit.texts.push(Text { text: "Test".into(), font: String::new(), size: 14., color: "#ffffff".into(), x:0.5,y:0.5,
+    edit.texts.push(Text { chat: None, text: "Test".into(), font: String::new(), size: 14., color: "#ffffff".into(), x:0.5,y:0.5,
         anim:no_anim(), out:no_anim(), at:4.0, length:None });
     assert!(matches!(edit.text_frames(&hidden,32,32,2.,&|a|a,&[0]),Ok(None)));
     edit.texts[0].at = 0.0;

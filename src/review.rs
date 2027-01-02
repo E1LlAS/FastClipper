@@ -11,6 +11,7 @@ mod portable;
 mod queue;
 mod rubric;
 mod speech;
+pub(crate) mod translate;
 pub(crate) use context::ClipEdge;
 pub(crate) use media::spoken_text;
 #[cfg(test)]
@@ -34,11 +35,18 @@ pub(crate) fn enabled(cfg: &Config) -> bool {
 pub(crate) struct Shortlist(portable::Session);
 impl Shortlist {
     pub(crate) fn open(stop: &std::sync::atomic::AtomicBool) -> Result<Self, String> {
+        Self::open_reporting(stop, &|_, _| {})
+    }
+
+    fn open_reporting(
+        stop: &std::sync::atomic::AtomicBool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<Self, String> {
         crate::store::require_neural()?;
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err(crate::t("Остановлено.").into());
         }
-        let session = portable::Session::open(ollama::Local::default(), stop)?;
+        let session = portable::Session::open_reporting(ollama::Local::default(), stop, progress)?;
         session.model.ready()?;
         Ok(Self(session))
     }

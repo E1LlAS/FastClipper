@@ -86,7 +86,7 @@ impl App {
     /// Открывает окно сбора клипов зрителей. `only` – из карточки стримера: отмечен только он.
     pub(super) fn ask_ready(&mut self, only: Option<String>) {
         let mut c = self.cfg(|c| c.clone());
-        c.streamers.retain(|s| !crate::youtube_live::is(&s.login));
+        c.streamers.retain(|s| crate::twitch::has_catalog(&s.login));
         if c.streamers.is_empty() {
             self.say_hint(crate::t("Для клипов зрителей добавь стримера с Twitch или Kick."));
             return;
@@ -142,7 +142,7 @@ impl App {
             *on = false;
             if ui
                 .link(crate::t("Настроить отбор с Qwen"))
-                .on_hover_text(crate::t("Настройки → Нейросети → Оценка клипов"))
+                .on_hover_text(crate::t("Настройки → Нейросети → Оценка клипов и перевод субтитров"))
                 .clicked()
             {
                 request_dependency_settings(ui.ctx(), SettingsAnchor::Review);

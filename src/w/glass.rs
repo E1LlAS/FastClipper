@@ -17,7 +17,7 @@ use motion::Optical;
 pub(super) use motion::button_rect;
 pub(super) use native::configure;
 pub(crate) use native::paint_overlay_surfaces;
-pub(crate) use native::{GlassCombo, GlassUi, number};
+pub(crate) use native::{GlassCombo, GlassUi, number, range_slider};
 pub(super) use wall::preview;
 pub(crate) use wall::{Wall, wall_picker};
 pub(super) fn palette(dark: bool) -> Pal {

@@ -5,6 +5,20 @@ pub(super) use hover::HoverPreview;
 mod order;
 mod table;
 
+// A draft may have a rendered video as its own input. Its parent project's
+// draft is unrelated to the file being previewed here.
+pub(super) fn draft_preview_title(clip: &Clip, title: &str) -> String {
+    if clip.edited() {
+        crate::tf!("Без новых правок · {}", title)
+    } else {
+        crate::tf!("Исходник · {}", title)
+    }
+}
+
+fn draft_preview_hint() -> &'static str {
+    crate::t("Открыть видео без правок из черновика. Монтаж виден в редакторе.")
+}
+
 // A popup or editor may consume Escape and release focus while the library
 // is being painted. Check both before and after the controls handle input.
 fn library_input_available(ui: &Ui) -> bool {
@@ -228,7 +242,7 @@ impl App {
     // egui's modal layer describes the previous pass. These dialogs are
     // drawn after the library, so also guard the frame in which they open.
     fn library_dialog_pending(&self) -> bool {
-        self.quick_review_active() || self.export_panel.open || self.compact_streamers_open || self.speech_setup
+        self.quick_review_active() || self.export_panel.open || self.compact_streamers_open || self.speech_setup || self.speech_install.is_some()
             || self.confirm_delete.is_some() || self.confirm_uninstall.is_some()
             || self.remove_group.is_some() || !self.live_dialogs.is_empty()
             || self.ready_dlg.is_some() || self.recording_dlg.is_some() || self.transcript_dlg.is_some()
@@ -480,7 +494,13 @@ impl App {
             let playing = detail < PREVIEW_H && one.as_ref().is_some_and(|clip| {
                 self.watch_preview(ui, clip, watch.id.with("compact-preview"), watch.rect)
             });
-            if !playing { watch.clone().on_hover_text(crate::t("Посмотреть клип в плеере")); }
+            if !playing {
+                watch.clone().on_hover_text(if one.as_ref().is_some_and(|c| self.editor.has_draft(&c.id)) {
+                    draft_preview_hint()
+                } else {
+                    crate::t("Посмотреть клип в плеере")
+                });
+            }
             if watch.clicked() {
                 if let Some(f) = one.as_ref().and_then(|c| c.file().cloned()) {
                     open_path(&f);
@@ -749,7 +769,13 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let playing = k >= 0.99 && self.thumbnail_panel(&cu, c, resp.id, tr);
-        if !playing { resp.clone().on_hover_text(crate::t("Смотреть клип в плеере")); }
+        if !playing {
+            resp.clone().on_hover_text(if self.editor.has_draft(&c.id) {
+                draft_preview_hint()
+            } else {
+                crate::t("Смотреть клип в плеере")
+            });
+        }
         if resp.clicked() {
             self.clip_hover = None;
             match c.file().cloned() {
@@ -906,6 +932,26 @@ impl App {
         }
     }
 
+    pub(super) fn reveal_existing_clip(&mut self, clip: &Clip) {
+        let kind = self.clip_kind(clip);
+        if self.lists[0].kind != ALL {
+            self.lists[0].kind = kind;
+        }
+        // Keep the search and grouping if they already include this clip.
+        if !self.lists[0].search.is_empty()
+            && !self.filtered_clips(0).iter().any(|c| c.id == clip.id)
+        {
+            self.lists[0].search.clear();
+        }
+        if !self.visible(0).iter().any(|c| c.id == clip.id) {
+            self.lists[0].moments.reveal_all();
+        }
+        let list = &mut self.lists[0];
+        list.sel = [clip.id.clone()].into();
+        list.anchor = Some(clip.id.clone());
+        list.reveal = Some(Reveal { id: clip.id.clone(), until: 0., pointer_y: None });
+    }
+
     pub fn visible(&self, mode: usize) -> Vec<Clip> {
         self.lists[mode].moments.project(self.filtered_clips(mode)).clips
     }
@@ -988,9 +1034,12 @@ impl App {
             let duration = self.editor.library_duration(c);
             let preview = if ui.rect_contains_pointer(corner) { None }
                 else { self.hover_frame(ui, c, id, media, Rect::NOTHING) };
-            let (resp, score_rect) = cards::Card {
+            let draft = self.editor.has_draft(&c.id);
+            let time_hint = if draft { cards::draft_duration_hint(c, duration) } else { None };
+            let preview_title = (draft && preview.is_some()).then(|| draft_preview_title(c, title));
+            let (resp, score_rect, time_zone) = cards::Card {
                 id,
-                title,
+                title: preview_title.as_deref().unwrap_or(title),
                 meta: &meta,
                 duration,
                 selected: is_selected,
@@ -1003,16 +1052,14 @@ impl App {
                     _ => None,
                 }),
             }
-            .draw_with_selection(ui, p, rect, selecting);
+            .draw_with_selection(ui, p, rect, selecting, time_hint.is_some());
             if let Some(zone) = score_rect.filter(|_| rated) {
                 self.score_button(ui, p, c, zone, resp.id, pending);
             }
             let (reserve, mut handled) = self.moment_buttons(ui, p, c, li, rect, true, decoration);
             let mut resp = resp;
             if preview.is_some() && let Some(player) = &mut self.clip_hover {
-                let badge = if !p.glass && duration.is_finite() && duration > 0. {
-                    ui.painter().layout_no_wrap(media_duration(duration), w::fb(12.), p.text).size().x + 20.
-                } else { 0. };
+                let badge = if !p.glass && time_zone.is_positive() { time_zone.width() + 8. } else { 0. };
                 let left = if reserve > 0. { reserve + 5. } else { 0. };
                 let controls = player.controls(ui, media, left, badge);
                 handled |= controls.clicked() && !mods.shift && !mods.command;
@@ -1034,6 +1081,8 @@ impl App {
             if resp.has_focus() && !cards::item_hovered(ui, &resp) && ui.is_rect_visible(rect) {
                 let login = crate::kick::show(&c.login);
                 resp.show_tooltip_text(if login.is_empty() { title.to_owned() } else { format!("{title}\n{login}") });
+            } else if let Some(hint) = time_hint.filter(|_| resp.hovered() && ui.rect_contains_pointer(time_zone)) {
+                resp.on_hover_text(hint);
             } else if resp.hovered() && preview.is_none() {
                 if ui.rect_contains_pointer(corner) {
                     resp.on_hover_text(if is_selected {
@@ -1063,7 +1112,7 @@ impl App {
                             .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                         if !info.is_empty() { w::wrap(ui, p, info, w::T_HINT, true); }
                         if pending { w::wrap(ui, p, crate::t("В очереди на оценку ИИ"), w::T_HINT, true); }
-                        let tip = if c.project_id().is_some_and(|id| self.editor.has_draft(id)) {
+                        let tip = if !draft && c.project_id().is_some_and(|id| self.editor.has_draft(id)) {
                             crate::t("Двойной клик открывает готовый файл. Для работы с дорожками нажми правой кнопкой и выбери «Продолжить проект».")
                         } else { crate::t("Двойной клик — монтаж. Ctrl или Shift — выделить несколько.") };
                         w::wrap(ui, p, tip, w::T_HINT, true);
@@ -1100,6 +1149,21 @@ impl App {
             .clicked()
         {
             open = Some(c.clone());
+        }
+        if let Some(view) = self.editor.chat_entry(c) {
+            let (label, tip) = if view == crate::chat_lines::ReadFrom::Archive {
+                (
+                    crate::t("Загрузить чат"),
+                    crate::t("Внешний архив получит идентификатор канала или видео и время отрезка."),
+                )
+            } else {
+                (crate::t("Открыть чат"), crate::t("Показать сохранённые сообщения в редакторе"))
+            };
+            if ui.fc_button(label).on_hover_text(tip).clicked() {
+                let mut source = c.clone();
+                source.open_chat = Some(view);
+                open = Some(source);
+            }
         }
         if ui.fc_button(crate::t("На стол FastClipper…")).clicked() {
             self.pin_videos(std::slice::from_ref(c));

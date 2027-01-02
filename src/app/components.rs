@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -18,6 +18,7 @@ use std::{
 };
 type R<T> = Result<T, String>;
 mod models;
+pub(in crate::app) use models::size as model_size;
 mod downloads;
 mod welcome;
 const REAL: &str = "realesrgan-ncnn-vulkan.exe";
@@ -200,20 +201,7 @@ fn hash_copy(mut file: impl Read, mut dst: impl Write, onnx: bool, stop: &Atomic
     Ok(format!("{:x}", hash.finalize()))
 }
 fn pe64(path: &Path) -> bool {
-    fn inspect(p: &Path) -> std::io::Result<bool> {
-        let mut f = fs::File::open(p)?;
-        let mut header = [0; 64];
-        f.read_exact(&mut header)?;
-        let offset = u32::from_le_bytes(header[60..].try_into().unwrap());
-        f.seek(SeekFrom::Start(offset as u64))?;
-        let mut pe = [0; 26];
-        f.read_exact(&mut pe)?;
-        Ok(&header[..2] == b"MZ"
-            && &pe[..6] == b"PE\0\0\x64\x86"
-            && pe[24..] == [11, 2]
-            && f.metadata()?.len() > offset as u64 + 256)
-    }
-    inspect(path).unwrap_or(false)
+    ff::pe_image(path).is_some_and(|(machine, _)| machine == 0x8664)
 }
 #[derive(Clone)]
 struct Candidate {
@@ -736,6 +724,7 @@ pub(super) struct Panel {
     full: bool,
     download_report: bool,
     individual: bool,
+    pub(super) ffmpeg_missing: bool,
     programs: Option<(std::time::Instant, downloads::Programs)>,
 }
 impl Panel {

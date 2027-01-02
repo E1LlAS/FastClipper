@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 const KEY: &str = "twitch_credential";
 const VERSION: &str = "windows-dpapi-user-v1";
-const FIELDS: [&str; 3] = ["token", "token_login", "token_client"];
+const FIELDS: [&str; 5] = ["token", "token_login", "token_client", "token_refresh", "token_user_id"];
 const MAX_BLOB: usize = 64 * 1024;
 
 pub(super) fn reserved(key: &str) -> bool { key == KEY || FIELDS.contains(&key) }
@@ -20,12 +20,36 @@ pub(super) struct Login {
     pub token: String,
     pub login: String,
     pub client: String,
+    // Keep an access-only login readable by the previous strict v1 decoder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
 }
+
+impl From<crate::twitch::TokenInfo> for Login {
+    fn from(info: crate::twitch::TokenInfo) -> Self {
+        Self {
+            token: info.token,
+            login: info.login,
+            client: info.client_id,
+            refresh: info.refresh_token,
+            user_id: info.user_id,
+        }
+    }
+}
+
 impl Login {
     fn valid(&self) -> bool {
+        let legacy = self.refresh.is_empty() && self.user_id.is_empty();
+        let valid_id = (1..=64).contains(&self.user_id.len()) && self.user_id.bytes().all(|b| b.is_ascii_digit());
         !self.token.trim().is_empty() && self.token.len() <= 8192
             && self.login.len() <= 1024 && self.client.len() <= 1024
             && !self.token.bytes().any(|b| b.is_ascii_control())
+            && self.refresh.len() <= 8192
+            && (self.refresh.is_empty() || !self.refresh.trim().is_empty())
+            && !self.refresh.chars().any(char::is_control)
+            && (legacy || valid_id)
     }
 }
 
@@ -201,14 +225,17 @@ fn extract(document: &mut Value) -> io::Result<Fields> {
     let Some(fields) = document.as_object_mut() else { return Err(invalid()); };
     // Always remove the raw values, including malformed ones, before parsing any field.
     let marker = fields.remove(KEY);
-    let [token, login, client] = FIELDS.map(|key| fields.remove(key));
-    let present = token.is_some() || login.is_some() || client.is_some();
+    let raw = FIELDS.map(|key| fields.remove(key));
+    let present = raw.iter().any(Option::is_some);
+    // Only the original three fields existed in plaintext profiles. Never
+    // attach an unprotected refresh token or account ID to a legacy login.
+    let [token, login, client, _, _] = raw;
     let from_text = |value| match value { Some(Value::String(s)) => Ok(s), None => Ok(String::new()), _ => Err(invalid()) };
     let token = from_text(token)?;
     let login = from_text(login)?;
     let client = from_text(client)?;
     let legacy = if token.is_empty() { None } else {
-        let login = Login { token, login, client };
+        let login = Login { token, login, client, ..Default::default() };
         if !login.valid() { return Err(invalid()); }
         Some(login)
     };

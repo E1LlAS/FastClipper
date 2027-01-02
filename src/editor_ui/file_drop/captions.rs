@@ -142,6 +142,7 @@ fn parse(data: &[u8], duration: f64) -> Result<Vec<Phrase>, String> {
             return Err(crate::t("Слишком большой файл субтитров. Раздели его на части.").into());
         }
         cues.push(Phrase {
+            translation: None,
             speaker: 0,
             t0,
             t1: t1.min(duration),
@@ -229,6 +230,7 @@ mod tests {
         assert_eq!(
             cues,
             vec![Phrase {
+                translation: None,
                 speaker: 0,
                 t0: 1.5,
                 t1: 3.75,

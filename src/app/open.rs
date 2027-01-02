@@ -496,7 +496,13 @@ impl App {
     }
 
     pub(super) fn open_editor_at(&mut self, c: Clip, path: String, chosen: bool, now: f64) {
+        // Relinking a draft continues the same selection, including any
+        // earlier failed tabs. A separate restoration starts a new request.
+        let group = self.pending_editor_group.take().filter(|group| {
+            chosen && group.clips.iter().any(|clip| clip.id == c.id)
+        });
         self.cancel_editor_open();
+        self.pending_editor_group = group;
         self.begin_editor_open(c, path, chosen, now);
     }
 
@@ -586,6 +592,7 @@ impl App {
         media: crate::editor_ui::PreparedMedia,
         confirm_legacy: bool,
     ) {
+        let chat = crate::chat_lines::take_chat_view(&mut c);
         let cue = c
             .rest
             .remove("_fc_open_source_at")
@@ -619,6 +626,9 @@ impl App {
                     && self.editor.e.path == c.src
                 {
                     self.editor.preview_cinema_cue(at);
+                }
+                if let Some(view) = chat {
+                    self.editor.open_chat_view(view);
                 }
                 if grouped && skipped {
                     let hint = crate::t("Часть клипов не открылась. Перешёл к следующему. Проверь файлы в пропущенных вкладках.");
@@ -706,7 +716,7 @@ impl App {
             };
             let file = media.path().to_owned();
             let mut new = Clip {
-                id: format!("local-project-{:032x}", rand::random::<u128>()),
+                id: crate::editor_ui::new_clean_project_id(),
                 source: "Файл".into(),
                 src: file.clone(),
                 files: vec![file.clone()],
@@ -720,6 +730,8 @@ impl App {
             self.accept_editor_open(new, self.now(), media, false);
         } else if !cancel && !modal.should_close() {
             self.draft_open_choice = Some(choice);
+        } else {
+            self.pending_editor_group = None;
         }
     }
 }
@@ -727,6 +739,52 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_a_draft_source_keeps_the_pending_project_tabs() {
+        const CHILD: &str = "FC_RELINK_TABS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = crate::export_queue::testkit::temporary();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, &dir.0)
+                .env("FC_PROFILE_DIR", dir.0.join("profile"))
+                .env("FC_TEST", &dir.0)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert_eq!(store::app_dir(), dir.join("profile"));
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        let clips = ["a", "b"].map(|id| Clip { id: id.into(), ..Default::default() });
+        // The source picker takes the conflict out of the dialog before
+        // handing the selected path to open_editor_at. No decoder is needed
+        // to check the handoff while the video tool probe is still pending.
+        app.pending_editor_group = Some(PendingGroup {
+            clips: clips.to_vec(), first_id: "a".into(), next: 0,
+        });
+        let picked = dir.join("moved.mp4").to_string_lossy().into_owned();
+        app.open_editor_at(clips[0].clone(), picked.clone(), true, 1.);
+        assert!(app.video_tools.waiting());
+        let group = app.pending_editor_group.as_ref().expect("relink discarded the other tabs");
+        assert_eq!(group.clips.iter().map(|c| &*c.id).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(app.editor.queue.is_empty(), "commit only after checking the chosen file");
+        app.cancel_editor_open();
+        assert!(app.pending_editor_group.is_none() && !app.video_tools.waiting());
+
+        // A different request must not inherit the previous selection.
+        for (id, chosen) in [("a", false), ("other", true)] {
+            app.pending_editor_group = Some(PendingGroup {
+                clips: clips.to_vec(), first_id: "a".into(), next: 0,
+            });
+            let clip = Clip { id: id.into(), ..Default::default() };
+            app.open_editor_at(clip, picked.clone(), chosen, 2.);
+            assert!(app.pending_editor_group.is_none());
+            app.cancel_editor_open();
+        }
+    }
 
     #[test]
     fn failed_first_choice_retries_others_once_without_reordering_the_group() {

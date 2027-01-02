@@ -111,7 +111,7 @@ pub fn chat(
 pub(crate) fn read_chat_range(
     id: &str, login: &str, start: usize, n: usize, stop: &AtomicBool, step: impl Fn(f64) + Sync,
 ) -> Option<Chat> {
-    if start.saturating_add(n) > MAX_SECONDS { return None; }
+    if crate::channel_filter::blocked(login) || start.saturating_add(n) > MAX_SECONDS { return None; }
     // Seed the seven-second activity and ten-second anti-spam windows from the
     // preceding messages, then discard the overlap instead of counting twice.
     let overlap = start.min(10);
@@ -326,7 +326,7 @@ impl Track {
     pub fn attach(&mut self, source: &Source, login: &str, read_viewers: bool) {
         self.login = login.to_owned();
         if let Source::Twitch(id) = source
-            && !login.is_empty()
+            && !login.is_empty() && !crate::channel_filter::blocked(login)
         {
             self.start = twitch::recording_start(id);
             if !crate::kick::is_vod(id)

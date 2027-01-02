@@ -5,13 +5,31 @@ use std::collections::HashMap;
 type Errors = [Option<&'static str>; 3];
 type Found = Vec<(usize, Result<Streamer, &'static str>)>;
 
-#[derive(Default)]
 pub(in crate::app) struct Picker {
     sites: Vec<usize>,
     nicks: [String; 3],
     separate: bool,
+    watch: bool,
     errors: Errors,
     pending: Option<Receiver<Found>>,
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        Self {
+            sites: Vec::new(),
+            nicks: Default::default(),
+            separate: false,
+            watch: true,
+            errors: [None; 3],
+            pending: None,
+        }
+    }
+}
+
+struct Lookup {
+    jobs: Vec<(usize, Option<String>)>,
+    watch: bool,
 }
 
 pub(super) fn buttons(
@@ -89,18 +107,23 @@ pub(super) fn buttons(
             );
         }
         let label = painter.layout_no_wrap(site.to_string(), w::fb(12.), color);
-        let x = r.center().x - (25. + label.size().x) / 2.;
+        // A 200px sidebar has only 64px per site. Keep all three names
+        // legible without the YouTube mark spilling into the adjacent cell.
+        let mark = if r.width() >= 76. { 25. } else { 0. };
+        let x = r.center().x - (mark + label.size().x) / 2.;
         let icon = Rect::from_min_size(pos2(x, r.center().y - 10.), vec2(20., 20.));
-        if !p.glass && active && i == 2 {
+        if mark > 0. && !p.glass && active && i == 2 {
             painter.rect_filled(
                 icon.expand2(vec2(1., -2.)),
                 5,
                 Color32::from_rgb(146, 0, 20),
             );
         }
-        w::paint_platform_hover(ui, icon, site, resp.id, !lock && (hovered || resp.has_focus()));
+        if mark > 0. {
+            w::paint_platform_hover(ui, icon, site, resp.id, !lock && (hovered || resp.has_focus()));
+        }
         painter.galley(
-            pos2(x + 25., r.center().y - label.size().y / 2.),
+            pos2(x + mark, r.center().y - label.size().y / 2.),
             label,
             color,
         );
@@ -136,6 +159,7 @@ pub(super) fn errors(ui: &mut Ui, p: &Pal, errors: &Errors) {
 impl Picker {
     pub(in crate::app) fn cancel_lookup(&mut self) {
         self.pending = None;
+        self.watch = true;
     }
     fn toggle(&mut self, i: usize) {
         if self.sites.contains(&i) {
@@ -160,9 +184,47 @@ impl Picker {
             })
             .collect()
     }
+
+    fn plan(&self, text: &str) -> Result<Lookup, &'static str> {
+        let jobs = if explicit_site(text) {
+            if cfg!(fc_creator) && crate::youtube_live::parse_login(text).is_some() {
+                return Err(crate::youtube_live::import_disabled());
+            }
+            // A direct YouTube stream is valid as a primary source, even
+            // though it can't be added as a secondary platform.
+            let login = channel(text, SITES.len())?;
+            let site = visible_sites().iter().position(|&s| s == crate::kick::site(&login))
+                .ok_or(crate::t("Проверь ссылку на канал или эфир."))?;
+            vec![(site, Some(login))]
+        } else {
+            self.requests(text)
+        };
+        if !jobs.is_empty() && jobs.iter().all(|(_, key)| key.as_deref().is_some_and(crate::channel_filter::blocked)) {
+            return Err(crate::channel_filter::message());
+        }
+        if jobs.is_empty() {
+            return Err(crate::t("Выбери площадку под ником."));
+        }
+        Ok(Lookup { jobs, watch: self.watch })
+    }
+
+    fn options(&mut self, ui: &mut Ui, p: &Pal, multiple: bool) {
+        let before = self.watch;
+        ui.horizontal_wrapped(|ui| {
+            auto_clip_switch(ui, p, &mut self.watch);
+            if multiple && w::check(ui, p, &mut self.separate, "Разные ники").changed() {
+                self.pending = None;
+                self.errors = [None; 3];
+            }
+        });
+        if self.watch != before {
+            self.pending = None;
+        }
+    }
     fn show(&mut self, ui: &mut Ui, p: &Pal, text: &mut String, onboarding: bool) -> bool {
         let busy = self.pending.is_some();
-        let ready = !text.trim().is_empty() && (!self.sites.is_empty() || explicit_site(text));
+        let direct = explicit_site(text);
+        let ready = !text.trim().is_empty() && (!self.sites.is_empty() || direct);
         let mut submit = false;
         let r = w::input_row(ui, p, text, "Ник или ссылка", |ui| {
             let b = w::button_dim(
@@ -178,14 +240,17 @@ impl Picker {
                 false,
             );
             submit = ready && !busy && b.clicked();
-            b.on_hover_text(crate::t("Выбери одну или несколько площадок для этого ника"));
+            if !direct {
+                b.on_hover_text(crate::t("Выбери одну или несколько площадок для этого ника"));
+            }
         });
         if r.changed() {
             self.pending = None;
             self.errors = [None; 3];
             if text.trim().is_empty() {
-                *self = Default::default();
+                *self = Self { watch: self.watch, ..Default::default() };
             } else if explicit_site(text) && self.sites.len() > 1
+                && !crate::channel_filter::blocked(text)
                 && let Some(login) = twitch::parse_login(text) {
                 let site = crate::kick::site(&login);
                 let handle = crate::kick::slug(&login);
@@ -200,7 +265,9 @@ impl Picker {
         }
         if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::unique("focus_first_login"))).unwrap_or(false){r.request_focus();}
         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if !explicit_site(text) && (onboarding || !text.trim().is_empty()) {
+        let visible = onboarding || !text.trim().is_empty();
+        let choose_site = visible && !explicit_site(text);
+        if choose_site {
             // Keep the choices under the pointer while the hint changes.
             let needs_site = !text.trim().is_empty() && self.sites.is_empty();
             let hint = if needs_site { crate::t("Теперь выбери площадку") }
@@ -210,26 +277,22 @@ impl Picker {
                 self.pending = None;
                 self.toggle(i);
             }
-            if self.sites.len() > 1 || self.separate {
-                if w::check(ui, p, &mut self.separate, "Разные ники").changed() {
-                    self.pending = None;
-                    self.errors = [None; 3];
-                }
-                if self.separate {
-                    for &i in &self.sites {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(20., 20.), Sense::hover());
-                            w::paint_platform(ui, r, SITES[i]);
-                            let input =
-                                w::input(ui, p, &mut self.nicks[i], text, ui.available_width());
-                            if input.changed() {
-                                self.pending = None;
-                                self.errors[i] = None;
-                            }
-                            submit |= input.lost_focus() && ui.input(|k| k.key_pressed(Key::Enter));
-                        });
+        }
+        if visible {
+            self.options(ui, p, choose_site && (self.sites.len() > 1 || self.separate));
+        }
+        if choose_site && self.separate {
+            for &i in &self.sites {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(20., 20.), Sense::hover());
+                    w::paint_platform(ui, r, SITES[i]);
+                    let input = w::input(ui, p, &mut self.nicks[i], text, ui.available_width());
+                    if input.changed() {
+                        self.pending = None;
+                        self.errors[i] = None;
                     }
-                }
+                    submit |= input.lost_focus() && ui.input(|k| k.key_pressed(Key::Enter));
+                });
             }
         }
         errors(ui, p, &self.errors);
@@ -237,10 +300,33 @@ impl Picker {
     }
 }
 
-fn lookup(i: usize, login: Option<String>) -> Result<Streamer, &'static str> {
+pub(super) fn auto_clip_switch(ui: &mut Ui, p: &Pal, watch: &mut bool) {
+    let label = crate::t("Автоклипы");
+    let hint = crate::t("Если выключить, можно смотреть эфир и сохранять клипы вручную.");
+    ui.spacing_mut().item_spacing.x = 6.;
+    let toggle = w::toggle_height(ui, p, watch, w::CTL_H);
+    #[cfg(debug_assertions)]
+    crate::selftest::usability::track(ui.ctx(), "ux-auto-clips", toggle.rect);
+    toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, toggle.enabled(), *watch, label));
+    toggle.on_hover_text(hint);
+    if ui.add(egui::Label::new(egui::RichText::new(label).font(w::f(w::T_TEXT)).color(p.text))
+        .sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
+    {
+        *watch = !*watch;
+    }
+}
+
+fn lookup(i: usize, login: Option<String>, watch: bool) -> Result<Streamer, &'static str> {
     let login = login.ok_or(crate::t("проверь ник"))?;
     let u = twitch::user_info(&login)
-        .map_err(|_| crate::t("не удалось проверить"))?
+        .map_err(|reason| if crate::channel_filter::is_error(&reason) {
+            crate::channel_filter::message()
+        } else {
+            crate::t("не удалось проверить")
+        })?
         .ok_or(crate::t("канал не найден"))?;
     if crate::kick::site(&u.login) != SITES[i] || !same_login(&login, &u.login) {
         return Err(crate::t("проверь адрес канала"));
@@ -249,7 +335,7 @@ fn lookup(i: usize, login: Option<String>) -> Result<Streamer, &'static str> {
         login: u.login,
         id: u.id,
         name: u.name,
-        watch: true,
+        watch,
         ..Default::default()
     })
 }
@@ -277,29 +363,30 @@ fn grouped(results: Found, cfg: &store::Config, errors: &mut Errors) -> Option<D
     let mut d = Dialog::new(found, false, cfg);
     d.platforms.rows = rest;
     d.platforms.errors = *errors;
-    d.confirm_only = d.shared;
+    d.picker_watch = Some(d.channels[0].watch);
+    d.confirm_only = d.shared || !d.channels[0].watch;
     Some(d)
 }
 
 impl App {
     pub(in crate::app) fn pick_channels(&mut self, ui: &mut Ui, p: &Pal, onboarding: bool) {
         if self.picker.show(ui, p, &mut self.add_text, onboarding) {
-            if explicit_site(&self.add_text) {
-                if cfg!(fc_creator) && crate::youtube_live::parse_login(&self.add_text).is_some() {
-                    self.say_hint(crate::youtube_live::import_disabled());
+            let Lookup { jobs, watch } = match self.picker.plan(&self.add_text) {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    if crate::channel_filter::is_error(reason) { self.say_err(reason); }
+                    else { self.say_hint(reason); }
                     return;
                 }
-                match twitch::parse_login(&self.add_text) {
-                    Some(login) => self.add_streamer(login),
-                    None => self.say_hint(crate::t("Проверь ссылку на канал или эфир.")),
-                }
+            };
+            if let [(_, Some(login))] = jobs.as_slice()
+                && self.cfg(|c| c.streamers.iter().any(|s| same_login(&s.login, login)))
+            {
+                self.say_hint(crate::tf!("{login} уже в списке."));
                 return;
             }
-            let jobs = self.picker.requests(&self.add_text);
-            if jobs.is_empty() {
-                self.say_hint(crate::t("Выбери площадку под ником."));
-                return;
-            }
+            // Keep the flag on the submitted request, never on a global
+            // "next channel" slot shared by unrelated Event::Added callbacks.
             let (tx, rx) = crossbeam_channel::bounded(1);
             self.picker.pending = Some(rx);
             self.picker.errors = [None; 3];
@@ -307,7 +394,7 @@ impl App {
             std::thread::spawn(move || {
                 let handles: Vec<_> = jobs
                     .into_iter()
-                    .map(|(i, l)| (i, std::thread::spawn(move || lookup(i, l))))
+                    .map(|(i, l)| (i, std::thread::spawn(move || lookup(i, l, watch))))
                     .collect();
                 let rows = handles
                     .into_iter()
@@ -319,8 +406,17 @@ impl App {
         }
         if let Some(rx) = &self.picker.pending {
             match rx.try_recv() {
-                Ok(results) => {
+                Ok(mut results) => {
                     self.picker.pending = None;
+                    let single = results.len() == 1;
+                    for (_, result) in &mut results {
+                        if let Ok(row) = result
+                            && self.live_dialogs.iter().any(|d| d.channels.iter().chain(&d.platforms.rows)
+                                .any(|s| same_login(&s.login, &row.login)))
+                        {
+                            *result = Err(crate::t("Этот канал уже в списке или ожидает добавления."));
+                        }
+                    }
                     let mut errors = [None; 3];
                     let dialog = self.cfg(|c| grouped(results, c, &mut errors));
                     self.picker.errors = errors;
@@ -333,7 +429,7 @@ impl App {
                                     self.add_text.clone()
                                 };
                         }
-                        if d.shared && self.picker.sites.len() == 1 {
+                        if d.confirm_only && single {
                             self.save_live(d);
                         } else {
                             self.live_dialogs.push_back(d);
@@ -481,6 +577,28 @@ fn sort(
 mod tests {
     use super::*;
     #[test]
+    fn blocklist_single_and_mixed_platforms_keep_the_other_requests() {
+        let mut picker = Picker::default();
+        for index in 0..visible_sites().len() { picker.toggle(index); }
+        for text in ["@WhYLoLLycRy", "ENZZai", "twitch.tv/popout/ENZZAI/chat", "kick.com/en%7Azai"] {
+            assert_eq!(picker.plan(text).err(), Some(crate::channel_filter::message()), "{text}");
+        }
+        picker.separate = true;
+        picker.nicks[1] = "someone-else".into();
+        let jobs = picker.plan("ENZZAI").unwrap().jobs;
+        assert!(jobs.iter().any(|(i,id)| *i == 1 && id.as_deref() == Some("someone-else@kick")));
+        assert!(jobs.iter().any(|(i,id)| *i == 0 && id.as_deref().is_some_and(crate::channel_filter::blocked)));
+        let mut errors = [None;3];
+        let result = grouped(vec![
+            (0, lookup(0, Some("enzzai".into()), true)),
+            (1, Ok(row("someone-else@kick"))),
+        ], &store::Config::default(), &mut errors).unwrap();
+        assert_eq!(result.channels[0].login, "someone-else@kick");
+        assert_eq!(errors[0], Some(crate::channel_filter::message()));
+        assert_eq!(errors[1], None);
+    }
+
+    #[test]
     fn nickname_prompts_for_a_platform_without_moving_the_choices() {
         let ctx = egui::Context::default();
         w::setup_fonts(&ctx);
@@ -521,6 +639,98 @@ mod tests {
             watch: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn picker_captures_the_mode_per_request_for_names_and_links() {
+        let mut picker = Picker::default();
+        picker.toggle(0);
+        picker.toggle(1);
+        let automatic = picker.plan("Example").unwrap();
+        picker.watch = false;
+        let manual = picker.plan("Example").unwrap();
+        let direct = picker.plan("https://kick.com/other").unwrap();
+        picker.cancel_lookup();
+        assert!(automatic.watch && picker.watch);
+        assert!(!manual.watch && !direct.watch);
+        assert_eq!(automatic.jobs, manual.jobs);
+        assert_eq!(direct.jobs, [(1, Some("other@kick".into()))]);
+        let video = picker.plan("https://youtu.be/abcdefghijk");
+        if cfg!(fc_creator) {
+            assert!(video.is_err());
+        } else {
+            assert_eq!(video.unwrap().jobs, [(2, Some("yt:abcdefghijk".into()))]);
+        }
+    }
+
+    #[test]
+    fn manual_mode_survives_a_retry_without_changing_existing_channels() {
+        let mut cfg = store::Config::default();
+        cfg.shared_live = false;
+        let mut saved = row("saved");
+        saved.watch = false;
+        let mut linked = row("saved@kick");
+        linked.linked_to = Some(saved.login.clone());
+        cfg.streamers.extend([saved, linked]);
+        let before = serde_json::to_value(&cfg.streamers).unwrap();
+        let mut manual = row("new");
+        manual.watch = false;
+        let mut errors = [None; 3];
+        let mut dialog = grouped(vec![(0, Ok(manual)), (1, Err("offline"))], &cfg, &mut errors).unwrap();
+        assert!(dialog.confirm_only);
+        // A successful retry made in the confirmation dialog starts with the
+        // usual default. It should still inherit the submitted manual mode.
+        dialog.platforms.rows.push(row("new@kick"));
+        assert_eq!(dialog.apply(&mut cfg), 1);
+        assert_eq!(serde_json::to_value(&cfg.streamers[..2]).unwrap(), before);
+        assert!(!cfg.streamers[2].watch && !cfg.streamers[3].watch);
+        assert_eq!(cfg.streamers[3].linked_to.as_deref(), Some("new"));
+        let unrelated = Dialog::new(vec![row("other")], false, &cfg);
+        assert!(unrelated.picker_watch.is_none());
+        assert_eq!(unrelated.apply(&mut cfg), 1);
+        assert!(cfg.streamers.last().unwrap().watch);
+    }
+
+    #[test]
+    fn picker_switch_fits_and_discarded_requests_cannot_overwrite_the_selection() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        w::apply_style(&ctx, &p);
+        let draw = |picker: &mut Picker, input: &str, onboarding: bool, width: f32, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 420.))),
+                events, ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(!picker.show(ui, &p, &mut input.to_owned(), onboarding));
+                assert!(ui.min_rect().right() <= width + 1., "{width}: {:?}", ui.min_rect());
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None };
+                (t.galley.text() == crate::t("Автоклипы")).then_some(t.visual_bounding_rect().center())
+            })
+        };
+        let mut picker = Picker::default();
+        assert!(draw(&mut picker, "", false, 240., vec![]).is_none());
+        assert!(draw(&mut picker, "", true, 486., vec![]).is_some());
+        picker.toggle(0);
+        picker.toggle(1);
+        for width in [200., 240., 486.] {
+            assert!(draw(&mut picker, "example", false, width, vec![]).is_some());
+        }
+        let link = "https://twitch.tv/example";
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        picker.pending = Some(rx);
+        let pos = draw(&mut picker, link, false, 240., vec![]).unwrap();
+        for pressed in [true, false] {
+            draw(&mut picker, link, false, 240., vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert!(!picker.watch);
+        assert!(picker.pending.is_none());
+        assert!(tx.send(vec![(0, Ok(row("example")))]).is_err());
     }
     #[cfg(fc_creator)]
     #[test]

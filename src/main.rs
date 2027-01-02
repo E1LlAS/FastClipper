@@ -6,6 +6,8 @@ mod bindings;
 mod blur_preview;
 mod camfind;
 mod censor;
+mod channel_filter;
+mod chat_lines;
 mod cinema;
 mod cli;
 mod compilation;

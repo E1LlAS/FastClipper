@@ -82,7 +82,16 @@ pub struct Word {
     pub(crate) alignment: Option<crate::censor::Alignment>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Translation {
+    pub source: String,
+    pub text: String,
+    pub language: String,
+    #[serde(default)]
+    pub manual: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Phrase {
     /// Local voice within this edit. Zero inherits the caption style.
     #[serde(default, skip_serializing_if = "no_speaker")]
@@ -90,6 +99,24 @@ pub struct Phrase {
     pub t0: f64,
     pub t1: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<Translation>,
+}
+
+// Draft baselines and queued export stamps include the debug representation.
+// Preserve the exact old shape for a cue that has never been translated.
+impl std::fmt::Debug for Phrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut cue = f.debug_struct("Phrase");
+        cue.field("speaker", &self.speaker)
+            .field("t0", &self.t0)
+            .field("t1", &self.t1)
+            .field("text", &self.text);
+        if let Some(translation) = &self.translation {
+            cue.field("translation", translation);
+        }
+        cue.finish()
+    }
 }
 
 fn no_speaker(value: &u8) -> bool { *value == 0 }
@@ -101,8 +128,12 @@ fn whisper_dir() -> PathBuf {
 }
 
 fn trusted_cli(name: &str) -> Option<PathBuf> {
-    [ff::imported(name), ff::exe_dir().join("speech-tools").join(name), tools_dir().join("manual").join("speech-tools").join(name)]
-        .into_iter().find(|p| p.is_file()).or_else(|| ff::which(name)).or_else(||crate::review::install::speech_tool(name))
+    ff::first_executable([ff::imported(name), ff::exe_dir().join("speech-tools").join(name), tools_dir().join("manual").join("speech-tools").join(name)])
+        .or_else(|| ff::which(name)).or_else(||crate::review::install::speech_tool(name).filter(|p|ff::executable(p)))
+}
+
+pub(crate) fn whisper_cli_available() -> bool {
+    trusted_cli("whisper-cli.exe").is_some()
 }
 
 fn whisper_cli() -> R<PathBuf> {
@@ -265,7 +296,7 @@ pub(crate) fn download_model(quality:&str,p:PathBuf,stop:&AtomicBool,step:&dyn F
 pub fn ready(quality: &str) -> bool {
     match model_name(quality) {
         tiny::NAME => tiny::installed(),
-        WHISPER => have_model(WHISPER) && trusted_cli("whisper-cli.exe").is_some(),
+        WHISPER => have_model(WHISPER) && whisper_cli_available(),
         _ => false,
     }
 }
@@ -816,7 +847,7 @@ pub(crate) fn chunk_with_voices(words:&[Word],per:usize,old:&[Phrase])->Vec<Phra
         let text = cur.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         let text = text.trim_end_matches(['.', ',', ';', ':']).trim().to_string();
         if !text.is_empty() {
-            out.push(Phrase { speaker, t0: cur[0].t0, t1: cur[cur.len() - 1].t1, text });
+            out.push(Phrase { translation: None, speaker, t0: cur[0].t0, t1: cur[cur.len() - 1].t1, text });
         }
         cur.clear();
     };

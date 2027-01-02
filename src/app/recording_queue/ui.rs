@@ -216,7 +216,7 @@ impl RecordingQueue {
                     .on_hover_text(crate::t("Файлы останутся на диске"))
                     .clicked()
                 {
-                    self.history.clear();
+                    self.clear_history();
                 }
             });
             for (i, row) in self.history.iter().enumerate() {

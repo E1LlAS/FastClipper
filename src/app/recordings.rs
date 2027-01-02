@@ -167,6 +167,10 @@ impl Covers {
 impl App {
     pub(super) fn load_vods(&mut self) {
         let login = self.vod_login.clone();
+        if crate::channel_filter::blocked(&login) {
+            self.say_err(crate::channel_filter::message());
+            return;
+        }
         if login.is_empty() {
             self.say_hint(crate::t("Сначала добавь канал в панели «Стримеры»."));
             return;
@@ -225,7 +229,7 @@ impl App {
         self.vod_login = self.cfg(|c| {
             c.streamers
                 .iter()
-                .find(|s| !crate::youtube_live::is(&s.login))
+                .find(|s| crate::twitch::has_catalog(&s.login))
                 .map(|s| s.login.clone())
                 .unwrap_or_default()
         });

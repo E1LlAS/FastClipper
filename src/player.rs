@@ -57,6 +57,10 @@ pub struct Player {
     pending: Option<Frame>,
     pub ended: bool,
     still: Option<crossbeam_channel::Sender<StillRequest>>,
+    // Both FFmpeg inputs use the same cancellation token for a seek.
+    live_input: Option<Arc<AtomicBool>>,
+    pub(crate) live_audio_error: bool,
+    live_audio_progress: Option<(f64, Instant)>,
 }
 
 struct StillRequest {
@@ -293,6 +297,7 @@ impl Default for Player {
             pending: None,
             ended: false,
             still: None,
+            live_input: None, live_audio_error: false, live_audio_progress:None,
         }
     }
 }
@@ -343,6 +348,7 @@ impl Player {
     }
 
     fn kill(&mut self) {
+        if let Some(stop)=self.live_input.take() {stop.store(true,Ordering::Release);}
         if let Some(mut c) = self.proc.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -365,10 +371,16 @@ impl Player {
         let fps = FPS / self.speed.max(1.0);
         args.push(format!("fps={fps}:round=up,scale={fw}:{fh}"));
         args.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"].map(String::from));
-        let mut child=ff::spawn(&args,true)?;
+        let child=ff::spawn(&args,true)?;
+        self.read_video(child, generation, start, fps);
+        Ok(())
+    }
+
+    fn read_video(&mut self,mut child:Child,generation:u64,start:f64,fps:f64) {
+        let (fw, fh) = self.dec_size();
         let so = child.stdout.take();
         *self.proc.lock().unwrap() = Some(child);
-        let (tx, rx) = bounded::<Option<Frame>>(8);
+        let (tx, rx) = bounded::<Option<Frame>>(if self.live_input.is_some() {3} else {8});
         self.rx = Some(rx);
         self.pending = None;
         let generations = self.generation.clone();
@@ -390,7 +402,45 @@ impl Player {
                 let _ = tx.send(None);
             }
         });
-        Ok(())
+    }
+
+    /// Positions are on the capture's stable segment clock. Opening the player
+    /// never starts a second network download or touches the editor transport.
+    pub(crate) fn play_live(&mut self, feed:crate::live::replay::Feed, size:(u32,u32), still:bool, sound:bool) {
+        self.stop();
+        self.ended=false;
+        self.play_error=None;
+        self.live_audio_error=false;
+        self.live_audio_progress=None;
+        self.size=size;
+        self.live_input=Some(feed.stop.clone());
+        self.speed=1.;
+        let (fw,fh)=self.dec_size();
+        // A TS clock can end just after its final video frame (AAC padding
+        // and frame reordering). A seek in this tail must show that frame,
+        // never the beginning of the next recording part.
+        let tail=if still {"tpad=stop_mode=clone:stop_duration=0.25,"}else{""};
+        let filter=format!("{tail}fps={FPS}:round=up,scale={fw}:{fh}:flags=bilinear");
+        let mut args=vec!["-an","-threads","2","-vf",&filter];
+        if still {args.extend(["-frames:v","1"]);}
+        args.extend(["-f","rawvideo","-pix_fmt","rgb24","-"]);
+        let child=match feed.spawn_video(&args,still) {
+            Ok(child)=>child,
+            Err(e)=>{
+                self.ended=true;
+                self.play_error=Some(crate::tf!("Не удалось открыть эфир. {e}"));
+                return;
+            }
+        };
+        let start=feed.at;
+        self.start=start;
+        self.pos=start;
+        self.playing=!still;
+        self.clock=Clock::Pending(Instant::now());
+        self.read_video(child,self.generation.load(Ordering::Acquire),start,FPS);
+        if sound && !still {
+            self.audio=Some(Audio::live(feed,self.volume.clone()));
+        }
     }
 
     pub fn open(&mut self, path: &str, size: (u32, u32)) {
@@ -497,22 +547,44 @@ impl Player {
                 Some(Pos::Done(s)) => self.clock = Clock::Wall(Instant::now(), self.start + s * self.speed),
                 Some(Pos::NoDevice) => {
                     self.audio = None;
-                    self.play_spare();
+                    if self.live_input.is_some(){self.live_audio_error=true;}
+                    else {self.play_spare();}
                     self.clock = Clock::Wall(Instant::now(), self.start);
                 }
+                None if self.live_input.is_some() => {}
                 Some(Pos::NoTrack) | None => {
+                    if self.live_input.is_some(){self.live_audio_error=true;}
                     self.audio = None;
                     self.clock = Clock::Wall(Instant::now(), self.start);
                 }
                 Some(Pos::Waiting) => {
-                    if since.elapsed().as_secs_f64() > AUDIO_WAIT {
+                    if since.elapsed().as_secs_f64() > AUDIO_WAIT
+                        && (self.live_input.is_none() || self.audio.as_ref().is_some_and(Audio::gate_open)) {
+                        if self.live_input.is_some(){self.live_audio_error=true;}
                         self.audio = None;
                         self.clock = Clock::Wall(Instant::now(), self.start);
                     }
                 }
             },
             Clock::Audio => match pos {
+                Some(Pos::At(s)) if self.live_input.is_some() => {
+                    if self.pending.is_none() ||
+                        self.live_audio_progress.is_none_or(|(last,_)|(s-last).abs()>0.001) {
+                        self.live_audio_progress=Some((s,Instant::now()));
+                    } else if self.live_audio_progress.is_some_and(|(_,time)|time.elapsed().as_secs_f64()>AUDIO_WAIT) {
+                        // A video frame is waiting on a device which has
+                        // stopped advancing. The stream may have lost audio.
+                        self.live_audio_error=true;
+                        self.audio=None;
+                        self.clock=Clock::Wall(Instant::now(),self.pos);
+                    }
+                }
                 Some(Pos::At(_)) => {}
+                Some(Pos::NoDevice | Pos::NoTrack) if self.live_input.is_some() => {
+                    self.live_audio_error=true;
+                    self.audio=None;
+                    self.clock=Clock::Wall(Instant::now(),self.pos);
+                }
                 Some(Pos::Done(s)) => self.clock = Clock::Wall(Instant::now(), self.start + s * self.speed),
                 _ => self.clock = Clock::Wall(Instant::now(), self.pos),
             },
@@ -567,6 +639,11 @@ impl Player {
             if f.generation != generation {
                 continue;
             }
+            if self.live_input.is_some() && self.audio.is_none() && self.playing
+                && (matches!(self.clock,Clock::Pending(_)) || self.clock_now() > f.pos+0.65) {
+                // Start on the first frame and rebase after a network stall.
+                self.clock=Clock::Wall(Instant::now(),f.pos);
+            }
             if !self.playing {
                 self.pos = f.pos;
                 self.rx = None;
@@ -575,8 +652,9 @@ impl Player {
             // первый кадр готов: теперь можно пускать звук, они начнут вместе
             if let Some(a) = &self.audio
                 && !a.gate_open() {
+                if self.live_input.is_some() {self.clock=Clock::Pending(Instant::now());}
                 a.open_gate();
-                }
+            }
             let now = self.clock_now();
             // пока звук не пошёл, часы стоят на начале: первый кадр показывается сразу, второй ждёт звук
             if f.pos > now + 0.02 {

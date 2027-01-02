@@ -2,17 +2,29 @@
 //! Newlines divide baselines. Typing and word effects use one cue clock.
 use super::*;
 use ab_glyph::FontVec;
+use std::borrow::Cow;
 mod layout;
 use layout::Layout;
 
+const FIRST_ROW: f32 = 1.45;
 const LEADING: f32 = 1.10;
+const MIN_NOMINAL_PX: f32 = 8.;
 const WORD_ZOOM: f32 = 1.22;
 mod runs;
 use runs::PaintLine;
 
 impl Edit {
     pub fn sub_text(&self, p: &Phrase) -> String {
-        let text = self.caption_text(p);
+        let (first, second) = self.caption_parts(p);
+        let mut text = self.styled_caption(first);
+        if let Some(translation) = second {
+            text.push('\n');
+            text.push_str(&self.styled_caption(Cow::Borrowed(translation)));
+        }
+        text
+    }
+
+    fn styled_caption(&self, text: Cow<'_, str>) -> String {
         let text = if self.sub.upper {
             text.to_uppercase()
         } else {
@@ -30,14 +42,21 @@ impl Edit {
     }
 
     pub fn sub_strip_h(&self, w: u32) -> u32 {
+        let (ow, oh) = self.out_size();
         let extra = if self.sub.plate {
             2. * self.sub.pad_y as f32
         } else {
             0.
         };
-        let height =
-            (((self.sub.size.clamp(8., 240.) * 2.8 + extra) * w as f32 / 1080.) as u32 / 2 * 2 + 8).max(16);
-        let (ow, oh) = self.out_size();
+        let mut body = self.sub.size.clamp(8., 240.) * 2.8;
+        if self.caption_mode == CaptionMode::Both {
+            // Small source-sized exports still use the minimum physical font
+            // size. Leave room for a two-line SRT cue plus its translation,
+            // including word zoom. Scale that same allowance into the preview.
+            let minimum = MIN_NOMINAL_PX * (FIRST_ROW + 2. * LEADING) * WORD_ZOOM;
+            body = body.max(minimum * 1080. / ow.max(1) as f32);
+        }
+        let height = (((body + extra) * w as f32 / 1080.) as u32 / 2 * 2 + 8).max(16);
         let visible = ((oh as f64 * w as f64 / ow.max(1) as f64) as u32 / 2 * 2).max(2);
         height.min(visible)
     }
@@ -61,7 +80,7 @@ impl Edit {
         };
         let width = (ow as f32 * 0.94 - 2. * px - 2.).max(1.) / zoom;
         let height = (self.sub_strip_h(ow) as f32 - 2. * py - 4.).max(1.) / zoom;
-        let nominal = (self.sub.size.clamp(8., 240.) * ow as f32 / 1080.).max(8.);
+        let nominal = (self.sub.size.clamp(8., 240.) * ow as f32 / 1080.).max(MIN_NOMINAL_PX);
         let mut plan = layout::fit(font, text, nominal, width, height)?;
         plan.size *= w as f32 / ow as f32;
         Some(plan)
@@ -73,7 +92,10 @@ impl Edit {
     }
 
     pub fn sub_word(&self, p: &Phrase, u: f64) -> i32 {
-        let text = self.sub_text(p);
+        Self::word_at(&self.styled_caption(self.caption_parts(p).0), p, u)
+    }
+
+    fn word_at(text: &str, p: &Phrase, u: f64) -> i32 {
         let words: Vec<&str> = text.split_whitespace().collect();
         if words.is_empty() {
             return -1;
@@ -90,22 +112,53 @@ impl Edit {
         words.len() as i32 - 1
     }
 
+    // Both languages start at the cue's first frame. Explicit line breaks
+    // inside either text continue that language's animation.
+    fn animate_caption_text(&self, p: &Phrase, u: f64, typing: bool, state: &mut SubSt) {
+        if !typing && self.caption_mode != CaptionMode::Both {
+            state.word = self.sub_word(p, u);
+            return;
+        }
+        let (first, second) = self.caption_parts(p);
+        let first = self.styled_caption(first);
+        let cursor = |text: &str| {
+            if !typing {
+                return (Self::word_at(text, p, u), -1);
+            }
+            let n = text.chars().count();
+            let dur = (p.t1 - p.t0).max(0.2);
+            let per = (dur * 0.6 / n.max(1) as f64).min(0.045);
+            let c = ((u / per) as usize).min(n);
+            (-1, if c >= n { -1 } else { c as i32 })
+        };
+        (state.word, state.chars) = cursor(&first);
+        if let Some(translation) = second {
+            let (word, chars) = cursor(&self.styled_caption(Cow::Borrowed(translation)));
+            let first_char = first.chars().count() + 1;
+            state.translation = Some(TranslationCursor {
+                first_char,
+                word: if word < 0 { -1 } else { first.split_whitespace().count() as i32 + word },
+                chars: if chars < 0 { -1 } else { first_char as i32 + chars },
+            });
+        }
+    }
+
     /// Состояние анимации фразы через u секунд после начала. None — в покое.
     pub fn sub_state(&self, p: &Phrase, u: Option<f64>) -> SubSt {
         let anim = self.sub.anim.as_str();
-        let word = if sub_words_anim(anim) {
-            self.sub_word(p, u.unwrap_or(0.0).max(0.0))
-        } else {
-            -1
-        };
-        let rest = SubSt {
+        let mut rest = SubSt {
             scale: 1.0,
             alpha: 1.0,
             drop: 0.0,
-            word,
+            word: -1,
             dx: 0.0,
             chars: -1,
+            translation: None,
         };
+        if sub_words_anim(anim) {
+            self.animate_caption_text(p, u.unwrap_or(0.).max(0.), false, &mut rest);
+            return rest;
+        }
         let Some(u) = u else { return rest };
         // An entrance effect can hide the entire cue if only one or two
         // samples exist. Keep word highlighting on its original clock.
@@ -113,14 +166,8 @@ impl Edit {
             return rest;
         }
         if anim == "Печатается" {
-            let n = self.sub_text(p).chars().count();
-            let dur = (p.t1 - p.t0).max(0.2);
-            let per = (dur * 0.6 / n.max(1) as f64).min(0.045);
-            let c = ((u / per) as usize).min(n);
-            return SubSt {
-                chars: if c >= n { -1 } else { c as i32 },
-                ..rest
-            };
+            self.animate_caption_text(p, u, true, &mut rest);
+            return rest;
         }
         let r2 = |v: f32| (v * 100.0).round() / 100.0;
         let tt = u as f32;
@@ -142,7 +189,6 @@ impl Edit {
             _ => {}
         }
         if anim == "Без анимации"
-            || sub_words_anim(anim)
             || u >= SUB_IN * if anim == "Прыгает" { 2.5 } else { 1.0 }
         {
             return rest;
@@ -211,6 +257,7 @@ impl Edit {
             word,
             dx,
             chars,
+            translation,
         } = state;
         let height = self.sub_strip_h(w);
         let mut image = RgbaImage::new(w, height);
@@ -235,7 +282,12 @@ impl Edit {
         let lines: Vec<_> = plan
             .rows
             .iter()
-            .map(|line| PaintLine::new(line, font, size, zoom, karaoke, word, chars))
+            .map(|line| {
+                let (word, chars) = translation
+                    .filter(|cursor| line.first_char >= cursor.first_char)
+                    .map_or((word, chars), |cursor| (cursor.word, cursor.chars));
+                PaintLine::new(line, font, size, zoom, karaoke, word, chars)
+            })
             .collect();
         let pitch = size * LEADING * zoom;
         let separation = (lines.len() - 1) as f32 * pitch;
@@ -407,6 +459,7 @@ mod tests {
                     .eq(text.split_whitespace())
             );
             let cue = Phrase {
+                translation: None,
                 speaker: 0,
                 t0: 0.,
                 t1: 6.,
@@ -486,6 +539,81 @@ mod tests {
     }
 
     #[test]
+    fn caption_translation_small_frame_keeps_both_rows_and_imported_line_breaks() {
+        let Some((mut e, font)) = small_frame() else { return };
+        e.size = (320, 180);
+        e.caption_language = "en".into();
+        e.caption_mode = CaptionMode::Both;
+        e.sub.plate = false;
+        e.sub.size = 14.;
+        for (original, lines) in [("A", 2), ("A\nB", 3)] {
+            e.subs = vec![Phrase {
+                t0: 0., t1: 2., speaker: 0, text: original.into(),
+                translation: Some(crate::subs::Translation {
+                    source: original.into(), text: "OK".into(), language: "en".into(), manual: false,
+                }),
+            }];
+            let cue = &e.subs[0];
+            let text = e.sub_text(cue);
+            for anim in ["Без анимации", "Слово крупнее"] {
+                e.sub.anim = anim.into();
+                for width in [320, 1080] {
+                    let plan = e.caption_plan(&font, &text, width)
+                        .unwrap_or_else(|| panic!("{lines} rows missing at {width}px, {anim}"));
+                    assert_eq!(plan.rows.len(), lines);
+                    let image = e.sub_image(cue, width, e.sub_state(cue, Some(1.)));
+                    let mut bands = vec![0; lines];
+                    for (_, y, pixel) in image.enumerate_pixels() {
+                        if pixel[3] > 160 {
+                            assert!(y > 0 && y + 1 < image.height(), "{lines} rows clipped at {width}px, {anim}");
+                            bands[(y as usize * lines) / image.height() as usize] += 1;
+                        }
+                    }
+                    assert!(bands.iter().all(|n| *n > 0), "{width} {anim} {bands:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caption_translation_preview_and_export_animate_both_languages_together() {
+        let Some((mut e, font)) = small_frame() else { return };
+        e.caption_language = "en".into();
+        e.caption_mode = CaptionMode::Both;
+        e.sub.plate = false;
+        e.sub.hi = "#FF0044".into();
+        let p = Phrase {
+            t0: 0., t1: 3., speaker: 0, text: "AAAA".into(),
+            translation: Some(crate::subs::Translation {
+                source: "AAAA".into(), text: "BB CC".into(), language: "en".into(), manual: false,
+            }),
+        };
+        let text = e.sub_text(&p);
+        assert_eq!(text, "AAAA\nBB CC");
+        for animation in ["Печатается", "Караоке", "Слово крупнее"] {
+            e.sub.anim = animation.into();
+            let plan = e.caption_plan(&font, &text, 480).unwrap();
+            assert_eq!(plan.rows.len(), 2);
+            let state = e.sub_state(&p, Some(0.11));
+            let preview = e.sub_image(&p, 480, state);
+            let export = e.paint_caption(&font, &plan, 480, state, p.speaker);
+            assert_eq!(preview, export);
+            let mut rows = [0usize; 2];
+            for (_, y, pixel) in preview.enumerate_pixels() {
+                if pixel[3] > 160 && (animation == "Печатается" || pixel[0] > 180 && pixel[1] < 80) {
+                    rows[usize::from(y >= preview.height() / 2)] += 1;
+                }
+            }
+            assert!(rows.iter().all(|n| *n > 0), "{animation} {rows:?}");
+            // The original has one word. Advancing the translation alone must
+            // invalidate the exported frame and the preview texture.
+            if animation != "Печатается" {
+                assert_ne!(state.key(), e.sub_state(&p, Some(2.4)).key());
+            }
+        }
+    }
+
+    #[test]
     fn two_lines_have_separate_baselines_and_a_single_typing_cursor() {
         let mut edit = Edit::default();
         let Some(font) = paint::available().into_iter().next() else {
@@ -496,6 +624,7 @@ mod tests {
         edit.sub.size = 72.;
         edit.sub.upper = false;
         let p = Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.,
             t1: 3.,

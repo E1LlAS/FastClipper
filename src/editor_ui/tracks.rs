@@ -12,9 +12,10 @@ pub(super) struct Row {
 }
 
 impl Row {
-    fn label(self, auto: bool) -> String {
+    fn label(self, auto: bool, chat: bool) -> String {
         let n = self.index.map_or(0, |i| i + 1);
         match self.kind {
+            Lane::Text if chat => crate::t("Чат").into(),
             Lane::Text if n > 0 => crate::tf!("Текст {n}"),
             Lane::Text => crate::t("Текст").into(),
             Lane::Banner if n > 0 => crate::tf!("Медиа {n}"),
@@ -68,7 +69,7 @@ fn hidden_subtitle_layer_keeps_its_stack_slot_when_visible_tracks_move() {
     };2];
     edit.track_order=vec![V::Banner(1),V::Subs,V::Banner(0)];
     edit.track_order=preserve_hidden_track(&edit,vec![V::Banner(0),V::Banner(1)]);
-    edit.subs.push(crate::subs::Phrase{speaker: 0, t0:0.,t1:1.,text:"Test".into()});
+    edit.subs.push(crate::subs::Phrase{translation: None, speaker: 0, t0:0.,t1:1.,text:"Test".into()});
     assert_eq!(edit.video_tracks(),[V::Banner(0),V::Subs,V::Banner(1)]);
 }
 
@@ -221,9 +222,10 @@ impl EditorUi {
             auto_label_drawn |= auto;
             let center = pos2(origin.x + 11., row.rect.center().y);
             let grip = row.track.filter(|_| movable);
+            let chat = matches!(row.track,Some(V::Text(i)) if self.e.texts.get(i).is_some_and(|t|t.chat.is_some()));
             if sticky && row.rect.intersects(ui.clip_rect()) {
-                let name = row.label(auto);
-                if title(row.rect.top(), row.rect.height(), &name, row.index, grip.is_none().then(|| row.icon())) {
+                let name = row.label(auto,chat);
+                if title(row.rect.top(), row.rect.height(), &name, row.index, grip.is_none().then(|| if chat { '\u{e178}' } else {row.icon()})) {
                     self.lane_hint = Some(name);
                 }
             }
@@ -231,7 +233,7 @@ impl EditorUi {
             let rect = Rect::from_center_size(center,vec2(22.,row.rect.height()));
             let response = ui.interact(rect,ui.scope_id().with(("track_grip",t)),Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(
-                egui::Role::Button, response.enabled(), crate::tf!("Выбрать дорожку «{}»", row.label(auto)),
+                egui::Role::Button, response.enabled(), crate::tf!("Выбрать дорожку «{}»", row.label(auto,chat)),
             ));
             if response.clicked()
                 && !self.track_selection.suspended && !ui.ctx().text_edit_focused()

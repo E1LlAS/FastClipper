@@ -1,5 +1,6 @@
 //! Настройки и буфер эфира. Для голосовой команды есть своё окно.
 pub mod voice;
+pub(crate) mod replay;
 pub mod marks;
 pub(crate) mod commands;
 use crate::{ff,store};
@@ -108,6 +109,12 @@ impl Drop for SessionDir {
 #[derive(Clone,Copy,Debug)]
 pub struct Segment { pub index:usize, pub start:f64,pub end:f64 }
 
+impl Segment {
+    fn follows(&self,prev:&Self)->bool {
+        prev.index.checked_add(1)==Some(self.index) && (prev.end-self.start).abs()<=0.25
+    }
+}
+
 fn parse_line(s:&str)->Option<Segment> {
     let mut fields=s.trim().rsplitn(3,',');
     let end=fields.next()?.parse::<f64>().ok()?;
@@ -160,29 +167,53 @@ impl Segments {
     pub fn through(&self)->Option<f64> {
         Some(self.origin? + self.closed.last_key_value()?.1.end)
     }
-    pub fn trim(&mut self,dir:&Path,keep:f64) {
+    pub fn trim(&mut self,keep:f64,mut retire:impl FnMut(usize)) {
         let Some((_,last))=self.closed.last_key_value() else { return };
         let limit=last.end-keep;
         while self.closed.first_key_value().is_some_and(|(_,s)|s.end<limit) {
-            if let Some((idx,_))=self.closed.pop_first() { let _=std::fs::remove_file(segment(dir,idx)); }
+            if let Some((idx,_))=self.closed.pop_first() { retire(idx); }
         }
     }
     pub fn window(&self,m:&Pending)->Option<Window>{
-        let origin=self.origin?;
-        self.span(m.event-origin-m.pre as f64,m.event-origin+m.post as f64)
+        let at=m.event-self.origin?;
+        // ffconcat склеивает части вплотную. Через разрыв время чата уже не совпадёт с видео.
+        let mut segments=self.closed.values();
+        let mut first=segments.next()?;
+        let mut last=first;
+        for next in segments {
+            if !next.follows(last) {
+                if at<next.start {
+                    if at>=last.end { return None; }
+                    break;
+                }
+                first=next;
+            }
+            last=next;
+        }
+        // A final flush can arrive after the stream stopped producing video.
+        // Pre-roll alone is never a clip of the missing event.
+        if !(first.start..last.end).contains(&at) { return None; }
+        self.span_in(at-m.pre as f64,at+m.post as f64,first,last)
     }
     fn span(&self,from:f64,to:f64)->Option<Window>{
+        self.span_in(from,to,self.closed.first_key_value()?.1,self.closed.last_key_value()?.1)
+    }
+    fn span_in(&self,from:f64,to:f64,first:&Segment,last:&Segment)->Option<Window>{
         let origin=self.origin?;
-        let a=from.max(self.closed.first_key_value()?.1.start);
-        let b=to.min(self.closed.last_key_value()?.1.end);
+        let a=from.max(first.start);
+        let b=to.min(last.end);
         if b-a < 0.04 { return None; }
-        let parts:Vec<_>=self.closed.values().filter(|s|s.end>a && s.start<b).copied().collect();
+        let parts:Vec<_>=self.closed.range(first.index..=last.index)
+            .filter_map(|(_,s)|(s.end>a && s.start<b).then_some(*s)).collect();
         let seek=(a-parts.first()?.start).max(0.0);
-        Some(Window { parts,seek,len:b-a, start:origin+a })
+        Some(Window { parts,seek,len:b-a, start:origin+a, chat_lines:Vec::new() })
     }
 }
 
-pub struct Window { parts:Vec<Segment>, pub seek:f64, pub len:f64, pub start:f64 }
+pub struct Window {
+    parts:Vec<Segment>, pub seek:f64, pub len:f64, pub start:f64,
+    pub(crate) chat_lines:Vec<crate::chat_lines::ChatLine>,
+}
 
 impl Window {
     /// Сразу закрепляем нужные файлы под именами задачи. Очистка кольцевого буфера им больше не мешает.
@@ -201,12 +232,12 @@ impl Window {
         std::fs::write(work.0.join("parts.ffconcat"),list).map_err(|e|e.to_string())?;
         Ok(work)
     }
-    pub fn materialize(&self,work:&SessionDir)->Result<PathBuf,String> {
+    pub fn materialize(&self,work:&SessionDir,stop:&AtomicBool)->Result<PathBuf,String> {
         let tmp=work.0.join("window.mkv");
         let list=work.0.join("parts.ffconcat");
         let r=ff::run_stoppable(&["-f","concat","-safe","1","-i",&list.to_string_lossy(),
             "-map","0:v:0","-map","0:a:0?","-c","copy",&tmp.to_string_lossy()],
-            &AtomicBool::new(false),std::time::Duration::from_secs(90));
+            stop,std::time::Duration::from_secs(90));
         if !ff::ok(&r) { return Err(ff::err_text(&r)); }
         Ok(tmp)
     }
@@ -232,6 +263,43 @@ mod tests {
         assert_eq!((list[0].pre,list[0].post),(40,10));
         assert_eq!(s.window(false),(10,10));
     }
+    #[test]
+    fn auto_clip_stays_on_the_event_side_of_each_gap() {
+        let mut parts=Segments::default();
+        parts.origin=Some(100.);
+        // A missing file with adjacent timestamps, then a timestamp gap with adjacent IDs.
+        for (index,start) in [(0,0.),(2,4.),(3,8.),(4,16.),(5,20.)] {
+            parts.closed.insert(index,Segment{index,start,end:start+4.});
+        }
+        let clip=|at|parts.window(&Pending::new(at,"чат",None,&Settings::default()));
+        let before=clip(103.).unwrap();
+        assert_eq!((before.seek,before.len,before.start),(0.,4.,100.));
+        let middle=clip(104.).unwrap();
+        assert_eq!((middle.seek,middle.len,middle.start),(0.,8.,104.));
+        assert_eq!(middle.parts.iter().map(|s|s.index).collect::<Vec<_>>(),[2,3]);
+        assert!(clip(112.).is_none());
+        assert!(clip(114.).is_none());
+        let after=clip(117.).unwrap();
+        assert_eq!((after.seek,after.len,after.start),(0.,8.,116.));
+        assert_eq!(after.parts.iter().map(|s|s.index).collect::<Vec<_>>(),[4,5]);
+    }
+    #[test]
+    fn interrupted_recording_never_claims_an_event_outside_retained_video() {
+        let mut parts = Segments {origin: Some(100.), ..Default::default()};
+        parts.closed.insert(2, Segment {index: 2, start: 8., end: 40.});
+        let clip = |event| {
+            let mut item = Pending::new(event, marks::BY, None, &Settings::default());
+            item.pre = 30;
+            item.post = 10;
+            parts.window(&item)
+        };
+        assert!(clip(150.).is_none(), "late chat after last video packet");
+        assert!(clip(140.).is_none(), "the end of the last segment is exclusive");
+        assert!(clip(107.).is_none(), "the original moment has already left the buffer");
+        assert!(clip(108.).is_some());
+        assert!(clip(139.96).is_some());
+    }
+
     #[test]
     fn short_final_segment_is_saved_without_future_video(){
         let mut parts=Segments::default();

@@ -94,12 +94,14 @@ fn overlapping_imports_drag_without_jumping_or_resizing_other_cues() {
     let mut ed = test_editor();
     ed.e.subs = vec![
         Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.63,
             t1: 1.7,
             text: "A".into(),
         },
         Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.63,
             t1: 4.6,
@@ -291,6 +293,37 @@ fn favorite_picker_reaches_another_tool_in_a_narrow_window_in_both_languages() {
         assert!(ed.e.texts.is_empty());
     }
     i18n::set(Language::Ru);
+}
+
+#[test]
+fn chat_review_reveals_the_transcript_in_narrow_and_hidden_inspectors() {
+    use crate::chat_lines::{ChatLine, ReadFrom};
+    for (width, expanded) in [(700., false), (820., false), (1240., true), (1240., false)] {
+        let mut ed = test_editor();
+        let clip = ed.clip.as_mut().unwrap();
+        let row = ChatLine::new(0., "Reader", "sync_probe", None).unwrap();
+        clip.rest.insert("chat_lines".into(), serde_json::to_value([row]).unwrap());
+        ed.chat = super::chat::Panel::open(clip);
+        let original = draft_stamp(&ed.e, &ed.desc);
+        for request in [ReadFrom::Current, ReadFrom::At(0.)] {
+            ed.set_tool(1, 0.);
+            ed.narrow_page = 0;
+            ed.tracks_expanded = expanded;
+            ed.tracks_sidebar_tab = 1;
+            ed.tracks_sidebar = false;
+            ed.output_options = true;
+            ed.preview_mode(Some(0));
+            ed.open_chat_view(request);
+            assert!(ed.editing_chat() && ed.tracks_sidebar);
+            assert_eq!((ed.tracks_sidebar_tab, ed.tracks_preview, ed.narrow_page), (0, 1, 1));
+            assert_eq!(ed.narrow_tool_view, Some((CHAT_TOOL, 1)));
+            assert_eq!(ed.large_preview, None);
+            frame(&mut ed, width, vec![]);
+            let out = frame(&mut ed, width, vec![]);
+            assert!(locate(&out.shapes, "sync_probe").is_some(), "width {width}, expanded {expanded}");
+            assert_eq!(draft_stamp(&ed.e, &ed.desc), original);
+        }
+    }
 }
 
 #[test]
@@ -742,7 +775,7 @@ fn export_error_leaves_the_transport_visible_on_a_short_screen() {
     let mut ed = test_editor();
     ed.export_id = ed.clip.as_ref().unwrap().id.clone();
     ed.e.banners = vec![ed.bn_next.clone(); 4];
-    ed.e.subs.push(Phrase { speaker: 0, t0: 0., t1: 1., text: "Подпись".into() });
+    ed.e.subs.push(Phrase { translation: None, speaker: 0, t0: 0., t1: 1., text: "Подпись".into() });
     let _ = ed.finish_export(Err("Нет добавленного аудио.".into()));
     let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1036., 500.));
     let ctx = ed.ctx.clone();
@@ -779,6 +812,102 @@ fn medium_editor_keeps_timeline_and_inspector_side_by_side() {
     }
 }
 
+fn output_panel(ed: &mut EditorUi) -> egui::FullOutput {
+    let ctx = ed.ctx.clone();
+    let p = w::palette("dark");
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1800., 1000.))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| ed.saved_block(ui, &p));
+    out.textures_delta.clear();
+    out
+}
+
+#[test]
+fn failed_export_does_not_reveal_a_previous_revision_in_output_controls() {
+    let temp = crate::live::SessionDir::new("editor-old-export").unwrap();
+    let old = temp.0.join("old.mp4");
+    std::fs::write(&old, b"previous").unwrap();
+    let mut ed = test_editor();
+    ed.last_saved = Some(old.display().to_string());
+    ed.saved_ok = true;
+    ed.export_id = "another-project".to_owned();
+    ed.finish_export(Err("Нет места".into()));
+    assert!(ed.just_exported());
+    assert_eq!(ed.available_export().as_deref(), old.to_str());
+
+    ed.export_id = ed.current_clip_id().unwrap().to_owned();
+    ed.finish_export(Err("Нет места".into()));
+
+    let view = output_panel(&mut ed);
+    assert!(locate(&view.shapes, "Экспорт не завершён").is_some());
+    assert!(locate(&view.shapes, "Папка экспорта:").is_none());
+    assert!(ed.available_export().is_none());
+    assert!(!ed.just_exported());
+
+    ed.export_error = None;
+    let view = output_panel(&mut ed);
+    assert!(locate(&view.shapes, "Последний доступный экспорт").is_some());
+    assert!(locate(&view.shapes, "Клип сохранён").is_none());
+    assert_eq!(ed.available_export().as_deref(), old.to_str());
+}
+
+#[test]
+fn output_controls_show_the_actual_custom_folder_and_drop_missing_exports() {
+    let temp = crate::live::SessionDir::new("editor-export-dir").unwrap();
+    let custom = temp.0.join("one-off-folder");
+    std::fs::create_dir(&custom).unwrap();
+    let file = custom.join("result.mov");
+    std::fs::write(&file, b"custom").unwrap();
+    let mut ed = test_editor();
+    ed.store.lock().unwrap().cfg.edited_dir = temp.0.join("default-folder").display().to_string();
+    ed.last_saved = Some(file.display().to_string());
+    ed.saved_ok = true;
+    let view = output_panel(&mut ed);
+    let actual = format!("Папка экспорта: {}", custom.display());
+    assert!(locate(&view.shapes, &actual).is_some());
+    assert!(locate(&view.shapes, "default-folder").is_none());
+    assert!(locate(&view.shapes, "Клип сохранён").is_some());
+    assert_eq!(ed.available_export().as_deref(), file.to_str());
+
+    std::fs::remove_file(file).unwrap();
+    let view = output_panel(&mut ed);
+    assert!(locate(&view.shapes, "Нет доступного экспорта").is_some());
+    assert!(locate(&view.shapes, "Папка по умолчанию").is_some());
+    assert!(locate(&view.shapes, &actual).is_none());
+    assert!(ed.available_export().is_none());
+    assert!(!ed.just_exported());
+}
+
+#[test]
+fn missing_unregistered_output_never_falls_back_to_the_previous_export() {
+    let temp = crate::live::SessionDir::new("editor-pending-output").unwrap();
+    let old = temp.0.join("old.mp4");
+    let new = temp.0.join("new.mp4");
+    std::fs::write(&old, b"previous").unwrap();
+    std::fs::write(&new, b"pending").unwrap();
+    let mut ed = test_editor();
+    ed.last_saved = Some(old.display().to_string());
+    ed.export_error = Some(ExportProblem {
+        clip_id: ed.current_clip_id().unwrap().to_owned(),
+        detail: String::new(),
+        pending_output: Some(new.display().to_string()),
+        registration_failed: true,
+    });
+    let view = output_panel(&mut ed);
+    assert!(locate(&view.shapes, "Видео создано, но не в библиотеке").is_some());
+    assert_eq!(ed.available_export().as_deref(), new.to_str());
+
+    std::fs::remove_file(new).unwrap();
+    let view = output_panel(&mut ed);
+    assert!(locate(&view.shapes, "Файл недоступен").is_some());
+    assert!(locate(&view.shapes, "Папка экспорта:").is_none());
+    assert!(ed.available_export().is_none());
+    assert_eq!(ed.last_saved.as_deref(), old.to_str());
+    assert!(old.is_file());
+}
+
 #[test]
 fn header_reveals_current_export_in_wide_and_narrow_views() {
     let mut ed = test_editor();
@@ -805,6 +934,12 @@ fn header_reveals_current_export_in_wide_and_narrow_views() {
         assert!(locate(&view.shapes, "В папке").is_some());
         assert!(locate(&view.shapes, "Экспорт MP4").is_some());
     }
+    std::fs::remove_file(&file).unwrap();
+    let closed = frame(&mut ed, 680., vec![]);
+    assert!(locate(&closed.shapes, "В папке").is_none());
+    assert!(locate(&closed.shapes, "Экспорт MP4").is_some());
+    std::fs::write(&file, b"restored").unwrap();
+    ed.last_saved = Some(path);
     ed.finish_export_with(Err("Ошибка".into()), |_, c| Ok(c));
     assert!(ed.exported_file().is_none());
 }

@@ -35,6 +35,7 @@ impl EditorUi {
             ..self.bn_next.clone()
         }];
         self.e.texts = vec![Text {
+            chat: None,
             text: "Надпись".into(),
             font: self.text_font.clone(),
             size: 56.0,
@@ -48,18 +49,21 @@ impl EditorUi {
         }];
         self.e.subs = vec![
             subs::Phrase {
+                translation: None,
                 speaker: 0,
                 t0: 0.5,
                 t1: 2.5,
                 text: "Первая фраза".into(),
             },
             subs::Phrase {
+                translation: None,
                 speaker: 0,
                 t0: 3.0,
                 t1: 3.5,
                 text: "Да".into(),
             },
             subs::Phrase {
+                translation: None,
                 speaker: 0,
                 t0: 4.0,
                 t1: self.e.dur.min(8.),
@@ -79,6 +83,7 @@ impl EditorUi {
                 self.preview_mode(None);
                 self.e.subs = (0..32)
                     .map(|i| subs::Phrase {
+                        translation: None,
                         speaker: 0,
                         t0: i as f64 / 4.,
                         t1: (i + 1) as f64 / 4.,
@@ -147,6 +152,7 @@ impl EditorUi {
                     ..self.bn_next.clone()
                 }];
                 self.e.subs = vec![subs::Phrase {
+                    translation: None,
                     speaker: 0,
                     t0: 1.,
                     t1: 4.,
@@ -220,7 +226,8 @@ impl EditorUi {
             8 => Some(TimelineGroup::More),
             _ => None,
         };
-        self.set_tool(if step < TOOLS.len() { step } else { 0 }, 0.);
+        // Survey steps 7 and 8 exercise menu groups on the framing tab.
+        self.set_tool(if step < CHAT_TOOL { step } else { 0 }, 0.);
         self.output_options = step == 10;
         if step == 11 {
             self.expand_tracks_test();
@@ -463,5 +470,35 @@ impl EditorUi {
     pub fn tool_test(&mut self, tool: usize, _scale: f32) {
         self.tool = tool;
         self.scroll_tools = tool == 2;
+    }
+}
+
+#[cfg(debug_assertions)]
+impl EditorUi {
+    pub(crate) fn test_translation_setup(&mut self){
+        self.tool_top_test(2);
+        self.e.subs=["Доброе утро!", "Не открывай дверь 17.", "Осталось две минуты."].into_iter().enumerate()
+            .map(|(i,s)|subs::Phrase{translation:None,speaker:0,t0:i as f64*2.,t1:i as f64*2.+1.9,text:s.into()}).collect();
+        self.sub_lang=0;
+        self.sub_sel=Some(0);
+        self.seek_test(1.0);
+        self.commit_step();
+    }
+    pub(crate) fn test_done_checking_translator(&self) -> bool {
+        !self.translation.probe.running()
+    }
+    pub(crate) fn test_bilingual_mode(&mut self){
+        self.translation.target=1;
+        self.translation.mode=edit::CaptionMode::Both;
+    }
+    pub(crate) fn test_translation_status(&self)->String{
+        let count=self.e.subs.iter().filter(|cue|self.e.current_translation(cue).is_some()).count();
+        let visible=self.e.subs.first().map(|p|self.e.visible_caption(p).replace('\n'," / ")).unwrap_or_default();
+        format!("translation dialog={} language={} mode={:?} count={count} text={visible:?} error={:?}",self.translation.open,self.e.caption_language,self.e.caption_mode,self.translation.note)
+    }
+    pub(crate) fn test_translation_result(&mut self,original:bool){
+        if self.e.caption_language.is_empty() { return; }
+        self.translation.editing_translation=!original;
+        self.set_caption_mode(if original{edit::CaptionMode::Original}else{edit::CaptionMode::Translated});
     }
 }

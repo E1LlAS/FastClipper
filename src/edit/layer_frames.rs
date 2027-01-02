@@ -13,7 +13,7 @@ impl Edit {
         let mut layer = RgbaImage::new(ow, oh);
         for (&t, st) in texts.iter().zip(states) {
             let Some(st) = st else { continue };
-            let Some(mut im) = t.image(ow, oh, st.chars) else {
+            let Some(mut im) = t.overlay_image(ow, oh, *st) else {
                 continue;
             };
             let (x, y, w, h) = t.placement((ow, oh), im.dimensions(), *st);
@@ -48,7 +48,10 @@ impl Edit {
         let windows: Vec<_> = texts
             .iter()
             .map(|t| {
-                let (start, end) = visible_interval(t.at, t.length, self.span())?;
+                let length = t.chat.as_ref().zip(self.reel.as_ref())
+                    .map(|(chat, reel)| chat.length_on(self.a + t.at, Some(reel)))
+                    .or(t.length);
+                let (start, end) = visible_interval(t.at, length, self.span())?;
                 let (start, end) = (late(start), late(end).min(total));
                 (start < end).then_some((start, end))
             })
@@ -56,7 +59,10 @@ impl Edit {
         if windows.iter().all(Option::is_none) {
             return Ok(None);
         }
-        let mut files: HashMap<Vec<Option<(i32, i32, i32, i32, i32)>>, String> = HashMap::new();
+        let schedules: Vec<_> = texts.iter().map(|t|
+            t.chat.as_ref().map(|g| g.schedule_on(t.at, self, late))
+        ).collect();
+        let mut files = HashMap::<Vec<_>, String>::new();
         let mut seq: Vec<(String, i64)> = vec![];
         for f in 0..frames {
             let tt = f as f64 / 30.0;
@@ -70,11 +76,14 @@ impl Edit {
                         return None;
                     }
                     let elapsed = (tt - start).max(0.) + (-t.at).max(0.);
-                    t.state(elapsed, end - start + (-t.at).max(0.))
-                        .map(|st| self.studio.label(tracks[k], elapsed, st))
+                    let mut st = t.state(elapsed, end - start + (-t.at).max(0.))?;
+                    if let Some(schedule) = &schedules[k] {
+                        st.chat_mask = schedule.mask(tt)?;
+                    }
+                    Some(self.studio.label(tracks[k], elapsed, st))
                 })
                 .collect();
-            let key: Vec<Option<(i32, i32, i32, i32, i32)>> =
+            let key: Vec<_> =
                 states.iter().map(|s| s.map(|x| x.key())).collect();
             let path = match files.get(&key) {
                 Some(p) => p.clone(),

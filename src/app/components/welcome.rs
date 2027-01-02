@@ -5,42 +5,52 @@ use crate::review::install as pack;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Need {
-    Video,
+    Video { editor_ready: bool },
     Links,
-    Both,
+    Both { editor_ready: bool },
 }
 
 impl Need {
-    fn missing(video: bool, links: bool) -> Option<Self> {
-        match (video, links) {
+    fn missing(editor_ready: bool, companions: bool, links: bool) -> Option<Self> {
+        match (editor_ready && companions, links) {
             (true, true) => None,
-            (false, true) => Some(Self::Video),
+            (false, true) => Some(Self::Video { editor_ready }),
             (true, false) => Some(Self::Links),
-            (false, false) => Some(Self::Both),
+            (false, false) => Some(Self::Both { editor_ready }),
         }
     }
 
     fn packages(self) -> &'static [&'static str] {
         match self {
-            Self::Video => &[pack::VIDEO],
+            Self::Video { .. } => &[pack::VIDEO],
             Self::Links => &[pack::LINKS],
-            Self::Both => &[pack::VIDEO, pack::LINKS],
+            Self::Both { .. } => &[pack::VIDEO, pack::LINKS],
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Video => "Скачать и начать · 120 МБ",
+            Self::Video { .. } => "Скачать и начать · 120 МБ",
             Self::Links => "Скачать и начать · 24 МБ",
-            Self::Both => "Скачать и начать · до 144 МБ",
+            Self::Both { .. } => "Скачать и начать · до 144 МБ",
         }
     }
 
     fn explanation(self) -> (&'static str, &'static str) {
         match self {
-            Self::Video => ("Для работы с видео", "FFmpeg, FFprobe, FFplay"),
+            Self::Video { .. } => ("Для работы с видео", "FFmpeg, FFprobe, FFplay"),
             Self::Links => ("Для работы со ссылками", "yt-dlp"),
-            Self::Both => ("Для видео и ссылок", "FFmpeg, FFprobe, FFplay, yt-dlp"),
+            Self::Both { .. } => ("Для видео и ссылок", "FFmpeg, FFprobe, FFplay, yt-dlp"),
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Both { editor_ready: true } => "FFmpeg уже доступен для монтажа. Можно установить полный комплект для видео и добавить импорт по ссылке.",
+            Self::Video { editor_ready: true } => "FFmpeg уже доступен для монтажа. Можно установить полный комплект для видео.",
+            Self::Both { editor_ready: false } => "Для монтажа, экспорта и загрузки по ссылке нужны дополнительные программы. Их можно установить сейчас или позже в настройках.",
+            Self::Video { editor_ready: false } => "Для открытия и экспорта видео нужен FFmpeg. Его можно установить сейчас или позже в настройках.",
+            Self::Links => "Скачаем программу для импорта по ссылке. Монтаж уже доступен.",
         }
     }
 }
@@ -64,9 +74,9 @@ impl Setup {
             let ctx = ctx.clone();
             *self = Self::Checking(rx);
             std::thread::spawn(move || {
-                let video =
-                    ff::ffmpeg().is_some() && ff::ffprobe().is_some() && ff::ffplay().is_some();
-                let _ = tx.send(Need::missing(video, crate::extra::ytdlp_path().is_file()));
+                let ready = ff::ffmpeg().is_some();
+                let companions = ready && ff::ffprobe().is_some() && ff::ffplay().is_some();
+                let _ = tx.send(Need::missing(ready, companions, crate::extra::ytdlp_path().is_file()));
                 ctx.request_repaint();
             });
         }
@@ -74,7 +84,7 @@ impl Setup {
             match rx.try_recv() {
                 Ok(None) => *self = Self::Ready,
                 Ok(Some(need)) => *self = Self::Offer(need),
-                Err(mpsc::TryRecvError::Disconnected) => *self = Self::Retry(Need::Both),
+                Err(mpsc::TryRecvError::Disconnected) => *self = Self::Retry(Need::Both { editor_ready: false }),
                 Err(mpsc::TryRecvError::Empty) => (),
             }
         }
@@ -115,14 +125,7 @@ impl Panel {
                         w::label(ui, p, programs, w::T_HINT, true);
                     });
                 } else {
-                    let description = match need {
-                        Need::Both => "Для монтажа, экспорта и загрузки по ссылке нужны дополнительные программы. Их можно установить сейчас или позже в настройках.",
-                        Need::Video => "Для открытия и экспорта видео нужен FFmpeg. Его можно установить сейчас или позже в настройках.",
-                        Need::Links => {
-                            "Скачаем программу для импорта по ссылке. Монтаж уже доступен."
-                        }
-                    };
-                    w::wrap(ui, p, crate::t(description), w::T_TEXT, true);
+                    w::wrap(ui, p, crate::t(need.description()), w::T_TEXT, true);
                 }
             }
             Setup::Initial | Setup::Checking(_) => {
@@ -165,6 +168,8 @@ impl Panel {
                 w::setup_link(ui, p, "Продолжить без загрузки")
                     .on_hover_text(match need {
                         Need::Links => crate::t("Импорт по ссылке можно включить позже в разделе «Настройки → Программа»."),
+                        Need::Video { editor_ready: true } | Need::Both { editor_ready: true } =>
+                            crate::t("Монтаж уже доступен. Остальные программы можно установить позже в разделе «Настройки → Программа»."),
                         _ => crate::t("Монтаж станет доступен после установки FFmpeg в разделе «Настройки → Программа»."),
                     })
                     .clicked()
@@ -212,7 +217,7 @@ mod tests {
         w::setup_fonts(&ctx);
         let p = w::palette("dark");
         w::apply_style(&ctx, &p);
-        for state in [Setup::Offer(Need::Both), Setup::Retry(Need::Links)] {
+        for state in [Setup::Offer(Need::Both { editor_ready: false }), Setup::Retry(Need::Links)] {
             let mut panel = Panel {
                 welcome: state,
                 ..Panel::default()
@@ -264,13 +269,13 @@ mod tests {
             done
         };
         let start = std::time::Instant::now();
-        while !matches!(panel.welcome, Setup::Offer(Need::Both)) {
+        while !matches!(panel.welcome, Setup::Offer(Need::Both { editor_ready: false })) {
             assert!(!draw(&mut panel, vec![]));
             assert!(start.elapsed().as_secs() < 30);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!panel.tasks());
-        let pos = w::test_button_rect(&ctx, Need::Both.label())
+        let pos = w::test_button_rect(&ctx, Need::Both { editor_ready: false }.label())
             .unwrap()
             .center();
         assert!(!draw(&mut panel, vec![egui::Event::PointerMoved(pos)]));
@@ -323,19 +328,31 @@ mod tests {
     }
     #[test]
     fn welcome_selects_only_missing_program_groups() {
-        assert_eq!(Need::missing(true, true), None);
+        assert_eq!(Need::missing(true, true, true), None);
         assert_eq!(
-            Need::missing(true, false).unwrap().packages(),
+            Need::missing(true, true, false).unwrap().packages(),
             &[pack::LINKS]
         );
         assert_eq!(
-            Need::missing(false, true).unwrap().packages(),
+            Need::missing(false, false, true).unwrap().packages(),
             &[pack::VIDEO]
         );
         assert_eq!(
-            Need::missing(false, false).unwrap().packages(),
+            Need::missing(false, false, false).unwrap().packages(),
             &[pack::VIDEO, pack::LINKS]
         );
+    }
+
+    #[test]
+    fn welcome_keeps_editing_available_when_only_companions_are_missing() {
+        for links in [true, false] {
+            let partial = Need::missing(true, false, links).unwrap();
+            let missing = Need::missing(false, false, links).unwrap();
+            assert_eq!(partial.packages(), missing.packages());
+            assert_eq!(partial.label(), missing.label());
+            assert!(partial.description().contains("уже доступен для монтажа"));
+            assert_ne!(partial.description(), missing.description());
+        }
     }
 
     #[test]
@@ -362,11 +379,11 @@ mod tests {
         let mut panel = Panel {
             job: Some((progress, rx, true)),
             download_report: true,
-            welcome: Setup::Installing(Need::Video),
+            welcome: Setup::Installing(Need::Video { editor_ready: false }),
             ..Panel::default()
         };
         tx.send(Vec::new()).unwrap();
         assert!(panel.poll_tools());
-        assert!(matches!(panel.welcome, Setup::Retry(Need::Video)));
+        assert!(matches!(panel.welcome, Setup::Retry(Need::Video { editor_ready: false })));
     }
 }

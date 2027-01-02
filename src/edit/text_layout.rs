@@ -286,6 +286,7 @@ mod tests {
 
     fn title() -> Text {
         Text {
+            chat: None,
             text: TITLE.into(), font: "Impact".into(), size: 180., color: "Белый".into(),
             x: 0.5, y: 0.5, anim: TEXT_ANIMS[0].into(), out: "Без анимации".into(), at: 0., length: None,
         }

@@ -49,6 +49,7 @@ fn native_preview_has_edited_length_audio_and_speaker_ink_and_deletes_its_file()
         .to_string();
     e.subs = (0..3)
         .map(|i| subs::Phrase {
+            translation: None,
             t0: 1. + 2. * i as f64,
             t1: 3. + 2. * i as f64,
             text: format!("Голос номер {}", i + 1),

@@ -330,6 +330,15 @@ impl Edit {
         let count_inputs = |v: &Vec<String>| v.iter().filter(|a| *a == "-i").count();
         // Рисуем от нижней дорожки к верхней. Файлы подключаются по мере
         // обхода, поэтому у видео и его звука всегда один и тот же индекс.
+        // FFmpeg overlay samples the foreground only at the main video's frame times.
+        // Establish the caption and chat clock before blending, otherwise a 24 fps
+        // source drops or duplicates 30 fps cues. Retain all 60 frames at half speed.
+        let timed_text = !self.texts.is_empty() || !self.subs.is_empty();
+        let layer_fps = if self.speed < 0.999 { 60 } else { 30 };
+        if timed_text {
+            chain += &format!(";[{cur}]fps={layer_fps}:start_time=0[layer_base]");
+            cur = "layer_base".into();
+        }
         let mut tracks = self.video_tracks().into_iter().rev().peekable();
         while let Some(track) = tracks.next() {
             match track {
@@ -549,7 +558,7 @@ impl Edit {
                             list.to_string_lossy().into(),
                         ]);
                         chain += &format!(
-                            ";[{idx}:v]fps=30,format=rgba[tx{i}];[{cur}][tx{i}]overlay=0:0:eof_action=pass:format=auto[tv{i}]"
+                            ";[{idx}:v]fps={layer_fps},format=rgba[tx{i}];[{cur}][tx{i}]overlay=0:0:eof_action=pass:format=auto[tv{i}]"
                         );
                         cur = format!("tv{i}");
                     }
@@ -588,7 +597,7 @@ impl Edit {
                                 list.to_string_lossy().into(),
                             ]);
                             chain += &format!(
-                                ";[{idx}:v]fps=30,format=rgba[sbt];[{cur}][sbt]overlay=0:{sy}:eof_action=pass:format=auto[sv]"
+                                ";[{idx}:v]fps={layer_fps},format=rgba[sbt];[{cur}][sbt]overlay=0:{sy}:eof_action=pass:format=auto[sv]"
                             );
                             cur = "sv".into();
                         }
@@ -630,9 +639,13 @@ impl Edit {
             amap = "[amu]".into();
         }
         studio.privacy(self, total, &mut chain, &mut inputs, &mut cur)?;
-        if (self.speed - 1.0).abs() > 0.001 {
+        let retimed = (self.speed - 1.0).abs() > 0.001;
+        if retimed {
+            // Use an integral number of ticks per 30/60 fps sample. A microsecond
+            // clock rounds the same cue in opposite directions on successive frames.
+            let tb = if timed_text { "1/300000" } else { "AVTB" };
             chain += &format!(
-                ";[{cur}]settb=AVTB,setpts=(PTS-STARTPTS)/{:.4}[speedv]",
+                ";[{cur}]settb={tb},setpts=(PTS-STARTPTS)/{:.4}[speedv]",
                 self.speed
             );
             cur = "speedv".into();
@@ -648,7 +661,9 @@ impl Edit {
         }
         // Align the output grid to the clip clock. Otherwise a fractional
         // source frame after -ss can shift an entire recovered section.
-        chain += &format!(";[{cur}]fps=30:start_time=0,format=yuv420p[v]");
+        // Use the last composed sample at or before the playhead, not the next cue.
+        let rounding = if timed_text && retimed { ":round=up" } else { "" };
+        chain += &format!(";[{cur}]fps=30:start_time=0{rounding},format=yuv420p[v]");
         // Здесь уже собраны все ветки, включая музыку, ускорение и цензуру.
         // Выбор относится только к исходному файлу, индекс 0.
         if let Some(track) = self.audio_track.filter(|_| self.has_audio) {

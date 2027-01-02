@@ -92,6 +92,7 @@ impl EditorUi{
     pub(crate) fn confirm_drop(&self,target:Target)->Option<&'static str>{
         match target {
             Editor if !self.e.path.is_empty() && self.draft_baseline!=draft_stamp(&self.e,&self.desc)=>Some(crate::t("В проекте есть правки. Сохранить их в черновике и открыть выбранное видео?")),
+            Subtitles if self.e.subs.iter().any(|cue|cue.translation.is_some())=>Some(crate::t("Заменить текущие субтитры и перевод? Обе версии можно вернуть через «Отменить».")),
             Subtitles if !self.e.subs.is_empty()=>Some(crate::t("Заменить текущие субтитры? Предыдущие фразы можно вернуть через «Отменить».")),
             Music if self.e.music.is_some()=>Some(crate::t("Заменить добавленную звуковую дорожку?")),
             Stock if self.e.sdvg&&self.e.stock.is_some()=>Some(crate::t("Заменить фоновое видео?")),
@@ -116,6 +117,7 @@ impl EditorUi{
             }
             Payload::Captions(cues)=>{
                 self.e.subs=cues;
+                self.clear_translation();
                 self.e.words.clear();
                 self.e.speech_origin=None;
                 self.censor_matches=None;

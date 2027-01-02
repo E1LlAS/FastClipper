@@ -337,6 +337,58 @@ fn queued_additions_gate_export_batch_and_close_but_watchers_never_do() {
 }
 
 #[test]
+fn undo_first_background_drop_removes_autosave_and_redo_restores_video() {
+    use crate::editor_ui::{draft_path, draft_stamp, file_drop::{Payload, Target}, stamp};
+
+    let Some(dir) = crate::editor_ui::isolated_draft_test() else { return };
+    let mut ed = editor();
+    ed.store.lock().unwrap().cfg.out_dir = dir.join("media").to_string_lossy().into_owned();
+    ed.refresh_assets();
+    assert!(ed.stock_files.is_empty() && ed.e.stock.is_none() && !ed.e.sdvg);
+    let id = "ordinary-background-drop";
+    ed.clip.as_mut().unwrap().id = id.into();
+    ed.draft_baseline = draft_stamp(&ed.e, &ed.desc);
+    ed.draft_last = ed.draft_baseline.clone();
+    ed.hist_base = ed.e.clone();
+    ed.hist_stamp = stamp(&ed.e);
+
+    // Supply the already decoded drop payload without launching a decoder.
+    let path = folder(&ed.store, "стоки").join("first.mp4");
+    fs::write(&path, b"prepared video fixture").unwrap();
+    let media = Prepared {
+        path: path.to_string_lossy().into_owned(),
+        frame: Frame {
+            pixels: Arc::new(RgbaImage::from_pixel(32, 16, Rgba([9, 8, 7, 255]))),
+            aspect: 2., duration: Some(0.5), sound: false, decoder: None,
+        },
+        version: Arc::new(Version::read(&path).unwrap()),
+    };
+    let video = media.path.clone();
+    ed.apply_drop(Payload::Background(media, vec!["first.mp4".into()]), None);
+    assert!(ed.e.sdvg && ed.e.stock.as_ref() == Some(&video));
+    ed.remember_draft(true);
+    assert!(draft_path(id).is_file());
+
+    ed.undo_step();
+    assert!(!ed.e.sdvg && ed.e.stock.is_none());
+    assert!(ed.confirm_drop(Target::Editor).is_none());
+    ed.remember_draft(true);
+    assert!(!ed.has_draft(id) && !draft_path(id).exists());
+
+    ed.redo_step();
+    assert!(ed.e.sdvg && ed.e.stock.as_ref() == Some(&video));
+    assert_eq!(ed.e.stock_size, (32, 16));
+    ed.undo_step();
+    ed.refresh_assets();
+    assert!(!ed.e.sdvg && ed.confirm_drop(Target::Editor).is_none());
+    ed.redo_step();
+    assert!(ed.e.sdvg && ed.e.stock.as_ref() == Some(&video));
+    ed.undo_step();
+    ed.leave();
+    assert!(!ed.has_draft(id) && !draft_path(id).exists());
+}
+
+#[test]
 fn prepared_stock_is_committed_before_close_and_late_results_are_discarded() {
     let folder = SessionDir::new("asset-stock-guard").unwrap();
     let path = folder.0.join("stock.png");

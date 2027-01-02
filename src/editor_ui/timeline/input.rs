@@ -472,11 +472,13 @@ impl EditorUi {
                     }
                     LineDrag::Sub(i, mode, off) => self.drag_sub(i, mode, value(t - off)),
                     LineDrag::Overlay(layer, mode, off, initial) => {
-                        let time = initial.drag(
-                            mode,
-                            value(t - off - frame.axis.trim_start),
-                            self.e.span().max(0.),
-                        );
+                        let at = value(t - off - frame.axis.trim_start);
+                        let span = self.e.span().max(0.);
+                        let time = if matches!(layer, Layer::Text(i) if frame.bars.is_chat(Lane::Text, i)) {
+                            initial.move_chat(at, span)
+                        } else {
+                            initial.drag(mode, at, span)
+                        };
                         self.set_timing(layer, time);
                         if released {
                             self.jump_overlay(layer, mode == 2);

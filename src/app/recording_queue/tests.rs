@@ -15,6 +15,54 @@ fn plan(id: &str) -> RecordingPlan {
     )
     .unwrap()
 }
+#[test]
+fn clearing_recent_recordings_dismisses_rejected_retry_but_keeps_live_warnings() {
+    let mut q = RecordingQueue::default();
+    q.history.push_front(Receipt {
+        plan: plan("384901726511"), saved: 1, issue: Some("stopped".into()),
+        recovery: Recovery::Continue(491),
+    });
+    q.error = q.retry(Some(0)).unwrap_err();
+    assert!(q.visible() && q.needs_attention() && q.active() == 0);
+    q.clear_history();
+    assert!(!q.visible() && !q.needs_attention() && !q.background_warning());
+
+    q.enqueue(plan("384901726512")).unwrap();
+    assert!(q.wait_for_video_tools());
+    q.clear_history();
+    assert!(q.paused && q.needs_attention() && q.error.contains("FFmpeg"));
+}
+
+#[test]
+fn recording_without_ffmpeg_shows_setup_action_and_keeps_waiting_plan() {
+    isolated_app(|mut app, _| {
+        app.video_tools = video_tools::VideoTools::missing_for_test();
+        app.export_panel.recordings = RecordingQueue::default();
+        app.ask_recording(RecordingSource::Twitch("384901726513".into()), "test".into(), None);
+        let dialog = app.recording_dlg.take().unwrap();
+        app.queue_recording(&dialog, None).unwrap();
+        let queue = &app.export_panel.recordings;
+        assert!(app.export_panel.open && queue.paused && queue.waiting.len() == 1);
+        assert!(matches!(app.toast.as_ref().and_then(|t| t.action.as_ref()), Some(ToastAction::VideoTools)));
+        assert!(!app.eng.is_busy());
+    });
+}
+
+#[test]
+fn missing_tools_hold_the_recording_and_show_how_to_continue() {
+    let mut q = RecordingQueue::default();
+    assert!(!q.wait_for_video_tools());
+    q.enqueue(plan("12345")).unwrap();
+    assert!(q.wait_for_video_tools());
+    assert!(q.paused && q.needs_attention() && !q.work_pending());
+    assert!(q.error.contains("FFmpeg"));
+    assert_eq!(q.active(), 1);
+    q.interrupted = Some(plan("98765"));
+    q.error = "pending recovery".into();
+    assert!(!q.wait_for_video_tools());
+    assert_eq!(q.error, "pending recovery");
+}
+
 fn engine(cfg: store::Config) -> (Engine, Receiver<Event>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     (

@@ -129,7 +129,7 @@ impl App {
                                 self.obs_quick.nav(ui, p, &mut self.studio_link, &self.eng, slack)
                         {
                             match cmd {
-                                crate::studio_link::QuickAction::Edit(id) => self.open_obs_clip(&id, now),
+                                crate::studio_link::QuickAction::Edit(id) => self.open_replay_clip(&id, now),
                                 crate::studio_link::QuickAction::Hide => {
                                     self.set_cfg(|c| c.show_obs_button = false);
                                     self.obs_button_hidden_notice(now);
@@ -285,8 +285,18 @@ impl App {
             if let Some(action) = self.toast.take().and_then(|t| t.action) {
                 let tab = match action {
                     ToastAction::Tab(_, tab) => tab,
+                    ToastAction::VideoTools => {
+                        self.export_panel.open = false;
+                        request_dependency_settings(ctx, SettingsAnchor::VideoTools);
+                        return;
+                    }
                     ToastAction::RestoreObsButton => {
                         self.set_cfg(|c| c.show_obs_button = true);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    ToastAction::ExportQueue => {
+                        self.export_panel.focus_exports();
                         ctx.request_repaint();
                         return;
                     }
@@ -299,7 +309,7 @@ impl App {
                         return;
                     }
                     ToastAction::Replay(id) => {
-                        self.open_obs_clip(&id, now);
+                        self.open_replay_clip(&id, now);
                         return;
                     }
                 };
@@ -319,14 +329,14 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_millis(if k < 1.0 { 16 } else { 200 }));
     }
 
-    fn open_obs_clip(&mut self, id: &str, now: f64) {
+    fn open_replay_clip(&mut self, id: &str, now: f64) {
         // Resolve at click time. The user may have deleted or renamed a clip
         // while the banner was on screen. Never reinsert a stale snapshot.
         let result = self.store.try_lock().ok().map(|store| {
             store
                 .clips
                 .iter()
-                .find(|c| c.id == id && c.source == "OBS")
+                .find(|c| c.id == id && (c.source == "OBS" || c.rest.get("manual_replay").and_then(|v| v.as_bool())==Some(true)))
                 .cloned()
         });
         match result {

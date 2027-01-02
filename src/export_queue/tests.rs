@@ -1,5 +1,26 @@
 use super::*;
 
+fn queue_row(id: u64, status: Status, req: &Request) -> Row {
+    Row { progress: None, record: Record {
+        id, ordinal:id, batch:1, status, forecast:forecast::Spec::from(req), single_pass:false, saved_frames:0,
+        title:"Клип".into(), source_id:req.clip.id.clone(), error:String::new(), approved:vec![], review:None,
+        media:vec![], missing:vec![], output:None, project:None, publication:None, superseded:false,
+    }}
+}
+
+impl Queue {
+    pub(crate) fn with_paused_previous_export_for_test(req: &Request, older: u64, newer: u64) -> Self {
+        let queue = Self::default();
+        let mut paused = queue_row(older, Status::Paused, req);
+        paused.record.superseded = true;
+        *queue.view.current.lock().unwrap() = Arc::new(Dashboard {
+            rows: vec![paused, queue_row(newer, Status::Done, req)],
+            ..Default::default()
+        });
+        queue
+    }
+}
+
 #[test]
 fn completed_cancelled_and_rejected_exports_are_not_an_empty_queue() {
     let mut dashboard = Dashboard::default();
@@ -7,12 +28,8 @@ fn completed_cancelled_and_rejected_exports_are_not_an_empty_queue() {
     dashboard.rejected = 2;
     assert_eq!(dashboard.summary(), "Ошибок · 2");
     dashboard.rejected = 0;
-    let spec = forecast::Spec::from(&testkit::request(Path::new("example"), "Part"));
-    let row = |id, status| Row { progress: None, record: Record {
-        id, ordinal:id, batch:1, status, forecast:spec.clone(), single_pass:false, saved_frames:0,
-        title:"Клип".into(), source_id:"x".into(), error:String::new(), approved:vec![], review:None,
-        media:vec![], missing:vec![], output:None, project:None, publication:None, superseded:false,
-    }};
+    let request = testkit::request(Path::new("example"), "x");
+    let row = |id, status| queue_row(id, status, &request);
     // Game mode temporarily blocking dispatch must not behave like a manual pause.
     let queue = Queue::default();
     let mut held = Dashboard { rows: vec![row(10, Status::Waiting)], limit: 0, ..Default::default() };

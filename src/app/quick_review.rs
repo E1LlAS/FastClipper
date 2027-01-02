@@ -26,6 +26,9 @@ pub(super) struct Review {
     clips: Vec<Clip>,
     decisions: Decisions,
     viewer: Viewer,
+    resume: Option<(String, crate::clip_player::Bookmark)>,
+    reader: crate::chat_lines::view::Reader,
+    messages: Vec<crate::chat_lines::ChatLine>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -47,6 +50,9 @@ impl Review {
             clips: clips.to_vec(),
             decisions: Decisions::default(),
             viewer: Viewer::default(),
+            resume: None,
+            reader: Default::default(),
+            messages: Vec::new(),
         }
     }
     fn current(&self) -> Option<&Clip> {
@@ -99,19 +105,49 @@ impl Review {
             .cloned()
             .collect()
     }
+    fn suspend(&mut self) {
+        if let Some(mark) = self.viewer.suspend() {
+            self.resume = self.current().map(|clip| (clip.id.clone(), mark));
+        }
+    }
+
     fn load(&mut self, ctx: &Context) {
-        if let Some(clip) = self.current() {
-            self.viewer.load(ctx, clip_thumb::candidates(clip));
+        let resume = self.resume.take();
+        // Keep the user's view preference, never keep another clip's conversation.
+        self.reader.reset();
+        self.messages.clear();
+        if let Some(clip) = self.clips.get(self.decisions.keep.len()) {
+            if !clip.edited() {
+                self.messages = crate::chat_lines::local(clip);
+            }
+            let expected = if self.messages.is_empty() { None } else { clip.chat_revisions() };
+            self.viewer.load_checked(ctx, clip_thumb::candidates(clip), expected);
+            if let Some((id, mark)) = resume && id == clip.id {
+                self.viewer.restore(mark);
+            }
         } else {
             self.viewer.stop();
         }
         ctx.request_repaint();
     }
 
+    fn pause_button(ui: &mut Ui, p: &Pal, action: &mut Option<Action>) {
+        if w::button(ui, p, "Отложить", Kind::Soft)
+            .on_hover_text(crate::t("Сохранить выбор и место в отборе до закрытия программы"))
+            .clicked()
+        {
+            *action = Some(Action::Pause);
+        }
+    }
+
     fn result(&self, ui: &mut Ui, p: &Pal, action: &mut Option<Action>) {
         let count = self.decisions.count;
-        ui.add_space(w::GAP_L);
-        w::title(ui, p, crate::t("Отбор завершён"), w::T_TITLE);
+        ui.horizontal(|ui| {
+            w::title(ui, p, crate::t("Отбор завершён"), w::T_TITLE);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Self::pause_button(ui, p, action);
+            });
+        });
         let info = if count == 0 {
             crate::t("Все клипы пропущены. Они остались в библиотеке.").into()
         } else {
@@ -178,7 +214,11 @@ impl Review {
                 self.result(ui,p,&mut action);
                 return;
             };
-            ui.set_width(available);
+            let can_read = !self.messages.is_empty() && !self.viewer.changed_source() && available >= 560.;
+            let reading = can_read && self.reader.open;
+            let chat_width = ((bounds.x-60.)*0.28).round().clamp(222.,304.);
+            let width = if reading { (available+chat_width+10.).min(bounds.x-60.) } else { available };
+            ui.set_width(width);
             if key(ui,Key::Space) { self.viewer.toggle(); }
             if key(ui,Key::ArrowLeft) { action=Some(Action::Skip); }
             if key(ui,Key::ArrowRight) { action=Some(Action::Keep); }
@@ -186,40 +226,65 @@ impl Review {
 
             ui.horizontal(|ui|{
                 // Keep both the title and the exit fixed as decisions change.
-                let label = if draft { crate::tf!("Исходник · {}",clip.library_title()) }
+                let label = if draft { super::catalog::draft_preview_title(clip, &clip.library_title()) }
                     else {clip.library_title().to_string()};
                 let pos=format!("{} / {total}",at+1);
                 let choices=crate::tf!("Выбрано · {count}");
                 let gap=ui.spacing().item_spacing.x;
-                let done=w::button_width(ui,"Готово");
+                let done=w::button_width(ui,"Отложить")+gap+w::button_width(ui,"Готово")+
+                    if can_read {w::button_width(ui,"Чат")+gap} else {0.};
                 let title_width=ui.available_width();
                 let painter=ui.painter().clone();
                 let measure=|s:String,font|painter.layout_no_wrap(s,font,p.text).size().x.ceil();
                 let needed=measure(format!("{total} / {total}"),w::fb(w::T_TEXT))
                     +gap+measure(crate::tf!("Выбрано · {total}"),w::f(w::T_HINT))+8.;
-                let side=needed.max(done).min((title_width-2.*gap-48.)*0.5).max(done);
+                // In a narrow window let the title move left before clipping any controls.
+                let side=needed.max(done).min((title_width-2.*gap-48.)*0.5)
+                    .min(title_width-done-2.*gap-48.).max(0.);
                 let (r,_)=ui.allocate_exact_size(vec2(side,w::CTL_H),egui::Sense::hover());
                 let index=w::icon_label(ui.painter(),r.left_center(),egui::Align2::LEFT_CENTER,pos,w::fb(w::T_TEXT),p.text);
                 let hint=if needed<=side { choices } else { format!("✓ {count}") };
                 if index.right()+gap+measure(hint.clone(),w::f(w::T_HINT)) <= r.right() {
                     w::icon_label(ui.painter(),index.right_center()+vec2(gap,0.),egui::Align2::LEFT_CENTER,hint,w::f(w::T_HINT),p.muted);
                 }
-                let width=(title_width-2.*(side+gap)).max(16.);
+                let width=(title_width-side-side.max(done)-2.*gap).max(16.);
                 let title = ui.add_sized([width,w::CTL_H],egui::Label::new(egui::RichText::new(&label)
                     .font(w::f(w::T_TEXT)).color(p.text)).truncate());
                 Viewer::title_tip(title, p, &label);
                 if side>done {ui.add_space(side-done);}
-                if w::button(ui,p,"Готово",Kind::Soft).on_hover_text(if count>0 {
-                    crate::t("Завершить отбор и выделить выбранные клипы")
-                } else {crate::t("Закрыть без изменений")}).clicked() {
-                    action=Some(if count>0 {Action::Select} else {Action::Cancel});
+                if can_read { self.reader.button(ui, p); }
+                Self::pause_button(ui, p, &mut action);
+                let finish=crate::t("Завершить отбор и выделить выбранные клипы");
+                if w::button_dim(ui,p,"Готово",Kind::Soft,count>0,false)
+                    .on_hover_text(finish).on_disabled_hover_text(finish).clicked() {
+                    action=Some(Action::Select);
                 }
             });
             let nav_width = w::button_width(ui, "Шаг назад") + w::button_width(ui, "В редактор");
             let action_width = w::button_width(ui, "←  Пропустить").max(w::button_width(ui, "Выбрать  →"));
             let narrow = ui.available_width() < nav_width + 2. * action_width + 3. * ui.spacing().item_spacing.x;
             let h = (bounds.y-if narrow {193.} else {151.}).clamp(126.,700.);
-            self.viewer.ui(ui,p,h);
+            if reading {
+                let (mut video,mut pane)=crate::chat_lines::view::columns(ui,h,chat_width);
+                self.viewer.ui(&mut video,p,h);
+                // The worker can finish inspecting the actual file this frame.
+                // Do not show a single row from the previous source on top of it.
+                if self.viewer.changed_source() {
+                    self.reader.reset();
+                    self.messages.clear();
+                    ui.ctx().request_repaint();
+                }
+                let clock=self.viewer.reading_position();
+                let lines=&self.messages;
+                let go=self.reader.show(&mut pane,p,clock,0.,|at|{
+                    let end=lines.partition_point(|line|line.at<=at);
+                    let start=end.saturating_sub(crate::chat_lines::view::Reader::LIMIT);
+                    lines[start..end].to_vec()
+                },crate::clip_player::stamp);
+                if let Some(time)=go {self.viewer.jump_to_message(time);}
+            } else {
+                self.viewer.ui(ui,p,h);
+            }
             let mut choice=|ui:&mut Ui|{
                 let gap=ui.spacing().item_spacing.x;
                 let width = (ui.available_width()-gap)*0.5;
@@ -231,8 +296,10 @@ impl Review {
             let mut nav=|ui:&mut Ui|{
                 if w::button_dim(ui,p,"Шаг назад",Kind::Soft,at>0,false)
                     .on_hover_text(crate::t("Вернуться к предыдущему клипу · Backspace")).clicked(){other=Some(Action::Undo);}
-                if w::button(ui,p,"В редактор",Kind::Soft)
-                    .on_hover_text(crate::t("Открыть этот клип · Enter. К отбору можно вернуться прямо из редактора.")).clicked(){other=Some(Action::Edit);}
+                let edit=w::button(ui,p,"В редактор",Kind::Soft);
+                #[cfg(debug_assertions)]
+                crate::selftest::usability::track(ui.ctx(),"ux-chat-review-edit",edit.rect);
+                if edit.on_hover_text(crate::t("Открыть этот клип · Enter. К отбору можно вернуться прямо из редактора.")).clicked(){other=Some(Action::Edit);}
             };
             if narrow {
                 ui.horizontal(|ui|choice(ui));
@@ -257,7 +324,7 @@ impl Review {
 
 impl App {
     pub(super) fn suspend_review(&mut self) {
-        if let Some(review) = self.quick_review.as_mut() { review.viewer.stop(); }
+        if let Some(review) = self.quick_review.as_mut() { review.suspend(); }
     }
 
     pub(super) fn resume_review(&mut self, ctx: &Context) {
@@ -267,6 +334,34 @@ impl App {
     pub(super) fn quick_review_active(&self) -> bool {
         self.quick_review.is_some()
     }
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_saved_chat_review(&mut self, ctx: &Context) {
+        self.go_tab(0, self.now());
+        self.lists[0].kind = ALL;
+        let mut clips = self.visible(0);
+        let pos = clips.iter().position(|clip| !crate::chat_lines::local(clip).is_empty())
+            .expect("saved local chat in all clips");
+        clips.swap(0, pos);
+        self.begin_quick_review(ctx, 0, &clips);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_review_frame(&self) -> bool {
+        self.quick_review.as_ref().is_some_and(|r| r.viewer.reading_position().is_some())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_read_saved_messages(&mut self, seek: bool) -> String {
+        if let Some(review) = self.quick_review.as_mut() {
+            if seek {
+                review.viewer.test_pause();
+                review.viewer.jump_to_message(16.1);
+            }
+            return format!("review {} · {:?}", review.reader.test_summary(), review.viewer.reading_position());
+        }
+        "review closed".into()
+    }
+
     pub(super) fn begin_quick_review(&mut self, ctx: &Context, mode: usize, clips: &[Clip]) {
         if !matches!(mode, 0 | VIDEO_LIST) || self.quick_review_active() {
             return;
@@ -338,13 +433,17 @@ impl App {
         let mut review = self.quick_review.take().unwrap();
         let draft = review
             .current()
-            .is_some_and(|c| !c.edited() && self.editor.has_draft(&c.id));
+            .is_some_and(|c| self.editor.has_draft(&c.id));
         let action = review.show(ctx, p, draft);
         match action {
             Some(Action::Cancel) => return,
             Some(Action::Pause | Action::Edit) => {
-                let current = review.current().cloned();
-                review.viewer = Viewer::default();
+                let mut current = review.current().cloned();
+                if action == Some(Action::Edit) && review.reader.open && !review.viewer.changed_source()
+                    && !review.messages.is_empty() && let Some(clip) = current.as_mut() {
+                    crate::chat_lines::open_with_chat(clip, review.viewer.editor_position());
+                }
+                review.suspend();
                 let mode = review.mode;
                 self.lists[mode].paused_review = Some(Box::new(review));
                 if action == Some(Action::Edit) {
@@ -501,6 +600,57 @@ mod tests {
         for _ in 0..4 { frame(&mut app, vec![]); }
         frame(&mut app, vec![escape()]);
         assert!(!app.quick_review_active() && app.lists[0].paused_review.is_none());
+    }
+
+    #[test]
+    fn visible_review_pause_preserves_skips_and_results_without_blocking_finish() {
+        let all = clips();
+        let ctx = Context::default();
+        w::setup_fonts(&ctx);
+        let p = w::palette("dark");
+        w::apply_style(&ctx, &p);
+        for (choices, label, expected) in [
+            (vec![], "Отложить", Some(Action::Pause)),
+            (vec![false, false], "Готово", None),
+            (vec![false, false], "Отложить", Some(Action::Pause)),
+            (vec![true], "Готово", Some(Action::Select)),
+            (vec![true, false, true], "Отложить", Some(Action::Pause)),
+            (vec![true, false, true], "Выделить в списке", Some(Action::Select)),
+            (vec![false; 3], "Отложить", Some(Action::Pause)),
+            (vec![false; 3], "Закрыть", Some(Action::Cancel)),
+        ] {
+            let mut review = Review::new(0, &all[..3]);
+            for &keep in &choices { review.decisions.decide(keep); }
+            review.messages.push(crate::chat_lines::ChatLine::new(1., "Test", "Chat", None).unwrap());
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(620., 450.))),
+                    focused: true, events, ..Default::default()
+                };
+                let mut action = None;
+                ctx.run_ui(input, |_| {
+                    action = review.show(&ctx, &p, false).or(action);
+                }).textures_delta.clear();
+                action
+            };
+            for _ in 0..4 { frame(vec![]); }
+            let button = |label: &str| w::test_button_rect(&ctx, label).expect(label);
+            let pause = button("Отложить");
+            if choices.len() < 3 {
+                assert!(button("Чат").right() < pause.left());
+                assert!(pause.right() < button("Готово").left());
+                assert!(button("Готово").right() <= 620.);
+            }
+            let pos = button(label).center();
+            let mut result = None;
+            for pressed in [true, false] {
+                result = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                }]).or(result);
+            }
+            assert!(result == expected, "{choices:?} · {label}");
+            assert_eq!(review.decisions.keep, choices);
+        }
     }
 
     #[test]

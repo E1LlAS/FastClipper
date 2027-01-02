@@ -1,9 +1,31 @@
 //! Модальные окна. Порядок проверок определяет, какое окно получает ввод.
 use super::*;
 
+fn deletion_warning(ids: &[String], reset_only: bool, has_draft: impl Fn(&str) -> bool) -> Option<String> {
+    if reset_only {
+        return None;
+    }
+    let count = ids.iter().filter(|id| has_draft(id.as_str())).count();
+    (count > 0).then(|| crate::tf!("Черновики с монтажом ({count}) тоже удалятся. Отменить удаление нельзя."))
+}
+
+#[test]
+fn clip_deletion_warns_about_only_the_selected_drafts() {
+    let ids = ["clip", "draft-1", "draft-2"].map(String::from);
+    let has_draft = |id: &str| id.starts_with("draft-");
+    assert!(deletion_warning(&ids, true, has_draft).is_none());
+    assert!(deletion_warning(&ids[..1], false, has_draft).is_none());
+    assert!(deletion_warning(&ids[1..2], false, has_draft).unwrap().contains("(1)"));
+    assert!(deletion_warning(&ids, false, has_draft).unwrap().contains("(2)"));
+}
+
 impl App {
     pub(super) fn modals(&mut self, ui: &mut Ui, p: &Pal) {
         legal::show(ui, p);
+        if self.speech_install.is_some() {
+            self.show_speech_install(ui, p);
+            return;
+        }
         if self.speech_setup {
             self.speech_setup_dialog(ui, p);
             return;
@@ -492,7 +514,7 @@ impl App {
         }
         let mut close = false;
         let mut go = false;
-        egui::Modal::new(Id::unique("del")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(20)).show(ui.ctx(), |ui| {
+        let dialog = egui::Modal::new(Id::unique("del")).backdrop_color(w::backdrop(p)).frame(w::card(p).inner_margin(20)).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             w::title(ui, p, if drafts { crate::t("Сбросить правки?") } else if n == 1 { crate::t("Удалить клип?") } else { crate::t("Удалить клипы?") }, w::T_TITLE);
             ui.add_space(4.0);
@@ -507,17 +529,23 @@ impl App {
              } else {
                 crate::tf!("Записи ({n} шт.) исчезнут из библиотеки. С диска удалятся только файлы, созданные FastClipper и не используемые другими проектами. Исходники и файлы без подтверждённого происхождения останутся.")
             }, w::T_TEXT, false);
+            if let Some(message) = deletion_warning(&ids, drafts, |id| self.editor.has_draft(id)) {
+                ui.add_space(w::GAP_S);
+                ui.add(egui::Label::new(egui::RichText::new(message).font(w::fb(w::T_TEXT)).color(p.danger)).wrap());
+            }
             ui.add_space(w::GAP_L);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), w::CTL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w::button(ui, p, if drafts { "Сбросить правки" } else { "Удалить" }, Kind::Danger).clicked() {
                     go = true;
                 }
-                if w::button(ui, p, "Отмена", Kind::Soft).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                if w::button(ui, p, "Отмена", Kind::Soft).clicked() {
                     close = true;
                 }
             });
         });
-        if go {
+        if close || dialog.should_close() {
+            self.confirm_delete = None;
+        } else if go {
             self.confirm_delete = None;
             if drafts {
                 let gone = ids.into_iter().collect();
@@ -531,8 +559,6 @@ impl App {
             } else {
                 self.do_delete(ids);
             }
-        } else if close {
-            self.confirm_delete = None;
         }
     }
 

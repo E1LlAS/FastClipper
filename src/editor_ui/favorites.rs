@@ -10,6 +10,7 @@ const PANELS: [&str; TOOLS.len()] = [
     "background",
     "image",
     "blur",
+    "chat",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,7 +123,7 @@ impl EditorUi {
         self.ctx.request_repaint();
     }
 
-    fn open_favorite(&mut self, item: Favorite, narrow: bool) {
+    pub(super) fn reveal_inspector(&mut self, item: Favorite) {
         let panel = item.panel();
         let preview = usize::from(panel != 0);
         self.set_tool(panel, self.ctx.input(|i| i.time));
@@ -132,6 +133,11 @@ impl EditorUi {
         self.tracks_preview = preview;
         self.narrow_page = 1;
         self.narrow_tool_view = Some((panel, preview));
+    }
+
+    fn open_favorite(&mut self, item: Favorite, narrow: bool) {
+        self.reveal_inspector(item);
+        let preview = self.tracks_preview;
         if self.large_preview.is_some() {
             // The narrow enlarged monitor has no inspector.
             self.preview_mode((!narrow).then_some(preview));

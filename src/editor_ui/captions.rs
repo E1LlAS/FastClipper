@@ -30,17 +30,30 @@ impl EditorUi {
             })
             .inner;
         if !self.e.subs.is_empty() {
-            let width = ui.available_width();
-            w::input(
-                ui,
-                p,
-                &mut self.subtitle_query,
-                "Найти по словам или смыслу",
-                width,
-            )
-            .on_hover_text(
-                crate::t("Поиск по тексту субтитров. Для поиска по смыслу введи запрос и нажми «По смыслу»."),
-            );
+            let compact = ui.available_width() >= 260.
+                && self.e.caption_language.is_empty()
+                && self.translation.job.is_none() && self.translation.note.is_empty()
+                && self.translation_count() > 0;
+            let search = |ui:&mut Ui, width:f32, query:&mut String| {
+                let hint = if width < 225. { "Найти фразу…" } else { "Найти по словам или смыслу" };
+                w::input(ui,p,query,hint,width).on_hover_text(
+                    crate::t("Поиск по тексту субтитров. Для поиска по смыслу введи запрос и нажми «По смыслу»."),
+                );
+            };
+            if compact {
+                ui.horizontal(|ui|{
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    let button = (w::button_width(ui, "Перевести…") + 3.).clamp(96.,128.);
+                    let width = (ui.available_width() - button - ui.spacing().item_spacing.x).max(64.);
+                    search(ui, width, &mut self.subtitle_query);
+                    self.translation_controls(ui,p);
+                });
+            } else {
+                self.translation_controls(ui,p);
+                search(ui,ui.available_width(),&mut self.subtitle_query);
+            }
+        } else if self.translating() {
+            self.translation_controls(ui,p);
         }
         let stamp = self.poll_semantic_result();
         let prerequisite = if self.is_exporting() {
@@ -82,7 +95,13 @@ impl EditorUi {
                 };
                 if button.clicked() && reason.is_none() {
                     let query = self.subtitle_query.trim().to_owned();
-                    let phrases: Vec<_> = self.e.subs.iter().map(|p|p.text.clone()).collect();
+                    let phrases: Vec<_> = self.e.subs.iter().map(|p| {
+                        let source = self.e.caption_text(p);
+                        match self.e.current_translation(p) {
+                            Some(text) => format!("{source}\n{text}"),
+                            None => source.into_owned(),
+                        }
+                    }).collect();
                     let (tx,rx) = std::sync::mpsc::channel();
                     let ctx = ui.ctx().clone();
                     self.semantic_matches = None;
@@ -112,7 +131,8 @@ impl EditorUi {
                     .subs
                     .iter()
                     .enumerate()
-                    .filter(|(_, phrase)| edit::clip_review::subtitle_matches(query, &phrase.text))
+                    .filter(|(_, phrase)| edit::clip_review::subtitle_matches(query, &phrase.text)
+                        || self.e.current_translation(phrase).is_some_and(|text|edit::clip_review::subtitle_matches(query,text)))
                     .map(|(i, _)| i)
                     .collect()
             });
@@ -167,6 +187,7 @@ impl EditorUi {
         if self.e.has_audio && self.e.subs.is_empty() && ready {
             self.first_tip(ui, p, "transcription", crate::t("Выбери язык записи. Распознавание охватит только отрезок между началом и концом клипа."));
         }
+        keep_model_row_together(ui);
         ui.horizontal_wrapped(|ui| {
             let (action, hint) = if self.sub_busy {
                 ("Остановить", crate::t("Прервать распознавание"))
@@ -174,34 +195,55 @@ impl EditorUi {
                 (crate::t("Включить нейросети"), crate::t("Открыть настройки нейросетей"))
             } else if !ready {
                 if model == subs::WHISPER {
-                    (crate::t("Настроить Whisper"), crate::t("Открыть настройки и установить Whisper"))
+                    (crate::t("Настроить Whisper"), crate::t("Узнать размер и установить Whisper"))
                 } else {
-                    (crate::t("Настроить TinyASR"), crate::t("Открыть настройки и установить TinyASR"))
+                    (crate::t("Настроить TinyASR"), crate::t("Узнать размер и установить TinyASR"))
                 }
             } else {
                 ("Распознать речь", crate::t("Распознать речь в выбранном отрезке и расставить фразы по времени"))
             };
-            let blocked = (ready && self.speaker_job.is_some())
-                .then(|| crate::t("Дождись разметки голосов или нажми «Стоп» рядом с её прогрессом."));
+            let blocked = if self.translating() && !self.sub_busy {
+                Some(crate::t("Дождись перевода или останови его в субтитрах."))
+            } else if ready && self.speaker_job.is_some() {
+                Some(crate::t("Дождись разметки голосов или нажми «Стоп» рядом с её прогрессом."))
+            } else {
+                None
+            };
             let transcribe = w::feature_button(ui, p, action, Kind::Accent, blocked).on_hover_text(hint);
             #[cfg(test)]
-            super::subtitle_panel::record(ui, "transcribe", &transcribe);
+            {
+                super::subtitle_panel::record(ui, "transcribe", &transcribe);
+                ui.data_mut(|d| d.insert_temp(egui::Id::unique("caption_transcribe_enabled"), transcribe.enabled()));
+            }
             if transcribe.clicked() {
                 // Recheck on click in case an external runtime changed since the UI probe.
                 if !self.sub_busy && (!store::neural() || !subs::ready(model)) {
-                    crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
+                    if store::neural() && !subs::ready(model) {
+                        crate::app::request_speech_install(ui.ctx(), self.sub_quality);
+                    } else {
+                        crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
+                    }
                 } else {
                     self.recognize();
                 }
             }
+            let (name, code) = subs::LANGS[self.sub_lang];
+            let speech = format!("{} · {}", crate::t("Язык речи"), crate::t(name));
+            let full_width = ui.painter().layout_no_wrap(speech.clone(), w::f(w::T_HINT), p.text).size().x.ceil() + 38.;
+            let (caption, width) = if full_width <= ui.available_size_before_wrap().x {
+                (speech.clone(), full_width)
+            } else {
+                let short = if code == "auto" { crate::t("Авто").to_owned() } else { code.to_ascii_uppercase() };
+                (format!("{} · {short}", crate::t("Речь")), 104.)
+            };
             egui::ComboBox::from_id_salt("sublang")
-                .selected_text(crate::t(subs::LANGS[self.sub_lang].0))
-                .width(104.0)
+                .selected_text(egui::RichText::new(caption).font(w::f(w::T_HINT)))
+                .width(width)
                 .show_combo(ui, |ui| {
                     for (i, l) in subs::LANGS.iter().enumerate() {
                         ui.fc_value(&mut self.sub_lang, i, crate::t(l.0));
                     }
-                });
+                }).response.on_hover_text(speech);
         });
         {
             keep_model_row_together(ui);
@@ -222,7 +264,7 @@ impl EditorUi {
                     crate::t("Разреши распознавание в настройках нейросетей.")
                 } else if !w::speech_ready(ui, name) {
                     if name == subs::WHISPER {
-                        crate::t("Для шумных записей. Установи Whisper в настройках нейросетей.")
+                        crate::t("Для шумных записей. Нажми на Whisper, чтобы установить модель.")
                     } else {
                         crate::t("Установи TinyASR из комплекта приложения. Интернет не нужен.")
                     }
@@ -250,9 +292,10 @@ impl EditorUi {
             if !self.verified_words().is_empty() && w::button(ui, p, "Пересобрать", Kind::Soft)
                 .on_hover_text(crate::t("Заменяет текущие фразы текстом распознавания и сбрасывает ручные правки. Можно отменить.")).clicked()
             {
-                self.rechunk_preserving_voices();
+                self.request_rebuild();
             }
         });
+        self.rebuild_translation_dialog(ui, p);
         self.censor_controls(ui, p);
         w::line(ui, p);
         self.sub_style(ui, p);
@@ -262,7 +305,9 @@ impl EditorUi {
                 .on_hover_text(crate::t("Убрать все субтитры. Одну выбранную фразу убирает клавиша Delete"))
                 .clicked()
             {
+                self.commit_step();
                 self.e.subs.clear();
+                self.clear_translation();
                 self.e.words.clear();
                 self.e.speech_origin = None;
                 self.censor_matches = None;
@@ -297,6 +342,7 @@ impl EditorUi {
             self.say(crate::t("Перед концом клипа или следующей фразой нет места. Переставь курсор немного назад."));
             return;
         }
+        self.commit_step();
         for x in self.e.subs.iter_mut().filter(|x| x.t0 < pos && x.t1 > pos) {
             x.t1 = pos;
         }
@@ -304,6 +350,7 @@ impl EditorUi {
         self.e.subs.insert(
             at,
             Phrase {
+                translation: None,
                 speaker: 0,
                 t0: pos,
                 t1: end,
@@ -496,6 +543,7 @@ impl EditorUi {
     }
 
     pub(super) fn cancel_recognition(&mut self) {
+        self.translation = Default::default();
         self.speaker_job = None;
         self.speaker_note.clear();
         self.sub_stop.store(true, Ordering::SeqCst);
@@ -509,6 +557,10 @@ impl EditorUi {
         if self.sub_busy {
             self.sub_stop.store(true, Ordering::SeqCst);
             self.sub_note = (crate::t("Останавливаю…").into(), false);
+            return;
+        }
+        if self.translating() {
+            self.sub_note = (crate::t("Дождись перевода или останови его в субтитрах.").into(),false);
             return;
         }
         if !find_only && self.speaker_job.is_some() {
@@ -567,7 +619,8 @@ impl EditorUi {
             self.e.path.hash(&mut h);
             self.subtitle_query.trim().hash(&mut h);
             for p in &self.e.subs {
-                p.text.hash(&mut h);
+                self.e.caption_text(p).hash(&mut h);
+                self.e.current_translation(p).hash(&mut h);
             }
             h.finish()
         };

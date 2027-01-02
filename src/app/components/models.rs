@@ -1,5 +1,6 @@
 use super::*;
 use crate::review::install::{self as pack, QWEN, SPEECH};
+mod speech;
 #[cfg(test)]
 mod ui_tests;
 mod versions;
@@ -86,7 +87,7 @@ fn catalog() -> Vec<Model> {
         (
             QWEN,
             "Qwen3‑VL 2B Instruct",
-            crate::t("Оценка клипов · 1,93 ГБ модель и 1,43 ГБ локальная Ollama"),
+            crate::t("Оценка клипов и перевод субтитров · модель 1,93 ГБ и локальная Ollama 1,43 ГБ"),
         ),
     ] {
         list.push(Model {
@@ -124,7 +125,7 @@ fn whisper_bundle(models: &[Model], root: &Path) -> Option<Model> {
         .then_some(*runtime)
 }
 
-fn size(bytes: u64) -> String {
+pub(in crate::app) fn size(bytes: u64) -> String {
     if bytes == 0 {
         return crate::t("0 МБ").into();
     }
@@ -150,7 +151,7 @@ fn feature(name: &str) -> &'static str {
         FACE => crate::t("Поиск вебки на видеокарте"),
         "nudenet-320n-ir9.onnx" => crate::t("Размытие 18+"),
         "nudenet-640m-ir9.onnx" => crate::t("Точное размытие 18+"),
-        QWEN => crate::t("Оценка клипов"),
+        QWEN => crate::t("Оценка клипов и перевод субтитров"),
         pack::BGE => crate::t("Поиск по смыслу"),
         pack::UPSCALE => crate::t("Увеличение чёткости ×2"),
         _ => crate::t("Распознавание речи"),
@@ -165,6 +166,21 @@ fn model_line(ui: &mut Ui, p: &Pal, spec: Spec, status: &str, action: impl FnOnc
         .max_by(|a, b| w::button_width(ui, a).total_cmp(&w::button_width(ui, b)))
         .unwrap();
     w::model_details(ui, p, status, speech, &[widest], action);
+}
+
+#[cfg(test)]
+#[test]
+fn caption_translation_setup_names_both_uses_of_qwen_in_both_languages() {
+    use crate::i18n::{self, Language};
+    for (lang, words) in [(Language::Ru, ["оцен", "перевод", "субтитр"]),
+                            (Language::En, ["scor", "translat", "caption"])] {
+        i18n::set(lang);
+        let m = catalog().into_iter().find(|m| m.spec.name == QWEN).unwrap();
+        for text in [feature(QWEN), m.use_for] {
+            let lower = text.to_lowercase();
+            assert!(words.iter().all(|word| lower.contains(word)), "{text}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +340,7 @@ pub(super) struct Manager {
     speech_on_enable: bool,
     // Preserve the clicked row while both parts of a speech install are fetched.
     origin: Option<&'static str>,
+    speech_info: Option<(usize, std::time::Instant, speech::SpeechInstallInfo)>,
 }
 impl Manager {
     fn poll(&mut self) -> bool {
@@ -344,6 +361,7 @@ impl Manager {
             Err(mpsc::TryRecvError::Empty) => return false,
         }
         self.job = None;
+        self.speech_info = None;
         self.deleting = false;
         // A read-only catalogue check must not change the setup flag, stop
         // clip scoring or force another Ollama connection attempt.
@@ -379,6 +397,23 @@ impl Manager {
             .request_repaint_after(std::time::Duration::from_millis(180));
         true
     }
+    fn summary_feedback(&mut self, ui: &mut Ui, p: &Pal) {
+        // A single-model job already owns the progress and result in its row.
+        if self.origin.is_none() && !self.busy(ui, p) && !self.message.is_empty() {
+            w::wrap(ui, p, &self.message, w::T_HINT, false);
+        }
+    }
+
+    fn bundle_fits(&mut self, free: Option<u64>, needed: u64) -> bool {
+        if free.is_some_and(|bytes| bytes < needed) {
+            self.origin = None;
+            self.version_action = false;
+            self.message = crate::t("Недостаточно места на диске").into();
+            return false;
+        }
+        true
+    }
+
     fn scan(&mut self, ctx: egui::Context) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
@@ -496,6 +531,7 @@ impl Panel {
                 match install_tracked(root, &row, &progress.stop, &|_| {}, &|| false) {
                     Ok(_) => cfg.tinyasr_setup_done = true,
                     Err(error) => {
+                        panel.models.origin = Some(spec.name);
                         panel.models.message = crate::tf!("Не удалось установить TinyASR. {error}");
                     }
                 }
@@ -573,20 +609,20 @@ impl Panel {
             .filter(|s| installed(&root, *s).is_none())
             .collect::<Vec<_>>();
         if !todo.is_empty() {
+            let origin = only.map(|_| todo[0].name);
             self.start_models(ui, todo, false);
+            self.models.origin = origin;
         }
         true
     }
     pub(in crate::app) fn models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
         self.progress_ui(ui, p, true);
-        if self.models.origin.is_none() && !self.models.message.is_empty() {
-            w::wrap(ui, p, &self.models.message, w::T_HINT, true);
-        }
         self.model_rows(ui, p, enabled, |_| true);
     }
 
     pub(in crate::app) fn speech_models_ui(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
-        self.model_activity(ui, p);
+        self.progress_ui(ui, p, true);
+        self.models.summary_feedback(ui, p);
         if self.models.origin.is_some_and(|name| {
             !matches!(name, subs::tiny::FILE | SPEECH) && name != subs::MODELS[1].1
         }) {
@@ -595,16 +631,6 @@ impl Panel {
         self.model_rows(ui, p, enabled, |name| {
             name == subs::tiny::FILE || name == subs::MODELS[1].1 || name == SPEECH
         });
-    }
-
-    pub(in crate::app) fn model_activity(&mut self, ui: &mut Ui, p: &Pal) {
-        self.progress_ui(ui, p, true);
-        if self.models.origin.is_none() {
-            self.models.busy(ui, p);
-            if !self.models.message.is_empty() {
-                w::wrap(ui, p, &self.models.message, w::T_HINT, true);
-            }
-        }
     }
 
     pub(in crate::app) fn speech_and_search(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
@@ -758,11 +784,6 @@ impl Panel {
         });
     }
     pub(in crate::app) fn model_summary(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
-        if self.models.origin.is_some() || !self.models.busy(ui, p) {
-            self.model_summary_controls(ui, p, enabled);
-        }
-    }
-    pub(in crate::app) fn model_summary_controls(&mut self, ui: &mut Ui, p: &Pal, enabled: bool) {
         let root = store::tools_dir();
         let mut added = vec![];
         let mut missing = vec![];
@@ -814,6 +835,7 @@ impl Panel {
                 true,
             );
         }
+        self.models.summary_feedback(ui, p);
         if self.tasks() {
             return;
         }
@@ -831,12 +853,9 @@ impl Panel {
             if enabled
                 && !missing.is_empty()
                 && w::button(ui, p, "Установить комплект", Kind::Soft).clicked()
+                && self.models.bundle_fits(free, left)
             {
-                if free.is_some_and(|v| v < left) {
-                    self.models.message = crate::t("Недостаточно места на диске").into();
-                } else {
-                    self.start_models(ui, missing, false);
-                }
+                self.start_models(ui, missing, false);
             }
             scan = w::button(ui, p, "Проверить версии", Kind::Soft)
                 .on_hover_text(crate::t(
@@ -858,7 +877,7 @@ impl Panel {
             w::label(
                 ui,
                 p,
-                concat!("Встроенный каталог FastClipper ", env!("CARGO_PKG_VERSION")),
+                crate::tf!("Встроенный каталог FastClipper {}", env!("CARGO_PKG_VERSION")),
                 w::T_HINT,
                 true,
             );
@@ -910,6 +929,40 @@ impl Panel {
         }
     }
 }
+#[test]
+fn bundle_feedback_keeps_cancellation_and_errors_beside_the_bundle() {
+    let ctx = egui::Context::default();
+    w::setup_fonts(&ctx);
+    let pal = w::palette("light");
+    w::apply_style(&ctx, &pal);
+    let (tx, rx) = mpsc::channel();
+    let mut manager = Manager::default();
+    manager.job = Some((Arc::new(Progress::default()), rx));
+    manager.origin = Some(FACE);
+    let draw = |manager: &mut Manager| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.);
+            manager.summary_feedback(ui, &pal);
+        })
+    };
+    draw(&mut manager).textures_delta.clear();
+    assert!(w::test_button_rect(&ctx, "Остановить").is_none());
+    manager.origin = None;
+    draw(&mut manager).textures_delta.clear();
+    assert_eq!(w::test_button_rects(&ctx, "Остановить").len(), 1);
+    tx.send(Completion::Message("done".into(), false)).unwrap();
+    assert!(manager.poll());
+    manager.origin = Some(FACE);
+    assert!(!manager.bundle_fits(Some(10), 11));
+    assert!(manager.origin.is_none());
+    let mut out = draw(&mut manager);
+    out.textures_delta.clear();
+    assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text() == crate::t("Недостаточно места на диске")
+    )).count(), 1);
+    assert!(manager.bundle_fits(Some(11), 11) && manager.bundle_fits(None, 11));
+}
+
 #[test]
 fn storage_updates_are_read_only_until_requested() {
     fn has_button(shape: &egui::Shape) -> bool {

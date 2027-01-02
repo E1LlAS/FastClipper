@@ -20,7 +20,7 @@ impl EditorUi {
     pub(crate) fn tray_task(&self) -> Option<Task> {
         if self.is_exporting() || !self.pending_exports.is_empty() {
             Some(Task::Export)
-        } else if self.sub_busy || self.speaker_job.is_some() {
+        } else if self.sub_busy || self.speaker_job.is_some() || self.translating() {
             Some(Task::Subtitles)
         } else if self.analysis_active() {
             Some(Task::Analysis)
@@ -44,7 +44,10 @@ impl EditorUi {
         let speech = self.sub_busy;
         self.poll_transcription();
         self.poll_voice_draft();
-        let mut attention = speech && !self.sub_busy && self.sub_note.1;
+        let translating = self.translating();
+        self.poll_translation();
+        let mut attention = (speech && !self.sub_busy && self.sub_note.1)
+            || (translating && !self.translating() && self.translation.error);
         self.poll_export_receipts(ctx);
         attention |= self.poll_batch_hidden();
         let building = self.board.as_ref().is_some_and(sequence::Board::processing);

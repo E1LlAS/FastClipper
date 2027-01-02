@@ -265,6 +265,11 @@ impl Dashboard {
     fn active(&self) -> usize { self.rows.iter().filter(|r|r.record.status.live()).count() }
     fn first_running(&self) -> Option<&Row> { self.rows.iter().find(|r|r.progress.is_some()) }
 
+    fn needs_attention(&self) -> bool {
+        self.recovery || self.unread || !self.warning.is_empty() || self.rejected > 0
+            || self.rows.iter().any(|r| matches!(r.record.status, Status::Failed | Status::FileOnly))
+    }
+
     fn summary(&self) -> String {
         if self.unread {return crate::t("Не удалось прочитать очередь. Проверь доступ к журналу.").into();}
         let active = self.active();
@@ -425,6 +430,11 @@ impl Queue {
         d.active()!=0 || !d.warning.is_empty() || self.is_busy()
     }
     pub fn active_count(&self) -> usize { self.dashboard().active() }
+    /// Completing a newer revision supersedes the older result, but a paused
+    /// or running job can still produce its file and must block duplicates.
+    pub(crate) fn job_is_live(&self, id: u64) -> bool {
+        self.dashboard().rows.iter().any(|r| r.record.id == id && r.record.status.live())
+    }
     pub fn accepted_job_active(&self,id:u64) ->bool {
         self.dashboard().rows.iter().any(|r|r.record.id==id && !r.record.superseded && r.record.status.live())
     }

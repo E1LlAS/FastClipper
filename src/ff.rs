@@ -64,9 +64,143 @@ pub(crate) fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
 }
 
+/// Check the image format and section extents without running the file.
+/// Package and checksum verification are separate.
+pub(crate) fn pe_image(path: &Path) -> Option<(u16, u16)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0; 64];
+    file.read_exact(&mut header).ok()?;
+    let offset = u32::from_le_bytes(header[60..].try_into().unwrap()) as u64;
+    let len = file.metadata().ok()?.len();
+    if &header[..2] != b"MZ" || offset < 64 || len <= offset + 256 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut pe = [0; 26];
+    file.read_exact(&mut pe).ok()?;
+    if &pe[..4] != b"PE\0\0" { return None; }
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    let flags = u16::from_le_bytes([pe[22], pe[23]]);
+    let magic = u16::from_le_bytes([pe[24], pe[25]]);
+    let optional = u16::from_le_bytes([pe[20], pe[21]]) as u64;
+    match (machine, magic) {
+        (0x8664, 0x20b) if optional >= 112 => {}
+        (0x14c, 0x10b) if optional >= 96 => {}
+        _ => return None,
+    }
+
+    // A partial download can have a valid header and still be missing most
+    // of the tool. Windows images have at most 96 section records of 40 bytes.
+    let count = u16::from_le_bytes([pe[6], pe[7]]) as usize;
+    let table = offset + 24 + optional;
+    let end = table + (count * 40) as u64;
+    if !(1..=96).contains(&count) || end > len { return None; }
+    let mut records = [0; 96 * 40];
+    file.seek(SeekFrom::Start(table)).ok()?;
+    file.read_exact(&mut records[..count * 40]).ok()?;
+    let mut present = false;
+    for record in records[..count * 40].chunks_exact(40) {
+        let size = u32::from_le_bytes(record[16..20].try_into().unwrap()) as u64;
+        if size == 0 { continue; } // Uninitialised data has no on-disk bytes.
+        let start = u32::from_le_bytes(record[20..24].try_into().unwrap()) as u64;
+        if start < end || start + size > len { return None; }
+        present = true;
+    }
+    // The pinned yt-dlp is a PyInstaller bundle. Its small PE loader can
+    // be complete even when the appended application is missing. Do not
+    // impose this package's size or layout on unrelated user builds.
+    if path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("yt-dlp.exe"))
+        && len >= 1024 && len <= crate::review::install::bytes(crate::review::install::LINKS)
+    {
+        use sha2::{Digest, Sha256};
+        let mut prefix = [0; 1024];
+        file.rewind().ok()?;
+        file.read_exact(&mut prefix).ok()?;
+        if format!("{:x}", Sha256::digest(prefix)) == crate::extra::YTDLP_HEADER_SHA256 {
+            if len < crate::review::install::bytes(crate::review::install::LINKS) { return None; }
+            // A transfer can also preallocate the final size.
+            file.seek(SeekFrom::End(-88)).ok()?;
+            let mut marker = [0; 8];
+            file.read_exact(&mut marker).ok()?;
+            if &marker != b"MEI\x0c\x0b\x0a\x0b\x0e" { return None; }
+        }
+    }
+    present.then_some((machine, flags))
+}
+
+pub(crate) fn executable(path: &Path) -> bool {
+    if !path.is_file() { return false; }
+    #[cfg(windows)]
+    return pe_image(path).is_some_and(|(_, flags)| flags & 0x2002 == 0x0002);
+    #[cfg(not(windows))]
+    true
+}
+
+pub(crate) fn first_executable(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    paths.into_iter().find(|p| executable(p))
+}
+
+#[test]
+#[cfg(windows)]
+fn interrupted_video_tool_installation_does_not_shadow_the_working_copy() {
+    let temp = crate::live::SessionDir::new("tools-test").unwrap();
+    let file = temp.0.join("ffmpeg.exe");
+    let good = std::env::current_exe().unwrap();
+    for data in [vec![], b"not an executable".to_vec(), vec![0u8; 2048]] {
+        std::fs::write(&file, &data).unwrap();
+        assert_eq!(first_executable([file.clone(), good.clone()]), Some(good.clone()));
+        assert_eq!(first_executable([file.clone()]), None);
+        assert_eq!(std::fs::read(&file).unwrap(), data);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "Needs the pinned yt-dlp archive. Its PE sections fit in a partial download."]
+fn audit_tool_archive_truncated_after_the_last_section_never_shadows_the_verified_copy() {
+    use sha2::{Digest, Sha256};
+    let temp = crate::live::SessionDir::new("tools-archive").unwrap();
+    let good = PathBuf::from(std::env::var_os("FC_TEST_YTDLP_QA").unwrap());
+    let original = std::fs::read(&good).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&original)), crate::extra::YTDLP_SHA256);
+    assert_eq!(original.len() as u64, crate::review::install::bytes(crate::review::install::LINKS));
+    assert_eq!(format!("{:x}", Sha256::digest(&original[..1024])), crate::extra::YTDLP_HEADER_SHA256);
+    assert!(executable(&good));
+    let broken = temp.0.join("YT-DLP.exe");
+    for len in [1024 * 1024, original.len() - 1] {
+        std::fs::write(&broken, &original[..len]).unwrap();
+        assert_eq!(first_executable([broken.clone(), good.clone()]), Some(good.clone()));
+        assert!(pe_image(&broken).is_none());
+        assert_eq!(std::fs::metadata(&broken).unwrap().len(), len as u64);
+    }
+    std::fs::write(&broken, &original[..1024 * 1024]).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&broken).unwrap().set_len(original.len() as u64).unwrap();
+    assert_eq!(first_executable([broken.clone(), good.clone()]), Some(good));
+    // A different, complete Windows executable is still eligible by format.
+    let another = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe");
+    std::fs::copy(&another, &broken).unwrap();
+    assert!(executable(&broken));
+}
+
+#[test]
+#[cfg(windows)]
+fn interrupted_video_tool_with_real_headers_requires_complete_sections() {
+    let temp = crate::live::SessionDir::new("tools-prefix").unwrap();
+    let partial = temp.0.join("ffmpeg.exe");
+    let good = std::env::current_exe().unwrap();
+    let mut prefix = vec![0; 4096];
+    std::fs::File::open(&good).unwrap().read_exact(&mut prefix).unwrap();
+    std::fs::write(&partial, &prefix).unwrap();
+    assert!(executable(&good));
+    assert!(!executable(&partial));
+    assert_eq!(first_executable([partial.clone(), good.clone()]), Some(good));
+    assert_eq!(std::fs::read(partial).unwrap(), prefix);
+}
+
 pub(crate) fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+    first_executable(std::env::split_paths(&path).map(|d| d.join(name)))
 }
 
 /// Each explicitly imported package has a separate directory for its own DLLs.
@@ -74,18 +208,37 @@ pub(crate) fn imported(name:&str)->PathBuf {
     crate::store::tools_dir().join("imported").join(name.trim_end_matches(".exe")).join(name)
 }
 
-static FFMPEG_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+struct VideoTool {
+    path: PathBuf,
+    size: u64,
+    changed: std::time::SystemTime,
+}
+
+impl VideoTool {
+    fn read(path: &Path) -> Option<Self> {
+        let info = path.metadata().ok()?;
+        Some(Self { path: path.into(), size: info.len(), changed: info.modified().ok()? })
+    }
+
+    fn current(&self) -> bool {
+        self.path.metadata().is_ok_and(|info| {
+            info.is_file() && info.len() == self.size && info.modified().ok() == Some(self.changed)
+        })
+    }
+}
+
+static FFMPEG_PATH: std::sync::Mutex<Option<VideoTool>> = std::sync::Mutex::new(None);
 pub(crate) fn refresh_path() { *FFMPEG_PATH.lock().unwrap() = None; reset_gpu(); }
 pub fn ffmpeg() -> Option<PathBuf> {
     let mut g = FFMPEG_PATH.lock().unwrap();
-    if g.as_ref().is_none_or(|p|!p.is_file()) {
-        *g = [imported("ffmpeg.exe"), exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("manual").join("ffmpeg.exe")]
-            .into_iter()
-            .find(|c| c.is_file())
-            .or_else(|| crate::review::install::tool("ffmpeg.exe"))
-            .or_else(|| which("ffmpeg.exe"));
+    if let Some(cached) = g.as_ref().filter(|tool| tool.current()) {
+        return Some(cached.path.clone());
     }
-    g.clone()
+    let path = first_executable([imported("ffmpeg.exe"), exe_dir().join("ffmpeg.exe"), crate::store::tools_dir().join("manual").join("ffmpeg.exe")])
+        .or_else(|| crate::review::install::tool("ffmpeg.exe").filter(|p| executable(p)))
+        .or_else(|| which("ffmpeg.exe"));
+    *g = path.as_deref().and_then(VideoTool::read);
+    path
 }
 
 /// Existing bundled or explicitly installed copies only. Never run a
@@ -95,20 +248,18 @@ pub fn ensure_ffmpeg(_step: &dyn Fn(String)) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn ffprobe() -> Option<PathBuf> {
-    let probe=imported("ffprobe.exe");
-    if probe.is_file(){return Some(probe);}
     companion("ffprobe.exe")
 }
 
 pub fn ffplay() -> Option<PathBuf> {
-    let p=imported("ffplay.exe");
-    if p.is_file(){return Some(p);}
     companion("ffplay.exe")
 }
 fn companion(name:&str)->Option<PathBuf>{
-    ffmpeg().map(|p|p.with_file_name(name)).filter(|p|p.is_file())
-        .or_else(||[exe_dir().join(name),crate::store::tools_dir().join("manual").join(name)].into_iter().find(|p|p.is_file()))
-        .or_else(||crate::review::install::tool(name))
+    let direct = imported(name);
+    if executable(&direct) { return Some(direct); }
+    ffmpeg().map(|p|p.with_file_name(name)).filter(|p|executable(p))
+        .or_else(||first_executable([exe_dir().join(name),crate::store::tools_dir().join("manual").join(name)]))
+        .or_else(||crate::review::install::tool(name).filter(|p|executable(p)))
         .or_else(||which(name))
 }
 
@@ -632,8 +783,7 @@ struct SliceProbe {
 
 fn slice_probe(file: &Path, intervals: &str, stop: &AtomicBool) -> Option<SliceProbe> {
     if stop.load(Ordering::Relaxed) { return None; }
-    let exe = ffmpeg()?.with_file_name("ffprobe.exe");
-    let exe = if exe.is_file() { exe } else { which("ffprobe.exe")? };
+    let exe = ffprobe()?;
     let mut child = crate::ff::spawn_owned(hide(&mut Command::new(exe)).args([
         "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
         "-read_intervals", intervals, "-show_entries",
@@ -1121,8 +1271,7 @@ fn inspection_failure_distinguishes_time_and_resource_limits_from_corruption() {
 
 #[test]
 fn container_rejects_faststart_mp4_with_missing_payload() {
-    let Some(probe)=ffmpeg().map(|f| f.with_file_name("ffprobe.exe")).filter(|f| f.is_file())
-        .or_else(|| which("ffprobe.exe")) else { return; };
+    let Some(probe)=ffprobe() else { return; };
     let dir = crate::live::SessionDir::new("mp4-integrity").unwrap();
     let clean=dir.0.join("clean.mp4");
     let torn=dir.0.join("torn.mp4");
@@ -1240,9 +1389,10 @@ pub fn video_duration(path: &str) -> f64 {
 
 pub fn video_duration_stoppable(path: &str, stop: &AtomicBool) -> f64 {
     if stop.load(Ordering::Relaxed) { return 0.0; }
-    if let Some(duration) = video_duration_hint(path) {
+    if let Some(duration) = duration_hint(path,Some(stop)) {
         return duration;
     }
+    if stop.load(Ordering::Acquire) {return 0.;}
     // В старой поставке может быть только FFmpeg. Сканируем пакеты без декодирования кадров.
     let Ok(mut child) = spawn(&["-i", path, "-map", "0:v:0", "-c:v", "copy", "-f", "framecrc", "-"], true) else {
         return 0.0;
@@ -1498,8 +1648,8 @@ fn render_vertical(src: &str, out: &str, mode: &str, gpu: bool, stop: Option<&At
     Ok(())
 }
 
-/// Сохраняет клип. fmt: vertical, horizontal, both. Возвращает список файлов.
-pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Option<f64>), mode: &str, stop: Option<&AtomicBool>) -> Result<Vec<String>, String> {
+/// Saves all requested formats and returns the measured source video length.
+pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Option<f64>), mode: &str, stop: Option<&AtomicBool>) -> Result<(Vec<String>, f64), String> {
     let (start, duration) = trim;
     let encode = |a: &[String]| match stop {
         Some(flag) => run_stoppable(a, flag, Duration::from_secs(2 * 60 * 60)),
@@ -1521,7 +1671,15 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
     a.extend(["-c", "copy", "-movflags", "+faststart", "-avoid_negative_ts", "make_zero"].map(String::from));
     a.push(source_path.clone());
     let r = encode(&a);
-    if !ok(&r) || video_duration(&source_path) <= 0.0 {
+    let seconds = if ok(&r) {
+        video_duration_stoppable(&source_path, stop.unwrap_or(&AtomicBool::new(false)))
+    } else {
+        0.
+    };
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err("остановлено".into());
+    }
+    if !seconds.is_finite() || seconds <= 0.0 {
         return Err(crate::tf!("ffmpeg не смог вырезать клип: {}", err_text(&r)));
     }
     let vertical = matches!(fmt, "vertical" | "both");
@@ -1551,7 +1709,7 @@ pub fn make_clip(src: &str, out_base: &Path, fmt: &str, trim: (Option<f64>, Opti
             files.push(horiz.to_string_lossy().into_owned());
         }
     }
-    Ok(files)
+    Ok((files, seconds))
 }
 
 /// Насколько меняется область чата на видео, по секундам («условные сообщения» в секунду).

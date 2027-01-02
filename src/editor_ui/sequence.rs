@@ -61,6 +61,79 @@ pub(crate) struct Reel {
     pub(super) proof: SourceId,
     parts: Vec<Part>,
 }
+impl Reel {
+    pub(super) fn relocate_original(&mut self, path: &str, source: &SourceId) {
+        if self.original == path {
+            return;
+        }
+        // A separate insert can contain the very same bytes. Only relink
+        // copies of the verified original, keeping each source interval.
+        for part in &mut self.parts {
+            if part.path == self.original && &part.id == source {
+                path.clone_into(&mut part.path);
+            }
+        }
+        path.clone_into(&mut self.original);
+    }
+
+    /// Match each copy of an original part. Never put its chat on inserted footage.
+    pub(super) fn chat_lines(&self, source:&[crate::chat_lines::ChatLine]) -> Vec<crate::chat_lines::ChatLine> {
+        let mut start=0u64;
+        let mut out=Vec::new();
+        for part in &self.parts {
+            if part.path==self.original {
+                let left=sec(part.start);
+                let right=left+sec(part.len);
+                let from=source.partition_point(|m|m.at<left);
+                for line in source[from..].iter().take_while(|m|m.at<right) {
+                    let mut line=line.clone();
+                    line.at=sec(start)+line.at-left;
+                    out.push(line);
+                    if out.len()==4800 {return out;}
+                }
+            }
+            start=start.saturating_add(part.len);
+        }
+        out
+    }
+
+    /// Project a message's display interval onto the original footage.
+    /// An insert suspends its clock. A missing part of the original consumes
+    /// that time, and a repeated part belongs to a separate transcript row.
+    pub(crate) fn chat_windows(&self, at: f64, duration: f64, mut visit: impl FnMut(f64, f64, f64)) {
+        let mut cursor = 0u64;
+        let mut until = None;
+        let mut previous_end = None;
+        for part in &self.parts {
+            let left = sec(cursor);
+            cursor = cursor.saturating_add(part.len);
+            if sec(cursor) <= at || part.path != self.original || part.len == 0 {
+                continue;
+            }
+            if previous_end.is_some_and(|end| part.start < end) {
+                break;
+            }
+            let start = at.max(left);
+            let source = sec(part.start);
+            // Use the scheduled start, including a manual group move or
+            // sequence delay. Never display a line early to fill an insert.
+            let end = *until.get_or_insert(source + (at - left) + duration);
+            if source >= end {
+                break;
+            }
+            let right = sec(cursor).min(left + (end - source));
+            if right > start {
+                visit(start, right, source + (start - left));
+            }
+            let source_end = part.start.saturating_add(part.len);
+            if sec(source_end) >= end {
+                break;
+            }
+            previous_end = Some(source_end);
+        }
+    }
+}
+
 pub(super) fn keep_sources(e: &Edit, out:&mut Vec<String>) {
     if let Some(reel)=&e.reel {
         out.push(reel.original.clone());
@@ -236,15 +309,7 @@ fn assemble(
             return Err(crate::t("Сборка остановлена или не все кадры прочитаны. Монтаж сохранён.").into());
         }
     };
-    let original = original(&e).to_owned();
-    let duration = media_duration(&e);
-    remap(&mut e, &line);
-    e.reel = Some(Reel {
-        original,
-        duration,
-        proof: media.source().clone(),
-        parts: line.parts,
-    });
+    apply_reel(&mut e, line, media.source().clone());
     e.path = media.path().to_string();
     e.has_audio = true;
     e.audio_track = None;
@@ -253,6 +318,23 @@ fn assemble(
 }
 fn media_duration(e: &Edit) -> f64 {
     e.reel.as_ref().map_or(e.dur, |r| r.duration)
+}
+
+fn apply_reel(e: &mut Edit, line: Line, proof: SourceId) {
+    let original = original(e).to_owned();
+    let duration = media_duration(e);
+    remap(e, &line);
+    e.reel = Some(Reel { original, duration, proof, parts: line.parts });
+    refresh_chat_lengths(e);
+}
+
+pub(super) fn refresh_chat_lengths(e: &mut Edit) {
+    let Some(reel) = e.reel.as_ref() else { return };
+    for text in &mut e.texts {
+        if let Some(chat) = &text.chat {
+            text.length = Some(chat.length_on(e.a + text.at, Some(reel)));
+        }
+    }
 }
 
 fn remap(e: &mut Edit, line: &Line) {
@@ -280,13 +362,13 @@ fn remap(e: &mut Edit, line: &Line) {
         }
     }
     let banner_indices = e.remap_studio(&spans);
-    let map = |a: f64, b: f64| -> Vec<(f64, f64)> {
+    let map = |a: f64, b: f64| -> Vec<(f64, f64, f64)> {
         spans
             .iter()
             .filter_map(|&(l, r, t)| {
                 let x = a.max(l);
                 let y = b.min(r);
-                (y - x > 0.00001).then_some((t + x - l, t + y - l))
+                (y - x > 0.00001).then_some((t + x - l, t + y - l, x))
             })
             .collect()
     };
@@ -295,7 +377,7 @@ fn remap(e: &mut Edit, line: &Line) {
             $items = std::mem::take(&mut $items)
                 .into_iter()
                 .flat_map(|v| {
-                    map(v.t0 - $origin, v.t1 - $origin).into_iter().map(move |(t0, t1)| {
+                    map(v.t0 - $origin, v.t1 - $origin).into_iter().map(move |(t0, t1, _)| {
                         let mut item = v.clone();
                         item.t0 = t0;
                         item.t1 = t1;
@@ -315,17 +397,18 @@ fn remap(e: &mut Edit, line: &Line) {
     timed!(e.caption_marks, source_start);
     let span = e.span();
     macro_rules! regions {
-        ($items:expr) => {{
+        ($items:expr, $adjust:expr) => {{
             let mut indices = Vec::with_capacity($items.len());
             for v in std::mem::take(&mut $items) {
                 let start = $items.len();
                 if v.length.is_none() && v.at <= 0. {
                     $items.push(v);
                 } else {
-                    for (a, b) in map(v.at, v.length.map_or(span, |d| v.at + d)) {
+                    for (a, b, old) in map(v.at, v.length.map_or(span, |d| v.at + d)) {
                         let mut item = v.clone();
                         item.at = a;
                         item.length = Some(b - a);
+                        ($adjust)(&mut item,old-v.at,old-v.at+(b-a),a-old-source_start,source_start+v.at);
                         $items.push(item);
                     }
                 }
@@ -334,8 +417,14 @@ fn remap(e: &mut Edit, line: &Line) {
             indices
         }};
     }
-    let text_indices = regions!(e.texts);
-    let blur_indices = regions!(e.blurs);
+    let text_indices = regions!(e.texts, |item:&mut Text,from,to,shift,origin| {
+        if let Some(chat)=&mut item.chat {
+            item.at+=chat.retain_window(from,to,shift,origin,e.reel.as_ref());
+            item.length=Some(chat.length());
+            item.text=crate::tf!("Чат · {}",chat.entries.len());
+        }
+    });
+    let blur_indices = regions!(e.blurs, |_:&mut edit::BlurRegion,_,_,_,_| {});
     // Custom layer order is indexed, not keyed by path. Copying an earlier
     // banner or dropping a text must not exchange foreground and background.
     if !e.track_order.is_empty() {
@@ -354,6 +443,20 @@ fn remap(e: &mut Edit, line: &Line) {
                 Subs => e.track_order.push(Subs),
             }
         }
+    }
+    // remap_studio and track_order both count every intersecting layer.
+    // Drop empty chat gaps only after their new indices have been installed.
+    for i in (0..e.texts.len()).rev() {
+        if !e.texts[i].chat.as_ref().is_some_and(|g|g.entries.is_empty()){continue;}
+        e.texts.remove(i);
+        e.studio.remove_object(edit::studio::keys::Target::Label(i));
+        e.track_order.retain_mut(|track|{
+            if let VideoTrack::Text(index)=track {
+                if *index==i {return false;}
+                if *index>i {*index-=1;}
+            }
+            true
+        });
     }
     for b in &mut e.blurs {
         if b.auto {
@@ -821,9 +924,212 @@ mod tests {
             (12., 15., "third"),
             (15.98, 17.48, "manual"),
             (21., 23., "outside"),
-        ].into_iter().map(|(t0,t1,text)|crate::subs::Phrase{speaker: 0, t0,t1,text:text.into()}).collect();
+        ].into_iter().map(|(t0,t1,text)|crate::subs::Phrase{translation: None, speaker: 0, t0,t1,text:text.into()}).collect();
         let line = Line::new(&edit, id, 11.);
         (edit, line)
+    }
+
+    #[test]
+    fn chat_review_relink_preserves_original_parts_and_skips_inserted_footage() {
+        use crate::chat_lines::ChatLine;
+        let (_, mut line) = caption_fixture();
+        line.split();
+        let source = line.parts[0].id.clone();
+        let mut insert = line.parts[0].clone();
+        insert.path = "other.mp4".into();
+        line.parts.insert(1, insert);
+        let proof = serde_json::from_value(serde_json::json!({"sha256":vec![2u8;32],"bytes":71})).unwrap();
+        let mut reel = Reel { original: "source.mp4".into(), duration: 24., proof, parts: line.parts };
+        let rows = [5., 13.].map(|at| ChatLine::new(at, "Alex", "hello", None).unwrap());
+        let before = reel.chat_lines(&rows);
+        assert_eq!(before.iter().map(|m| m.at).collect::<Vec<_>>(), [2., 18.]);
+        reel.relocate_original("moved.mp4", &source);
+        let restored: Reel = serde_json::from_slice(&serde_json::to_vec(&reel).unwrap()).unwrap();
+        assert_eq!(restored.chat_lines(&rows), before);
+        assert_eq!(restored.original, "moved.mp4");
+        assert_eq!(restored.parts.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["moved.mp4", "other.mp4", "moved.mp4"]);
+    }
+
+    fn insert_other(e: &mut Edit, at: f64, seconds: f64) {
+        let id: SourceId = serde_json::from_value(serde_json::json!({
+            "sha256": vec![3u8; 32], "bytes": 61
+        })).unwrap();
+        let mut line = Line::new(e, id.clone(), at);
+        let mut insert = Part::from(e, id.clone());
+        insert.path = "insert.mp4".into();
+        insert.len = frame(seconds);
+        line.insert(vec![insert]);
+        apply_reel(e, line, id);
+    }
+
+    fn chat_splice(pick_before: bool) -> EditorUi {
+        let mut ed = super::super::responsive_editor_tests::test_editor();
+        ed.e = Edit::from_probe("source.mp4", (24., (320, 180), vec![])).0;
+        ed.e.mode = "frame".into();
+        ed.e.a = 2.;
+        ed.e.b = 22.;
+        let row = crate::chat_lines::ChatLine::new(10., "Guest", "Moment", None).unwrap();
+        if pick_before {
+            assert!(ed.add_line(row.clone()));
+        }
+        insert_other(&mut ed.e, 12., 5.);
+        if !pick_before {
+            let rows = ed.e.reel.as_ref().unwrap().chat_lines(&[row]);
+            assert_eq!(rows[0].at, 8.);
+            assert!(ed.add_line(rows[0].clone()));
+        }
+        ed
+    }
+
+    #[test]
+    fn chat_review_pick_before_or_after_insert_matches_every_preview_and_export_frame() {
+        for before in [true, false] {
+            let ed = chat_splice(before);
+            let edit: Edit = serde_json::from_slice(&serde_json::to_vec(&ed.e).unwrap()).unwrap();
+            if !before {
+                assert_eq!(edit.texts.len(), 1);
+                assert_eq!(edit.texts[0].length, Some(9.));
+            }
+            let schedules: Vec<_> = edit.texts.iter().map(|text| {
+                edit.chat_schedule(text.chat.as_ref().unwrap(), text.at).0
+            }).collect();
+            for f in 0..750 {
+                let shown = schedules.iter().any(|s| s.mask(f as f64 / 30.).is_some());
+                assert_eq!(shown, (240..300).contains(&f) || (450..510).contains(&f),
+                    "picked before {before}, frame {f}");
+            }
+            // Build the actual timed PNG list. No media file or decoder is needed.
+            let dir = crate::live::SessionDir::new("chat-splice").unwrap();
+            let (_, inputs, _) = edit.try_graph(&dir.0, &[]).unwrap();
+            let list = inputs.iter().find(|p| p.ends_with(".txt")).unwrap();
+            let data = std::fs::read_to_string(list).unwrap();
+            let durations: Vec<f64> = data.lines().filter_map(|s| s.strip_prefix("duration "))
+                .map(|s| s.parse::<f64>().unwrap()).collect();
+            assert_eq!(durations, [8., 2., 5., 2., 8.]);
+        }
+    }
+
+    #[test]
+    fn chat_review_second_splice_and_trim_keep_the_resumed_piece() {
+        let mut ed = chat_splice(false);
+        insert_other(&mut ed.e, 16., 1.);
+        ed.move_start(9.);
+        ed.e.ranges.push(crate::edit::Range {
+            t0: 0.5, t1: 1., cut: true, beep: 0., sound: Default::default(),
+        });
+        let schedules: Vec<_> = ed.e.texts.iter().map(|text| {
+            ed.e.chat_schedule(text.chat.as_ref().unwrap(), text.at).0
+        }).collect();
+        for f in 0..300 {
+            let shown = schedules.iter().any(|s| s.mask(f as f64 / 30.).is_some());
+            assert_eq!(shown, f < 15 || (165..195).contains(&f) || (225..255).contains(&f),
+                "frame {f}");
+        }
+    }
+
+    #[test]
+    fn chat_review_second_splice_does_not_subtract_deleted_original_frames_twice() {
+        let mut ed = super::super::responsive_editor_tests::test_editor();
+        let (mut edit, mut line) = caption_fixture();
+        edit.subs.clear();
+        // The source is trimmed to 3..19. Remove 11..12, then select
+        // a four-second line at 9. Its last second is still present.
+        line.split();
+        line.trim(true, frame(12.));
+        let id = line.parts[0].id.clone();
+        apply_reel(&mut edit, line, id);
+        ed.e = edit;
+        let row = crate::chat_lines::ChatLine::new(9., "Guest", "Moment", None).unwrap();
+        let rows = ed.e.reel.as_ref().unwrap().chat_lines(&[row]);
+        assert!(ed.add_line(rows[0].clone()));
+        for splice in [false, true] {
+            if splice {
+                insert_other(&mut ed.e, 12., 1.);
+            }
+            let text = &ed.e.texts[0];
+            let schedule = ed.e.chat_schedule(text.chat.as_ref().unwrap(), text.at).0;
+            assert_eq!(schedule.mask(6.), Some(1));
+            assert_eq!(schedule.mask(8.99), Some(1));
+            assert_eq!(schedule.mask(9.), None);
+        }
+    }
+
+    #[test]
+    fn chat_review_insert_preserves_sequence_delays_manual_rows_and_visibility_caps() {
+        let mut ed = chat_splice(false);
+        let mut manual = crate::chat_lines::ChatLine::new(17., "Me", "Manual", None).unwrap();
+        manual.manual = true;
+        assert!(ed.add_line(crate::chat_lines::ChatLine::new(16., "B", "Next", None).unwrap()));
+        assert!(ed.add_line(manual));
+        let text = &mut ed.e.texts[0];
+        let g = text.chat.as_mut().unwrap();
+        g.sequence = true;
+        g.entries[0].visible_for = Some(2.5);
+        assert_eq!([g.at(text.at, 0), g.at(text.at, 1), g.at(text.at, 2)], [8., 9.5, 11.]);
+        refresh_chat_lengths(&mut ed.e);
+        let text = &ed.e.texts[0];
+        let (schedule, encoded, _) = ed.e.chat_schedule(text.chat.as_ref().unwrap(), text.at);
+        assert_eq!(encoded, 7);
+        assert_eq!(schedule.mask(9.49), Some(1));
+        assert_eq!(schedule.mask(9.5), Some(3));
+        assert_eq!(schedule.mask(10.), None);
+        assert_eq!(schedule.mask(11.), Some(4));
+        assert_eq!(schedule.mask(14.99), Some(4));
+        assert_eq!(schedule.mask(15.), Some(3));
+        assert_eq!(schedule.mask(15.5), Some(2));
+        assert_eq!(schedule.mask(18.5), None);
+
+        // Trim into the inserted video and commit another edit. The manual
+        // row now comes first, before either original row resumes at 15.
+        ed.move_start(12.);
+        insert_other(&mut ed.e, 20., 1.);
+        let text = &ed.e.texts[0];
+        assert_eq!(text.at, 0.);
+        let group = text.chat.as_ref().unwrap();
+        assert!(group.entries[0].line.manual);
+        let schedule = ed.e.chat_schedule(group, text.at).0;
+        assert_eq!(schedule.mask(0.), Some(1));
+        assert_eq!(schedule.mask(3.), Some(6));
+        assert_eq!(schedule.mask(3.5), Some(4));
+    }
+
+    #[test]
+    fn chat_keeps_only_the_played_messages_in_duplicated_parts() {
+        use crate::chat_lines::{ChatGroup,ChatLine};
+        let (mut edit,mut line)=caption_fixture();
+        let mut layer:Text=serde_json::from_value(serde_json::json!({
+            "text":"Chat","font":"Arial","size":56.,"color":"#ffffff","x":0.5,"y":0.4
+        })).unwrap();
+        let mut group=ChatGroup::default();
+        for (at,msg) in [(2.,"before"),(10.,"kept")] {
+            group.push(&mut layer.at,at,ChatLine::new(at+edit.a,"Alex",msg,None).unwrap());
+        }
+        let source: Vec<_> = group.entries.iter().map(|e|e.line.clone()).collect();
+        layer.length=Some(group.length());
+        layer.chat=Some(group);
+        edit.texts=vec![layer];
+        edit.track_order=vec![VideoTrack::Text(0), VideoTrack::Subs];
+        line.split();
+        line.parts.remove(0);
+        line.parts.push(line.parts[0].clone());
+        remap(&mut edit,&line);
+        let reel=Reel {original:"source.mp4".into(),duration:24.,proof:line.parts[0].id.clone(),parts:line.parts};
+        let local = reel.chat_lines(&source);
+        assert_eq!(local.len(),2);
+        assert_eq!(edit.texts.len(),2);
+        for (i,t) in edit.texts.iter().enumerate(){
+            let g=t.chat.as_ref().unwrap();
+            assert_eq!(g.entries.len(),1);
+            let line=&g.entries[0].line;
+            assert_eq!(line.text,"kept");
+            assert_eq!(t.at,2.+8.*i as f64);
+            assert_eq!(line.at,t.at);
+            assert_eq!(line,&local[i]);
+            assert_eq!(t.length,Some(4.));
+            assert_eq!(g.schedule(t.at,16.,&|s|s).mask(t.at-0.01),None);
+        }
+        assert_eq!(edit.track_order,[VideoTrack::Text(0),VideoTrack::Text(1),VideoTrack::Subs]);
     }
 
     #[test]
@@ -998,6 +1304,30 @@ mod tests {
     }
 
     #[test]
+    fn caption_translation_draft_stamp_and_repeated_segments_preserve_the_chosen_pair() {
+        let (mut edit, mut line) = caption_fixture();
+        let original = super::super::draft_stamp(&edit, "");
+        edit.caption_language = "uk".into();
+        let language = super::super::draft_stamp(&edit, "");
+        assert_ne!(original, language);
+        edit.caption_mode = crate::edit::CaptionMode::Both;
+        let both = super::super::draft_stamp(&edit, "");
+        assert_ne!(language, both);
+        edit.subs[3].translation = Some(crate::subs::Translation {
+            source: "third".into(), text: "третій".into(), manual: true, language: "uk".into(),
+        });
+        assert_ne!(both, super::super::draft_stamp(&edit, ""));
+        line.split();
+        line.parts.push(line.parts[1].clone());
+        remap(&mut edit, &line);
+        for at in [9.5, 17.5] {
+            let cue = edit.sub_at(at).unwrap();
+            assert_eq!(edit.visible_caption(cue), "third\nтретій");
+            assert!(cue.translation.as_ref().unwrap().manual);
+        }
+    }
+
+    #[test]
     fn trimmed_reel_preserves_source_subtitles_when_second_half_is_duplicated() {
         let (mut edit, mut line) = caption_fixture();
         edit.ranges = vec![crate::edit::Range{ t0: 1.5, t1: 2., cut:true, beep:0., sound:Default::default() }];
@@ -1018,7 +1348,7 @@ mod tests {
     #[test]
     fn insertion_splits_a_crossing_caption_and_never_extends_it_over_new_footage() {
         let (mut edit, mut line) = caption_fixture();
-        edit.subs = vec![crate::subs::Phrase {speaker: 0, t0:9., t1:14., text:"a".into()}];
+        edit.subs = vec![crate::subs::Phrase {translation: None, speaker: 0, t0:9., t1:14., text:"a".into()}];
         let mut added = line.parts[0].clone();
         added.len = frame(7.);
         added.old = None;
@@ -1031,7 +1361,7 @@ mod tests {
     #[test]
     fn caption_times_follow_reordered_trimmed_sections_and_clip_at_edges() {
         let (mut edit, mut line) = caption_fixture();
-        edit.subs = vec![crate::subs::Phrase{speaker: 0, t0:2.,t1:4.,text:"left".into()},crate::subs::Phrase{speaker: 0, t0:17.,t1:22.,text:"right".into()}];
+        edit.subs = vec![crate::subs::Phrase{translation: None, speaker: 0, t0:2.,t1:4.,text:"left".into()},crate::subs::Phrase{translation: None, speaker: 0, t0:17.,t1:22.,text:"right".into()}];
         line.split();
         line.reorder(0);
         remap(&mut edit, &line);
@@ -1083,6 +1413,7 @@ mod tests {
     fn plate_styles_roundtrip_and_resize() {
         let mut e = Edit::default();
         let ph = Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.,
             t1: 2.,
@@ -1147,6 +1478,7 @@ mod tests {
         e.a = 0.;
         e.b = 2.;
         e.subs.push(Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.6,
             t1: 1.6,

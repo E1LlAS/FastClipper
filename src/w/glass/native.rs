@@ -272,6 +272,12 @@ impl GlassUi for Ui {
 }
 
 pub(crate) fn number(ui: &mut Ui, widget: impl egui::Widget) -> Response {
+    range_slider(ui, widget, 1.)
+}
+
+/// Keep native controls and position. Only paint the selected fraction
+/// before the thumb when previewing a time range.
+pub(crate) fn range_slider(ui:&mut Ui, widget:impl egui::Widget, fraction:f32) -> Response {
     let id = ui.layer_id();
     let start = ui.ctx().graphics(|g| g.get(id).map_or(0, |list| list.next_idx().0));
     let resp = ui.add(widget);
@@ -300,7 +306,7 @@ pub(crate) fn number(ui: &mut Ui, widget: impl egui::Widget) -> Response {
         parts
     });
     let glass = ui.ctx().data(|d| d.get_temp::<Pal>(scope()));
-    let marker = slider::paint(ui, &resp, &parts, glass.as_ref());
+    let marker = slider::paint(ui, &resp, &parts, glass.as_ref(), fraction);
     let Some(p) = glass.as_ref() else { return resp };
     // Slider returns the union of the rail and its adjacent DragValue.
     // Its ID belongs to the focused child. Only that child gets a ring.

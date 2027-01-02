@@ -1,4 +1,4 @@
-use crate::twitch::{UserInfo, R};
+use crate::twitch::{LiveChatEvent, UserInfo, R};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,7 +19,7 @@ pub fn is(login: &str) -> bool {
 
 /// Stored YouTube identifiers remain valid metadata, even in publishing builds.
 pub(crate) fn can_watch(login: &str) -> bool {
-    !cfg!(fc_creator) || !is(login)
+    (!cfg!(fc_creator) || !is(login)) && !crate::channel_filter::blocked(login)
 }
 
 pub(crate) fn import_disabled() -> &'static str {
@@ -53,7 +53,7 @@ fn handle(value: &str) -> bool {
     })
 }
 
-fn decode_path(value: &str) -> Option<String> {
+pub(crate) fn decode_path(value: &str) -> Option<String> {
     let mut bytes = value.bytes();
     let mut decoded = Vec::with_capacity(value.len());
     while let Some(c) = bytes.next() {
@@ -128,21 +128,56 @@ fn agent() -> ureq::Agent {
         .build().into()
 }
 
-fn get_page(agent: &ureq::Agent, url: &str) -> R<Option<String>> {
+// A change of UI language must never change how a live connection recovers.
+#[derive(Debug)]
+enum LiveError {
+    Temporary(String),
+    Terminal(String),
+}
+
+impl LiveError {
+    fn http(code: u16, detail: String) -> Self {
+        match code {
+            408 | 500 | 502..=504 => Self::Temporary(detail),
+            _ => Self::Terminal(detail),
+        }
+    }
+
+    fn read(error: ureq::Error, detail: &str) -> Self {
+        let interrupted = match error {
+            ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::BodyStalled => true,
+            ureq::Error::Json(e) => e.is_eof() || e.is_io(),
+            _ => false,
+        };
+        if interrupted { Self::Temporary(detail.into()) } else { Self::Terminal(detail.into()) }
+    }
+}
+
+impl From<LiveError> for String {
+    fn from(error: LiveError) -> Self {
+        match error {
+            LiveError::Temporary(detail) | LiveError::Terminal(detail) => detail,
+        }
+    }
+}
+
+type LiveResult<T> = Result<T, LiveError>;
+
+fn get_page(agent: &ureq::Agent, url: &str) -> LiveResult<Option<String>> {
     let mut response = agent.get(url).header("Accept-Language", "en-US,en;q=0.9").call()
-        .map_err(|_| crate::t("Не удалось подключиться к YouTube").to_string())?;
+        .map_err(|_| lost_connection())?;
     match response.status().as_u16() {
         200 => {
             let text = response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_string()
-                .map_err(|_| crate::t("Не удалось прочитать ответ YouTube").to_string())?;
+                .map_err(|e| LiveError::read(e, crate::t("Не удалось прочитать ответ YouTube")))?;
             if text.contains("action=\"https://consent.youtube.com/") {
-                return Err(crate::t("YouTube запросил подтверждение доступа в браузере").into());
+                return Err(LiveError::Terminal(crate::t("YouTube запросил подтверждение доступа в браузере").into()));
             }
             Ok(Some(text))
         }
         404 | 410 => Ok(None),
-        401 | 403 => Err(crate::t("Доступ к публичной странице YouTube отклонён").into()),
-        code => Err(crate::tf!("Запрос к YouTube завершился ошибкой ({code})")),
+        401 | 403 => Err(LiveError::Terminal(crate::t("Доступ к публичной странице YouTube отклонён").into())),
+        code => Err(LiveError::http(code, crate::tf!("Запрос к YouTube завершился ошибкой ({code})"))),
     }
 }
 
@@ -178,10 +213,17 @@ struct Status {
 }
 
 fn read_status(login: &str, page: &str) -> R<Option<Status>> {
+    crate::channel_filter::check(login)?;
     let player: Option<Value> = initial_json(page, "ytInitialPlayerResponse");
     let Some(player) = player else {
         if let Some(data) = initial_json(page, "ytInitialData")
             && let Some(name) = data.pointer("/metadata/channelMetadataRenderer/title").and_then(nonempty) {
+            let meta = &data["metadata"]["channelMetadataRenderer"];
+            let urls = meta["ownerUrls"].as_array().into_iter().flatten().filter_map(nonempty)
+                .chain(nonempty(&meta["vanityChannelUrl"]));
+            if crate::channel_filter::youtube_owner(urls, if login.starts_with("yt:@") { "" } else { name }) {
+                return Err(crate::channel_filter::message().into());
+            }
             return Ok(Some(Status {
                 user: UserInfo { login: login.into(), name: name.into(), ..Default::default() },
                 start: None,
@@ -211,9 +253,14 @@ fn read_status(login: &str, page: &str) -> R<Option<Status>> {
             || details["isLive"].as_bool() == Some(true)
             || (details["isLiveContent"].as_bool() == Some(true)
                 && broadcast["endTimestamp"].is_null() && hls.is_some()));
-    let name = nonempty(&details["author"])
-        .or_else(|| nonempty(&renderer["ownerChannelName"]))
-        .unwrap_or_else(|| slug(login));
+    let author = nonempty(&details["author"]).or_else(|| nonempty(&renderer["ownerChannelName"]));
+    let name = author.unwrap_or_else(|| slug(login));
+    if crate::channel_filter::youtube_owner(
+        nonempty(&renderer["ownerProfileUrl"]),
+        if login.starts_with("yt:@") { "" } else { author.unwrap_or_default() },
+    ) {
+        return Err(crate::channel_filter::message().into());
+    }
     let id = nonempty(&details["videoId"]).filter(|id| video_id(id)).unwrap_or_default();
 
     Ok(Some(Status {
@@ -232,11 +279,12 @@ fn read_status(login: &str, page: &str) -> R<Option<Status>> {
     }))
 }
 
-fn status(login: &str) -> R<Option<Status>> {
+fn status(login: &str) -> LiveResult<Option<Status>> {
     // All live reads, including HLS, the yt-dlp fallback and chat, start here.
-    if cfg!(fc_creator) { return Err(import_disabled().into()); }
+    if cfg!(fc_creator) { return Err(LiveError::Terminal(import_disabled().into())); }
     static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Status)>>> = LazyLock::new(Default::default);
-    let login = parse_login(login).ok_or(crate::t("Некорректная ссылка на канал или эфир YouTube"))?;
+    let login = parse_login(login).ok_or_else(|| LiveError::Terminal(crate::t("Некорректная ссылка на канал или эфир YouTube").into()))?;
+    crate::channel_filter::check(&login).map_err(LiveError::Terminal)?;
     {
         let cache = CACHE.lock().unwrap();
         if let Some((updated, value)) = cache.get(&login)
@@ -245,7 +293,12 @@ fn status(login: &str) -> R<Option<Status>> {
             }
     }
     let Some(page) = get_page(&agent(), &live_page(&login))? else { return Ok(None); };
-    let value = read_status(&login, &page)?;
+    let value = read_status(&login, &page).map_err(|why| {
+        if crate::channel_filter::is_error(&why) {
+            crate::channel_filter::remember_youtube_id(&login);
+        }
+        LiveError::Terminal(why)
+    })?;
     if let Some(value) = &value {
         let mut cache = CACHE.lock().unwrap();
         cache.retain(|_, (updated, _)| updated.elapsed() < STATUS_TTL);
@@ -362,6 +415,9 @@ fn ytdlp_streams(page: &str, max_h: u32) -> R<Option<Stream>> {
     let output = reader.join().map_err(|_| crate::t("Не удалось прочитать ответ yt-dlp"))?
         .map_err(|_| crate::t("Не удалось прочитать ответ yt-dlp"))?;
     let value: Value = serde_json::from_slice(&output).map_err(|_| crate::t("yt-dlp вернул неожиданный ответ"))?;
+    if crate::channel_filter::youtube_entry(&value) {
+        return Err(crate::channel_filter::message().into());
+    }
     Ok(choose_formats(&value, max_h))
 }
 
@@ -440,7 +496,7 @@ fn chat_cursor(renderer: &Value) -> Option<(&str, u64)> {
     })
 }
 
-fn chat_message(action: &Value) -> Option<(&str, &str, String, bool)> {
+fn chat_message(action: &Value) -> Option<(&str, LiveChatEvent)> {
     let item = action.pointer("/addChatItemAction/item")?;
     let row = item.get("liveChatTextMessageRenderer")
         .or_else(|| item.get("liveChatPaidMessageRenderer"))
@@ -456,7 +512,13 @@ fn chat_message(action: &Value) -> Option<(&str, &str, String, bool)> {
         matches!(badge.pointer("/liveChatAuthorBadgeRenderer/icon/iconType").and_then(Value::as_str),
             Some("MODERATOR"|"OWNER"))
     }));
-    (!message.trim().is_empty()).then_some((id, author, message, moderator))
+    let name = nonempty(&row["authorName"]["simpleText"])
+        .or_else(||row.pointer("/authorName/runs/0/text").and_then(nonempty)).unwrap_or_default();
+    let stamp = &row["timestampUsec"];
+    let sent_ms = stamp.as_i64().or_else(||stamp.as_str()?.parse::<i64>().ok()).map(|time|time / 1000);
+    (!message.trim().is_empty()).then_some((id, LiveChatEvent {
+        author:author.into(), name:name.into(), text:message, moderator, color:None, sent_ms,
+    }))
 }
 
 fn wait_chat(stop: &AtomicBool, millis: u64) {
@@ -468,72 +530,137 @@ fn wait_chat(stop: &AtomicBool, millis: u64) {
     }
 }
 
-pub fn public_chat(login: &str, stop: &AtomicBool, on_message: impl Fn(&str, &str, bool)) -> R<()> {
+fn lost_connection() -> LiveError {
+    LiveError::Temporary(crate::t("Не удалось подключиться к YouTube").into())
+}
+
+fn lost_chat() -> LiveError {
+    LiveError::Temporary(crate::t("Потеряно соединение с чатом YouTube").into())
+}
+
+fn chat_status_error(code: u16) -> LiveError {
+    if matches!(code, 401 | 403) {
+        return LiveError::Terminal(crate::t("Доступ к публичному чату YouTube отклонён").into());
+    }
+    LiveError::http(code, crate::tf!("Запрос к чату YouTube завершился ошибкой ({code})"))
+}
+
+fn public_chat(login: &str, stop: &AtomicBool, online: &AtomicBool, on_message: impl Fn(LiveChatEvent)) -> LiveResult<()> {
     if stop.load(Ordering::Relaxed) { return Ok(()); }
     let Some(status) = status(login)? else { return Ok(()); };
     if !status.user.live || !video_id(&status.user.id) || stop.load(Ordering::Relaxed) { return Ok(()); }
     let agent = agent();
     let Some(page) = get_page(&agent, &format!("{HOME}/live_chat?v={}&hl=en", status.user.id))?
     else { return Ok(()); };
-    let Some((mut token, context, key)) = initial_chat(&page)? else { return Ok(()); };
+    let Some((token, context, key)) = initial_chat(&page).map_err(LiveError::Terminal)? else { return Ok(()); };
     let mut endpoint = format!("{HOME}/youtubei/v1/live_chat/get_live_chat?prettyPrint=false");
     if let Some(key) = key.filter(|value| id_chars(value)) {
         endpoint.push_str("&key=");
         endpoint.push_str(&key);
     }
 
+    chat_pages(stop, online, token, |cursor| {
+        let mut response = agent.post(&endpoint)
+            .header("Origin", HOME)
+            .send_json(json!({"context": &context, "continuation": cursor}))
+            .map_err(|_| lost_chat())?;
+        match response.status().as_u16() {
+            200 => {}
+            404 | 410 => return Ok(None),
+            code => return Err(chat_status_error(code)),
+        }
+        response.body_mut().read_json::<Value>().map(Some)
+            .map_err(|e| LiveError::read(e, crate::t("YouTube вернул неожиданный ответ чата")))
+    }, wait_chat, on_message)
+}
+
+fn chat_pages(
+    stop: &AtomicBool,
+    online: &AtomicBool,
+    mut token: String,
+    mut request: impl FnMut(&str) -> LiveResult<Option<Value>>,
+    mut wait: impl FnMut(&AtomicBool, u64),
+    on_message: impl Fn(LiveChatEvent),
+) -> LiveResult<()> {
     let mut seen = HashSet::new();
     let mut order = VecDeque::new();
     let mut skip_history = true;
-    while !stop.load(Ordering::Relaxed) {
-        let mut response = agent.post(&endpoint)
-            .header("Origin", HOME)
-            .send_json(json!({"context": &context, "continuation": &token}))
-            .map_err(|_| crate::t("Потеряно соединение с чатом YouTube").to_string())?;
-        match response.status().as_u16() {
-            200 => {}
-            404 | 410 => return Ok(()),
-            401 | 403 => return Err(crate::t("Доступ к публичному чату YouTube отклонён").into()),
-            code => return Err(crate::tf!("Запрос к чату YouTube завершился ошибкой ({code})")),
-        }
-        let data = response.body_mut().read_json::<Value>()
-            .map_err(|_| crate::t("YouTube вернул неожиданный ответ чата").to_string())?;
-        let Some(chat) = data.pointer("/continuationContents/liveChatContinuation") else {
-            if let Some(error) = data.get("error") {
-                return Err(crate::tf!("YouTube сообщил об ошибке чата ({})", error["code"].as_u64().unwrap_or_default()));
-            }
-            return Ok(());
+    let result = 'pages: loop {
+        if stop.load(Ordering::Relaxed) { break Ok(()); }
+        let data = match chat_page(stop, || request(&token), |flag, millis| {
+            online.store(false, Ordering::Release);
+            wait(flag, millis);
+        }) {
+            Ok(Some(data)) => data,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
         };
+        let Some(chat) = data.pointer("/continuationContents/liveChatContinuation") else {
+            break Ok(());
+        };
+        // A valid continuation proves a live connection even on a quiet page.
+        let continuation = chat_cursor(chat);
+        online.store(continuation.is_some(), Ordering::Release);
         if let Some(actions) = chat["actions"].as_array() {
-            for (id, author, message, moderator) in actions.iter().filter_map(chat_message) {
-                if stop.load(Ordering::Relaxed) { return Ok(()); }
+            for (id, msg) in actions.iter().filter_map(chat_message) {
+                if stop.load(Ordering::Relaxed) { break 'pages Ok(()); }
                 if !seen.insert(id.to_string()) { continue; }
                 order.push_back(id.to_string());
-                if !skip_history { on_message(author, &message, moderator); }
+                if !skip_history { on_message(msg); }
                 if order.len() > 2_048
                     && let Some(old) = order.pop_front() { seen.remove(&old); }
             }
         }
         skip_history = false;
-        let Some((next, timeout)) = chat_cursor(chat) else { return Ok(()); };
+        let Some((next, timeout)) = continuation else { break Ok(()); };
         token = next.to_string();
-        wait_chat(stop, timeout);
-    }
-    Ok(())
+        wait(stop, timeout);
+    };
+    online.store(false, Ordering::Release);
+    result
 }
 
-pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str, &str, bool) + Send + 'static) {
+// Keep the cursor and the set of already seen messages through a short outage.
+// Only re-open the chat from scratch if the same request fails again.
+fn chat_page(
+    stop: &AtomicBool,
+    mut request: impl FnMut() -> LiveResult<Option<Value>>,
+    wait: impl FnOnce(&AtomicBool, u64),
+) -> LiveResult<Option<Value>> {
+    // YouTube can return a temporary error inside a successful HTTP response.
+    let mut fetch = || {
+        let data = request()?;
+        if let Some(error) = data.as_ref().and_then(|page| page.get("error")) {
+            let code = error["code"].as_u64().unwrap_or_default();
+            return Err(LiveError::http(u16::try_from(code).unwrap_or_default(),
+                crate::tf!("YouTube сообщил об ошибке чата ({})", code)));
+        }
+        Ok(data)
+    };
+    match fetch() {
+        Err(LiveError::Temporary(_)) => {
+            wait(stop, 5_000);
+            if stop.load(Ordering::Relaxed) { Ok(None) } else { fetch() }
+        }
+        result => result,
+    }
+}
+
+fn run_chat(stop: &AtomicBool, mut session: impl FnMut() -> LiveResult<()>, mut wait: impl FnMut(&AtomicBool, u64)) {
+    while !stop.load(Ordering::Relaxed) {
+        match session() {
+            Err(LiveError::Temporary(_)) => wait(stop, 5_000),
+            _ => break,
+        }
+    }
+}
+
+pub(crate) fn live_chat(login: String, stop: Arc<AtomicBool>, online: Arc<AtomicBool>,
+    on_message: impl Fn(LiveChatEvent) + Send + 'static) {
+    online.store(false, Ordering::Release);
     if cfg!(fc_creator) { return; }
     std::thread::spawn(move || {
-        // A temporary network error shouldn't disable chat for the remainder of an active stream.
-        // Leave the loop after normal completion or an access restriction.
-        while !stop.load(Ordering::Relaxed) {
-            match public_chat(&login, &stop, &on_message) {
-                Err(error) if error == "Потеряно соединение с чатом YouTube"
-                    || error == "Не удалось подключиться к YouTube" => wait_chat(&stop, 5_000),
-                _ => break,
-            }
-        }
+        run_chat(&stop, || public_chat(&login, &stop, &online, &on_message), wait_chat);
     });
 }
 
@@ -564,6 +691,118 @@ mod tests {
 
     const ID: &str = "AbCd0123456";
 
+    fn chat_reply(ids: &[&str]) -> Value {
+        let actions = ids.iter().map(|id| json!({"addChatItemAction":{"item":{
+            "liveChatTextMessageRenderer":{"id":id, "message":{"runs":[{"text":"test"}]}}
+        }}})).collect::<Vec<_>>();
+        json!({"continuationContents":{"liveChatContinuation":{
+            "actions": actions,
+            "continuations": [{"timedContinuationData":{"continuation":"next", "timeoutMs":1200}}]
+        }}})
+    }
+
+    #[test]
+    fn youtube_chat_quiet_page_connects_until_stopped_without_inventing_messages() {
+        let stop = AtomicBool::new(false);
+        let online = AtomicBool::new(false);
+        let mut connected = false;
+        let result = chat_pages(&stop, &online, "start".into(), |_| Ok(Some(chat_reply(&[]))),
+            |stop, _| {
+                connected = online.load(Ordering::Acquire);
+                stop.store(true, Ordering::Release);
+            }, |_| panic!("empty page produced a message"));
+        assert!(result.is_ok());
+        assert!(connected, "a valid continuation proves a connection even when chat is quiet");
+        assert!(!online.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn youtube_chat_json_503_retries_the_cursor_and_keeps_only_new_replies() {
+        let stop = AtomicBool::new(false);
+        let online = AtomicBool::new(false);
+        let mut replies = [
+            chat_reply(&["history"]),
+            json!({"error":{"code":503}}),
+            chat_reply(&["history", "new", "new"]),
+        ].into_iter();
+        let mut requests = 0;
+        let mut retries = 0;
+        let delivered = std::cell::Cell::new(0);
+        let result = chat_pages(&stop, &online, "start".into(), |cursor| {
+            assert!(cursor == if requests == 0 { "start" } else { "next" });
+            requests += 1;
+            Ok(replies.next())
+        }, |_, ms| {
+            if ms == 5_000 {
+                retries += 1;
+                assert!(!online.load(Ordering::Acquire));
+            }
+        }, |_| delivered.set(delivered.get() + 1));
+        assert!(result.is_ok(), "temporary JSON errors should retry before reopening chat");
+        assert_eq!((retries, delivered.get()), (1, 1));
+        assert!(!online.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn interrupted_chat_keeps_the_same_page_through_a_truncated_response() {
+        let stop = AtomicBool::new(false);
+        let error = serde_json::from_slice::<Value>(br#"{"continuationContents":"#).unwrap_err();
+        let page = json!({"continuationContents":{"liveChatContinuation":{"actions":[]}}});
+        let mut replies = [
+            Err(LiveError::read(ureq::Error::Json(error), "short body")),
+            Ok(Some(page.clone())),
+        ].into_iter();
+        let data = chat_page(&stop, || replies.next().unwrap(), |_, ms| assert_eq!(ms, 5_000));
+        assert_eq!(data.unwrap(), Some(page));
+        assert!(replies.next().is_none());
+        let denied = chat_page(&stop, || Err(chat_status_error(403)), |_, _| panic!());
+        assert!(matches!(denied, Err(LiveError::Terminal(_))));
+        let mut tries = 0;
+        let cancelled = chat_page(&stop, || {
+            tries += 1;
+            Err(lost_chat())
+        }, |stop, _| stop.store(true, Ordering::Relaxed));
+        assert_eq!(cancelled.unwrap(), None);
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn interrupted_chat_reconnects_in_both_languages() {
+        use crate::i18n::{self, Language};
+        for language in [Language::Ru, Language::En] {
+            i18n::set(language);
+            let stop = AtomicBool::new(false);
+            let mut replies = [Err(lost_connection()), Err(lost_chat()), Ok(())].into_iter();
+            let mut attempts = 0;
+            let mut waits = vec![];
+            run_chat(&stop, || {
+                attempts += 1;
+                replies.next().unwrap()
+            }, |_, millis| waits.push(millis));
+            assert_eq!(attempts, 3, "{language:?}");
+            assert_eq!(waits, [5000, 5000]);
+        }
+        i18n::set(Language::Ru);
+    }
+
+    #[test]
+    fn interrupted_chat_retries_service_failure_but_respects_stop_denial_and_rate_limit() {
+        for (code, expected) in [(403, 0), (429, 0), (503, 1), (504, 1)] {
+            let stop = AtomicBool::new(false);
+            let mut waits = 0;
+            let mut calls = 0;
+            run_chat(&stop, || {
+                calls += 1;
+                assert_eq!(calls, 1);
+                Err(chat_status_error(code))
+            }, |flag, _| {
+                waits += 1;
+                flag.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(waits, expected, "HTTP {code}");
+        }
+    }
+
     #[cfg(fc_creator)]
     #[test]
     fn creator_blocks_all_live_entry_points_and_preserves_channel_ids() {
@@ -574,7 +813,7 @@ mod tests {
         assert_eq!(user_info(login).unwrap_err(), import_disabled());
         assert_eq!(stream_start(login).unwrap_err(), import_disabled());
         assert_eq!(live_urls(login, 720).unwrap_err(), import_disabled());
-        assert_eq!(public_chat(login, &AtomicBool::new(false), |_, _, _| panic!()).unwrap_err(), import_disabled());
+        assert_eq!(String::from(public_chat(login, &AtomicBool::new(false), &AtomicBool::new(false), |_| panic!()).unwrap_err()), import_disabled());
     }
 
     #[cfg(not(fc_creator))]
@@ -625,6 +864,26 @@ mod tests {
     }
 
     #[test]
+    fn blocklist_resolves_stream_owner_from_live_and_offline_metadata() {
+        let key = "yt:E1aFake_001";
+        let live = json!({
+            "playabilityStatus":{"status":"OK"}, "videoDetails":{"author":"Other","title":"Test","isLive":true},
+            "microformat":{"playerMicroformatRenderer":{"ownerProfileUrl":"https://www.youtube.com/@ENZzai"}}
+        });
+        let page = format!("<script>var ytInitialPlayerResponse = {live};</script>");
+        assert_eq!(read_status(key, &page).err().as_deref(), Some(crate::channel_filter::message()));
+        let offline = json!({"metadata":{"channelMetadataRenderer":{
+            "title":"Other","ownerUrls":["https://youtube.com/user/Whylollycry"]
+        }}});
+        let page = format!("<script>var ytInitialData = {offline};</script>");
+        assert_eq!(read_status(key, &page).err().as_deref(), Some(crate::channel_filter::message()));
+        crate::channel_filter::remember_youtube_id(key);
+        assert!(!can_watch(key));
+        assert!(!crate::channel_filter::blocked("yt:e1aFake_001"));
+        assert!(!crate::channel_filter::blocked("yt:@E1aFake_001"));
+    }
+
+    #[test]
     fn extracts_live_start_and_does_not_count_completed_or_upcoming_as_live() {
         let mut player = json!({
             "playabilityStatus": {"status": "OK"},
@@ -669,13 +928,16 @@ https://test.googlevideo.com/720.m3u8
     #[test]
     fn chat_reads_only_message_text_and_stops_without_a_cursor() {
         let action = json!({"addChatItemAction": {"item": {"liveChatTextMessageRenderer": {
-            "id": "message-1", "authorName": {"simpleText": "secret username"},
+            "id": "message-1", "authorName": {"simpleText": "Public nick"}, "timestampUsec": "1700000000123456",
             "message": {"runs": [{"text": "клип"}, {"emoji": {"shortcuts": ["🥳"]}}]}
         }}}});
-        assert_eq!(chat_message(&action), Some(("message-1", "", "клип🥳".into(),false)));
+        assert_eq!(chat_message(&action), Some(("message-1", LiveChatEvent {
+            name:"Public nick".into(), text:"клип🥳".into(), sent_ms:Some(1700000000123), ..Default::default()
+        })));
         let mut identified = action.clone();
         identified["addChatItemAction"]["item"]["liveChatTextMessageRenderer"]["authorExternalChannelId"] = json!("UC122");
-        assert_eq!(chat_message(&identified).unwrap().1, "UC122");
+        let (_, msg) = chat_message(&identified).unwrap();
+        assert_eq!((msg.author.as_str(),msg.name.as_str()), ("UC122","Public nick"));
         assert!(chat_cursor(&json!({"actions": [action]})).is_none());
         assert_eq!(chat_cursor(&json!({ "continuations": [{
             "timedContinuationData": {"continuation": "next", "timeoutMs": 50000}

@@ -251,7 +251,7 @@ impl App {
             }
         };
         let library = mode == 0;
-        let key = Id::unique("show_clip_import_url");
+        let key = Id::unique(link_input::CLIP_PANEL);
         let mut show_link =
             self.focus_clip_link || ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
         if gallery {
@@ -307,7 +307,7 @@ impl App {
                         let collect = self.cfg(|c| {
                             c.streamers
                                 .iter()
-                                .filter(|s| !crate::youtube_live::is(&s.login))
+                                .filter(|s| crate::twitch::has_catalog(&s.login))
                                 .count()
                         });
                         let viewer_clips = collect > 1
@@ -739,7 +739,7 @@ impl App {
     }
 
     fn recordings_header(&mut self, ui: &mut Ui, p: &Pal, logins: &[String]) -> bool {
-        let key = Id::unique("show_recording_import_url");
+        let key = Id::unique(link_input::RECORDING_PANEL);
         let mut focus = false;
         let mut show = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
         if let Some((link, target)) = pasted_url(ui, link_input::target) {
@@ -906,9 +906,6 @@ impl App {
                 }
                 if add_streamer.clicked() {
                     self.desk.focus = true;
-                    if streamers_use_overlay(ui.ctx().content_rect().width()) {
-                        self.compact_streamers_open = true;
-                    }
                     ui.ctx().request_repaint();
                 }
             } else if self.vods_failed && w::button(ui, p, "Повторить", Kind::Soft).clicked() {
@@ -920,7 +917,7 @@ impl App {
                     .on_hover_text(crate::t("Открыть поиск по названию во вкладке «Видео»"))
                     .clicked()
             {
-                self.go_tab(VIDEO_TAB, self.now());
+                self.open_video_source(false, self.now());
             }
         });
     }
@@ -929,7 +926,7 @@ impl App {
         let logins = self.cfg(|c| {
             c.streamers
                 .iter()
-                .filter(|s| !crate::youtube_live::is(&s.login))
+                .filter(|s| crate::twitch::has_catalog(&s.login))
                 .map(|s| s.login.clone())
                 .collect::<Vec<_>>()
         });

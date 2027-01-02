@@ -128,10 +128,7 @@ impl Clip {
         } else if self.rest.get("viewer_mark").and_then(|v| v.as_bool()) == Some(true) {
             saved.push(t("Зрители отметили этот момент в чате.").to_owned());
         }
-        if let Some(trigger) = self
-            .rest
-            .get("moment_trigger")
-            .and_then(|v| v.as_str())
+        if let Some(trigger) = self.moment_trigger()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {

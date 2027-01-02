@@ -94,7 +94,9 @@ impl App {
         });
         if cfg.neural_enabled {
             let info = if !active {
-                crate::t("Оценка заработает после установки модели. Подходят клипы до 3 минут.")
+                crate::t("Для перевода достаточно установить Qwen. Оценивать можно клипы до 3 минут.")
+            } else if !cfg.rate_clips {
+                crate::t("Перевод субтитров в редакторе работает и без оценки клипов.")
             } else if crate::subs::available_model().is_some() {
                 crate::t("Кадры и речь · после сохранения клипа до 3 минут · на этом ПК")
             } else {

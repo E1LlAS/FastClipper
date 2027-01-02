@@ -2,6 +2,7 @@
 //! Only synthetic clips are opened. The recording action opens a local
 //! options dialog. The test stops there, before any transfer or analysis.
 use super::S;
+mod subtitles;
 use egui::{Context, Id, Rect};
 
 fn scene() -> &'static str {
@@ -21,7 +22,10 @@ pub(super) fn plan() -> Option<&'static [S]> {
         "links" => Some(LINKS),
         "projects" => Some(PROJECTS),
         "rating" => Some(RATING),
+        "replay" => Some(super::replay::PLAN),
+        "chat" => Some(super::replay::CHAT),
         "transfer" => Some(TRANSFER),
+        "subtitles" => Some(subtitles::PLAN),
         _ => None,
     }
 }
@@ -43,10 +47,23 @@ pub(crate) fn track(ctx: &Context, label: &str, rect: Rect) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(key), rect.center()));
         return;
     }
+    if label == "ux-auto-clips" && std::env::var_os("FC_TEST_START").is_some() {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(label), rect.center()));
+        return;
+    }
     if scene().is_empty() {
         return;
     }
+    if matches!(scene(),"replay" | "chat") && (label.starts_with("ux-live-") || label.starts_with("ux-chat-") || label.starts_with("ux-watch-") || label=="ux-preview-volume") {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(label), rect.center()));
+        return;
+    }
     let key = match label {
+        "Скачать Whisper" | "Download Whisper" if scene()=="subtitles" => "ux-whisper",
+        "Отмена" | "Cancel" if scene()=="subtitles" => "ux-cancel",
+        "Перевести…" | "Translate…" if scene()=="subtitles" => "ux-translate",
+        "Перевести" | "Translate" | "Настроить Qwen" | "Set up Qwen" if scene()=="subtitles" => "ux-translate-start",
+        "Открыть клип" | "Open clip" if matches!(scene(),"replay" | "chat") => "ux-live-open-saved",
         "Свернуть панель стримеров" => "ux-collapse",
         "Свернуть" if scene() == "transfer" => "ux-meter-collapse",
         "Развернуть" if scene() == "transfer" => "ux-meter-expand",

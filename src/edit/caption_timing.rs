@@ -32,6 +32,13 @@ impl Edit {
             .max_by(|&a, &b| self.caption_priority(a, b))
     }
 
+    pub(super) fn output_caption_runs(&self) -> Vec<Run> {
+        let total = self.span() - self.cut_total() + self.stop_total();
+        let frames = (total * FPS).round().max(1.) as i64;
+        let pauses = self.mapped_pauses();
+        self.caption_runs(total, frames, &|t| self.mapped_with(t, &pauses))
+    }
+
     /// Time on the composed layer clock, before the final playback speed.
     /// Use the same winning cue and animation age as the exported subtitle strip.
     pub(crate) fn caption_preview_layer_time(&self) -> Option<f64> {
@@ -121,7 +128,7 @@ mod tests {
     use std::path::Path;
 
     fn cue(t0: f64, t1: f64, text: &str) -> Phrase {
-        Phrase { speaker: 0, t0, t1, text: text.into() }
+        Phrase { translation: None, speaker: 0, t0, t1, text: text.into() }
     }
 
     fn spans(edit: &Edit) -> Vec<(i64, i64, usize)> {

@@ -33,6 +33,7 @@ mod playback;
 mod source_view;
 mod speech;
 mod captions;
+mod chat;
 mod media;
 mod tools;
 mod output;
@@ -56,6 +57,7 @@ mod track_selection;
 mod camera_motion;
 mod speech_trim;
 mod speaker_colors;
+mod translation;
 mod subtitle_panel;
 mod caption_rows;
 mod scenes;
@@ -71,9 +73,13 @@ struct TimelineTools {
     open: Option<TimelineGroup>,
     restore: Option<TimelineGroup>,
     keys: [Option<egui::Id>; 6],
+    clicked_item: bool,
 }
 
-const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео", "Картинка", "Размытие"];
+const TOOLS: &[&str] = &["Рамки", "Надписи", "Субтитры", "Медиа", "Фоновое видео", "Картинка", "Размытие", "Чат"];
+const CHAT_TOOL: usize = 7;
+// Keep saved tool identifiers stable, but group text and chat in the toolbar.
+const TOOL_ORDER: [usize; TOOLS.len()] = [0, 1, 2, CHAT_TOOL, 3, 4, 5, BLUR_TOOL];
 const BLUR_TOOL: usize = 6;
 /// Ширина колонки подписей в панелях инструментов: поля встают ровно друг под другом.
 const TOOL_LABEL: f32 = 92.0;
@@ -351,6 +357,26 @@ struct Draft {
     sub_per: usize,
 }
 
+const CLEAN_PROJECT_PREFIX: &str = "local-project-clean-";
+
+pub(crate) fn new_clean_project_id() -> String {
+    format!("{CLEAN_PROJECT_PREFIX}{:032x}", rand::random::<u128>())
+}
+
+impl Draft {
+    fn opened_baseline(&self) -> String {
+        // Legacy batch copies and clean forks shared the same ID format and
+        // metadata. Preserve ambiguous saved projects even if their current
+        // edits differ from the original baseline. New clean forks opt out.
+        if self.recording.as_ref().is_some_and(|clip| {
+            clip.id.starts_with("local-project-") && !clip.id.starts_with(CLEAN_PROJECT_PREFIX)
+        }) {
+            return String::new();
+        }
+        self.baseline.clone()
+    }
+}
+
 struct DraftBackoff {
     reason: String,
     failures: u8,
@@ -366,6 +392,25 @@ impl DraftBackoff {
 
 fn draft_path(id: &str) -> PathBuf {
     store::app_dir().join("drafts").join(format!("{}.json", store::safe_name(id)))
+}
+
+#[cfg(test)]
+fn isolated_draft_test() -> Option<PathBuf> {
+    const CHILD: &str = "FC_ISOLATED_DRAFT_TEST";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        assert_eq!(store::app_dir(), dir.join("profile"));
+        return Some(dir);
+    }
+    let dir = crate::export_queue::testkit::temporary();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+        .env(CHILD, &dir.0)
+        .env("FC_PROFILE_DIR", dir.0.join("profile"))
+        .env("FC_TEST", &dir.0)
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    None
 }
 
 fn draft_stamp(e: &Edit, desc: &str) -> String {
@@ -456,6 +501,7 @@ pub struct EditorUi {
     motion_job: Option<camera_motion::MotionJob>,
     trim_job: Option<speech_trim::TrimJob>,
     speaker_job: Option<speaker_colors::Job>,
+    translation: translation::State,
     speaker_note: String,
     /// найденные раскладки по файлам: повторное открытие клипа не ищет заново
     opened_horizontal: bool,
@@ -518,6 +564,7 @@ pub struct EditorUi {
     div_off: f32,
     /// измеренная высота всего, что стоит под «Что получится»: по ней считается высота результата
     desc: String,
+    chat: chat::Panel,
     text_input: String,
     text_font: String,
     text_color: usize,
@@ -592,6 +639,7 @@ pub struct EditorUi {
     beep_sound: Sound,
     batch: Option<batch::Batch>,
     export_check: Option<crate::export_queue::Preflight>,
+    active_exports: Vec<output::SubmittedExport>,
     pending_exports: Vec<(String,String,crate::export_queue::Ticket)>,
     exporting: Option<Arc<crate::export_progress::Progress>>,
     export_error: Option<ExportProblem>,
@@ -777,6 +825,9 @@ fn stamp(e: &Edit) -> String {
     if !e.markers.is_empty() {stamp.push_str(&format!("/markers/{:?}", e.markers));}
     if e.mask_subtitles {stamp.push_str("/mask-subtitles");}
     if e.speaker_colors {stamp.push_str("/speaker-colors");}
+    if !e.caption_language.is_empty() || e.caption_mode != edit::CaptionMode::Original {
+        stamp.push_str(&format!("/caption-translation/{:?}/{:?}", e.caption_language, e.caption_mode));
+    }
     if !e.caption_marks.is_empty() {stamp.push_str(&format!("/caption-marks/{:?}",e.caption_marks));}
     if !e.studio.empty(){stamp.push_str(&format!("/studio/{:016x}",e.studio.fingerprint(false)));}
     if e.output!=Default::default(){stamp.push_str(&format!("/output/{:?}",e.output));}
@@ -938,6 +989,7 @@ impl EditorUi {
             motion_job: None,
             trim_job: None,
             speaker_job: None,
+            translation: Default::default(),
             speaker_note: String::new(),
             opened_horizontal: false,
             cam_cache: HashMap::new(),
@@ -990,6 +1042,7 @@ impl EditorUi {
             scene_drag: None,
             div_off: 0.0,
             desc: String::new(),
+            chat: Default::default(),
             text_input: String::new(),
             text_font: font,
             text_color: 0,
@@ -1045,6 +1098,7 @@ impl EditorUi {
             beep_sound: Sound::default(),
             batch: None,
             export_check: None,
+            active_exports: Vec::new(),
             pending_exports: Vec::new(),
             exporting: None,
             export_error: None,
@@ -1257,6 +1311,16 @@ impl EditorUi {
     /// Выбирает надпись: её текст и вид встают в поля инструмента «Надписи».
     fn select_text(&mut self, i: usize) {
         let Some(t) = self.e.texts.get(i) else { return };
+        if t.chat.is_some() {
+            self.chat.new_group = false;
+            self.e.layer = Some(Layer::Text(i));
+            self.time_sel = None;
+            self.tool = CHAT_TOOL;
+            self.output_options = false;
+            self.tracks_sidebar_tab = 0;
+            self.show_tool_monitor(1);
+            return;
+        }
         self.text_input = t.text.clone();
         self.text_font = t.font.clone();
         self.text_size = t.size;
@@ -1392,22 +1456,28 @@ impl EditorUi {
         self.rechunk_words(true);
     }
 
-    fn rechunk_words(&mut self,keep_voices:bool) {
-        let words=self.verified_words();
+    fn grouped_words(&self, keep_voices: bool) -> Option<Vec<Phrase>> {
+        let words = self.verified_words();
         if words.is_empty() {
-            return;
+            return None;
         }
-        let known=if keep_voices { self.e.subs.as_slice() } else { &[] };
-        self.e.subs = subs::chunk_with_voices(words, self.sub_per + 1,known);
-        self.speaker_job=None;
-        self.speaker_note.clear();
+        let known = if keep_voices { self.e.subs.as_slice() } else { &[] };
+        let mut next = subs::chunk_with_voices(words, self.sub_per + 1, known);
         // фраза не висит дольше самого ролика: последней добавляется полсекунды показа, и она выходила за конец
         let end = self.e.dur;
         if end > 0.5 {
-            for ph in self.e.subs.iter_mut() {
+            for ph in &mut next {
                 ph.t1 = ph.t1.min(end).max(ph.t0 + 0.1);
             }
         }
+        Some(next)
+    }
+
+    fn rechunk_words(&mut self, keep_voices: bool) {
+        let Some(next) = self.grouped_words(keep_voices) else { return };
+        self.speaker_job = None;
+        self.speaker_note.clear();
+        self.replace_recognized_captions(next);
         self.sub_sel = None;
         self.sub_note = (crate::tf!("Готово: {} фраз.", self.e.subs.len()), false);
     }
@@ -1468,7 +1538,15 @@ impl EditorUi {
         if t==0 {self.e.layer=None;}
         self.time_sel = None;
         self.blur_drag = None;
-        if t == BLUR_TOOL && self.tracks_expanded { self.tracks_preview = 1; }
+        if t == CHAT_TOOL {
+            self.show_tool_monitor(1);
+            let selected = self.chat_layer().or_else(|| self.nearest_chat_layer());
+            self.e.layer = selected.map(Layer::Text);
+            self.chat.new_group = false;
+        } else if t == 1 && self.chat_layer().is_some() {
+            self.e.layer = None;
+        }
+        if matches!(t, BLUR_TOOL | CHAT_TOOL) && self.tracks_expanded { self.tracks_preview = 1; }
         self.tool=t;
     }
 

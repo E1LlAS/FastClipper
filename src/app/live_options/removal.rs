@@ -8,14 +8,16 @@ fn remove(rows: &mut Vec<Streamer>, owner: &str, selected: &[String]) -> Option<
     if !selected.iter().any(|id| id == owner) {
         return Some(owner.to_owned());
     }
-    let next = rows.iter_mut().find(|r| r.linked_to.as_deref() == Some(owner))?;
+    let next = rows.iter_mut()
+        .filter(|r| r.linked_to.as_deref() == Some(owner))
+        .min_by_key(|r| !crate::youtube_live::can_watch(&r.login))?;
     next.linked_to = None;
     next.live = settings;
     let key = next.login.clone();
     for row in rows.iter_mut().filter(|r| r.linked_to.as_deref() == Some(owner)) {
         row.linked_to = Some(key.clone());
     }
-    Some(key)
+    (!crate::channel_filter::blocked(&key)).then_some(key)
 }
 
 impl App {
@@ -92,6 +94,22 @@ impl App {
         } else if !cancel && !modal.should_close() {
             self.remove_group = Some((owner, selected));
         }
+    }
+}
+
+#[test]
+fn blocklist_never_promotes_a_hidden_channel_over_a_visible_one() {
+    let mut rows = vec![
+        Streamer { login: "alex".into(), ..Default::default() },
+        Streamer { login: "enzzai@kick".into(), linked_to: Some("alex".into()), ..Default::default() },
+        Streamer { login: "yt:@other".into(), linked_to: Some("alex".into()), ..Default::default() },
+    ];
+    if !cfg!(fc_creator) {
+        assert_eq!(remove(&mut rows, "alex", &["alex".into()]).as_deref(), Some("yt:@other"));
+        assert_eq!(rows[0].linked_to.as_deref(), Some("yt:@other"));
+        assert!(rows[1].linked_to.is_none());
+        assert_eq!(remove(&mut rows, "yt:@other", &["yt:@other".into()]), None);
+        assert_eq!(rows.len(), 1);
     }
 }
 

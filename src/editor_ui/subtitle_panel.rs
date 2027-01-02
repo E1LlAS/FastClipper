@@ -14,7 +14,7 @@ impl EditorUi {
             .or_else(|| self.e.subs.len().checked_sub(1))
     }
 
-    fn choose_phrase(&mut self, i: usize, seek: bool) {
+    pub(super) fn choose_phrase(&mut self, i: usize, seek: bool) {
         self.sub_sel = Some(i);
         self.e.layer = Some(Layer::Subs);
         if seek {
@@ -164,7 +164,13 @@ impl EditorUi {
             ui.scroll_to_rect(nav.response.rect.expand(3.), None);
         }
         let i = self.visible_phrase().unwrap_or(i);
-        self.phrase_input(ui, p, i, self.e.subs.len() > count);
+        let inserted = self.e.subs.len() > count;
+        if inserted { self.translation.editing_translation = false; }
+        if !inserted && self.translation_target(ui, p, i) {
+            self.translation_field(ui, p, i);
+        } else {
+            self.phrase_input(ui, p, i, inserted);
+        }
         self.speaker_choice(ui, p, i);
         self.speaker_controls(ui, p);
         ui.horizontal(|ui| {
@@ -201,11 +207,8 @@ impl EditorUi {
             #[cfg(test)]
             record(ui, "join", &join);
             if join.clicked() && enabled {
-                let nx = self.e.subs.remove(i + 1);
-                let ph = &mut self.e.subs[i];
-                if ph.speaker!=nx.speaker {ph.speaker=0;}
-                ph.text = format!("{} {}", ph.text, nx.text);
-                ph.t1 = nx.t1;
+                self.commit_step();
+                self.e.join_captions(i);
                 self.choose_phrase(i, false);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -218,7 +221,9 @@ impl EditorUi {
                 #[cfg(test)]
                 record(ui, "remove", &clear);
                 if clear.clicked() {
+                    self.commit_step();
                     self.e.subs.remove(i);
+                    if self.e.subs.is_empty() { self.clear_translation(); }
                     self.sub_sel = self.e.subs.len().checked_sub(1).map(|last| last.min(i));
                     self.scroll_tools = true;
                 }
@@ -306,14 +311,14 @@ impl EditorUi {
                         ui.painter().circle(pos2(left+4., r.center().y),4.,color,Stroke::new(1.,p.border));
                         left+=16.;
                     }
-                    let visible = self.e.caption_text(ph);
+                    let visible = self.e.visible_caption(ph);
                     let hover=if self.e.speaker_colors {
                         let n=ph.speaker;
                         let name=if n==0 {crate::t("Общий цвет").to_owned()}else{crate::tf!("Голос {n}")};
                         format!("{name} · {visible}")
                     } else { visible.to_string() };
                     let mut job = egui::text::LayoutJob::simple_singleline(
-                        visible.replace(['\r', '\n'], " "),
+                        self.e.caption_label(ph),
                         w::f(w::T_TEXT),
                         p.text,
                     );
@@ -390,7 +395,7 @@ mod tests {
             ed.e.subs = (0..count)
                 .map(|i| {
                     let t0 = 3.1 + 3. * i as f64;
-                    Phrase { speaker: 0, t0, t1: t0 + 1.15, text: format!("Реплика {}", i + 1) }
+                    Phrase { translation: None, speaker: 0, t0, t1: t0 + 1.15, text: format!("Реплика {}", i + 1) }
                 })
                 .collect();
             ed.sub_sel = (count > 0).then_some(0);
@@ -411,6 +416,7 @@ mod tests {
                     ui.set_width(self.size.x);
                     self.ed.tool_subs(ui, &self.pal);
                 });
+                self.ed.track_history(ui);
             });
             output.textures_delta.clear();
         }
@@ -446,6 +452,48 @@ mod tests {
         fn click(&mut self, name: &str) {
             self.click_and_release(name);
             self.settle();
+        }
+    }
+
+    #[test]
+    fn caption_translation_keeps_complete_actions_and_equal_gutters_after_changing_mode() {
+        use crate::edit::CaptionMode;
+        use crate::i18n::{self, Language};
+        for lang in [Language::En, Language::Ru] {
+            i18n::set(lang);
+            for (width, height) in [(260., 388.), (262., 374.), (279., 394.), (304., 508.)] {
+                let mut panel = Panel::new("dark", width, height, 3);
+                panel.ed.e.has_audio = true;
+                panel.ed.e.caption_language = "en".into();
+                let mut right: Option<f32> = None;
+                for mode in [CaptionMode::Original, CaptionMode::Translated, CaptionMode::Both] {
+                    panel.ed.e.caption_mode = mode;
+                    panel.settle();
+                    let group = panel.visible("selected");
+                    let action = w::test_button_rect(&panel.ed.ctx, "Перевести…").unwrap();
+                    assert!(action.right() <= width + 1., "{lang:?} {mode:?} {width} {action:?}");
+                    assert!(group.right() <= width + 1., "{lang:?} {mode:?} {width} {group:?}");
+                    if let Some(prev) = right {
+                        assert!((prev - group.right()).abs() <= 1., "{prev} {group:?}");
+                    }
+                    right = Some(group.right());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caption_translation_never_shows_a_partial_transcription_button() {
+        for height in [340., 358., 372., 388., 394., 404., 420., 480.] {
+            let mut panel = Panel::new("dark", 260., height, 3);
+            panel.ed.e.has_audio = true;
+            panel.ed.e.caption_language = "en".into();
+            panel.ed.e.caption_mode = crate::edit::CaptionMode::Both;
+            panel.settle();
+            let id = egui::Id::unique("caption_probe").with("transcribe");
+            let (r, clip) = panel.ed.ctx.data(|d| d.get_temp::<(Rect, Rect)>(id)).unwrap();
+            assert!(r.top() >= clip.bottom() || clip.expand(1.).contains_rect(r),
+                "transcription button {r:?} cut by {clip:?}, panel {height}");
         }
     }
 
@@ -636,6 +684,43 @@ mod tests {
         output.textures_delta.clear();
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::epaint::Shape::Text(t)
             if t.galley.text().contains("Размер текста уменьшен"))));
+    }
+
+    #[test]
+    fn caption_undo_restores_the_text_typed_immediately_before_remove_or_join() {
+        for action in ["remove", "join"] {
+            let mut panel = Panel::new("dark", 300., 480., 2);
+            panel.settle();
+            panel.click("text");
+            let before = panel.ed.e.subs[0].text.clone();
+            panel.draw(vec![Event::Text("исправлено".into())]);
+            let corrected = panel.ed.e.subs[0].text.clone();
+            assert_ne!(before, corrected);
+            assert!(panel.ed.ctx.memory(|m| m.has_focus(panel.ed.phrase_id(0))));
+            panel.click(action);
+            assert_eq!(panel.ed.e.subs.len(), 1);
+            panel.ed.undo_step();
+            assert_eq!(panel.ed.e.subs.len(), 2);
+            assert_eq!(panel.ed.e.subs[0].text, corrected, "{action}");
+            panel.ed.undo_step();
+            assert_eq!(panel.ed.e.subs[0].text, before, "{action}");
+        }
+    }
+
+    #[test]
+    fn caption_join_preserves_the_tail_of_a_longer_overlapping_phrase() {
+        let mut panel = Panel::new("dark", 300., 480., 2);
+        panel.ed.e.subs[0].t1 = 9.;
+        let second_end = panel.ed.e.subs[1].t1;
+        panel.settle();
+        panel.click("join");
+        assert_eq!(panel.ed.e.subs.len(), 1);
+        assert_eq!(panel.ed.e.subs[0].text, "Реплика 1 Реплика 2");
+        assert_eq!(panel.ed.e.subs[0].t1, 9.);
+        panel.ed.undo_step();
+        assert_eq!(panel.ed.e.subs.len(), 2);
+        assert_eq!(panel.ed.e.subs[0].t1, 9.);
+        assert_eq!(panel.ed.e.subs[1].t1, second_end);
     }
 
     #[test]

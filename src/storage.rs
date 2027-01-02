@@ -23,6 +23,7 @@ mod render_work;
 mod roots;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tool_repair;
 mod transfer;
 
 pub(crate) use inventory::remember;

@@ -36,7 +36,7 @@ impl App {
                 )
             };
             w::wrap(ui, p, detail, w::T_HINT, true);
-            self.components.model_activity(ui, p);
+            self.components.basic_progress(ui, p);
         });
         let enabled = cfg.neural_enabled;
         let semantic = self.editor.semantic_probe.poll(ui.ctx(), enabled);
@@ -97,7 +97,7 @@ impl App {
                 });
             }
         });
-        section(ui, p, crate::t("Анализ клипов"), |ui| {
+        section(ui, p, crate::t("Анализ и перевод"), |ui| {
             if self.settings_anchor == Some(SettingsAnchor::Review) {
                 self.settings_anchor = None;
                 ui.scroll_to_cursor(Some(egui::Align::Min));
@@ -118,7 +118,7 @@ impl App {
             p,
             crate::t("Управление моделями"),
             |ui| {
-                self.components.model_summary_controls(ui, p, enabled);
+                self.components.model_summary(ui, p, enabled);
                 ui.collapsing(crate::t("Подробнее об установке"),|ui|{
                 w::model_heading(ui,p,crate::t("Поиск вебки на процессоре"),"SeetaFace v1.0");
                 w::wrap(ui,p,crate::t("Встроено · 1,2 МБ. На CPU поиск вебки доступен сразу."),w::T_HINT,true);

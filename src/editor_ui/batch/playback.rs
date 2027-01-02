@@ -154,6 +154,7 @@ impl EditorUi {
             .into_iter()
             .enumerate()
             .map(|(i, (speaker, text))| subs::Phrase {
+                translation: None,
                 speaker,
                 t0: i as f64 * 1.5,
                 t1: (i + 1) as f64 * 1.5,

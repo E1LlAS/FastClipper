@@ -51,6 +51,7 @@ struct Selection {
 #[derive(Default)]
 pub(super) struct VideoTools {
     found: Option<bool>,
+    ffmpeg_path: Option<PathBuf>,
     probe: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     selection: Option<Selection>,
     // Once a file has been blocked, a successful lookup may only offer
@@ -62,13 +63,18 @@ pub(super) struct VideoTools {
 }
 
 impl VideoTools {
+    #[cfg(test)]
+    pub(super) fn missing_for_test() -> Self {
+        Self { found: Some(false), ..Default::default() }
+    }
+
     pub(super) fn startup(ctx: &egui::Context) -> Self {
         let mut state = Self::default();
-        state.check(ctx);
+        state.check(ctx, false);
         state
     }
 
-    fn check(&mut self, ctx: &egui::Context) {
+    fn check(&mut self, ctx: &egui::Context, refresh: bool) {
         if self.probe.is_some() {
             return;
         }
@@ -76,6 +82,11 @@ impl VideoTools {
         self.probe = Some(rx);
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("video-tool".into()).spawn(move || {
+            // A manually restored, higher-priority copy need not change
+            // anything about the cached fallback on PATH.
+            if refresh {
+                crate::ff::refresh_path();
+            }
             let result = crate::ff::ffmpeg().ok_or_else(|| MISSING_NOTICE.to_owned());
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -87,6 +98,17 @@ impl VideoTools {
     }
     pub(super) fn missing(&self) -> bool {
         self.found == Some(false)
+    }
+    fn status(&self, tools: &Path) -> &'static str {
+        if self.probe.is_some() {
+            crate::t("Проверяю FFmpeg…")
+        } else if !self.available() {
+            crate::t("Для открытия и экспорта видео нужен FFmpeg")
+        } else if self.ffmpeg_path.as_ref().is_some_and(|path| path.starts_with(tools)) {
+            crate::t("FFmpeg установлен в FastClipper")
+        } else {
+            crate::t("FFmpeg доступен в системе")
+        }
     }
     pub(super) fn prompting(&self) -> bool {
         self.prompt
@@ -134,7 +156,7 @@ impl VideoTools {
 impl App {
     fn check_selection(&mut self, action: Action, stamp: Option<Stamp>) {
         self.video_tools.select(Selection { tab: self.tab, stamp, action });
-        self.video_tools.check(self.editor.ctx());
+        self.video_tools.check(self.editor.ctx(), false);
     }
 
     pub(super) fn check_import_tool(&mut self, target: Target, files: Vec<PathBuf>, stamp: Option<Stamp>) {
@@ -175,6 +197,7 @@ impl App {
                 }
             };
             let first = self.video_tools.found.is_none();
+            self.video_tools.ffmpeg_path = result.as_ref().ok().cloned();
             self.video_tools.complete(result.is_ok());
             if self.video_tools.available() {
                 if self.status == MISSING_NOTICE {
@@ -291,6 +314,7 @@ impl App {
     }
 
     pub(super) fn show_component_tools(&mut self, ui: &mut Ui, p: &Pal) {
+        self.components.ffmpeg_missing = self.video_tools.missing();
         if self.components.show(ui, p) {
             self.components_refreshed(ui.ctx());
         }
@@ -299,7 +323,7 @@ impl App {
     fn components_refreshed(&mut self, ctx: &egui::Context) {
         self.editor.semantic_probe.retry();
         crate::upscale::refresh_capability();
-        self.video_tools.check(ctx);
+        self.video_tools.check(ctx, false);
     }
 
     pub(super) fn video_tools_settings(&mut self, ui: &mut Ui, p: &Pal) {
@@ -309,16 +333,13 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             let checking = self.video_tools.probe.is_some();
-            let message = if checking {
-                crate::t("Проверяю FFmpeg…")
-            } else if self.video_tools.available() {
-                crate::t("FFmpeg готов к работе")
-            } else {
-                crate::t("Для открытия и экспорта видео нужен FFmpeg")
-            };
-            w::label(ui, p, message, w::T_TEXT, false);
+            let message = self.video_tools.status(&store::tools_dir());
+            let label = w::label(ui, p, message, w::T_TEXT, false);
+            if !checking && let Some(path) = &self.video_tools.ffmpeg_path {
+                label.on_hover_text(path.display().to_string());
+            }
             if !checking && w::setup_link(ui, p, "Проверить снова").clicked() {
-                self.video_tools.check(ui.ctx());
+                self.video_tools.check(ui.ctx(), true);
             }
         });
         ui.add_space(w::GAP_S);
@@ -404,7 +425,7 @@ impl VideoTools {
                             self.expanded = !self.expanded;
                         }
                         if !components.tasks() && w::setup_link(ui, p, "Проверить снова").clicked() {
-                            self.check(ui.ctx());
+                            self.check(ui.ctx(), true);
                         }
                     }
                     cancel = w::button(
@@ -424,6 +445,7 @@ impl VideoTools {
                     w::modal_scroll((size.y - 286.).clamp(60., 395.)).id_salt("ffmpeg_tools").show(
                         ui,
                         |ui| {
+                            components.ffmpeg_missing = self.missing();
                             refresh = components.show(ui, p);
                         },
                     );
@@ -444,6 +466,21 @@ mod tests {
     use super::*;
     fn selected(action: Action) -> Selection {
         Selection { tab: 1, stamp: None, action }
+    }
+
+    #[test]
+    fn ffmpeg_status_distinguishes_system_and_profile_without_scanning() {
+        let tools = Path::new("profile/tools");
+        let mut state = VideoTools::default();
+        state.complete(true);
+        state.ffmpeg_path = Some(PathBuf::from("system/bin/ffmpeg.exe"));
+        assert_eq!(state.status(tools), crate::t("FFmpeg доступен в системе"));
+        for folder in ["verified/video/runtime", "imported/ffmpeg", "manual"] {
+            state.ffmpeg_path = Some(tools.join(folder).join("ffmpeg.exe"));
+            assert_eq!(state.status(tools), crate::t("FFmpeg установлен в FastClipper"));
+        }
+        state.complete(false);
+        assert_eq!(state.status(tools), crate::t("Для открытия и экспорта видео нужен FFmpeg"));
     }
 
     #[test]
@@ -498,6 +535,17 @@ mod tests {
         assert_eq!(clip.id, "draft-1");
         assert_eq!(clip.src, "старый.mp4");
         assert!(chosen && path == "выбранный.mp4");
+    }
+
+    #[test]
+    fn explicit_video_tool_recheck_invalidates_the_cached_choice() {
+        let mut state = VideoTools::default();
+        let before = crate::ff::gpu_epoch();
+        state.check(&egui::Context::default(), true);
+        let _result = state.probe.take().unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        // refresh_path invalidates the encoder selection along with the EXE.
+        assert_ne!(crate::ff::gpu_epoch(), before);
     }
 
     #[test]

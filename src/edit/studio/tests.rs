@@ -106,6 +106,7 @@ fn editor_graph_renders_animation_and_timed_redaction() {
         .find(|f| crate::paint::font(f).is_some())
     {
         e.texts.push(Text {
+            chat: None,
             text: "A".into(),
             font,
             size: 42.,

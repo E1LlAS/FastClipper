@@ -309,7 +309,10 @@ impl EditorUi {
                 && h.y >= frame.track.top()
                 && h.y <= frame.track.bottom() + 3.0
                 && frame.axis.near_trim(h.x);
-            let (cursor, help) = if mode == Some(0) {
+            let chat = frame.hot.is_some_and(|(kind, i, _)| frame.bars.is_chat(kind, i));
+            let (cursor, help) = if chat {
+                (egui::CursorIcon::Grab, crate::t("Перетащи всю группу сообщений"))
+            } else if mode == Some(0) {
                 (
                     egui::CursorIcon::Grab,
                     crate::t("Тяни за середину, чтобы сдвинуть фрагмент"),
@@ -338,7 +341,7 @@ impl EditorUi {
                 let label = frame.hot.and_then(|(kind, i, _)| {
                     let path = match kind {
                         Lane::Text => return Some(self.e.texts.get(i)?.text.clone()),
-                        Lane::Sub => return Some(self.e.caption_text(self.e.subs.get(i)?).into_owned()),
+                        Lane::Sub => return Some(self.e.visible_caption(self.e.subs.get(i)?).into_owned()),
                         Lane::Blur => return Some(crate::tf!("Размытие · область {}", i + 1)),
                         Lane::Banner => &self.e.banners.get(i)?.path,
                         Lane::Music => &self.e.music.as_ref()?.path,
@@ -539,7 +542,7 @@ impl EditorUi {
             if on {
                 track_painter.rect_stroke(rect, 4., Stroke::new(1.5, p.text), StrokeKind::Outside);
             }
-            if on || hovered(row.kind, i) {
+            if (on || hovered(row.kind, i)) && !frame.bars.is_chat(row.kind, i) {
                 grips(
                     track_painter,
                     rect,
@@ -646,7 +649,7 @@ impl EditorUi {
                 ink
             };
             if track_painter.clip_rect().intersects(sr) {
-                lane_label(track_painter, sr, &self.e.caption_text(ph), ink);
+                lane_label(track_painter, sr, &self.e.caption_label(ph), ink);
             }
             if on {
                 track_painter.rect_stroke(

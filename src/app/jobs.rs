@@ -4,6 +4,8 @@ mod completion;
 
 impl App {
     pub(super) fn worker_events(&mut self, now: f64) {
+        self.poll_twitch_account();
+        if !self.tray_state.active { self.editor.poll_translation(); }
         self.clear_removed_shortcuts();
         self.poll_desktop_import();
         self.poll_vods();
@@ -136,31 +138,6 @@ impl App {
         }
     }
 
-    fn finish_token_check(&mut self, r: Result<Option<twitch::TokenInfo>, String>) {
-        self.token_checking = false;
-        self.token_state = match r {
-            Err(e) => (e, false),
-            Ok(None) => (
-                crate::t("Twitch не принял этот токен. Проверь, что он скопирован целиком и не истёк.").into(),
-                false,
-            ),
-            Ok(Some(i)) if !i.scopes.iter().any(|s| s == "clips:edit") => (
-                crate::t("У токена нет права clips:edit. Создай токен с этим правом и вставь его снова.").into(),
-                false,
-            ),
-            Ok(Some(i)) => {
-                let saved = self.store.lock().unwrap().connect_twitch(i);
-                self.token_input.clear();
-                match saved {
-                    Ok(()) => (self.token_text(), true),
-                    Err(err) if err.kind() == std::io::ErrorKind::Unsupported =>
-                        (crate::t("Windows не смогла защитить токен. Аккаунт не подключён. Проверь доступ к профилю Windows и попробуй снова.").into(), false),
-                    Err(err) => (crate::tf!("Подключение не сохранено. {}", store::disk_hint(&err)), false),
-                }
-            }
-        }
-    }
-
     fn finish_export(
         &mut self,
         superseded: bool,
@@ -229,6 +206,9 @@ impl App {
             Event::Busy(busy) => {
                 self.busy = busy;
                 if !busy {
+                    if !self.eng.is_busy() {
+                        self.finish_clip_link();
+                    }
                     self.progress = 0.0;
                     self.transfer = None;
                 }
@@ -260,6 +240,10 @@ impl App {
             }
             Event::NeedRestore(c) => self.open_editor(Some(c), now),
             Event::ObsImportFailed(job) => self.studio_link.receive_import_failure(job),
+            Event::ReplaySaved { id, message } => {
+                self.status = message.clone();
+                self.toast = Some(Toast {text:message,kind:1,t0:now,action:Some(ToastAction::Replay(id))});
+            }
             Event::ObsImported { id, message } => {
                 self.status = message.clone();
                 self.obs_quick.imported(&id);
@@ -281,7 +265,6 @@ impl App {
             Event::Added(r) => self.finish_add_channel(r),
             Event::Update(r) => self.finish_update_check(r),
             Event::Updated(r) => self.finish_update_install(r),
-            Event::Token(r) => self.finish_token_check(r),
             ev @ (Event::Stock(..) | Event::Subs(..) | Event::SubsStep(..)) => {
                 if let Some(msg) = self.editor.event(ev) {
                     self.say(msg);
@@ -290,6 +273,14 @@ impl App {
             Event::ExportsDone { succeeded, failed } => {
                 crate::logo::milestones::exports(succeeded, failed);
                 self.export_panel.completed(succeeded, failed);
+                // Keep a single job's detailed error. For a batch, the last
+                // success must not hide an earlier failure or link to its file.
+                if failed > 0 && succeeded.saturating_add(failed) > 1 {
+                    self.say_err(crate::tf!("Экспорт завершён. Готово · {succeeded}. Ошибок · {failed}."));
+                    if let Some(toast) = &mut self.toast {
+                        toast.action = Some(ToastAction::ExportQueue);
+                    }
+                }
             }
 
             Event::Edited {
@@ -316,5 +307,28 @@ impl App {
             || self.eng.reviews.snapshot().running
             || self.editor.studio_running()
             || self.editor.batch_running()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_batch_keeps_errors_visible_and_links_to_the_queue() {
+        isolated_app(|mut app, _| {
+            app.say_ok("last clip");
+            app.toast.as_mut().unwrap().action = Some(ToastAction::ShowExport("clip.mp4".into()));
+            app.dispatch(Event::ExportsDone { succeeded: 3, failed: 1 }, 0.);
+            let notice = app.toast.as_ref().unwrap();
+            assert!(matches!(&notice.action, Some(ToastAction::ExportQueue)));
+            assert_eq!(notice.kind, 2);
+            assert!(notice.text.contains('3') && notice.text.contains('1'));
+            app.say_err("specific reason");
+            app.dispatch(Event::ExportsDone { succeeded: 0, failed: 1 }, 1.);
+            assert_eq!(app.toast.as_ref().unwrap().text, "specific reason");
+            app.dispatch(Event::ExportsDone { succeeded: 0, failed: 4 }, 2.);
+            assert!(matches!(&app.toast.as_ref().unwrap().action, Some(ToastAction::ExportQueue)));
+        });
     }
 }

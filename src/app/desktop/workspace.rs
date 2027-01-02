@@ -58,7 +58,8 @@ fn collect_videos<'a>(
 impl App {
     pub(in crate::app) fn tab_desktop(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
         self.desk.preview.expire(now);
-        let (mut d, people) = self.cfg(|c| (c.desktop.clone(), c.streamers.clone()));
+        let (mut d, mut people) = self.cfg(|c| (c.desktop.clone(), c.streamers.clone()));
+        people.retain(|s| crate::youtube_live::can_watch(&s.login));
         if d.folder(d.current).is_none() {
             d.current = 0;
         }
@@ -625,7 +626,7 @@ impl App {
             .as_ref()
             .map_or(&self.desk.selection, |m| &m.live)
             .contains(item);
-        let secondary = if p.glass {
+        let mut secondary = if p.glass {
             let picked = w::glass_progress(ui, id.with("tile-picked"), selected || drop);
             let hover = w::glass_progress(ui, id.with("tile-hover"), r.hovered() || r.dragged());
             let ink = cards::library_ink(p, picked, hover);
@@ -684,7 +685,11 @@ impl App {
         let (title, sub) = match item {
             Item::Folder(k) => self.desktop_folder_tile(ui, p, frame, &cell, k),
             Item::Video(key) => self.desktop_clip_tile(ui, p, frame, &cell, key, videos),
-            Item::Channel(key) => self.desktop_channel_tile(ui, p, frame, &cell, key),
+            Item::Channel(key) => {
+                let (title, subtitle, live) = self.desktop_channel_tile(ui, p, frame, &cell, key);
+                if live { secondary = w::link_ink(p); }
+                (title, subtitle)
+            }
         };
         if r.dragged()
             && let Some(mouse) = ui.input(|i| i.pointer.interact_pos())
@@ -968,7 +973,7 @@ impl App {
         frame: &mut Workspace,
         cell: &Tile,
         key: &String,
-    ) -> (String, String) {
+    ) -> (String, String, bool) {
         let people = &frame.people;
         let Tile {
             media,
@@ -978,6 +983,7 @@ impl App {
         } = *cell;
         let title;
         let sub;
+        let mut active = false;
         if let Some(s) = people.iter().find(|s| &s.login == key) {
             title = nick(s).to_owned();
             desktop_tile_access(ui, p, r, &crate::tf!("Настройки стримера: {title}"));
@@ -985,7 +991,8 @@ impl App {
                 .chain(people.iter().filter(|v| v.linked_to.as_ref() == Some(key)))
                 .collect();
             let n = rows.iter().filter(|v| v.watch).count();
-            let active = rows.iter().any(|v| frame.live.contains(&v.login));
+            let on_air: Vec<_> = rows.iter().copied().filter(|v| frame.live.contains(&v.login)).collect();
+            active = !on_air.is_empty();
             let center = media.center() - vec2(0., 12.);
             let avatar = if p.glass {
                 cards::neutral(p, 0.08)
@@ -1033,6 +1040,28 @@ impl App {
             } else {
                 crate::tf!("Автоклипы · {n}/{}", rows.len())
             };
+            if active && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                let bounds=Rect::from_center_size(cell.rect.center_top()+vec2(0.,123.),vec2(cell.rect.width()-6.,24.));
+                let play=ui.interact(bounds,r.id.with("watch-live"),Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let name=&title;
+                let hint=crate::tf!("Смотреть эфир · {name}");
+                play.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,play.enabled(),&hint));
+                let play=play.on_hover_text(hint);
+                if let [only]=on_air.as_slice() {
+                    if play.clicked(){self.open_live_player(&only.login);}
+                }else{
+                    egui::Popup::menu(&play).show(|ui|{
+                        for row in &on_air {
+                            let name=format!("{} · {}",crate::kick::site(&row.login),crate::kick::slug(&row.login));
+                            if ui.fc_button(name).clicked() {
+                                self.open_live_player(&row.login);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
             if r.clicked() && !toggle {
                 self.edit_live(s.clone());
             }
@@ -1040,7 +1069,7 @@ impl App {
             title = crate::t("Канал недоступен").into();
             sub = String::new();
         }
-        (title, sub)
+        (title, sub, active)
     }
 
     fn desktop_tile_actions(

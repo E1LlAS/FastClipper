@@ -17,6 +17,13 @@ struct Media {
     size: (u32, u32),
     duration: f64,
     audio: bool,
+    changed_source: bool,
+}
+
+fn changed_source(path: &str, expected: Option<&[String]>) -> bool {
+    let Some(known) = expected else { return false; };
+    let Ok(actual) = crate::store::OwnedMedia::inspect(std::path::Path::new(path)) else { return true; };
+    !known.contains(&actual.video_revision())
 }
 struct Probe {
     stop: Arc<AtomicBool>,
@@ -48,8 +55,99 @@ impl Sound {
             self.last = self.level;
         }
     }
+    pub(crate) fn enabled(self) -> bool { self.level>0. }
+    pub(crate) fn controls(&mut self, ui:&mut Ui, p:&Pal, audio:bool, volume_width:f32, player:&mut Player) {
+        let muted = self.level == 0. || !audio;
+        let hint = if !audio {
+            crate::t("Звук недоступен")
+        } else {
+            crate::t("Громкость предпросмотра")
+        };
+        // The icon indicates current state, the tooltip describes the action.
+        let icon = if muted {
+            "Убрать звук"
+        } else {
+            "Вернуть звук"
+        };
+        let label = if !audio {
+            hint
+        } else if muted {
+            crate::t("Включить звук предпросмотра")
+        } else {
+            crate::t("Выключить звук предпросмотра")
+        };
+        let (r, response) = ui
+            .add_enabled_ui(audio, |ui| {
+                ui.allocate_exact_size(vec2(w::CTL_H + 4., w::CTL_H), Sense::click())
+            })
+            .inner;
+        if response.hovered() && audio {
+            ui.painter().rect_filled(r, 8., p.soft_hover);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                r,
+                8.,
+                egui::Stroke::new(1., p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        w::icon(
+            ui,
+            r.center(),
+            w::icon_for(icon).unwrap_or_default(),
+            18.,
+            if audio { p.text } else { p.muted },
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label)
+        });
+        #[cfg(debug_assertions)]
+        crate::selftest::usability::track(ui.ctx(),"ux-preview-volume",response.rect);
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label).on_disabled_hover_text(hint).clicked() {
+            self.toggle();
+            player.set_preview_volume(self.level, true);
+        }
+        let mut level = if audio { self.level } else { 0. };
+        ui.spacing_mut().slider_width = volume_width;
+        ui.visuals_mut().widgets.inactive.bg_fill = w::audio_slider_rail(p);
+        let volume = ui
+            .add_enabled_ui(audio, |ui| {
+                w::number(
+                    ui,
+                    egui::Slider::new(&mut level, 0.0..=1.0)
+                        .show_value(false)
+                        .step_by(0.01)
+                        .trailing_fill(true),
+                )
+            })
+            .inner
+            .on_hover_text(format!("{hint} · {:.0}%\n{}", level * 100.,
+                crate::t("На звук в готовом видео не влияет.")))
+            .on_disabled_hover_text(hint);
+        if volume.changed() || volume.drag_stopped() {
+            self.set(level);
+            player.set_preview_volume(level, !volume.dragged());
+        }
+    }
     fn toggle(&mut self) {
         self.set(if self.level == 0. { self.last } else { 0. });
+    }
+}
+
+/// Ephemeral return point for the same item, never a project setting.
+pub(crate) struct Bookmark {
+    path: String,
+    at: f64,
+    paused: bool,
+}
+
+impl Bookmark {
+    fn position(&self, path: &str, duration: f64) -> f64 {
+        if self.path != path || !self.at.is_finite() {
+            return 0.;
+        }
+        self.at.clamp(0., (duration - 1. / 30.).max(0.))
     }
 }
 
@@ -64,6 +162,10 @@ pub(crate) struct Preview {
     error: String,
     paused: bool,
     scrubbing: Option<bool>,
+    displayed: Option<f64>,
+    requested_seek: Option<f64>,
+    resume: Option<Bookmark>,
+    changed_source: bool,
 }
 
 /// Consume held-key repeats too, but act once per physical keypress.
@@ -82,7 +184,7 @@ pub(crate) fn key(ui: &Ui, wanted: egui::Key) -> bool {
     })
 }
 
-fn stamp(time: f64) -> String {
+pub(crate) fn stamp(time: f64) -> String {
     let n = time.max(0.).floor() as u64;
     if n < 3600 {
         format!("{}:{:02}", n / 60, n % 60)
@@ -93,6 +195,12 @@ fn stamp(time: f64) -> String {
 
 impl Preview {
     pub(crate) fn load(&mut self, ctx: &Context, files: Vec<String>) {
+        self.load_checked(ctx, files, None);
+    }
+
+    pub(crate) fn changed_source(&self) -> bool { self.changed_source }
+
+    pub(crate) fn load_checked(&mut self, ctx: &Context, files: Vec<String>, expected: Option<Vec<String>>) {
         *self = Self {
             sound: self.sound,
             ..Default::default()
@@ -116,6 +224,7 @@ impl Preview {
                         return None;
                     }
                     Some(Media {
+                        changed_source: changed_source(&path, expected.as_deref()),
                         path,
                         size,
                         duration,
@@ -133,6 +242,30 @@ impl Preview {
         }
     }
 
+    pub(crate) fn restore(&mut self, mark: Bookmark) {
+        self.paused = mark.paused;
+        self.resume = Some(mark);
+    }
+
+    pub(crate) fn suspend(&mut self) -> Option<Bookmark> {
+        let mark = if self.probe.is_some() {
+            self.resume.take().map(|mut mark| {
+                mark.paused = self.paused;
+                mark
+            })
+        } else if self.error.is_empty() && !self.player.path.is_empty() && self.duration > 0. {
+            Some(Bookmark {
+                path: self.player.path.clone(),
+                at: self.editor_position().unwrap_or_else(|| self.current_time()),
+                paused: self.paused || !self.player.playing,
+            })
+        } else {
+            None
+        };
+        self.stop();
+        mark
+    }
+
     pub(crate) fn stop(&mut self) {
         *self = Self {
             sound: self.sound,
@@ -145,17 +278,20 @@ impl Preview {
             match probe.result.try_recv() {
                 Ok(Some(item)) => {
                     self.probe = None;
+                    self.changed_source = item.changed_source;
+                    if self.changed_source { self.resume = None; }
                     self.duration = item.duration;
                     self.audio = item.audio;
                     self.player.set_volume(self.sound.level);
                     // Avoid decoding the first frame twice on autoplay.
+                    let start = self.resume.take().map_or(0., |mark| mark.position(&item.path, item.duration));
                     self.player.path = item.path;
                     self.player.size = item.size;
                     if self.paused || !ctx.input(|i| i.focused) {
                         self.paused = true;
-                        self.player.seek(0.);
+                        self.player.seek(start);
                     } else {
-                        self.player.play(0., self.duration);
+                        self.player.play(start, self.duration);
                     }
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -170,6 +306,7 @@ impl Preview {
             self.toggle();
         }
         if let Some(frame) = self.player.poll() {
+            self.frame_displayed(frame.pos);
             let image = egui::ColorImage::from_rgb([frame.w, frame.h], &frame.rgb);
             if let Some(tex) = &mut self.texture {
                 tex.set(image, TextureOptions::LINEAR);
@@ -202,32 +339,93 @@ impl Preview {
         if self.player.playing {
             let time = self.player.now_pos();
             self.player.stop();
-            if self.texture.is_none() {
-                self.player.seek(time);
+            if self.displayed.is_none() || self.requested_seek.is_some() {
+                // Stopping playback cancelled the decoder for this seek.
+                self.player.seek(self.requested_seek.unwrap_or(time));
             } else {
                 self.player.pos = time;
             }
             self.paused = true;
         } else {
-            let time = if self.player.ended || self.player.pos >= self.duration - 0.02 {
-                0.
-            } else {
-                self.player.pos
-            };
+            let restart = self.player.ended || self.player.pos >= self.duration - 0.02;
+            let time = if restart { 0. } else { self.player.pos };
             self.error.clear();
             self.paused = false;
+            if restart {
+                self.displayed = None;
+                self.requested_seek = None;
+            }
             self.player.play(time, self.duration);
+        }
+    }
+
+    fn current_time(&self) -> f64 {
+        if self.player.ended && self.texture.is_some() {
+            self.duration
+        } else {
+            self.player.now_pos()
+        }
+    }
+
+    pub(crate) fn reading_position(&self) -> Option<f64> {
+        // Seeking changes Player::pos before decoding finishes. A texture from
+        // the old generation must not be paired with the next scene's replies.
+        self.displayed.filter(|_| {
+            self.scrubbing.is_none() && self.requested_seek.is_none() && self.error.is_empty()
+        })
+    }
+
+    pub(crate) fn editor_position(&self) -> Option<f64> {
+        if self.probe.is_some()
+            || self.player.path.is_empty()
+            || self.duration <= 0.
+            || !self.error.is_empty()
+        {
+            return None;
+        }
+        // A message click or a released slider commits a destination even
+        // when Enter beats the decoder. A drag still in progress does not.
+        if self.scrubbing.is_some() {
+            self.displayed
+        } else {
+            self.requested_seek.or(self.displayed)
+        }
+    }
+
+    fn prepare_seek(&mut self, time: f64) -> f64 {
+        let target = time.clamp(0., (self.duration - 1. / 30.).max(0.));
+        self.requested_seek = Some(target);
+        target
+    }
+
+    fn frame_displayed(&mut self, time: f64) {
+        self.displayed = Some(time);
+        self.requested_seek = None;
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_pause(&mut self) {
+        if self.player.playing { self.toggle(); }
+    }
+
+    pub(crate) fn jump_to_message(&mut self, time: f64) {
+        if self.duration <= 0. || !time.is_finite() {
+            return;
+        }
+        self.scrubbing = None;
+        let time = self.prepare_seek(time);
+        if self.player.playing {
+            self.player.play(time, self.duration);
+        } else {
+            self.player.seek(time);
+            self.paused = true;
         }
     }
 
     fn transport(&mut self, ui: &mut Ui, p: &Pal) {
         ui.spacing_mut().item_spacing.x = 6.;
         let playing = self.player.playing;
-        let at = if self.player.ended && self.texture.is_some() {
-            self.duration
-        } else {
-            self.player.now_pos()
-        };
+        let at = self.current_time();
         let action = if playing {
             "Пауза"
         } else {
@@ -267,8 +465,8 @@ impl Preview {
             .on_hover_text(&time);
         if seek.drag_started() || seek.changed() {
             self.scrubbing.get_or_insert(self.player.playing);
-            self.player
-                .seek(pos.min((self.duration - 1. / 30.).max(0.)));
+            let time = self.prepare_seek(pos);
+            self.player.seek(time);
         }
         if let Some(resume) = self.scrubbing
             && !seek.dragged()
@@ -288,76 +486,7 @@ impl Preview {
                 p.muted,
             );
         }
-        let muted = self.sound.level == 0. || !self.audio;
-        let hint = if !self.audio {
-            crate::t("Звук недоступен")
-        } else {
-            crate::t("Громкость предпросмотра")
-        };
-        // The icon indicates current state, the tooltip describes the action.
-        let icon = if muted {
-            "Убрать звук"
-        } else {
-            "Вернуть звук"
-        };
-        let label = if !self.audio {
-            hint
-        } else if muted {
-            crate::t("Включить звук предпросмотра")
-        } else {
-            crate::t("Выключить звук предпросмотра")
-        };
-        let (r, response) = ui
-            .add_enabled_ui(self.audio, |ui| {
-                ui.allocate_exact_size(vec2(w::CTL_H + 4., w::CTL_H), Sense::click())
-            })
-            .inner;
-        if response.hovered() && self.audio {
-            ui.painter().rect_filled(r, 8., p.soft_hover);
-        }
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                r,
-                8.,
-                egui::Stroke::new(1., p.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        w::icon(
-            ui,
-            r.center(),
-            w::icon_for(icon).unwrap_or_default(),
-            18.,
-            if muted { p.muted } else { p.text },
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label)
-        });
-        if response.on_hover_text(label).on_disabled_hover_text(hint).clicked() {
-            self.sound.toggle();
-            self.player.set_preview_volume(self.sound.level, true);
-        }
-        let mut level = if self.audio { self.sound.level } else { 0. };
-        ui.spacing_mut().slider_width = volume_width;
-        ui.visuals_mut().widgets.inactive.bg_fill = w::audio_slider_rail(p);
-        let volume = ui
-            .add_enabled_ui(self.audio, |ui| {
-                w::number(
-                    ui,
-                    egui::Slider::new(&mut level, 0.0..=1.0)
-                        .show_value(false)
-                        .step_by(0.01)
-                        .trailing_fill(true),
-                )
-            })
-            .inner
-            .on_hover_text(format!("{hint} · {:.0}%\n{}", level * 100.,
-                crate::t("На звук в готовом видео не влияет.")))
-            .on_disabled_hover_text(hint);
-        if volume.changed() || volume.drag_stopped() {
-            self.sound.set(level);
-            self.player.set_preview_volume(level, !volume.dragged());
-        }
+        self.sound.controls(ui, p, self.audio, volume_width, &mut self.player);
     }
 
     pub(crate) fn title_tip(response: egui::Response, p: &Pal, title: &str) {
@@ -416,6 +545,181 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audit_renamed_original_recovers_chat_even_after_the_old_name_was_reused() {
+        use crate::{chat_lines, store::{Clip, OwnedMedia}};
+        let dir = crate::live::SessionDir::new("renamed-source").unwrap();
+        let old = dir.0.join("old.mp4");
+        let saved = dir.0.join("saved.mp4");
+        std::fs::write(&old, b"alpha").unwrap();
+        let mut card = Clip {
+            id:"renamed".into(), login:"fixture".into(), source:"Эфир".into(),
+            src:old.to_str().unwrap().into(), duration:7.,
+            files:vec![old.to_str().unwrap().into()],
+            ..Default::default()
+        };
+        card.rest.insert("chat_start_ms".into(), 1_700_000_000_123_i64.into());
+        card.rest.insert("chat_lines".into(), serde_json::json!([
+            {"at":5.5,"author":"Nick","text":"Original"}
+        ]));
+        card.claim_created_file(&old).unwrap();
+        let original = card.video_revision().unwrap().to_owned();
+        std::fs::rename(&old, &saved).unwrap();
+        std::fs::write(&old, b"bravo").unwrap();
+        let replacement = OwnedMedia::inspect(&old).unwrap().video_revision();
+        let actual = OwnedMedia::inspect(&saved).unwrap().video_revision();
+        assert_eq!(original, actual);
+        // Picking a file just before or just after the scan must agree.
+        let mut early = card.clone();
+        early.replace_editor_source(saved.to_str().unwrap());
+        assert!(chat_lines::local(&early.chat_for_media(Some(&replacement), 7.)).is_empty());
+        assert_eq!(chat_lines::local(&early.chat_for_media(Some(&actual), 7.)).len(), 1);
+        assert!(card.refresh_video(&replacement, 2.));
+        let mut picked: Clip = serde_json::from_slice(&serde_json::to_vec(&card).unwrap()).unwrap();
+        picked.replace_editor_source(saved.to_str().unwrap());
+        assert!(picked.tracked_video().is_none());
+        let bound = picked.chat_for_media(Some(&actual), 7.);
+        assert_eq!(chat_lines::local(&bound).len(), 1);
+        assert!(chat_lines::load::available(&bound));
+        assert!(chat_lines::local(&card).is_empty());
+        assert_eq!(card.video_revision(), Some(replacement.as_str()));
+        assert_eq!(card.duration, 2.);
+        assert_eq!(picked.duration, 2.);
+        assert_eq!(bound.duration, 7.);
+        assert!(chat_lines::local(&picked.chat_for_media(Some(&replacement), 2.)).is_empty());
+        assert!(chat_lines::local(&picked.chat_for_media(None, 7.)).is_empty());
+        picked.rest.remove("chat_lines");
+        assert!(chat_lines::load::available(&picked.chat_for_media(Some(&actual), 7.)));
+        assert!(!chat_lines::load::available(&picked.chat_for_media(Some(&replacement), 2.)));
+    }
+
+    #[test]
+    fn chat_review_uses_the_open_file_and_recovers_both_original_shapes() {
+        use crate::{chat_lines, store::{Clip, OwnedMedia}};
+        let dir = crate::live::SessionDir::new("chat-swap").unwrap();
+        let main = dir.0.join("file.mp4");
+        let tall = dir.0.join("file_9x16.mp4");
+        let backup = dir.0.join("backup.mp4");
+        std::fs::write(&main, b"alpha").unwrap();
+        std::fs::write(&tall, b"portrait").unwrap();
+        let mut clip = Clip {
+            id:"sample".into(), login:"fixture".into(), source:"Эфир".into(),
+            src:main.to_str().unwrap().into(), duration:7.,
+            files:vec![main.to_str().unwrap().into(), tall.to_str().unwrap().into()],
+            ..Default::default()
+        };
+        clip.rest.insert("chat_start_ms".into(), 1_700_000_000_123_i64.into());
+        clip.rest.insert("chat_lines".into(), serde_json::json!([
+            {"at":1.5,"author":"Nick","text":"Hello"}
+        ]));
+        clip.claim_created_file(&main).unwrap();
+        clip.claim_created_file(&tall).unwrap();
+        let revisions=clip.chat_revisions().unwrap();
+        let original=clip.video_revision().unwrap().to_owned();
+        assert_eq!(revisions.len(),2);
+        assert!(!changed_source(&clip.src,Some(&revisions)));
+        assert!(!changed_source(&clip.files[1],Some(&revisions)));
+        assert_eq!(chat_lines::local(&clip).len(),1);
+
+        std::fs::rename(&main,&backup).unwrap();
+        std::fs::write(&main, b"bravo").unwrap();
+        let new=OwnedMedia::inspect(&main).unwrap().video_revision();
+        // A review opened before the card watcher ran must also be safe.
+        assert!(changed_source(&clip.src,Some(&revisions)));
+        let direct=clip.chat_for_media(Some(&new), 7.);
+        assert!(chat_lines::local(&direct).is_empty());
+        assert!(!chat_lines::load::available(&direct));
+        assert!(clip.refresh_video(&new,7.));
+        assert!(chat_lines::local(&clip).is_empty());
+        assert!(!chat_lines::load::available(&clip));
+        assert_eq!(clip.rest["chat_lines"][0]["text"],"Hello");
+        let mut clip: Clip=serde_json::from_slice(&serde_json::to_vec(&clip).unwrap()).unwrap();
+        assert!(!clip.refresh_video(&new,7.));
+        assert!(chat_lines::local(&clip).is_empty());
+        let alternate=OwnedMedia::inspect(&tall).unwrap().video_revision();
+        assert!(clip.refresh_video(&alternate,7.));
+        assert!(chat_lines::load::available(&clip));
+        assert_eq!(chat_lines::local(&clip).len(),1);
+        std::fs::rename(&main,dir.0.join("other.mp4")).unwrap();
+        std::fs::rename(&backup,&main).unwrap();
+        assert_eq!(OwnedMedia::inspect(&main).unwrap().video_revision(),original);
+        assert!(clip.refresh_video(&original,7.));
+        assert_eq!(chat_lines::local(&clip).len(),1);
+    }
+
+    #[test]
+    fn chat_review_enter_before_decode_uses_the_requested_message_for_both_views() {
+        let mut viewer = Preview { duration: 30., paused: true, displayed: Some(12.25), ..Default::default() };
+        viewer.player.path = "one.mp4".into();
+        // The click has queued a seek, but no frame has reached poll yet.
+        // Keep this deterministic without starting a decoder.
+        viewer.player.pos = viewer.prepare_seek(16.1);
+        assert_eq!(viewer.reading_position(), None);
+        let mut clip = crate::store::Clip::default();
+        crate::chat_lines::open_with_chat(&mut clip, viewer.editor_position());
+        assert!(matches!(crate::chat_lines::take_chat_view(&mut clip),
+            Some(crate::chat_lines::ReadFrom::At(at)) if at == 16.1));
+        let mark = viewer.suspend().unwrap();
+        assert_eq!(mark.position("one.mp4", 30.), 16.1);
+        assert!(mark.paused);
+        assert_eq!(viewer.editor_position(), None);
+    }
+
+    #[test]
+    fn chat_review_enter_during_drag_keeps_the_frame_until_release() {
+        let mut viewer = Preview { duration: 30., displayed: Some(12.25), ..Default::default() };
+        viewer.player.path = "one.mp4".into();
+        viewer.scrubbing = Some(true);
+        viewer.player.pos = viewer.prepare_seek(17.);
+        assert_eq!(viewer.reading_position(), None);
+        assert_eq!(viewer.editor_position(), Some(12.25));
+        viewer.scrubbing = None;
+        assert_eq!(viewer.editor_position(), Some(17.));
+        assert_eq!(viewer.reading_position(), None);
+        viewer.error = "decode failed".into();
+        assert_eq!(viewer.editor_position(), None);
+        assert!(viewer.suspend().is_none());
+    }
+
+    #[test]
+    fn chat_review_waits_for_the_frame_and_replaces_overlapping_requests() {
+        let mut viewer = Preview { duration: 30., paused: true, ..Default::default() };
+        viewer.player.path = "one.mp4".into();
+        assert_eq!(viewer.editor_position(), None);
+        viewer.frame_displayed(4.);
+        viewer.prepare_seek(12.);
+        viewer.prepare_seek(31.);
+        assert_eq!(viewer.editor_position(), Some(30. - 1. / 30.));
+        assert_eq!(viewer.reading_position(), None);
+        viewer.frame_displayed(29.95);
+        assert_eq!(viewer.editor_position(), Some(29.95));
+        assert_eq!(viewer.reading_position(), Some(29.95));
+        viewer.scrubbing = Some(false);
+        viewer.player.pos = viewer.prepare_seek(1.5);
+        assert_eq!(viewer.suspend().unwrap().position("one.mp4", 30.), 29.95);
+        assert_eq!(viewer.editor_position(), None);
+        assert_eq!(viewer.reading_position(), None);
+    }
+
+    #[test]
+    fn chat_review_bookmark_keeps_the_decoded_frame_only_for_the_same_file() {
+        let mut viewer = Preview { duration: 30., paused: true, displayed: Some(12.25), ..Default::default() };
+        viewer.player.path = "one.mp4".into();
+        viewer.player.pos = 17.;
+        assert_eq!(viewer.reading_position(),Some(12.25));
+        viewer.scrubbing = Some(false);
+        assert!(viewer.reading_position().is_none());
+        viewer.scrubbing = None;
+        let mark = viewer.suspend().unwrap();
+        assert!(mark.paused);
+        assert_eq!(mark.position("one.mp4",30.),12.25);
+        assert_eq!(mark.position("two.mp4",30.),0.);
+        assert!(mark.position("one.mp4",5.) < 5.);
+        assert!(viewer.reading_position().is_none());
+        viewer.restore(mark);
+        assert!(viewer.paused);
+    }
+
     #[test]
     fn preview_is_silent_and_does_not_share_the_last_session_gain() {
         let mut a = Sound::default();

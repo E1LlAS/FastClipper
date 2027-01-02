@@ -16,6 +16,7 @@ mod checkpoint;
 mod completed;
 mod input_jobs;
 mod recording_plan;
+mod replay;
 pub(crate) use recording_plan::RecordingPlan;
 mod viewer_jobs;
 pub(crate) use completed::{ClipReport, Destination, Outcome};
@@ -71,7 +72,6 @@ pub enum Event {
     RecordingMetadata(u64, f64, Vec<crate::cinema::Voice>),
     ClipJobFinished(ClipReport),
     Added(Result<UserInfo, String>),
-    Token(Result<Option<twitch::TokenInfo>, String>),
     Stock(Result<PathBuf, String>,u64,Option<String>),
     Subs(Result<Vec<crate::subs::Word>, String>, Arc<AtomicBool>, bool),
     SubsStep(String, Arc<AtomicBool>),
@@ -90,6 +90,7 @@ pub enum Event {
     Restored(Result<Clip, String>),
     ObsImportFailed(Box<crate::studio_link::ImportRetry>),
     ObsImported { id: String, message: String },
+    ReplaySaved { id: String, message: String },
     /// Проверка обновлений: Some — вышла версия новее этой.
     Update(Result<Option<crate::update::Release>, String>),
     Updated(Result<(), String>),
@@ -109,6 +110,7 @@ pub struct Engine {
     pub(crate) files:crate::maintenance::Gate,
     pub store: Shared,
     pub tx: Sender<Event>,
+    pub(crate) twitch_account: Arc<twitch::oauth::Session>,
     pub stop: Arc<AtomicBool>,
     pub busy: Arc<AtomicUsize>,
     pub(crate) reviews: crate::review::Queue,
@@ -121,6 +123,7 @@ pub struct Engine {
     live_sessions: Arc<std::sync::RwLock<()>>,
     pub watchers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub status: Arc<Mutex<HashMap<String, LiveStatus>>>,
+    pub(crate) replay: live::replay::Hub,
     /// разбудить опрос статусов раньше минуты (добавили стримера или выключили автоклипы)
     pub poke: Arc<AtomicBool>,
     /// Процессы записи эфира (кто пишется → номер процесса): при выходе их завершаем сразу, не дожидаясь,
@@ -234,6 +237,7 @@ impl Engine {
         let me = Self {
             store,
             tx,
+            twitch_account: Default::default(),
             stop: Arc::new(AtomicBool::new(false)),
             reviews: Default::default(),
             titles: Default::default(),
@@ -242,6 +246,7 @@ impl Engine {
             busy: Arc::new(AtomicUsize::new(0)), shutdown:Default::default(),finishing:Default::default(),live_sessions:Default::default(),
             watchers: Default::default(),
             status: Default::default(),
+            replay: Default::default(),
             poke: Arc::new(AtomicBool::new(false)),
             recs: Default::default(),
         };
@@ -282,6 +287,10 @@ impl Engine {
 
     pub fn cfg(&self) -> store::Config {
         self.store.lock().unwrap().cfg.clone()
+    }
+
+    fn auto_clips_enabled(&self, login:&str) -> bool {
+        self.store.lock().unwrap().cfg.streamers.iter().any(|s|s.login==login && s.watch)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -398,14 +407,14 @@ impl Engine {
         folder.join(format!("{}_{}_{:016x}", store::safe_name(crate::kick::slug(login)), tag, rand::random::<u64>()))
     }
 
-    /// Сохраняет клип в выбранном формате и исходник для редактора. Возвращает (файлы, исходник).
-    pub fn save_clip(&self, src: &str, base: &Path, start: Option<f64>, dur: Option<f64>) -> Result<(Vec<String>, String), String> {
+    /// Сохраняет клип в выбранном формате и исходник для редактора. Возвращает файлы, исходник и длину его видеодорожки.
+    pub fn save_clip(&self, src: &str, base: &Path, start: Option<f64>, dur: Option<f64>) -> Result<(Vec<String>, String, f64), String> {
         Self::save_clip_with_config(&self.cfg(), src, base, (start, dur), Some(&self.stop))
     }
 
-    pub(crate) fn save_clip_with_config(cfg: &store::Config, src: &str, base: &Path, trim: (Option<f64>, Option<f64>), stop: Option<&AtomicBool>) -> Result<(Vec<String>, String), String> {
+    pub(crate) fn save_clip_with_config(cfg: &store::Config, src: &str, base: &Path, trim: (Option<f64>, Option<f64>), stop: Option<&AtomicBool>) -> Result<(Vec<String>, String, f64), String> {
         let fmt = if cfg.format == "vertical" { "both" } else { cfg.format.as_str() };
-        let files = ff::make_clip(src, base, fmt, trim, &cfg.vertical_mode, stop)?;
+        let (files, seconds) = ff::make_clip(src, base, fmt, trim, &cfg.vertical_mode, stop)?;
         let horiz = format!("{}.mp4", base.to_string_lossy());
         if cfg.format == "vertical" {
             let keep = base.parent().unwrap_or(Path::new(".")).join("исходники");
@@ -415,9 +424,9 @@ impl Engine {
                 let _ = std::fs::remove_file(&horiz);
                 moved.to_string_lossy().into_owned()
             } else { horiz.clone() };
-            return Ok((files.into_iter().filter(|f| *f != horiz).collect(), source));
+            return Ok((files.into_iter().filter(|f| *f != horiz).collect(), source, seconds));
         }
-        Ok((files, horiz))
+        Ok((files, horiz, seconds))
     }
 
     // ----- эфир -----
@@ -425,7 +434,10 @@ impl Engine {
     pub fn sync_watchers(&self) {
         self.poke.store(true, Ordering::SeqCst);
         let cfg = self.cfg();
-        let active = cfg.streamers.iter().filter(|s| s.watch && crate::youtube_live::can_watch(&s.login));
+        let viewing = self.replay.selected();
+        let active = cfg.streamers.iter().filter(|s| {
+            (s.watch || viewing.as_ref()==Some(&s.login)) && crate::youtube_live::can_watch(&s.login)
+        });
         let wanted: HashSet<String> = active.clone().map(|s| s.login.clone()).collect();
         let mut w = self.watchers.lock().unwrap();
         w.retain(|login, flag| {
@@ -455,7 +467,9 @@ impl Engine {
                 .filter(|s| !s.watch && crate::youtube_live::can_watch(&s.login))
                 .map(|s| s.login.clone()).collect();
             for login in idle {
-                if let Ok(Some(u)) = twitch::user_info(&login) {
+                if e.watchers.lock().unwrap().contains_key(&login) { continue; }
+                if let Ok(Some(u)) = twitch::user_info(&login)
+                    && !e.watchers.lock().unwrap().contains_key(&login) {
                     e.set_status(&login, |st| {
                         st.live = u.live;
                         st.viewers = u.viewers;
@@ -504,6 +518,7 @@ impl Engine {
 
     pub fn stop_all(&self) {
         self.shutdown.store(true,Ordering::Release);
+        self.replay.select(None);
         self.reviews.cancel();
         self.stop.store(true, Ordering::SeqCst);
         for (_, f) in self.watchers.lock().unwrap().drain() {
@@ -566,7 +581,10 @@ mod slice_tests {
 const SEG: f64 = 4.0;
 const KEEP: f64 = 240.0;
 
-fn add_viewer_time(clip:&mut Clip, info:&twitch::TopClip) {
+fn add_viewer_time(clip:&mut Clip, info:&twitch::TopClip, seconds: f64) {
+    // Some Twitch clip cards expose only integer seconds. Use the actual
+    // video track already measured at save time, including its final frames.
+    clip.duration = seconds;
     if let Some(id) = info.recording_id.as_deref() { attach_recording(clip, id); }
     if let Some(offset)=info.offset {
         clip.rest.insert("source_offset".into(),offset.into());
@@ -581,6 +599,66 @@ fn attach_recording(clip: &mut Clip, id: &str) {
         clip.rest.insert("recording_url".into(), twitch::vod_page(id).into());
     }
 }
+#[test]
+fn viewer_time_retains_the_last_fractional_second_of_chat() {
+    let source = twitch::TopClip {
+        recording_id: Some("12345".into()),
+        offset: Some(9484),
+        duration: 7.,
+        ..Default::default()
+    };
+    let mut clip = Clip::default();
+    add_viewer_time(&mut clip, &source, 7.4);
+    assert_eq!(clip.duration, 7.4);
+    assert_eq!(clip.rest["source_offset"], 9484);
+    assert_eq!(clip.rest["recording_id"], "12345");
+}
+
+#[test]
+#[ignore = "Compare a supplied public Twitch clip with the matching recording in the chat archive"]
+fn public_viewer_chat_from_clip_metadata() {
+    use crate::chat_lines::load;
+    let known: Clip = serde_json::from_str(&std::env::var("FC_CHAT_TEST_CLIP").unwrap()).unwrap();
+    let (meta, login) = twitch::clip_info(&known.slug).unwrap().expect("public clip");
+    assert_eq!(login, known.login);
+    assert_eq!(meta.slug, known.slug);
+    let mut downloaded = Clip {
+        source: "Клип зрителей".into(),
+        slug: meta.slug.clone(),
+        url: meta.url.clone(),
+        login,
+        ..Default::default()
+    };
+    // Use a silent test video matching the reference interval. No public media
+    // is downloaded. Exercise the exact save and measurement path of the app.
+    assert!(known.duration > 0. && known.duration <= 60.);
+    let temp = crate::live::SessionDir::new("clip-clock").unwrap();
+    let input = temp.0.join("source.mp4");
+    let video = ff::run(&[
+        "-f", "lavfi", "-i", "color=black:s=320x180:r=30",
+        "-t", &known.duration.to_string(), "-c:v", "libx264", "-bf", "0",
+        "-preset", "ultrafast", "-an", &input.to_string_lossy(),
+    ]);
+    assert!(ff::ok(&video), "{}", ff::err_text(&video));
+    let cfg = store::Config {format: "horizontal".into(), ..Default::default()};
+    let (files, src, seconds) = Engine::save_clip_with_config(
+        &cfg, &input.to_string_lossy(), &temp.0.join("output"), (None, None), None,
+    ).unwrap();
+    downloaded.files = files;
+    downloaded.src = src;
+    add_viewer_time(&mut downloaded, &meta, seconds);
+    println!("card {} s, video {seconds} s, reference {} s", meta.duration, known.duration);
+    assert_eq!(downloaded.rest["recording_id"], known.rest["recording_id"]);
+    assert_eq!(downloaded.rest["source_offset"], known.rest["source_offset"]);
+    assert!((downloaded.duration - known.duration).abs() < 0.001);
+    let recording = Clip { source: "Запись".into(), slug: String::new(), ..known };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let a = load::fetch(&downloaded, 0., downloaded.duration, &stop).unwrap();
+    let b = load::fetch(&recording, 0., recording.duration, &stop).unwrap();
+    assert!(!a.is_empty() && a == b, "different transcripts, {} vs {} rows", a.len(), b.len());
+    println!("{} identical messages from independent clip and recording metadata", a.len());
+}
+
 /// Столько секунд ждём новый кусок видео, прежде чем считать, что эфир не идёт.
 const STALL: f64 = 40.0;
 /// Сессия короче этого не считается удачной: паузы между попытками после неё не сбрасываются.
@@ -615,6 +693,26 @@ fn tray_exit_waits_for_capture_handoff_and_respects_a_cancelled_close() {
     assert!(!engine.shutdown.load(Ordering::Acquire));
     assert_eq!(engine.close_if_live_idle(|| true), Some(true));
     assert!(engine.shutdown.load(Ordering::Acquire));
+}
+
+#[test]
+fn blocklist_startup_and_manual_view_leave_saved_settings_intact() {
+    let mut cfg = store::Config::default();
+    for login in ["ENZZAI", "whylollycry@kick", "yt:@EnZzAi"] {
+        cfg.streamers.push(Streamer { login: login.into(), watch: true, ..Default::default() });
+    }
+    let store = Arc::new(Mutex::new(store::Store { cfg, clips: vec![] }));
+    let e = Engine::new(store.clone(), crossbeam_channel::unbounded().0);
+    let flag = Arc::new(AtomicBool::new(false));
+    e.watchers.lock().unwrap().insert("ENZZAI".into(), flag.clone());
+    e.sync_watchers();
+    assert!(flag.load(Ordering::Acquire));
+    assert!(e.watchers.lock().unwrap().is_empty());
+    assert!(store.lock().unwrap().cfg.streamers.iter().all(|s| s.watch));
+    store.lock().unwrap().cfg.streamers[0].watch = false;
+    e.view_channel(Some("ENZZAI"));
+    assert!(e.watchers.lock().unwrap().is_empty());
+    assert!(e.replay.selected().is_none());
 }
 
 #[test]
@@ -707,6 +805,11 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
                 });
                 sleep_or_stop(&flag, 45.0);
             }
+            Err(err) if crate::channel_filter::is_error(&err) => {
+                e.set_status(&login, |st| { st.live = false; st.rec = false; st.chat = None; });
+                e.log(err);
+                break;
+            }
             Err(err) => {
                 match ask.due(&err) {
                     Some(true) => e.log(crate::tf!("{login}: не получилось узнать, идёт ли эфир ({err}). Проверяю снова каждые 45 секунд")),
@@ -717,16 +820,23 @@ fn watcher(e: Engine, s: Streamer, flag: Arc<AtomicBool>) {
             }
         }
     }
-    if !e.shutdown.load(Ordering::Acquire) {
-        e.set_status(&login, |st| st.rec = false);
+    if !e.shutdown.load(Ordering::Acquire) && !e.watchers.lock().unwrap().contains_key(&login) {
+        e.set_status(&login, |st| { st.rec = false; st.chat = None; });
     }
 }
 
 fn chat_label(enabled:bool, yt:bool, blocked:bool, online:bool)->Option<&'static str> {
-    if !enabled || yt {None}
+    if !enabled || (yt && blocked) {None}
     else if blocked {Some(crate::t("чат отключён из-за прокси"))}
     else if online {Some(crate::t("чат подключён"))}
     else {Some(crate::t("чат не подключён"))}
+}
+
+#[test]
+fn youtube_chat_status_distinguishes_a_quiet_connection_from_no_connection() {
+    assert_eq!(chat_label(true,true,false,true),Some(crate::t("чат подключён")));
+    assert_eq!(chat_label(true,true,false,false),Some(crate::t("чат не подключён")));
+    assert_eq!(chat_label(false,true,false,false),None);
 }
 
 #[test]
@@ -766,6 +876,18 @@ fn tray_connection_loss_is_not_a_completed_broadcast() {
     assert!(reconnect_notice("live", &Err("network".into())).is_some());
 }
 
+type StatusReply=crossbeam_channel::Receiver<twitch::R<Option<UserInfo>>>;
+
+// The recorder and the DVR must keep advancing even if channel metadata stalls.
+fn refresh_stream(login: &str) -> StatusReply {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let channel = login.to_owned();
+    let _ = std::thread::Builder::new().name("live-metadata-refresh".into()).spawn(move || {
+        let _ = tx.send(twitch::user_info(&channel));
+    });
+    rx
+}
+
 fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: bool) -> Result<End, String> {
     let cfg = e.cfg();
     let login = info.login.clone();
@@ -784,6 +906,22 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
     if let Some(au)=audio.as_deref().filter(|_|separate) { input(au); }
     args.extend(["-map","0:v:0","-map",if separate { "1:a:0" } else { "0:a:0?" }].map(String::from));
     args.extend(segment_args(buf));
+    record_stream(e,info,flag,quiet,RecordingInput{dir,stream:Some(stream),broadcast_start,args},refresh_stream)
+}
+
+struct RecordingInput {
+    dir:Arc<live::SessionDir>,
+    stream:Option<String>,
+    broadcast_start:Option<u64>,
+    args:Vec<String>,
+}
+
+fn record_stream(e:&Engine, info:&UserInfo, flag:&Arc<AtomicBool>, quiet:bool,
+    input:RecordingInput, refresh:fn(&str)->StatusReply) -> Result<End,String> {
+    let RecordingInput{dir,stream,broadcast_start,args}=input;
+    let buf=&dir.0;
+    let login=info.login.clone();
+    let yt=crate::youtube_live::is(&login);
     let mut rec=ff::spawn_logged(&args).map_err(|x|crate::tf!("ffmpeg не запустился ({x})"))?;
     {
         let mut active=e.recs.lock().unwrap();
@@ -795,6 +933,7 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
         }
         active.insert(login.clone(), rec.id());
     }
+    let replay=e.replay.attach(info,broadcast_start,dir.clone());
     let errs: Arc<Mutex<VecDeque<String>>> = Default::default();
     if let Some(se) = rec.stderr.take() {
         let errs = errs.clone();
@@ -810,7 +949,8 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
             }
         });
     }
-    let chat: Arc<Mutex<live::marks::Inbox>> = Default::default();
+    let chat: Arc<Mutex<replay::ChatFeed>> = Default::default();
+    let mut emotes_requested=false;
     let mut reactions=crate::moments::realtime::Watcher::default();
     let mut voice = live::voice::Scanner::default();
     let mut chat_stop:Option<Arc<AtomicBool>> = None;
@@ -825,63 +965,91 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
     let mut last_command = 0.0;
     let started = now();
     let mut last_check = started;
+    let mut refreshing:Option<StatusReply>=None;
     let mut first_seg: Option<f64> = None;
     let mut last_seg = started;
     let mut said = false;
     let mut end: Option<End> = None;
     loop {
-        let opts = e.store.lock().unwrap().cfg.live_for(&login).clone();
+        let (opts, automatic) = {
+            let s=e.store.lock().unwrap();
+            let mut opts=s.cfg.live_for(&login).clone();
+            let automatic=s.cfg.streamers.iter().any(|c|c.login==login && c.watch);
+            if !automatic {
+                opts.use_chat=false;
+                opts.use_audio=false;
+                opts.command=false;
+                opts.viewer.enabled=false;
+                opts.weights.neural=false;
+            }
+            (opts,automatic)
+        };
         let blocked=!yt && crate::proxy::configured();
-        let listen=opts.use_chat || opts.viewer.enabled;
-        chat.lock().unwrap().configure(&opts.viewer);
+        // Every live recording can be saved locally. Reuse its one chat
+        // connection when automatic detection is turned on or off.
+        let listen=stream.is_some();
+        let detect=listen && !blocked && (opts.use_chat || opts.viewer.enabled);
+        chat.lock().unwrap().configure(detect,&opts.viewer);
+        if detect && !yt && !emotes_requested {
+            emotes_requested=true;
+            let (feed,account)=(Arc::downgrade(&chat),info.id.clone());
+            std::thread::spawn(move|| {
+                let emotes=twitch::seventv_emotes(&account);
+                if let Some(c)=feed.upgrade() { c.lock().unwrap().emotes=emotes; }
+            });
+        }
         reactions.configure(e,&login,&opts);
         let state=chat_label(listen,yt,blocked,connected.load(Ordering::Acquire));
         if state!=last_chat {
             e.set_status(&login,|s|s.chat=state);
             last_chat=state;
         }
-        if listen && !blocked && chat_stop.is_none() {
+        if let Some(user)=stream.as_ref() && !blocked && chat_stop.is_none() {
             connected=Arc::new(AtomicBool::new(false));
             let online=connected.clone();
             let stop=Arc::new(AtomicBool::new(false));
             chat_stop=Some(stop.clone());
-            let (c,user,account)=(chat.clone(),stream.clone(),info.id.clone());
-            std::thread::spawn(move|| {
-                let emotes = if yt {HashSet::new()} else { twitch::seventv_emotes(&account) };
-                if stop.load(Ordering::Acquire) { return; }
-                let active=stop.clone();
-                twitch::live_chat_events(user,stop,online,move |author,text,moderator| {
-                    if active.load(Ordering::Acquire){return;}
-                    let at=now();
-                    let reaction = score::is_reaction(text, &emotes);
-                    c.lock().unwrap().push(at,author,text,moderator,reaction,true);
-                });
+            let (feed,buffer)=(Arc::downgrade(&chat),Arc::downgrade(&replay.0));
+            let active=stop.clone();
+            twitch::live_chat_events(user.clone(),stop,online,move |msg| {
+                if active.load(Ordering::Acquire){return;}
+                let (Some(c),Some(b))=(feed.upgrade(),buffer.upgrade()) else {return;};
+                let at=now();
+                b.push_chat(at,&msg);
+                c.lock().unwrap().observe(at,&msg);
             });
         } else if !listen || blocked {
             if let Some(stop)=chat_stop.take(){
                 stop.store(true,Ordering::Release);
                 connected=Arc::new(AtomicBool::new(false));
-                *chat.lock().unwrap()=Default::default();
             }
         }
         std::thread::sleep(Duration::from_millis(450));
         let t=now();
         let exited=matches!(rec.try_wait(),Ok(Some(_)));
         if flag.load(Ordering::Acquire) { end=Some(End::Stopped); }
-        if end.is_none() && (exited || t-last_seg>STALL || t-last_check>60.0) {
-            last_check=t;
-            match twitch::user_info(&login) {
-                Ok(Some(st)) if st.live && (!yt || st.id==info.id) => {
+        let mut added=segs.update(buf,t,false);
+        if !added.is_empty() {last_seg=t;}
+        if end.is_none() && let Some(check)=&refreshing {
+            match check.try_recv() {
+                Ok(Ok(Some(st))) if st.live && (!yt || st.id==info.id) => {
                     e.set_status(&login,|s|{s.viewers=st.viewers;s.title=st.title;});
+                    refreshing=None;
                 }
-                Ok(_) => end=Some(End::Offline),
-                Err(_) => {}
+                Ok(Ok(_)) => end=Some(End::Offline),
+                Ok(Err(_)) | Err(crossbeam_channel::TryRecvError::Disconnected) => refreshing=None,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
-            if end.is_none() && (exited || t-last_seg>STALL) {
-                let lines:Vec<String>=errs.lock().unwrap().iter().cloned().collect();
-                let why=ff_reason(&lines).unwrap_or_else(|| if exited {crate::t("видеопоток закрыт").into()} else {crate::tf!("нет новых кадров {STALL:.0} с")});
-                end=Some(End::Dead(why,first_seg.map_or(0.0,|f|last_seg-f)));
-            }
+        }
+        let stalled=t-last_seg>STALL;
+        if end.is_none() && refreshing.is_none() && (exited || stalled || t-last_check>60.0) {
+            last_check=t;
+            refreshing=Some(refresh(&login));
+        }
+        if end.is_none() && (exited || stalled) {
+            let lines:Vec<String>=errs.lock().unwrap().iter().cloned().collect();
+            let why=ff_reason(&lines).unwrap_or_else(|| if exited {crate::t("видеопоток закрыт").into()} else {crate::tf!("нет новых кадров {STALL:.0} с")});
+            end=Some(End::Dead(why,first_seg.map_or(0.0,|f|last_seg-f)));
         }
         if end.is_some() {
             if let Some(stop)=chat_stop.take(){stop.store(true,Ordering::Release);}
@@ -891,8 +1059,18 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
             if active.get(&login)==Some(&rec.id()) { active.remove(&login); }
             drop(active);
             if matches!(end,Some(End::Stopped)) { break; }
+            added.extend(segs.update(buf,now(),true));
         }
-        let added=segs.update(buf,t,end.is_some());
+        replay.0.update(&added,segs.origin.unwrap_or(t));
+        if end.is_some() {
+            replay.finish();
+            // The final packets are readable before any network wait or voice drain.
+            if matches!(end,Some(End::Dead(..))) && let Some(check)=refreshing.take()
+                && let Ok(Ok(status))=check.recv_timeout(Duration::from_secs(2))
+                && !status.is_some_and(|st|st.live && (!yt || st.id==info.id)) {
+                end=Some(End::Offline);
+            }
+        }
         if !added.is_empty() {
             last_seg=t;
             if first_seg.is_none() {
@@ -900,13 +1078,22 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
                 e.set_status(&login,|s|s.rec=true);
             }
         }
+        let automatic=automatic && !flag.load(Ordering::Acquire) && e.auto_clips_enabled(&login);
         if !said && first_seg.is_some_and(|f|!quiet || t-f>=SETTLED) {
             said=true;
-            e.log(crate::tf!("{login} · Эфир подключён. Автоклипы работают."));
+            if automatic { e.log(crate::tf!("{login} · Эфир подключён. Автоклипы работают.")); }
+            else { e.log(crate::tf!("{login} · Просмотр эфира без автоклипов.")); }
         }
         let (log_engine,log_login)=(e.clone(),login.clone());
-        let heard=voice.tick(&segs,&dir,opts.command,opts.accurate,end.is_some(),flag,
+        let heard=voice.tick(&segs,&dir,automatic && opts.command,opts.accurate,end.is_some(),flag,
             move |msg|log_engine.log(format!("{log_login}: {msg}")));
+        if !automatic {
+            pending.clear();
+            audio.clear();
+            segs.trim(KEEP,|idx|replay.0.retire(idx));
+            if end.is_some(){break;}
+            continue;
+        }
         pending.retain(|p| opts.accepts(p));
         for (at,word) in heard {
             if live::enqueue_command(&mut pending,&mut last_command,at,word,&opts) {
@@ -918,7 +1105,7 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
             for seg in added {
                 let at=segs.origin.unwrap_or(t)+seg.start;
                 reactions.push(at,live::segment(buf,seg.index));
-                let lv=ff::levels(&live::segment(buf,seg.index).to_string_lossy(),None,None,None,|_|{});
+                let lv=ff::levels(&live::segment(buf,seg.index).to_string_lossy(),None,None,Some(flag),|_|{});
                 for (i,&v) in lv.iter().enumerate() {
                     audio.push_back((at+(seg.end-seg.start)*i as f64/lv.len() as f64,v));
                 }
@@ -964,11 +1151,16 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
         let (ready,rest):(Vec<_>,Vec<_>)=pending.into_iter().partition(|m|end.is_some()||segs.through().is_some_and(|until|until>=m.due));
         pending=rest;
         for mut m in ready {
+            if flag.load(Ordering::Acquire) || !e.auto_clips_enabled(&login) {
+                pending.clear();
+                break;
+            }
             m.events=reactions.near(m.event);
-            let Some(window)=segs.window(&m) else {
+            let Some(mut window)=segs.window(&m) else {
                 e.log(crate::tf!("{login}: к моменту не успело поступить видео"));
                 continue;
             };
+            replay.0.attach_chat(&mut window);
             let work=match window.pin(buf) { Ok(w)=>w,Err(err)=>{e.log_worker_issue(crate::tf!("{login}: не удалось подготовить запись ({err})"));continue;} };
             let (e2,info2,snap2,audio2,keep)=(e.clone(),info.clone(),snap.clone(),audio.iter().copied().collect::<Vec<_>>(),dir.clone());
             let ended=end.is_some();
@@ -986,11 +1178,11 @@ fn capture_session(e: &Engine, info: &UserInfo, flag: &Arc<AtomicBool>, quiet: b
                 drop(work);
             }));
         }
-        segs.trim(buf,KEEP);
+        segs.trim(KEEP,|idx|replay.0.retire(idx));
         if end.is_some(){break;}
     }
     let end=end.unwrap_or(End::Stopped);
-    if e.shutdown.load(Ordering::Acquire) {return Ok(end);}
+    if e.shutdown.load(Ordering::Acquire) || flag.load(Ordering::Acquire) {return Ok(end);}
     e.set_status(&login,|st|{
         st.rec=false;
         if matches!(end,End::Offline) {st.live=false;st.viewers=0;st.title.clear();}
@@ -1144,9 +1336,9 @@ fn live_title_sends_once_even_when_speech_is_late() {
     assert_eq!(title, sent);
 }
 
-fn permits_live_clip(previous: &store::Config, current: &store::Config, login: &str) -> bool {
+fn permits_live_clip(previous: &twitch::oauth::Snapshot, current: &store::Config, login: &str) -> bool {
     current.twitch_clips && !current.token.is_empty()
-        && current.token == previous.token && current.token_client == previous.token_client
+        && previous.matches(current)
         && current.streamers.iter().any(|entry| entry.login == login && entry.watch)
 }
 
@@ -1155,14 +1347,15 @@ fn queued_publication_obeys_current_local_authorization() {
     let c = store::Config { twitch_clips: true, token: "synthetic".into(), ..Default::default() };
     let mut previous = c.clone();
     previous.streamers.push(Streamer { login: "test".into(), watch: true, ..Default::default() });
-    assert!(permits_live_clip(&previous,&previous,"test"));
-    assert!(!permits_live_clip(&previous,&c,"test"));
+    let grant = twitch::oauth::Snapshot::from_cfg(&previous);
+    assert!(permits_live_clip(&grant,&previous,"test"));
+    assert!(!permits_live_clip(&grant,&c,"test"));
     let mut current = previous.clone();
     current.twitch_clips = false;
-    assert!(!permits_live_clip(&previous,&current,"test"));
+    assert!(!permits_live_clip(&grant,&current,"test"));
     current.twitch_clips = true;
     current.token.clear();
-    assert!(!permits_live_clip(&previous,&current,"test"));
+    assert!(!permits_live_clip(&grant,&current,"test"));
 }
 
 fn finish(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64)], info:&UserInfo,
@@ -1176,7 +1369,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     let cfg=e.cfg();
     let login=&info.login;
     let opts=cfg.live_for(login);
-    if !opts.accepts(&m) { return Ok(()); }
+    if !opts.accepts(&m) || !cfg.streamers.iter().any(|s|s.login==*login && s.watch) { return Ok(()); }
     if m.by=="эмоция" && (!opts.weights.neural || !crate::store::neural() || !m.events.clear_reaction()) {
         return Ok(());
     }
@@ -1209,6 +1402,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     };
     use crate::studio_link::Route;
     let connection=crate::studio_link::generation();
+    if !e.auto_clips_enabled(login) {return Ok(());}
     let route=if ended || stop_session.load(Ordering::Acquire) || e.shutdown.load(Ordering::Acquire) {
         Route::Local
     }else{
@@ -1225,7 +1419,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     } else if ended {
         e.log(crate::tf!("{login} · Обработка эфира завершена. Запрос на Twitch не отправлен."));
         false
-    } else if cfg.token.is_empty() || cfg.token_client.is_empty() {
+    } else if cfg.token.is_empty() || cfg.token_client.is_empty() || e.twitch_account.needs_login() {
         e.log(crate::tf!("{login}: для создания клипов подключи аккаунт Twitch в настройках эфира"));
         false
     } else if m.word.is_some() && age >= 57.0 {
@@ -1235,27 +1429,31 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     // Prepare the local video concurrently; slow disk/FFmpeg and recognition cannot
     // consume the live capture window. Local save does not rely on Twitch's reply.
     let materialized=std::sync::OnceLock::new();
-    let allowed=|| {
+    let allowed=|account:&twitch::oauth::Snapshot| {
         let current=e.cfg();
         !stop_session.load(Ordering::Acquire) && !e.shutdown.load(Ordering::Acquire)
             && crate::studio_link::generation()==connection
-            && permits_live_clip(&cfg, &current, login)
+            && !e.twitch_account.needs_login() && permits_live_clip(account, &current, login)
             && current.live_for(login).accepts(&m)
             && (m.by != live::marks::BY || current.live_for(login).viewer == opts.viewer)
     };
     let publish = |speech: Option<&str>| {
-        if !allowed() {
+        let account=twitch::oauth::Snapshot::from_cfg(&cfg);
+        if !allowed(&account) {
             e.log(crate::tf!("{login} · Запрос отменён. Автоклипы остановлены или настройки Twitch изменились."));
             return None;
         }
         let duration=(m.pre+m.post).min(60);
-        let extra=(now()-m.due-6.0).max(0.0);
         let api=test_client.unwrap_or_else(twitch::ClipClient::new);
-        match api.create(&cfg.token,&cfg.token_client,&info.id,Some(duration),speech,extra,allowed) {
-            Ok(c)=>{
+        let result=twitch::oauth::publish_with_grant(&account,|active|{
+            let extra=(now()-m.due-6.0).max(0.0);
+            api.create(&active.access,&active.client,&info.id,Some(duration),speech,extra,||allowed(active))
+        },||e.twitch_account.ensure(&e.store,&account,true));
+        match result {
+            Ok((c,active))=>{
                 e.log(crate::tf!("{login}: Twitch принял запрос, ожидаю подтверждения"));
                 // Start GET polling immediately, not after transcription or encoding.
-                let (engine,token,client,login)=(e.clone(),cfg.token.clone(),cfg.token_client.clone(),login.clone());
+                let (engine,token,client,login)=(e.clone(),active.access,active.client,login.clone());
                 Some(std::thread::spawn(move || {
                     match api.confirm(&token,&client,&c, || {
                         if engine.shutdown.load(Ordering::Acquire) { return false; }
@@ -1272,7 +1470,7 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
         }
     };
     let prepare=|| {
-        let tmp=materialized.get_or_init(||window.materialize(work)).as_ref().ok()?;
+        let tmp=materialized.get_or_init(||window.materialize(work,&e.shutdown)).as_ref().ok()?;
         if !cfg.speech_title || !want_tw || !crate::subs::tiny::installed() { return None; }
         let at=(m.event-window.start-12.0).clamp(0.0,window.len);
         crate::subs::transcribe_now(&tmp.to_string_lossy(),window.seek+at,window.seek+window.len,crate::subs::tiny::NAME,"auto",&e.shutdown).ok().and_then(|w|crate::subs::title_from(&w))
@@ -1286,61 +1484,9 @@ fn finish_with_client(e:&Engine, m:Pending, snap:&[(f64,bool)], audio:&[(f64,f64
     // remote clip may legitimately succeed independently of the local copy.
     let local=(|| -> Result<String,String> {
     let tmp=materialized.into_inner().ok_or_else(||crate::t("подготовка видео не завершилась").to_string())??;
-    let when=chrono::DateTime::from_timestamp(m.event as i64,0).map(|d|d.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
-    let tag=format!("{}_{sc}_{:08x}",when.format("%Y%m%d_%H%M%S"),rand::random::<u32>());
-    let base=e.out_base("Записи",login,&tag);
-    let mut horiz=PathBuf::from(format!("{}.mp4",base.display()));
-    if cfg.format=="vertical" {
-        let keep=base.parent().unwrap_or(Path::new(".")).join("исходники");
-        std::fs::create_dir_all(&keep).map_err(|e|e.to_string())?;
-        horiz=keep.join(horiz.file_name().unwrap_or_default());
-    }
-    let vert=PathBuf::from(format!("{}_9x16.mp4",base.display()));
-    let vertical=matches!(cfg.format.as_str(),"vertical"|"both");
-    let mut gpu=cfg.gpu_encode;
-    ff::slice_exact(&tmp.to_string_lossy(),(window.seek,window.len),&horiz,
-        vertical.then_some((&vert,cfg.vertical_mode.as_str())),&mut gpu,&e.shutdown,|_|{})?;
-    let src=horiz.to_string_lossy().into_owned();
-    let dur=ff::video_duration(&src);
-    if dur<=0.0 || (vertical && ff::video_duration(&vert.to_string_lossy())<=0.0) {
-        let _=std::fs::remove_file(horiz);
-        let _=std::fs::remove_file(vert);
-        return Err(crate::t("нет кадров в сохранённом фрагменте").into());
-    }
-    let mut files=Vec::new();
-    if vertical {files.push(vert.to_string_lossy().into_owned());}
-    if cfg.format!="vertical"{files.push(src.clone());}
-    let desc=extra::describe(login,&info.name,&info.game,speech.as_deref().unwrap_or(""),&tag);
-    let mut rest=serde_json::Map::new();
-    rest.insert("moment_clock".into(),when.format("%H:%M:%S").to_string().into());
-    rest.insert("moment_trigger".into(),signal.into());
-    if m.viewers>0 {
-        rest.insert("viewer_mark".into(),true.into());
-        rest.insert("viewer_mark_id".into(),live::marks::Mark::key(login,m.event as u64).into());
-        rest.insert("viewer_votes".into(),m.viewers.into());
-    }
-    if let Some(word)=m.word {rest.insert("voice_command".into(),word.into());}
-    if speech.is_some(){rest.insert("speech_fast".into(),true.into());}
-    let mut url=String::new();
-    if yt {
-        url=crate::youtube_live::channel_url(&format!("yt:{}",info.id));
-    }
-    if let Some(zero)=broadcast_start.filter(|&s|s>0 && (s as f64)<=window.start && (s as f64)<=m.event) {
-        rest.insert("broadcast_start".into(),zero.into());
-        rest.insert("source_offset".into(),(window.start-zero as f64).into());
-        rest.insert("source_length".into(),dur.into());
-        rest.insert("moment_offset".into(),(m.event as u64-zero).into());
-    }
-    let title=speech.unwrap_or_else(|| format!("{} · {}",info.title.chars().take(60).collect::<String>(),when.format("%H:%M")));
-    let id=format!("{:016x}",rand::random::<u64>());
-    e.add_owned_clip(Clip{ id:id.clone(),files,src,desc,login:login.clone(),source:"Эфир".into(),title,rest,duration:dur,score:sc,why,url,
-        ..Default::default() })?;
-    // Votes can arrive while this clip is being rendered.
-    if m.viewers>0 && let Some(mark)=live::marks::Mark::latest(login,m.event as u64){
-        live::marks::update_clip(e,&mark);
-    }
-    e.log(crate::tf!("{login}: момент сохранён, {dur:.1} с · {sc} баллов"));
-    Ok(id)
+    replay::LocalMoment {
+        event:m.event, viewers:m.viewers, word:m.word, sc, why, signal, speech,
+    }.write(e,&cfg,info,&tmp,window,broadcast_start).map(|(id,_)|id)
     })();
     // A provisional slug is not a published clip; only expose a link after
     // matching Get Clips confirmation, and never resurrect a deleted local row.
@@ -1435,7 +1581,8 @@ mod live_tests {
         let win = segs.window(&m).unwrap();
         let work = win.pin(buf).unwrap();
         let cfg = store::Config { out_dir:buf.join("out").to_string_lossy().into(), speech_title:false,
-            format:"horizontal".into(),gpu_encode:false,twitch_clips:false,..Default::default() };
+            format:"horizontal".into(),gpu_encode:false,twitch_clips:false,
+            streamers:vec![Streamer{login:"replay".into(),watch:true,..Default::default()}],..Default::default() };
         let shared = Arc::new(Mutex::new(store::Store{cfg,clips:vec![]}));
         let engine = Engine::new(shared.clone(),crossbeam_channel::unbounded().0);
         let info = UserInfo{login:"replay".into(),title:"Replay".into(),..Default::default()};
@@ -1538,19 +1685,30 @@ mod live_tests {
         let mut segs=live::Segments::default();
         assert_eq!(segs.update(buf,112.,true).len(),3);
         let cfg=store::Config{ out_dir:buf.join("out").to_string_lossy().into(), speech_title:false,
-            format:"horizontal".into(),gpu_encode:false, ..Default::default() };
+            format:"horizontal".into(),gpu_encode:false,
+            streamers:vec![Streamer{login:"test@kick".into(),watch:true,..Default::default()}],..Default::default() };
         let shared=Arc::new(Mutex::new(store::Store{cfg,clips:vec![]}));
         let engine=Engine::new(shared.clone(),crossbeam_channel::unbounded().0);
         let info=UserInfo{login:"test@kick".into(),title:"Эфир".into(),..Default::default()};
         let settings=live::Settings{command_pre:2,command_post:2,..Default::default()};
+        let session=engine.replay.attach(&info,None,fixture.clone());
+        for (at,text) in [(106.,"first"),(111.5,"second")] {
+            session.0.push_chat(at,&twitch::LiveChatEvent{name:"Guest".into(),text:text.into(),..Default::default()});
+        }
         for (i,(event,want)) in [(106.,4.),(111.5,2.5)].into_iter().enumerate() {
             let m=Pending::new(event,"по голосу",live::request("клипаните"),&settings);
-            let win=segs.window(&m).unwrap();
+            let mut win=segs.window(&m).unwrap();
+            session.0.attach_chat(&mut win);
             let work=win.pin(buf).unwrap();
-            if i==1 { segs.trim(buf,0.0); }
+            if i==1 { segs.trim(0.0, |idx| {let _ = std::fs::remove_file(live::segment(buf, idx));}); }
             finish(&engine,m,&[],&[],&info,&work,win,None,true,&AtomicBool::new(false)).unwrap();
             let c=shared.lock().unwrap().clips[0].clone();
             assert!(c.moment_label().unwrap().contains("клипаните"));
+            let lines=crate::chat_lines::local(&c);
+            assert_eq!(lines.len(),1);
+            assert_eq!(lines[0].text,["first","second"][i]);
+            assert!((lines[0].at-2.).abs()<0.001);
+            assert!(!c.rest.contains_key("chat_channel_id"));
             assert!((c.duration-want).abs()<0.12,"{} vs {want}",c.duration);
             println!("live capture {event} -> {:.3} s (expected {want}), command, audio {}",c.duration,ff::probe(&c.src).2);
             assert!(ff::probe(&c.src).2);

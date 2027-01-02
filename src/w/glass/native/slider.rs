@@ -58,6 +58,7 @@ pub(super) fn paint(
     response: &Response,
     parts: &[(ShapeIdx, Rect)],
     glass: Option<&Pal>,
+    fraction: f32,
 ) -> Option<ShapeIdx> {
     // The full rail comes first. An optional trailing fill can be the
     // exact same size at the end of the range, so match by index.
@@ -81,13 +82,19 @@ pub(super) fn paint(
     let center = knob.center();
     let rail = Rect::from_center_size(bar.center(), vec2(bar.width() - 8., 4.));
     let at = center.x.clamp(rail.left(), rail.right());
-    let mut layers = Vec::with_capacity(3);
+    let from = if fraction >= 1. {
+        rail.left()
+    } else {
+        (at - (bar.width() - knob.width()).max(0.) * fraction.max(0.)).max(rail.left())
+    };
+    let mut layers = Vec::with_capacity(4);
     if let Some(p) = glass {
         layers.push(Face::Field(0.).shape(painter, p, rail, 2., Optical::default()));
     }
     for (rect, color) in [
         (rail.with_min_x(at), ink.rest),
-        (rail.with_max_x(at), ink.progress),
+        (rail.with_max_x(from), ink.rest),
+        (rail.with_max_x(at).with_min_x(from), ink.progress),
     ] {
         if rect.is_positive() {
             layers.push(Shape::rect_filled(rect, 2., color));

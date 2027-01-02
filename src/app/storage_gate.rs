@@ -200,13 +200,17 @@ impl App {
         let importing = self.poll_desktop_import();
         let speech = self.editor.poll_transcription();
         let voices = self.editor.poll_voice_close();
+        self.editor.poll_translation();
+        let translating = self.editor.translating();
         if speech && !self.draining_auxiliary {
             self.say_hint(crate::t("Завершаю распознавание речи перед выходом. Чтобы прервать, нажми «Остановить» в «Субтитрах»."));
+        } else if translating && !self.draining_auxiliary {
+            self.say_hint(crate::t("Завершаю перевод субтитров перед выходом…"));
         } else if voices && !self.draining_auxiliary {
             self.say_hint(crate::t("Завершаю распознавание голосов перед выходом…"));
         }
         self.draining_auxiliary =
-            speech || voices || importing || saving_obs || !activity || self.storage_panel.active() || self.drops.preparing();
+            speech || voices || translating || importing || saving_obs || !activity || self.storage_panel.active() || self.drops.preparing();
         if self.draining_auxiliary {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }

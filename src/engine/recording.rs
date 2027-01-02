@@ -41,6 +41,9 @@ pub(super) fn should_pause(reason: &str) -> bool {
 }
 
 fn terminal_error(reason: &str) -> Option<&'static str> {
+    if crate::channel_filter::is_error(reason) {
+        return Some(crate::channel_filter::message());
+    }
     if reason.contains("HTTP 403") || reason.contains("HTTP Error 403") {
         Some(FORBIDDEN)
     } else if reason.contains("HTTP 401") || reason.contains("HTTP Error 401") {
@@ -796,7 +799,7 @@ pub(super) fn vod(
                 c.score
             );
             let base = Engine::output_base(cfg, "Клипы", login, &tag);
-            let (files, src) = Engine::save_clip_with_config(
+            let (files, src, _) = Engine::save_clip_with_config(
                 cfg,
                 &path.to_string_lossy(),
                 &base,
@@ -979,7 +982,7 @@ pub(super) fn youtube(
             let tag =
                 store::safe_name(&format!("yt{}_{batch}_{:06}_{}", info.id, c.start, c.score));
             let base = Engine::output_base(cfg, "YouTube", &who, &tag);
-            let (files, src) = Engine::save_clip_with_config(
+            let (files, src, _) = Engine::save_clip_with_config(
                 cfg,
                 &path.to_string_lossy(),
                 &base,
@@ -1124,7 +1127,7 @@ pub(super) fn movie(
                 &who,
                 &format!("{batch}_{:06}_{}", c.start, c.score),
             );
-            let (files, src) = Engine::save_clip_with_config(
+            let (files, src, _) = Engine::save_clip_with_config(
                 cfg,
                 &part.to_string_lossy(),
                 &base,
@@ -1193,6 +1196,19 @@ mod tests {
         assert!(std::env::var_os("FC_TEST").is_some() && ff::ffmpeg().is_some());
         dir
     }
+    #[test]
+    fn blocklist_is_terminal_instead_of_a_connection_failure() {
+        let (engine, _) = test_engine(&store::Config::default(), vec![]);
+        let mut calls = 0;
+        let err = retry(&engine, "metadata", |_| {
+            calls += 1;
+            crate::channel_filter::check("ENZZAI")
+        }).unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(err, crate::channel_filter::message());
+        assert!(!should_pause(&err));
+    }
+
     #[test]
     fn recording_retry_refreshes_and_never_echoes_remote_errors() {
         let (e, rx) = test_engine(&store::Config::default(), vec![]);
@@ -1394,7 +1410,7 @@ mod tests {
                 },
                 |c, f| {
                     let base = Engine::output_base(&cfg, "Фильмы", "test", "first");
-                    let (files, source) = Engine::save_clip_with_config(
+                    let (files, source, _) = Engine::save_clip_with_config(
                         &cfg,
                         &f.to_string_lossy(),
                         &base,

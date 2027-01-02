@@ -30,6 +30,52 @@ struct FrameTime {
     banners: Vec<Option<f64>>,
 }
 
+#[test]
+fn caption_translation_preview_cache_tracks_output_size_at_fixed_viewport() {
+    let mut ed = super::censor_ui_tests::editor();
+    ed.e.size = (320, 180);
+    ed.e.set_framing("wide");
+    ed.e.caption_language = "en".into();
+    ed.e.caption_mode = edit::CaptionMode::Both;
+    ed.e.sub.font = paint::available().into_iter()
+        .find(|name| paint::font(name).is_some()).expect("readable font");
+    ed.e.sub.size = 18.;
+    ed.e.sub.plate = false;
+    ed.e.sub.anim = "Без анимации".into();
+    ed.e.subs.push(Phrase {
+        speaker: 0, t0: 0., t1: 2., text: "LIVE".into(),
+        translation: Some(subs::Translation {
+            source: "LIVE".into(), text: "On air".into(), language: "en".into(), manual: false,
+        }),
+    });
+    let draw = |ed: &mut EditorUi| {
+        let time = FrameTime {
+            source: 1., output: 1., playing: false, during_hold: false, banners: vec![],
+        };
+        let mut layers = Layers::default();
+        ed.add_subtitle_layer(&mut layers, Rect::from_min_size(pos2(0., 0.), vec2(640., 360.)), &time);
+        let Some(Op::Image { rgba, .. }) = layers.ops.into_iter().next() else {
+            panic!("missing subtitle layer");
+        };
+        rgba
+    };
+    assert_eq!(ed.e.out_size(), (1920, 1080));
+    let wide = draw(&mut ed);
+    let text = ed.e.sub_text(&ed.e.subs[0]);
+    let wide_px = ed.e.sub_px(&text, 1080);
+    ed.e.set_framing("frame");
+    assert_eq!(ed.e.out_size(), (320, 180));
+    let frame_px = ed.e.sub_px(&text, 1080);
+    assert!(frame_px > wide_px + 1. && wide_px > 0.);
+    let cue = &ed.e.subs[0];
+    let expected = ed.e.sub_image(cue, 1080, ed.e.sub_state(cue, None));
+    assert!(wide.as_ref() != &expected);
+    assert!(draw(&mut ed).as_ref() == &expected,
+        "cached wide captions at {wide_px}px, expected the new layout at {frame_px}px");
+    ed.e.set_framing("wide");
+    assert!(draw(&mut ed) == wide);
+}
+
 #[derive(Default)]
 struct DividerHit {
     handling: bool,
@@ -363,12 +409,19 @@ impl EditorUi {
             Some(edit::TextSt::REST)
         };
         let Some(st) = st else { return };
-        let st = self.e.studio.label(i, elapsed, st);
-        let key = format!(
+        let mut st = self.e.studio.label(i, elapsed, st);
+        let mut key = format!(
             "text:{:?}:{:?}:{}:{}:{ow}:{oh}:{}",
             t.text, t.font, t.size, t.color, st.chars
         );
-        if let Some((id, _, rgba)) = tex_in(&self.ctx, &mut self.textures, &key, || t.image(ow, oh, st.chars))
+        if let Some(chat) = &t.chat {
+            let (schedule, encoded, _) = self.e.chat_schedule(chat, t.at);
+            let Some(mask) = schedule.mask(output_time) else {return;};
+            st.chat_mask = mask & encoded;
+            if st.chat_mask == 0 {return;}
+            key.push_str(&format!(":chat:{}:{chat:?}",st.chat_mask));
+        }
+        if let Some((id, _, rgba)) = tex_in(&self.ctx, &mut self.textures, &key, || t.overlay_image(ow, oh, st))
         {
             let (x, y, tw, th) = t.placement((ow, oh), rgba.dimensions(), st);
             let (kx, ky) = (w / ow as f32, h / oh as f32);
@@ -398,7 +451,11 @@ impl EditorUi {
             .sub_state(&ph, if moving { Some(pos - ph.t0) } else { None });
         let sw = (w * 2.0).clamp(200.0, 1080.0) as u32;
         let s = &self.e.sub;
-        let key = format!("sub:{}:{s:?}:{:?}:{sw}:{}", self.e.caption_text(&ph), st.key(), self.e.caption_color(ph.speaker));
+        // The layout is fitted at export resolution even when the viewport
+        // keeps the same width, e.g. switching from 16:9 to a 320×180 source.
+        let key = format!("sub:{:?}:{:?}:{s:?}:{:?}:{sw}:{}:{}",
+            self.e.out_size(), self.e.caption_mode, st.key(),
+            self.e.caption_color(ph.speaker), self.e.sub_text(&ph));
         if let Some((id, sz, rgba)) = tex_in(&self.ctx, &mut self.textures, &key, || {
             Some(self.e.sub_image(&ph, sw, st))
         }) {

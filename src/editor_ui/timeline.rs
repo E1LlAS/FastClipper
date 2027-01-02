@@ -137,6 +137,7 @@ impl EditorUi {
         self.draw_ranges(ui, p, &frame, pinned);
         self.timeline_hints(ui, &frame);
         self.draw_lanes(p, &frame);
+        self.timeline_tools.clicked_item = false;
         let pointer = Pointer::read(ui, &frame.response);
         let begin_drag = self.focus_timeline(ui, p, &frame, pinned, pointer);
         if begin_drag && !self.begin_timeline_drag(ui, &frame, pointer) {
@@ -145,6 +146,8 @@ impl EditorUi {
         let released = self.move_timeline_drag(ui, &frame, pointer);
         self.draw_playhead(ui, p, &frame);
         if released && self.line_drag.is_some() {
+            self.timeline_tools.clicked_item = frame.response.clicked_by(egui::PointerButton::Primary)
+                && matches!(self.line_drag, Some(LineDrag::Range(..) | LineDrag::Music(..)));
             self.finish_timeline_drag(ui);
         }
         if let Some(time) = marker_jump {

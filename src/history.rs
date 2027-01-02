@@ -81,10 +81,30 @@ impl History {
         // Сохраняем публичный адрес, без ссылки для редактирования на платформе.
         clip.edit_url.clear();
         let source_track = clip.source_audio_track();
-        clip.rest.retain(|key, _| matches!(key.as_str(), "home" | "movie" | "compilation" | "source_offset" | "source_length" |
+        // History can be the only remaining card. Keep clip-local public
+        // messages, never arbitrary extra fields from a deserialized line.
+        let chat = crate::chat_lines::local(&clip);
+        let chat_revisions = if clip.rest.contains_key(store::CHAT_REVISIONS)
+            || (clip.video_revision().is_some()
+                && (!chat.is_empty() || crate::chat_lines::load::available(&clip)))
+        {
+            clip.chat_revisions()
+        } else { None };
+        clip.rest.retain(|key, value| matches!(key.as_str(), "home" | "movie" | "compilation" | "source_offset" | "source_length" |
             "source_path" | "recording_revision" | "local_media_revision" | "moment_offset" | "moment_clock" | "moment_trigger" | "slice_batch" | "views" | "download_bytes" |
             "recording_quality" | "recording_duration" | "full_recording" | "chat_command" | "voice_command" | "clip_clock" |
-            "viewer_mark" | "viewer_votes" | "recording_id" | "broadcast_start"));
+            "viewer_mark" | "viewer_votes" | "recording_id" | "broadcast_start") || match key.as_str() {
+                "manual_replay" | "chat_native_clip" => value.as_bool() == Some(true),
+                "chat_start_ms" => value.as_i64().is_some_and(|t| t > 0 && chrono::DateTime::from_timestamp_millis(t).is_some()),
+                "chat_channel_id" => value.as_str().and_then(store::twitch_recording_id).is_some(),
+                _ => false,
+            });
+        if let Some(keys) = chat_revisions {
+            clip.rest.insert(store::CHAT_REVISIONS.into(), keys.into());
+        }
+        if !chat.is_empty() && let Ok(value) = serde_json::to_value(chat) {
+            clip.rest.insert("chat_lines".into(), value);
+        }
         clip.sanitize_recording_identity();
         clip.remember_source_audio(source_track);
         if clip.url.is_empty() && !clip.slug.is_empty() && clip.source == "Клип зрителей" {
@@ -365,6 +385,9 @@ fn restore(e: &Engine, mut c: Clip, source: Source, quality: u32, draft: Option<
         if e.stopped() { return Err(crate::t("Восстановление остановлено.").to_owned()); }
         store::publish_created(&out, &dest).map_err(|err| store::disk_hint(&err))?;
         c.src = dest.to_string_lossy().into_owned();
+        if let Source::Direct(slug) = &source {
+            restored_native_chat(&mut c, slug);
+        }
         if matches!(Source::from_clip(&c), Some(Source::Direct(_)))
             && let Ok(meta) = dest.metadata() { c.rest.insert("download_bytes".into(), meta.len().into()); }
         // Ссылка опубликованного клипа не может вернуть локальный монтаж.
@@ -389,6 +412,18 @@ pub(crate) fn restore_voice_fixture(e: &Engine, mut c: Clip) -> Result<Clip, Str
     c.src.clear();
     c.files.clear();
     restore(e, c, source, 480, None)
+}
+
+// A confirmed Twitch link can recover a missing local auto-clip, but the
+// platform file has its own trim. The local recording's chat no longer fits.
+fn restored_native_chat(clip: &mut Clip, slug: &str) {
+    if clip.source == "Эфир" {
+        clip.slug = slug.to_owned();
+        for key in ["chat_lines", "chat_start_ms", "chat_channel_id", store::CHAT_REVISIONS] {
+            clip.rest.remove(key);
+        }
+        clip.rest.insert("chat_native_clip".into(), true.into());
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +457,60 @@ mod tests {
         clip.rest.insert("source_audio_track".into(), "not a stream".into());
         history.remember(clip);
         assert!(!history.entries[0].clip.rest.contains_key("source_audio_track"));
+    }
+
+    #[test]
+    fn chat_review_never_rebinds_an_archive_to_a_replacement_with_the_same_length() {
+        let mut history = History::default();
+        let mut clip = Clip {
+            id:"qa-replace".into(), source:"Запись стрима".into(), login:"fixture".into(),
+            src:"recording.mp4".into(), files:vec!["recording.mp4".into()],duration:30.,
+            ..Default::default()
+        };
+        clip.rest.insert("recording_id".into(), "123456789".into());
+        clip.rest.insert("source_offset".into(), 45.25.into());
+        assert!(clip.refresh_video("original", 30.));
+        assert!(crate::chat_lines::load::available(&clip));
+        assert!(clip.refresh_video("changed", 30.));
+        assert!(!crate::chat_lines::load::available(&clip));
+        history.remember(clip);
+        let mut reopened = history.entries[0].clip.clone();
+        assert!(!crate::chat_lines::load::available(&reopened));
+        assert!(reopened.refresh_video("replaced-again", 30.));
+        assert!(!crate::chat_lines::load::available(&reopened));
+        assert!(reopened.refresh_video("original", 30.));
+        assert!(crate::chat_lines::load::available(&reopened));
+    }
+
+    #[test]
+    fn history_reopens_live_chat_without_the_catalog_and_drops_it_for_a_native_recovery() {
+        let mut history = History::default();
+        let mut clip = Clip { id:"qa-live".into(), source:"Эфир".into(), login:"guest".into(),
+            duration:30., ..Default::default() };
+        clip.rest.insert("chat_start_ms".into(), 1_700_000_000_123_i64.into());
+        clip.rest.insert("chat_channel_id".into(), "123".into());
+        clip.rest.insert("manual_replay".into(), true.into());
+        clip.rest.insert("chat_lines".into(), serde_json::json!([
+            {"at":1.5,"author":"Nick","text":"Hello","color":[1,2,3],"extra":"private"},
+            {"at":30.0,"author":"Nick","text":"After"},
+            {"at":2.5,"author":"Nick","text":"Edited","manual":true}
+        ]));
+        history.remember(clip);
+        let mut saved = history.entries[0].clip.clone();
+        assert_eq!(saved.rest["chat_channel_id"], "123");
+        assert_eq!(saved.rest["chat_start_ms"], 1_700_000_000_123_i64);
+        assert_eq!(saved.rest["manual_replay"], true);
+        assert!(saved.rest["chat_lines"][0].get("extra").is_none());
+        let lines = crate::chat_lines::local(&saved);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].color, Some([1,2,3]));
+        assert!(crate::chat_lines::load::available(&saved));
+        restored_native_chat(&mut saved, "ActiveSlug");
+        history.remember(saved);
+        let recovered = &history.entries[0].clip;
+        assert!(crate::chat_lines::local(recovered).is_empty());
+        assert!(!recovered.rest.contains_key("chat_start_ms") && !recovered.rest.contains_key("chat_channel_id"));
+        assert!(crate::chat_lines::load::available(recovered));
     }
 
     #[test]

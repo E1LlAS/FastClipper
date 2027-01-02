@@ -133,20 +133,43 @@ pub(crate) fn speech_picker(ui: &mut Ui, p: &Pal, id: &'static str, selected: &m
 /// Grid forms place the comparison icon in their shared help column.
 pub(crate) fn speech_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize) {
     let ready = [tiny::installed(), speech_ready(ui, WHISPER)];
-    if model_choices(ui, p, id, selected, ready) {
-        crate::app::request_dependency_settings(ui.ctx(), crate::app::SettingsAnchor::Speech);
-    }
+    model_choices(ui, p, id, selected, ready);
 }
 
-/// Gray choices open setup without selecting or downloading a missing model.
-fn model_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize, ready: [bool; 2]) -> bool {
+/// The name and trailing download arrow share one focusable button.
+fn install_button(ui: &mut Ui, p: &Pal, name: &str, width: f32) -> Response {
+    let action = if name == tiny::NAME {
+        crate::tf!("Установить {name}")
+    } else {
+        crate::tf!("Скачать {name}")
+    };
+    let response = super::compact_action(ui, p, &action, "", width);
+    if ui.is_rect_visible(response.rect) {
+        let center = response.rect.center();
+        let icon = 14.;
+        let gap = 3.;
+        let text = super::icon_label(
+            ui.painter(), center - vec2((icon + gap) * 0.5, 0.), egui::Align2::CENTER_CENTER,
+            name, super::fb(T_TEXT), p.text,
+        );
+        super::paint_ui_icon(
+            ui, center + vec2((text.width() + gap) * 0.5, 0.), '\u{e20c}', icon, p.text,
+            Some((response.id, response.hovered() || response.has_focus())),
+        );
+    }
+    response.on_hover_text(crate::tf!("{name} не установлен. Нажми, чтобы посмотреть размер и подтвердить установку."))
+}
+
+/// Only an installed model can replace the current choice. The confirmation
+/// dialog owns the download, including when both models are missing.
+fn model_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize, ready: [bool; 2]) {
     let names = [tiny::NAME, WHISPER];
     if ready == [true, true] {
         adaptive_picker(ui, p, id, &names, selected);
-        return false;
+        return;
     }
     if !ready.get(*selected).copied().unwrap_or(false) {
-        *selected = ready.iter().position(|&ok| ok).unwrap_or(0);
+        *selected = ready.iter().position(|&ok| ok).unwrap_or((*selected).min(1));
     }
     let gray = Pal {
         text: egui::Color32::from_gray(if p.dark { 177 } else { 92 }),
@@ -154,40 +177,36 @@ fn model_choices(ui: &mut Ui, p: &Pal, id: &'static str, selected: &mut usize, r
         soft_hover: egui::Color32::from_gray(if p.dark { 62 } else { 219 }),
         ..*p
     };
-    let setup = |r: Response, name: &str| {
-        r.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(crate::tf!("{name} не установлен. Нажми, чтобы открыть настройки нейросетей."))
-            .clicked()
-    };
+    // Keep the installed picker's width and breakpoint when the icon disappears.
     let widths = super::segment_widths(ui, &names, 12.);
-    let mut install = false;
+    let mut install = None;
     if widths.iter().sum::<f32>() + 6. <= ui.available_width() {
         for (i, &name) in names.iter().enumerate() {
             if ready[i] {
                 super::button_exact(ui, p, name, Kind::Accent, widths[i]);
-            } else {
-                let (r, resp) = ui.allocate_exact_size(vec2(widths[i], super::CTL_H), Sense::click());
-                let label = crate::tf!("Настроить {name}");
-                super::paint_button_glyph(ui, &gray, r, &resp, (name, &label), Kind::Soft, true, None);
-                install |= setup(resp, name);
+            } else if install_button(ui, &gray, name, widths[i]).clicked() {
+                install = Some(i);
             }
         }
     } else {
+        let width = ui.available_width().clamp(90., 260.);
         egui::ComboBox::from_id_salt(id)
             .selected_text(if ready[*selected] { names[*selected] } else { crate::t("Установить") })
-            .width(ui.available_width().clamp(90., 260.))
+            .width(width)
             .show_combo(ui, |ui| {
                 for (i, &name) in names.iter().enumerate() {
                     if ready[i] {
                         ui.fc_value(selected, i, name);
-                    } else if setup(ui.fc_choice(false, egui::RichText::new(name).color(gray.text)), name) {
-                        install = true;
+                    } else if install_button(ui, &gray, name, widths[i].max(width - 12.)).clicked() {
+                        install = Some(i);
                         ui.close();
                     }
                 }
             });
     }
-    install
+    if let Some(index) = install {
+        crate::app::request_speech_install(ui.ctx(), index);
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +218,155 @@ mod tests {
             Shape::Text(t) => t.galley.text().contains(text),
             Shape::Vec(group) => group.iter().any(|item| has_text(item, text)),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn speech_missing_model_has_a_download_icon_inside_the_button_after_its_name() {
+        for theme in ["dark", "light", "glass_dark", "glass_light"] {
+            let ctx = egui::Context::default();
+            crate::w::setup_fonts(&ctx);
+            let p = crate::w::palette(theme);
+            crate::w::apply_style(&ctx, &p);
+            for ready in [[true, false], [false, true], [false, false], [true, true]] {
+                let mut selected = usize::from(ready == [false, true]);
+                let mut frame = ctx.run_ui(Default::default(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.;
+                        model_choices(ui, &p, "icon-test", &mut selected, ready);
+                    });
+                });
+                frame.textures_delta.clear();
+                for (i, name) in [tiny::NAME, WHISPER].into_iter().enumerate() {
+                    let text = frame.shapes.iter().find_map(|s| {
+                        let Shape::Text(t) = &s.shape else { return None };
+                        (t.galley.text() == name).then(|| t.visual_bounding_rect())
+                    }).expect("model name");
+                    let icon = frame.shapes.iter().filter_map(|s| {
+                        if !matches!(&s.shape, Shape::LineSegment { .. } | Shape::Path(_)) {
+                            return None;
+                        }
+                        let r = s.shape.visual_bounding_rect();
+                        (r.left() > text.right() && r.right() <= text.right() + 26.
+                            && (r.center().y - text.center().y).abs() <= 10.).then_some(r)
+                    }).fold(Rect::NOTHING, Rect::union);
+                    assert_eq!(icon.is_positive() && icon.width() > 7. && icon.height() > 7.,
+                        !ready[i], "{theme} {name} {ready:?} {icon:?}");
+                    if !ready[i] {
+                        let action = if i == 0 { crate::tf!("Установить {name}") } else { crate::tf!("Скачать {name}") };
+                        let button = crate::w::test_button_rect(&ctx, &action).expect("download action");
+                        assert!(button.shrink(2.).contains_rect(text.union(icon)), "{name} {button:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn speech_missing_model_name_and_trailing_icon_request_the_same_install_without_selecting() {
+        for (index, name) in [tiny::NAME, WHISPER].into_iter().enumerate() {
+            for on_icon in [false, true] {
+                let ctx = egui::Context::default();
+                crate::w::setup_fonts(&ctx);
+                let p = crate::w::palette("dark");
+                crate::w::apply_style(&ctx, &p);
+                let mut selected = 1 - index;
+                let mut draw = |events| {
+                    let mut frame = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.;
+                            model_choices(ui, &p, "install-test", &mut selected, [index != 0, index != 1]);
+                        });
+                    });
+                    frame.textures_delta.clear();
+                    let text = frame.shapes.iter().find_map(|s| {
+                        let Shape::Text(t) = &s.shape else { return None };
+                        (t.galley.text() == name).then(|| t.visual_bounding_rect())
+                    }).unwrap();
+                    let install = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("speech_install_request")));
+                    assert_eq!(selected, 1 - index);
+                    (text, install)
+                };
+                let (text, request) = draw(vec![]);
+                assert_eq!(request, None);
+                let pos = if on_icon { text.right_center() + vec2(12., 0.) } else { text.center() };
+                let button = |pressed| Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                assert_eq!(draw(vec![Event::PointerMoved(pos), button(true)]).1, None);
+                assert_eq!(draw(vec![button(false)]).1, Some(index), "{name} icon={on_icon}");
+                assert_eq!(draw(vec![]).1, None);
+            }
+        }
+    }
+
+    #[test]
+    fn speech_missing_model_narrow_menu_keeps_previous_choice_when_neither_is_installed() {
+        let ctx = egui::Context::default();
+        crate::w::setup_fonts(&ctx);
+        let p = crate::w::palette("glass_light");
+        crate::w::apply_style(&ctx, &p);
+        let mut selected = 1;
+        let mut draw = |events| {
+            let mut menu = Rect::NOTHING;
+            let input = egui::RawInput {
+                focused: true, events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 240.))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.set_width(132.);
+                menu = ui.horizontal(|ui| {
+                    model_choices(ui, &p, "narrow", &mut selected, [false, false]);
+                }).response.rect;
+            }).textures_delta.clear();
+            assert!(menu.width() <= 133., "{menu:?}");
+            assert_eq!(selected, 1);
+            let install = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("speech_install_request")));
+            (menu, install)
+        };
+        let (menu, request) = draw(vec![]);
+        assert_eq!(request, None);
+        let mut click = |pos| {
+            let button = |pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            assert_eq!(draw(vec![Event::PointerMoved(pos), button(true)]).1, None);
+            let result = draw(vec![button(false)]).1;
+            assert_eq!(draw(vec![]).1, None);
+            result
+        };
+        assert_eq!(click(menu.center()), None);
+        let name = tiny::NAME;
+        let tiny = crate::w::test_button_rect(&ctx, &crate::tf!("Установить {name}")).expect("TinyASR action");
+        let name = WHISPER;
+        let whisper = crate::w::test_button_rect(&ctx, &crate::tf!("Скачать {name}")).expect("Whisper action");
+        assert!(tiny.bottom() <= whisper.top());
+        assert_eq!(click(tiny.center()), Some(0));
+    }
+
+    #[test]
+    fn speech_missing_model_button_accepts_enter_and_space_once() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let ctx = egui::Context::default();
+            crate::w::setup_fonts(&ctx);
+            let p = crate::w::palette("dark");
+            let draw = |events, focus: bool| {
+                let mut clicked = false;
+                let input = egui::RawInput { focused: true, events, ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    let r = install_button(ui, &p, WHISPER, 100.);
+                    if focus { r.request_focus(); }
+                    clicked = r.clicked();
+                }).textures_delta.clear();
+                clicked
+            };
+            assert!(!draw(vec![], true));
+            let event = |pressed| Event::Key {
+                key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+            };
+            assert!(draw(vec![event(true)], false));
+            assert!(!draw(vec![event(false)], false));
         }
     }
 
@@ -217,23 +385,22 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 160.))),
                     ..Default::default()
                 };
-                let mut setup = false;
                 let mut target = Pos2::ZERO;
                 let mut output = ctx.run_ui(input, |ui| {
                     let row = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.;
                         model_choices(ui, &pal, "model-test", &mut selected, ready)
                     });
-                    setup = row.inner;
                     target = row.response.rect.right_center() - vec2(32., 0.);
                 });
                 output.textures_delta.clear();
-                (target, setup, selected)
+                let request = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("speech_install_request")));
+                (target, request, selected)
             };
             for installed in [false, true] {
                 let ready = [true, installed];
                 let (at, setup, current) = frame(ready, vec![]);
-                assert!(!setup && current == 0);
+                assert!(setup.is_none() && current == 0);
                 let click = |pressed| Event::PointerButton {
                     pos: at,
                     button: PointerButton::Primary,
@@ -242,11 +409,11 @@ mod tests {
                 };
                 frame(ready, vec![Event::PointerMoved(at), click(true)]);
                 let (_, setup, current) = frame(ready, vec![click(false)]);
-                assert_eq!((setup, current), (!installed, usize::from(installed)), "{theme}");
+                assert_eq!((setup, current), ((!installed).then_some(1), usize::from(installed)), "{theme}");
             }
             // Removing the optional model never leaves it highlighted.
             let (_, setup, current) = frame([true, false], vec![]);
-            assert!(!setup && current == 0);
+            assert!(setup.is_none() && current == 0);
         }
     }
 

@@ -684,6 +684,7 @@ fn export_text_exits() {
         .skip(1)
         .enumerate()
         .map(|(i, out)| Text {
+            chat: None,
             text: out.to_string(),
             font: font.clone(),
             size: 96.,
@@ -784,6 +785,7 @@ fn text_over_blur_renders_only_on_exact_frames() {
             length: None,
         }],
         texts: vec![Text {
+            chat: None,
             text: "TEST".into(),
             font,
             size: 124.,
@@ -885,6 +887,7 @@ fn banner_blur_follows_track_order_on_adjacent_pauses() {
         chroma: None,
     };
     let label = |x| Text {
+        chat: None,
         text: "TEST".into(),
         font: font.clone(),
         size: 96.,
@@ -910,6 +913,7 @@ fn banner_blur_follows_track_order_on_adjacent_pauses() {
         ],
         texts: vec![label(0.25), label(0.75)],
         subs: vec![Phrase {
+            translation: None,
             speaker: 0,
             t0: 0.,
             t1: 1.2,
@@ -1489,6 +1493,7 @@ fn speed_export_audio_video() {
     });
     if let Some(font) = paint::available().into_iter().next() {
         e.texts.push(Text {
+            chat: None,
             text: "Заголовок".into(),
             font,
             size: 28.0,
@@ -1501,6 +1506,7 @@ fn speed_export_audio_video() {
             length: Some(2.0),
         });
         e.subs.push(crate::subs::Phrase {
+            translation: None,
             speaker: 0,
             t0: 1.0,
             t1: 3.0,
@@ -1527,6 +1533,7 @@ fn caption_generation_reports_real_visible_frames_and_accepts_cancellation() {
     };
     for (t0, t1) in [(0., 1.5), (2.5, 3.8), (3.5, 3.9), (5., 6.)] {
         edit.subs.push(crate::subs::Phrase {
+            translation: None,
             speaker: 0,
             t0,
             t1,

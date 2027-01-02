@@ -16,6 +16,9 @@ pub(crate) mod web_import;
 
 // Official standalone Windows x64 build, 2026.12.12.
 pub(crate) const YTDLP_SHA256: &str = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6";
+// First 1024 bytes of this release. Used only to recognize a partial
+// download when looking for tools. Installation verifies the entire file.
+pub(crate) const YTDLP_HEADER_SHA256: &str = "19bd52ff13164c25fbcc438adba33a3d4a2dfbf911dcfaf6d211d74c9b4a8cd6";
 
 const TITLES: &[&str] = &[
     "{name} выдал момент на стриме",
@@ -105,9 +108,9 @@ mod description_tests {
 
 pub fn ytdlp_path() -> PathBuf {
     let path = tools_dir().join("manual").join("yt-dlp.exe");
-    [ff::imported("yt-dlp.exe"), ff::exe_dir().join("yt-dlp.exe"), path.clone()].into_iter().find(|p|p.is_file())
-        .or_else(||crate::review::install::tool("yt-dlp.exe"))
-        .or_else(||ff::which("yt-dlp.exe")).unwrap_or(path)
+    ff::first_executable([ff::imported("yt-dlp.exe"), ff::exe_dir().join("yt-dlp.exe"), path])
+        .or_else(||crate::review::install::tool("yt-dlp.exe").filter(|p|ff::executable(p)))
+        .or_else(||ff::which("yt-dlp.exe")).unwrap_or_default()
 }
 
 /// Explicitly installed or bundled tools; no automatic execution from an
@@ -136,6 +139,8 @@ fn kill_tree(child: &mut std::process::Child) {
 fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: Option<&mut dyn FnMut(Download)>) -> R<String> {
     let cancelled = || stop.is_some_and(|s| s.load(Ordering::Acquire));
     if cancelled() { return Err("остановлено".into()); }
+    let filters = args.windows(2).find(|a| a[0] == "--")
+        .map(|pair| crate::channel_filter::download_filters(&pair[1])).transpose()?.unwrap_or_default();
     #[cfg(fc_creator)]
     let exe = ytdlp_path();
     #[cfg(not(fc_creator))]
@@ -156,6 +161,9 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: Option<&mut d
     // без этих пределов yt-dlp при закрытом или молчащем сервере ждал по пять минут на каждую попытку
     c.args(["--socket-timeout", "20", "--retries", "2", "--fragment-retries", "3", "--extractor-retries", "1"]);
     c.args(["--no-warnings", "--no-playlist", "--newline"]);
+    for expression in &filters {
+        c.arg("--break-match-filters").arg(expression);
+    }
     if let Some(update) = progress.as_mut() {
         update(Download::default());
         c.args(["--no-simulate", "--progress", "--print", meter::PLAN, "--progress-template", meter::BYTES]);
@@ -249,6 +257,9 @@ fn ytdlp(args: &[String], stop: Option<&AtomicBool>, mut progress: Option<&mut d
         _ => {}
     }
     let st = child.wait().map_err(|e| e.to_string())?;
+    if !filters.is_empty() && st.code() == Some(101) {
+        return Err(crate::channel_filter::message().into());
+    }
     let e = String::from_utf8_lossy(&err_bytes.lock().unwrap()).to_string();
     if !st.success() {
         let msg = e.lines().rev().find(|l| l.contains("ERROR")).unwrap_or(e.trim()).to_string();
@@ -305,7 +316,8 @@ pub fn yt_search_with_stop(q: &str, count: u32, stop: Option<&AtomicBool>) -> R<
     if cfg!(fc_creator) { return Err(crate::youtube_live::import_disabled().into()); }
     let out = ytdlp(&["--flat-playlist".into(), "-J".into(), format!("ytsearch{count}:{q}")], stop, None)?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
-    Ok(d["entries"].as_array().cloned().unwrap_or_default().iter().filter(|e| e["id"].is_string()).map(|e| {
+    Ok(d["entries"].as_array().into_iter().flatten()
+        .filter(|e| e["id"].is_string() && !crate::channel_filter::youtube_entry(e)).map(|e| {
         let mut v = yv(e);
         v.url = format!("https://www.youtube.com/watch?v={}", v.id);
         v
@@ -316,6 +328,7 @@ pub fn yt_preview_info(id: &str, stop: &AtomicBool) -> R<YtVideo> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let out = ytdlp(&["-J".into(), "--skip-download".into(), "--ignore-no-formats-error".into(), "--".into(), url], Some(stop), None)?;
     let data: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
+    if crate::channel_filter::youtube_entry(&data) { return Err(crate::channel_filter::message().into()); }
     let video = yv(&data);
     if video.id != id || video.title.is_empty() { return Err(crate::t("YouTube не вернул данные ролика.").into()); }
     Ok(video)
@@ -328,6 +341,10 @@ pub fn yt_info(url: &str) -> R<YtVideo> {
 pub fn yt_info_with_stop(url: &str, stop: &AtomicBool) -> R<YtVideo> {
     let out = ytdlp(&["-J".into(), "--skip-download".into(), "--".into(), url.into()], Some(stop), None)?;
     let d: Value = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
+    if d["extractor"].as_str().is_some_and(|s| s.starts_with("youtube"))
+        && crate::channel_filter::youtube_entry(&d) {
+        return Err(crate::channel_filter::message().into());
+    }
     let mut video = yv(&d);
     if cfg!(fc_creator) {
         // Keep the accepted source, not a redirected or inferred YouTube URL.

@@ -314,6 +314,39 @@ fn recorder_receipts_recover_all_producers_without_private_links() {
 }
 
 #[test]
+fn restored_native_chat_replaces_only_the_stale_live_clock() {
+    let root = case();
+    let mut before = Clip {
+        id: "local".into(),
+        slug: "old_slug".into(),
+        source: "Эфир".into(),
+        ..Default::default()
+    };
+    for key in ["chat_lines", "chat_start_ms", "chat_channel_id", CHAT_REVISIONS] {
+        before.rest.insert(key.into(), "old".into());
+    }
+    before.rest.insert("user_note".into(), "keep".into());
+    let mut store = Store { cfg: Config::default(), clips: vec![before] };
+    let mut after = Clip {
+        id: "local".into(),
+        source: "Эфир".into(),
+        slug: "RecoveredClip".into(),
+        ..Default::default()
+    };
+    after.rest.insert("chat_native_clip".into(), true.into());
+    let actual = store.commit_restoration_at(after, &root.join("clips.json")).unwrap();
+    assert_eq!(actual.slug, "RecoveredClip");
+    assert_eq!(actual.rest["user_note"], "keep");
+    assert_eq!(actual.rest["chat_native_clip"], true);
+    for key in ["chat_lines", "chat_start_ms", "chat_channel_id", CHAT_REVISIONS] {
+        assert!(!actual.rest.contains_key(key));
+    }
+    assert!(crate::chat_lines::load::available(&actual));
+    assert_eq!(actual, store.clips[0]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn restoration_rolls_back_both_new_and_existing_rows_on_failure() {
     let root = case();
     let site = root.join("unwritable");

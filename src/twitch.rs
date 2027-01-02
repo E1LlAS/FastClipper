@@ -1,4 +1,5 @@
 //! Доступ к Twitch без ключей: статус эфира, плейлисты, готовые клипы, записи, чат.
+pub(crate) mod oauth;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,6 +17,7 @@ const GQL_FORBIDDEN: &str = "Twitch отказал в доступе (HTTP 403).
 const GQL_UNAUTHORIZED: &str = "Twitch требует авторизацию (HTTP 401).";
 
 fn playback_error(reason: String) -> String {
+    if crate::channel_filter::is_error(&reason) { return reason; }
     match reason.as_str() {
         GQL_FORBIDDEN | GQL_UNAUTHORIZED | NO_PLAYBACK => reason,
         _ => crate::t("Не удалось получить ответ от Twitch. Проверь соединение.").into(),
@@ -113,7 +115,7 @@ fn n(v: &Value, k: &str) -> u64 {
 /// Логин из ника или ссылки twitch.tv/ник.
 pub fn parse_login(text: &str) -> Option<String> {
     if let Some(yt) = crate::youtube_live::parse_login(text) {
-        return crate::youtube_live::can_watch(&yt).then_some(yt);
+        return (!cfg!(fc_creator)).then_some(yt);
     }
     if let Some(k) = crate::kick::parse_login(text) {
         return Some(k);
@@ -137,6 +139,7 @@ pub struct UserInfo {
 }
 
 pub fn user_info(login: &str) -> R<Option<UserInfo>> {
+    crate::channel_filter::check(login)?;
     if crate::youtube_live::is(login) { return crate::youtube_live::user_info(login); }
     if crate::kick::is(login) {
         return crate::kick::user_info(login);
@@ -147,6 +150,7 @@ pub fn user_info(login: &str) -> R<Option<UserInfo>> {
     if u.is_null() {
         return Ok(None);
     }
+    crate::channel_filter::check(&s(u, "login"))?;
     let st = &u["stream"];
     Ok(Some(UserInfo {
         started_at: timestamp(&s(st,"createdAt")),
@@ -163,8 +167,10 @@ pub fn user_info(login: &str) -> R<Option<UserInfo>> {
 fn token(login: Option<&str>, vod: Option<&str>) -> R<(String, String)> {
     let q = r#"query($login:String!,$isLive:Boolean!,$vodID:ID!,$isVod:Boolean!,$playerType:String!){
       streamPlaybackAccessToken(channelName:$login,params:{platform:"web",playerBackend:"mediaplayer",playerType:$playerType})@include(if:$isLive){value signature}
+      video(id:$vodID)@include(if:$isVod){owner{login}}
       videoPlaybackAccessToken(id:$vodID,params:{platform:"web",playerBackend:"mediaplayer",playerType:$playerType})@include(if:$isVod){value signature}}"#;
     let d = gql(q, json!({"login": login.unwrap_or(""), "isLive": login.is_some(), "vodID": vod.unwrap_or(""), "isVod": vod.is_some(), "playerType": "embed"}))?;
+    if vod.is_some() { check_video_owner(&d["video"])?; }
     let t = if d["streamPlaybackAccessToken"].is_object() { &d["streamPlaybackAccessToken"] } else { &d["videoPlaybackAccessToken"] };
     if !t.is_object() || ["value","signature"].iter().any(|k| t[*k].as_str().is_none_or(|v|v.trim().is_empty())) {
         return Err(NO_PLAYBACK.into());
@@ -331,6 +337,7 @@ fn rnd() -> String {
 
 /// Ссылки на эфир: (видео, только звук).
 pub fn live_urls(login: &str, max_h: u32) -> R<(Option<String>, Option<String>)> {
+    crate::channel_filter::check(login)?;
     if crate::youtube_live::is(login) { return crate::youtube_live::live_urls(login,max_h); }
     if crate::kick::is(login) {
         return Ok(pick(variants(&crate::kick::live_master(login)?)?, max_h));
@@ -407,7 +414,12 @@ pub struct Vod {
     pub name: String,
 }
 
+pub(crate) fn has_catalog(login: &str) -> bool {
+    !crate::youtube_live::is(login) && !crate::channel_filter::blocked(login)
+}
+
 pub fn list_vods(login: &str, count: u32) -> R<Vec<Vod>> {
+    crate::channel_filter::check(login)?;
     if crate::kick::is(login) {
         return crate::kick::list_vods(login,count);
     }
@@ -440,6 +452,23 @@ pub fn vod_page(id:&str) -> String {
     crate::kick::vod_web_url(id).unwrap_or_else(||format!("https://www.twitch.tv/videos/{id}"))
 }
 
+#[test]
+fn blocklist_checks_broadcaster_and_vod_owner_not_creator() {
+    let error = crate::channel_filter::message();
+    let clip = json!({"broadcaster":{"login":"ENZzAI"},"creator":{"login":"viewer"}});
+    assert_eq!(clip_owner(&clip).unwrap_err(), error);
+    let other = json!({"broadcaster":{"login":"other"},"creator":{"login":"ENZZAI"}});
+    assert_eq!(clip_owner(&other).unwrap(), "other");
+    let video = json!({"owner":{"login":"WHYLOLLYCRY"}});
+    assert_eq!(check_video_owner(&video).unwrap_err(), error);
+    let denied = twitch_playlist(|| Err(error.to_owned()), |_| panic!("unexpected playlist"));
+    assert_eq!(denied.err().as_deref(), Some(error));
+}
+
+fn check_video_owner(video: &Value) -> R<()> {
+    crate::channel_filter::check(video["owner"]["login"].as_str().unwrap_or_default())
+}
+
 pub fn vod_info(id: &str) -> R<Option<Vod>> {
     if crate::kick::is_vod(id) { return crate::kick::vod_info(id); }
     let q = "query($id:ID!){video(id:$id){id title lengthSeconds publishedAt owner{login displayName}}}";
@@ -448,6 +477,7 @@ pub fn vod_info(id: &str) -> R<Option<Vod>> {
     if v.is_null() {
         return Ok(None);
     }
+    check_video_owner(v)?;
     Ok(Some(Vod {
         id: s(v, "id"),
         title: s(v, "title"),
@@ -462,6 +492,7 @@ pub fn vod_info(id: &str) -> R<Option<Vod>> {
 /// Keep only offsets linked by the platform to this exact VOD. Titles and dates
 /// alone are not sufficient to attach a viewer clip to a recording.
 pub(crate) fn viewer_offsets(login:&str,id:&str)->R<Vec<u64>>{
+    crate::channel_filter::check(login)?;
     let query="query($login:String!){user(login:$login){clips(first:100,criteria:{period:LAST_MONTH,sort:VIEWS_DESC}){edges{node{video{id} videoOffsetSeconds}}}}}";
     let d=gql_limited(query,json!({"login":login}),1,10)?;
     let edges=d["user"]["clips"]["edges"].as_array().ok_or(crate::t("Клипы зрителей недоступны"))?;
@@ -474,8 +505,9 @@ pub(crate) fn viewer_offsets(login:&str,id:&str)->R<Vec<u64>>{
 
 pub(crate) fn recording_start(id:&str)->Option<u64>{
     if crate::kick::is_vod(id){return timestamp(&crate::kick::vod_info(id).ok()??.date);}
-    let query="query($id:ID!){video(id:$id){createdAt}}";
+    let query="query($id:ID!){video(id:$id){createdAt owner{login}}}";
     let d=gql_limited(query,json!({"id":id}),1,8).ok()?;
+    check_video_owner(&d["video"]).ok()?;
     timestamp(d["video"]["createdAt"].as_str()?)
 }
 
@@ -502,6 +534,7 @@ pub struct TopClip {
 
 /// Самые просматриваемые клипы зрителей. period: LAST_DAY, LAST_WEEK, LAST_MONTH, ALL_TIME.
 pub fn top_clips(login: &str, period: &str, count: u32) -> R<Vec<TopClip>> {
+    crate::channel_filter::check(login)?;
     if crate::kick::is(login) {
         return crate::kick::top_clips(login, period, count);
     }
@@ -562,7 +595,7 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
     if x.is_null() {
         return Ok(None);
     }
-    let login = s(&x["broadcaster"], "login");
+    let login = clip_owner(x)?;
     Ok(Some((
         TopClip {
             recording_id: x["video"]["id"].as_str().map(str::to_owned),
@@ -580,6 +613,12 @@ pub fn clip_info(slug: &str) -> R<Option<(TopClip, String)>> {
     )))
 }
 
+fn clip_owner(clip: &Value) -> R<String> {
+    let login = s(&clip["broadcaster"], "login");
+    crate::channel_filter::check(&login)?;
+    Ok(login)
+}
+
 pub fn clip_download_url(slug: &str) -> R<String> {
     clip_download_url_q(slug, 0)
 }
@@ -589,9 +628,10 @@ pub fn clip_download_url_q(slug: &str, max_h: u32) -> R<String> {
     if slug.starts_with(crate::kick::CLIP_PREFIX) {
         return crate::kick::clip_download_url(slug);
     }
-    let q = r#"query($slug:ID!){clip(slug:$slug){playbackAccessToken(params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){signature value} videoQualities{quality sourceURL}}}"#;
+    let q = r#"query($slug:ID!){clip(slug:$slug){broadcaster{login} playbackAccessToken(params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){signature value} videoQualities{quality sourceURL}}}"#;
     let d = gql(q, json!({"slug": slug}))?;
     let c = &d["clip"];
+    clip_owner(c)?;
     let mut q: Vec<Value> = c["videoQualities"].as_array().cloned().unwrap_or_default();
     if q.is_empty() {
         return Err(crate::t("клип недоступен").into());
@@ -840,12 +880,13 @@ pub(crate) struct ChatRange {
 
 fn chat_page(id: &str, offset: u64, cursor: Option<&str>) -> R<Option<ChatPage>> {
     // Публичный доступ иногда разрешает только переход по времени.
-    let q = "query($id:ID!,$off:Int,$after:Cursor){video(id:$id){comments(contentOffsetSeconds:$off,after:$after){edges{cursor node{contentOffsetSeconds commenter{id login} message{fragments{text}}}} pageInfo{hasNextPage}}}}";
+    let q = "query($id:ID!,$off:Int,$after:Cursor){video(id:$id){owner{login} comments(contentOffsetSeconds:$off,after:$after){edges{cursor node{contentOffsetSeconds commenter{id login} message{fragments{text}}}} pageInfo{hasNextPage}}}}";
     let vars = match cursor {
         Some(after) => json!({"id": id, "after": after}),
         None => json!({"id": id, "off": offset}),
     };
     let d = gql_limited(q, vars, 2, 8)?;
+    check_video_owner(&d["video"])?;
     let comments = &d["video"]["comments"];
     if comments.is_null() {
         return Ok(None);
@@ -965,6 +1006,24 @@ pub fn seventv_emotes(user_id: &str) -> HashSet<String> {
 
 // ---------- живой чат ----------
 
+/// Keep the stable voting identity separate from the public name shown in a clip.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveChatEvent {
+    pub author: String,
+    pub name: String,
+    pub text: String,
+    pub moderator: bool,
+    pub color: Option<[u8; 3]>,
+    pub sent_ms: Option<i64>,
+}
+
+pub(crate) fn chat_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 /// Анонимное чтение чата в отдельном потоке. on_message вызывается на каждое сообщение.
 pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
     live_chat_status(login,stop,Default::default(),on_message);
@@ -973,17 +1032,21 @@ pub fn live_chat(login: String, stop: Arc<AtomicBool>, on_message: impl Fn(&str)
 pub fn live_chat_status(login: String, stop: Arc<AtomicBool>, online:Arc<AtomicBool>, on_message: impl Fn(&str) + Send + 'static) {
     let start=Instant::now();
     let filter=std::cell::RefCell::new(crate::score::ChatFilter::default());
-    live_chat_events(login,stop,online,move |author,text,_| {
-        if !crate::score::contains_link(text) && filter.borrow_mut().accept(start.elapsed().as_secs_f64(),author) {
-            on_message(text);
+    live_chat_events(login,stop,online,move |msg| {
+        if !crate::score::contains_link(&msg.text) && filter.borrow_mut().accept(start.elapsed().as_secs_f64(),&msg.author) {
+            on_message(&msg.text);
         }
     });
 }
 
-pub fn live_chat_events(login:String, stop:Arc<AtomicBool>, online:Arc<AtomicBool>,
-    on_message:impl Fn(&str,&str,bool) + Send + 'static) {
+pub(crate) fn live_chat_events(login:String, stop:Arc<AtomicBool>, online:Arc<AtomicBool>,
+    on_message:impl Fn(LiveChatEvent) + Send + 'static) {
+    if crate::channel_filter::blocked(&login) {
+        online.store(false, Ordering::Release);
+        return;
+    }
     if crate::youtube_live::is(&login) {
-        return crate::youtube_live::live_chat(login, stop, on_message);
+        return crate::youtube_live::live_chat(login, stop, online, on_message);
     }
     if crate::kick::is(&login) {
         return crate::kick::live_chat(login, stop, online, on_message);
@@ -1003,7 +1066,7 @@ pub fn live_chat_events(login:String, stop:Arc<AtomicBool>, online:Arc<AtomicBoo
     });
 }
 
-fn chat_loop(login: &str, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(&str,&str,bool)) -> std::io::Result<()> {
+fn chat_loop(login: &str, stop: &AtomicBool, online:&AtomicBool, on_message: &impl Fn(LiveChatEvent)) -> std::io::Result<()> {
     if login.is_empty() || login.len() > 25 || !login.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'_') {
         return Err(std::io::Error::other(crate::t("Некорректное имя канала Twitch")));
     }
@@ -1034,8 +1097,8 @@ fn chat_loop(login: &str, stop: &AtomicBool, online:&AtomicBool, on_message: &im
                 }
                 if l.starts_with("PING") {
                     rd.get_mut().write_all(b"PONG :tmi.twitch.tv\r\n")?;
-                } else if let Some((author, text, moderator)) = irc_message(&l,login) {
-                    on_message(author,text,moderator);
+                } else if let Some(msg) = irc_message(&l,login) {
+                    on_message(msg);
                 }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
@@ -1049,7 +1112,7 @@ fn chat_loop(login: &str, stop: &AtomicBool, online:&AtomicBool, on_message: &im
     Ok(())
 }
 
-fn irc_message<'a>(line:&'a str, login:&str)->Option<(&'a str,&'a str,bool)> {
+fn irc_message(line:&str, login:&str)->Option<LiveChatEvent> {
     let (tags, raw)=if let Some(tagged)=line.strip_prefix('@') {tagged.split_once(' ')?} else {("",line)};
     let (prefix,body)=raw.strip_prefix(':')?.split_once(" PRIVMSG #")?;
     if prefix.contains(' ') {return None;}
@@ -1062,15 +1125,26 @@ fn irc_message<'a>(line:&'a str, login:&str)->Option<(&'a str,&'a str,bool)> {
     let shared=tag("source-room-id").is_some_and(|id|!id.is_empty() && Some(id)!=tag("room-id"));
     let moderator=!shared && (tag("mod")==Some("1") || tag("badges").is_some_and(|b|
         b.split(',').any(|role|matches!(role,"moderator/1"|"broadcaster/1"))));
-    Some((author,text,moderator))
+    Some(LiveChatEvent {
+        author: author.into(),
+        name: tag("display-name").filter(|s|!s.trim().is_empty()).unwrap_or(nick).into(),
+        text: text.into(),
+        moderator,
+        color: tag("color").and_then(chat_color),
+        sent_ms: tag("tmi-sent-ts").and_then(|s|s.parse().ok()),
+    })
 }
 
 #[test]
 fn irc_viewer_identity_and_permissions_come_from_server_tags() {
     let msg=":a!a@a.tmi.twitch.tv PRIVMSG #chan :!clip mod=1";
-    assert_eq!(irc_message(msg,"chan"),Some(("a","!clip mod=1",false)));
-    assert_eq!(irc_message(&format!("@user-id=37;mod=1 {msg}"),"chan"),Some(("37","!clip mod=1",true)));
-    assert!(!irc_message(&format!("@mod=1;room-id=1;source-room-id=2 {msg}"),"chan").unwrap().2);
+    let plain = irc_message(msg,"chan").unwrap();
+    assert_eq!(plain,LiveChatEvent { author:"a".into(), name:"a".into(), text:"!clip mod=1".into(), ..Default::default() });
+    let tagged = irc_message(&format!("@user-id=37;mod=1;display-name=Юля;color=#fa20C4;tmi-sent-ts=1700000000123 {msg}"),"chan").unwrap();
+    assert_eq!((tagged.author.as_str(),tagged.name.as_str(),tagged.moderator),("37","Юля",true));
+    assert_eq!((tagged.color,tagged.sent_ms),(Some([250,32,196]),Some(1700000000123)));
+    assert!(!irc_message(&format!("@mod=1;room-id=1;source-room-id=2 {msg}"),"chan").unwrap().moderator);
+    assert_eq!(irc_message(&format!("@user-id=37;display-name=;color=#zzzzzz {msg}"),"chan").unwrap().name,"a");
     assert!(irc_message(msg,"other").is_none());
     assert!(irc_message(&format!(":x NOTICE :{msg}"),"chan").is_none());
 }
@@ -1082,6 +1156,8 @@ pub struct TokenInfo {
     pub token: String,
     pub login: String,
     pub client_id: String,
+    pub user_id: String,
+    pub refresh_token: String,
     pub scopes: Vec<String>,
 }
 
@@ -1092,7 +1168,7 @@ fn twitch_auth_header(prefix: &str, token: &str) -> R<ureq::http::HeaderValue> {
     Ok(value)
 }
 
-pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
+fn validate_token(token: &str) -> R<Option<TokenInfo>> {
     let mut t = token.trim().to_string();
     if t.to_lowercase().starts_with("oauth:") {
         t = t[6..].to_string();
@@ -1102,7 +1178,7 @@ pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
     }
     // Never render underlying request/body errors: they may include sensitive input.
     // Send the authorization header only to the official validation origin.
-    let mut r = agent().get("https://id.twitch.tv/oauth2/validate").config().max_redirects(0).build()
+    let mut r = agent().get("https://id.twitch.tv/oauth2/validate").config().max_redirects(0).timeout_global(Some(Duration::from_secs(10))).build()
         .header("Authorization", twitch_auth_header("OAuth", &t)?).call()
         .map_err(|_| crate::t("Не удалось связаться с Twitch. Проверь подключение и повтори.").to_string())?;
     match r.status().as_u16() {
@@ -1115,6 +1191,8 @@ pub fn validate_token(token: &str) -> R<Option<TokenInfo>> {
         token: t,
         login: s(&d, "login"),
         client_id: s(&d, "client_id"),
+        user_id: s(&d, "user_id"),
+        refresh_token: String::new(),
         scopes: d["scopes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
     }))
 }
@@ -1151,7 +1229,7 @@ impl ClipClient {
     pub(crate) fn fixture(endpoint:String)->Self {
         Self {http:tests::fixture_agent(),endpoint,simulated_clock:true}
     }
-    pub(crate) fn create(&self, token:&str, client:&str, broadcaster:&str, duration:Option<u32>, title:Option<&str>, extra:f64, allowed:impl Fn()->bool)->R<TwClip> {
+    pub(crate) fn create(&self, token:&str, client:&str, broadcaster:&str, duration:Option<u32>, title:Option<&str>, extra:f64, allowed:impl Fn()->bool)->Result<TwClip,oauth::Reject> {
         create_clip_at(&self.http,&self.endpoint,token,client,broadcaster,duration,title,extra,allowed)
     }
     pub(crate) fn confirm(&self, token:&str, client:&str, clip:&TwClip, allowed:impl Fn()->bool)->Result<bool,&'static str> {
@@ -1164,7 +1242,7 @@ impl ClipClient {
 }
 
 fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str, broadcaster: &str,
-    duration: Option<u32>, title: Option<&str>, extra: f64, allowed: impl Fn() -> bool) -> R<TwClip> {
+    duration: Option<u32>, title: Option<&str>, extra: f64, allowed: impl Fn() -> bool) -> Result<TwClip,oauth::Reject> {
     // просим с запасом на то, что Twitch срежет; длиннее 60 с он клипы не делает
     let short = CLIP_SHORT.load(Ordering::Relaxed) as f64 / 10.0;
     // Twitch берёт последние секунды перед запросом, а запрос уходит через LATE секунд после конца момента:
@@ -1201,12 +1279,12 @@ fn create_clip_at(http: &ureq::Agent, endpoint: &str, token: &str, client: &str,
     let d: Value = r.body_mut().read_json().unwrap_or(Value::Null);
     match code {
         400 => return Err(crate::t("Twitch отклонил параметры или клипы недоступны для этой категории").into()),
-        401 => return Err(crate::t("токен истёк, не подходит клиент или нет права clips:edit; подключи аккаунт заново").into()),
+        401 => return Err(oauth::Reject::Unauthorized),
         403 => return Err(crate::t("нет доступа, проверь ограничения клипов на канале").into()),
         404 => return Err(crate::t("стример не в эфире").into()),
         429 => return Err(crate::t("превышен лимит запросов Twitch").into()),
         200 | 202 => {}
-        c => return Err(crate::tf!("Twitch отказал ({c}).")),
+        c => return Err(crate::tf!("Twitch отказал ({c}).").into()),
     }
     let x = &d["data"][0];
     let id = s(x, "id");
@@ -1429,12 +1507,13 @@ pub(crate) mod tests {
         let (endpoint,server)=clip_http_fixture(vec![(400,"{}")]);
         let checks=std::cell::Cell::new(0);
         let result=create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),Some("title"),0.,||{checks.set(checks.get()+1); checks.get()==1});
-        assert!(result.err().unwrap().contains("отменена"));
+        assert!(result.err().unwrap().to_string().contains("отменена"));
         assert_eq!(server.join().unwrap().len(),1);
-        for (code,text) in [(401,"clips:edit"),(403,"нет доступа"),(404,"не в эфире"),(429,"лимит"),(503,"503"),(0,"повторная публикация не выполняется")] {
+        for (code,text) in [(401,"Войди снова"),(403,"нет доступа"),(404,"не в эфире"),(429,"лимит"),(503,"503"),(0,"повторная публикация не выполняется")] {
             let (endpoint,server)=clip_http_fixture(vec![(code,"{}")]);
             let result=create_clip_at(&http,&endpoint,"synthetic","fixture-client","123",Some(20),Some("title"),0.,||true);
-            assert!(result.err().unwrap().contains(text),"status {code}");
+            assert_eq!(matches!(&result, Err(oauth::Reject::Unauthorized)),code==401);
+            assert!(result.err().unwrap().to_string().contains(text),"status {code}");
             assert_eq!(server.join().unwrap().len(),1);
         }
     }

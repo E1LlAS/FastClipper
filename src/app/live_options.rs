@@ -5,6 +5,15 @@ pub(super) fn label_width(ui: &Ui) -> f32 {
     (ui.available_width() * 0.39).min(w::FORM_LABEL)
 }
 
+fn speech_model_hint(name: &str, mb: u32, installed: bool) -> String {
+    let download = if installed {
+        crate::t("уже установлена").into()
+    } else {
+        crate::tf!("не установлена. Нажми на название модели, чтобы установить её (≈ {mb} МБ)")
+    };
+    crate::tf!("Модель «{name}» {download}. Фастик распознаёт речь на этом компьютере.")
+}
+
 pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
     let label_width = label_width(ui);
     // Match the speech comparison target so its question mark and every
@@ -83,11 +92,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
         });
     if live.command {
         let (name, _, mb, _) = crate::subs::MODELS[live.accurate as usize];
-        let download = if w::speech_ready(ui, name) {
-            crate::t("уже установлена").into()
-        } else {
-            crate::tf!("установи в «Настройки → Нейросети» (≈ {mb} МБ)")
-        };
+        let installed = w::speech_ready(ui, name);
         w::wrap(
             ui,
             p,
@@ -99,15 +104,7 @@ pub(super) fn controls(ui: &mut Ui, p: &Pal, live: &mut Settings) {
             w::T_HINT,
             false,
         );
-        w::wrap(
-            ui,
-            p,
-            crate::tf!(
-                "Модель «{name}» {download}. Фастик распознаёт речь на этом компьютере."
-            ),
-            w::T_HINT,
-            true,
-        );
+        w::wrap(ui, p, speech_model_hint(name, mb, installed), w::T_HINT, true);
         w::wrap(
             ui,
             p,
@@ -166,6 +163,13 @@ pub(super) fn choose_site(ui: &mut Ui, p: &Pal, id: &str, text: &str, selected: 
 }
 
 pub(super) fn channel(text: &str, selected: usize) -> Result<String, &'static str> {
+    if crate::channel_filter::blocked(text) { return Err(crate::channel_filter::message()); }
+    let login = parse_channel(text, selected)?;
+    if crate::channel_filter::blocked(&login) { return Err(crate::channel_filter::message()); }
+    Ok(login)
+}
+
+fn parse_channel(text: &str, selected: usize) -> Result<String, &'static str> {
     if explicit_site(text) {
         return twitch::parse_login(text).ok_or(crate::t("Проверь ссылку на канал или эфир."));
     }
@@ -220,6 +224,10 @@ pub(super) struct Dialog {
     editing: bool,
     original: String,
     confirm_only: bool,
+    // A link has a confirmation screen of its own. It must not clear
+    // unrelated channel names currently entered in the sidebar.
+    from_link: bool,
+    picker_watch: Option<bool>,
     shared: bool,
     inherit: bool,
     live: Settings,
@@ -239,6 +247,8 @@ impl Dialog {
         Self {
             original: channels[0].login.clone(),
             confirm_only: false,
+            from_link: false,
+            picker_watch: None,
             platforms: platforms::Links::new(&channels[0], cfg),
             shared: cfg.shared_live,
             inherit: local.is_none(),
@@ -248,7 +258,25 @@ impl Dialog {
         }
     }
 
+    fn from_link(channels: Vec<Streamer>, cfg: &store::Config) -> Self {
+        let mut d = Self::new(channels, false, cfg);
+        d.from_link = true;
+        d.picker_watch = Some(d.channels[0].watch);
+        d.confirm_only = d.shared;
+        d
+    }
+
     fn apply(mut self, cfg: &mut store::Config) -> usize {
+        if self.channels.iter().any(|s| crate::channel_filter::blocked(&s.login)) { return 0; }
+        // A retry or an extra platform added in the confirmation dialog must
+        // follow the original choice. Existing platforms keep their own switch.
+        if let Some(watch) = self.picker_watch {
+            for row in self.channels.iter_mut().chain(&mut self.platforms.rows) {
+                if !cfg.streamers.iter().any(|saved| same_login(&saved.login, &row.login)) {
+                    row.watch = watch;
+                }
+            }
+        }
         let owner = self.channels[0].login.clone();
         if self.original != owner {
             let mut staged = cfg.clone();
@@ -321,7 +349,7 @@ impl Dialog {
 fn recording_channel(owner: &str, channels: &[Streamer]) -> String {
     channels
         .iter()
-        .filter(|s| !crate::youtube_live::is(&s.login))
+        .filter(|s| crate::twitch::has_catalog(&s.login))
         .min_by_key(|s| {
             if s.login == owner {
                 0
@@ -342,7 +370,7 @@ impl App {
         have.extend(
             self.live_dialogs
                 .iter()
-                .flat_map(|d| d.channels.iter().map(|s| login_key(&s.login))),
+                .flat_map(|d| d.channels.iter().chain(&d.platforms.rows).map(|s| login_key(&s.login))),
         );
         channels.retain(|s| crate::youtube_live::can_watch(&s.login) && have.insert(login_key(&s.login)));
         if channels.is_empty() {
@@ -353,8 +381,10 @@ impl App {
             });
             return;
         }
-        let d = self.cfg(|c| Dialog::new(channels, false, c));
-        if d.shared {
+        let d = self.cfg(|c| {
+            if batch { Dialog::new(channels, false, c) } else { Dialog::from_link(channels, c) }
+        });
+        if batch && d.shared {
             self.save_live(d)
         } else {
             self.live_dialogs.push_back(d)
@@ -368,6 +398,9 @@ impl App {
 
     fn save_live(&mut self, d: Dialog) {
         let editing = d.editing;
+        let picker_watch = d.picker_watch;
+        let clear_picker = picker_watch.is_some() && !d.from_link;
+        let watch = picker_watch.unwrap_or(d.channels[0].watch);
         let name = d.channels[0].login.clone();
         let mut count = 0;
         self.set_cfg(|c| count = d.apply(c));
@@ -380,13 +413,19 @@ impl App {
             self.vod_login = self.cfg(|c| recording_channel(&name, &c.streamers));
         }
         let name = crate::kick::show(&name);
+        if clear_picker {
+            self.add_text.clear();
+            self.picker = Default::default();
+        }
         if editing {
             self.say_ok(crate::tf!("Настройки эфира для {name} сохранены."));
         } else {
-            self.add_text.clear();
-            self.picker = Default::default();
             if count == 1 {
-                self.say_ok(crate::tf!("Канал {name} добавлен. Автоклипы включены."));
+                self.say_ok(if watch {
+                    crate::tf!("Канал {name} добавлен. Автоклипы включены.")
+                } else {
+                    crate::tf!("Канал {name} добавлен. Автоклипы выключены.")
+                });
             } else {
                 self.say_ok(crate::tf!("Добавлено стримеров в эфире: {count}."));
             }
@@ -440,6 +479,12 @@ impl App {
                 if d.channels.len()>1 {
                     w::wrap(ui,p,crate::t("Один набор для выбранных каналов. Позже каждый можно изменить отдельно."),w::T_HINT,true);
                 }
+                if d.from_link && let Some(watch) = &mut d.picker_watch {
+                    ui.horizontal(|ui| picker::auto_clip_switch(ui, p, watch));
+                    w::wrap(ui, p, crate::t("Если выключить, можно смотреть эфир и сохранять клипы вручную."), w::T_HINT, true);
+                    if !*watch { return; }
+                    ui.add_space(w::GAP_S);
+                }
                 if d.confirm_only { return; }
                 if self.cfg(|c|c.shared_live) {
                     w::check(ui,p,&mut d.shared,"Общие настройки эфира для всех стримеров");
@@ -490,6 +535,20 @@ impl App {
 mod tests {
     use super::*;
     use crate::live::{Pending, enqueue_command};
+
+    #[test]
+    fn speech_missing_model_hint_points_to_the_model_button_instead_of_settings() {
+        crate::i18n::set(crate::i18n::Language::Ru);
+        for &(name, _, mb, _) in crate::subs::MODELS {
+            let missing = speech_model_hint(name, mb, false);
+            assert!(missing.contains(name) && missing.contains("Нажми на название модели"), "{missing}");
+            assert!(missing.contains(&format!("{mb} МБ")), "{missing}");
+            assert!(!missing.contains("Настройки") && !missing.contains("Нейросети"), "{missing}");
+            let ready = speech_model_hint(name, mb, true);
+            assert!(ready.contains(name) && ready.contains("уже установлена"), "{ready}");
+            assert!(!ready.contains("Нажми") && !ready.contains("МБ"), "{ready}");
+        }
+    }
 
     #[test]
     fn live_controls_fit_modal_and_settings() {
@@ -546,6 +605,23 @@ mod tests {
             login: login.into(),
             watch: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn link_confirmation_can_choose_manual_replay_even_with_shared_settings() {
+        for shared in [true, false] {
+            let mut cfg = store::Config { shared_live: shared, ..Default::default() };
+            let mut d = Dialog::from_link(vec![channel("demo")], &cfg);
+            assert!(d.from_link && d.picker_watch == Some(true));
+            assert_eq!(d.confirm_only, shared);
+            assert!(cfg.streamers.is_empty());
+            d.picker_watch = Some(false);
+            d.platforms.rows.push(channel("demo@kick"));
+            assert_eq!(d.apply(&mut cfg), 1);
+            assert_eq!(cfg.streamers.len(), 2);
+            assert!(cfg.streamers.iter().all(|row| !row.watch));
+            assert_eq!(cfg.shared_live, shared);
         }
     }
 

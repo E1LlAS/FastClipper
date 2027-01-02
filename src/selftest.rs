@@ -8,6 +8,8 @@ mod designer;
 pub(crate) mod hover;
 #[cfg(debug_assertions)]
 pub(crate) mod usability;
+#[cfg(debug_assertions)]
+mod replay;
 #[cfg(all(debug_assertions, test))]
 mod mascot;
 #[cfg(debug_assertions)]
@@ -77,6 +79,12 @@ enum S {
     WaitExport,
     WaitBatch,
     #[cfg(debug_assertions)]
+    WaitReplay,
+    #[cfg(debug_assertions)]
+    WaitFrame(fn(&App) -> bool),
+    #[cfg(debug_assertions)]
+    WaitTranslation,
+    #[cfg(debug_assertions)]
     WaitMovie,
     WaitSubmission,
     Pointer(f32,f32,Option<bool>),
@@ -117,7 +125,15 @@ const START_PLAN: &[S] = &[
     S::Pointer(494.,27.,None), S::Wait(0.32), S::Shot("recordings-hover"),
     S::Pointer(445.,410.,Some(true)), S::Pointer(445.,410.,Some(false)),
     S::Wait(0.5), S::Shot("add-channel"),
-    S::Type("Example"), S::Wait(0.45), S::Shot("nickname"), S::Wait(0.4)
+    S::Type("Example"), S::Wait(0.45), S::Shot("nickname"), S::Wait(0.4),
+    #[cfg(debug_assertions)]
+    S::Tracked("ux-auto-clips",Some(true)),
+    #[cfg(debug_assertions)]
+    S::Tracked("ux-auto-clips",Some(false)),
+    #[cfg(debug_assertions)]
+    S::Wait(0.35),
+    #[cfg(debug_assertions)]
+    S::Shot("watch-only"),
 ];
 const LINK_PLAN: &[S] = &[
     S::Wait(0.7), S::Pointer(685.,543.,Some(true)), S::Pointer(685.,543.,Some(false)),
@@ -658,14 +674,14 @@ const PLAN: &[S] = &[
         e.mode = "split".into();
         e.set_share(1, 70.0);
         log.push(format!("доли: {:?} высоты {:?}", e.shares().iter().map(|x| x.round()).collect::<Vec<_>>(), e.heights(1920)));
-        e.texts.push(crate::edit::Text { text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), out: "Без анимации".into(), at: 0.0, length: None });
+        e.texts.push(crate::edit::Text { chat: None, text: "ЧАТ В ШОКЕ".into(), font: crate::paint::available()[0].clone(), size: 90.0, color: "Жёлтый".into(), x: 0.5, y: 0.2, anim: "Выскакивает".into(), out: "Без анимации".into(), at: 0.0, length: None });
         e.subs = vec![
-            crate::subs::Phrase { speaker: 0, t0: 0.5, t1: 2.0, text: "Привет, чат".into() },
-            crate::subs::Phrase { speaker: 0, t0: 2.0, t1: 4.0, text: "сегодня мы играем".into() },
+            crate::subs::Phrase { translation: None, speaker: 0, t0: 0.5, t1: 2.0, text: "Привет, чат".into() },
+            crate::subs::Phrase { translation: None, speaker: 0, t0: 2.0, t1: 4.0, text: "сегодня мы играем".into() },
         ];
         for k in 0..10 {
             let t0 = 4.2 + k as f64 * 0.55;
-            e.subs.push(crate::subs::Phrase { speaker: 0, t0, t1: t0 + 0.5, text: format!("фраза номер {}", k + 3) });
+            e.subs.push(crate::subs::Phrase { translation: None, speaker: 0, t0, t1: t0 + 0.5, text: format!("фраза номер {}", k + 3) });
         }
         e.sub.anim = "Подсветка слова".into();
         e.sub.plate = true;
@@ -997,7 +1013,7 @@ const DRAFT_PLAN: &[S] = &[
         if std::env::var("FC_TEST_DRAFTS").as_deref() == Ok("create") {
             a.editor.e.volume = 0.63;
             a.editor.e.speed = 1.25;
-            a.editor.e.subs = vec![crate::subs::Phrase { speaker: 0, t0: 0.2, t1: 1.8, text: "Субтитры в черновике".into() }];
+            a.editor.e.subs = vec![crate::subs::Phrase { translation: None, speaker: 0, t0: 0.2, t1: 1.8, text: "Субтитры в черновике".into() }];
             a.editor.seek_test(0.7);
         }
     }),
@@ -1169,8 +1185,8 @@ const RECORDING_PLAN: &[S] = &[
         a.open_editor(Some(clip), a.now());
         a.editor.e.b = a.editor.e.dur.min(8.0);
         a.editor.e.subs = vec![
-            crate::subs::Phrase { speaker: 0, t0: 0.5, t1: 2.0, text: "Субтитры можно править здесь".into() },
-            crate::subs::Phrase { speaker: 0, t0: 2.6, t1: 3.8, text: "Начало и конец рядом с фразой".into() },
+            crate::subs::Phrase { translation: None, speaker: 0, t0: 0.5, t1: 2.0, text: "Субтитры можно править здесь".into() },
+            crate::subs::Phrase { translation: None, speaker: 0, t0: 2.6, t1: 3.8, text: "Начало и конец рядом с фразой".into() },
         ];
         let _ = a.editor.sub_drag_test();
         a.editor.tool_top_test(2);
@@ -1380,6 +1396,36 @@ pub fn step(app: &mut App, ctx: &egui::Context, t: &mut Test) -> bool {
                 return false;
             }
             t.editor_wait_started = None;
+        }
+        #[cfg(debug_assertions)]
+        S::WaitReplay => {
+            if app.eng.replay.saving() && now<145. {
+                t.wait_until=now+0.12;
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return false;
+            }
+        }
+        #[cfg(debug_assertions)]
+        S::WaitTranslation => {
+            let elapsed = now - *t.editor_wait_started.get_or_insert(now);
+            if app.editor.translating() && elapsed < 300. {
+                t.wait_until = now + 0.1;
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return false;
+            }
+            t.editor_wait_started = None;
+            t.log.push(format!("translation finished={} extra_wait={elapsed:.3}s settings={}", !app.editor.translating(), app.test_neural_settings()));
+        }
+        #[cfg(debug_assertions)]
+        S::WaitFrame(ready) => {
+            let elapsed = now - *t.editor_wait_started.get_or_insert(now);
+            if !ready(app) && elapsed < 12. {
+                t.wait_until = now + 0.05;
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return false;
+            }
+            t.editor_wait_started = None;
+            t.log.push(format!("player_frame_ready={} extra_wait={elapsed:.3}s", ready(app)));
         }
         S::WaitEditor => {
             let elapsed = now - *t.editor_wait_started.get_or_insert(now);

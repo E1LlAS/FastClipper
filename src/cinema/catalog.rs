@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use url::Url;
 
+mod lookup;
+
 const CINE: &str = "https://v3-cinemeta.strem.io";
 const WD: &str = "https://www.wikidata.org/w/api.php";
 const RU: &str = "https://ru.wikipedia.org/w/api.php";
@@ -20,7 +22,9 @@ fn bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .call()
-        .map_err(|_| crate::t("Нет ответа от каталога. Проверь подключение или открой файл.").to_owned())?;
+        .map_err(|_| {
+            crate::t("Нет ответа от каталога. Проверь подключение или открой файл.").to_owned()
+        })?;
     if !res.status().is_success() {
         return Err(crate::tf!(
             "Каталог недоступен ({}). Попробуй позже.",
@@ -49,12 +53,13 @@ fn text(v: &Value) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn wiki(host: &str, params: &[(&str, &str)]) -> Option<Value> {
-    let mut url = Url::parse(host).ok()?;
+fn wiki(host: &str, params: &[(&str, &str)], stop: Option<&AtomicBool>) -> Result<Value, String> {
+    let mut url = Url::parse(host)
+        .map_err(|_| crate::t("Нет ответа от каталога. Проверь подключение или открой файл."))?;
     url.query_pairs_mut()
         .append_pair("format", "json")
         .extend_pairs(params);
-    json(url.as_str()).ok()
+    lookup::response(stop, || json(url.as_str()), std::thread::sleep)
 }
 fn imdb(id: &str) -> bool {
     id.strip_prefix("tt")
@@ -170,9 +175,9 @@ impl Localized {
         t.anime |= self.description.to_lowercase().contains("аниме");
     }
 }
-fn entities(ids: &[String]) -> Vec<Localized> {
+fn entities(ids: &[String], stop: Option<&AtomicBool>) -> Result<Vec<Localized>, String> {
     if ids.is_empty() {
-        return vec![];
+        return Ok(vec![]);
     }
     let data = wiki(
         WD,
@@ -183,9 +188,10 @@ fn entities(ids: &[String]) -> Vec<Localized> {
             ("languages", "ru"),
             ("sitefilter", "ruwiki"),
         ],
-    )
-    .unwrap_or_default();
-    ids.iter()
+        stop,
+    )?;
+    Ok(ids
+        .iter()
         .filter_map(|key| {
             let v = &data["entities"][key];
             let value = |prop: &str| text(&v["claims"][prop][0]["mainsnak"]["datavalue"]["value"]);
@@ -201,15 +207,15 @@ fn entities(ids: &[String]) -> Vec<Localized> {
                 wiki: text(&v["sitelinks"]["ruwiki"]["title"]),
             })
         })
-        .collect()
+        .collect())
 }
-fn resolve(id: &str) -> Option<Localized> {
+fn resolve(id: &str, stop: Option<&AtomicBool>) -> Result<Option<Localized>, String> {
     let prop = if imdb(id) {
         "P345"
     } else if kp(id) {
         "P2603"
     } else {
-        return None;
+        return Ok(None);
     };
     let data = wiki(
         WD,
@@ -220,19 +226,21 @@ fn resolve(id: &str) -> Option<Localized> {
             ("srlimit", "2"),
             ("srprop", ""),
         ],
+        stop,
     )?;
     let keys = data["query"]["search"]
-        .as_array()?
+        .as_array()
+        .ok_or(crate::t("Каталог прислал неполные данные. Повтори поиск."))?
         .iter()
         .map(|i| text(&i["title"]))
         .collect::<Vec<_>>();
-    entities(&keys).into_iter().find(|m| {
+    Ok(entities(&keys, stop)?.into_iter().find(|m| {
         if prop == "P345" {
             m.id == id
         } else {
             m.kp == id
         }
-    })
+    }))
 }
 fn localize(q: &str, stop: &AtomicBool) -> Vec<Localized> {
     let lang = if q.chars().any(|c| matches!(c,'а'..='я'|'А'..='Я'|'ё'|'Ё')) {
@@ -240,7 +248,7 @@ fn localize(q: &str, stop: &AtomicBool) -> Vec<Localized> {
     } else {
         "en"
     };
-    let Some(res) = wiki(
+    let Ok(res) = wiki(
         WD,
         &[
             ("action", "wbsearchentities"),
@@ -249,6 +257,7 @@ fn localize(q: &str, stop: &AtomicBool) -> Vec<Localized> {
             ("uselang", "ru"),
             ("limit", "6"),
         ],
+        Some(stop),
     ) else {
         return vec![];
     };
@@ -261,7 +270,7 @@ fn localize(q: &str, stop: &AtomicBool) -> Vec<Localized> {
         .flatten()
         .map(|item| text(&item["id"]))
         .collect::<Vec<_>>();
-    entities(&ids)
+    entities(&ids, Some(stop)).unwrap_or_default()
 }
 
 fn details_for(id: &str, series: bool) -> Result<Title, String> {
@@ -349,7 +358,7 @@ fn synopsis(t: &mut Title) {
     if t.wiki.is_empty() {
         return;
     }
-    let Some(data) = wiki(
+    let Ok(data) = wiki(
         RU,
         &[
             ("action", "query"),
@@ -360,6 +369,7 @@ fn synopsis(t: &mut Title) {
             ("formatversion", "2"),
             ("titles", &t.wiki),
         ],
+        None,
     ) else {
         return;
     };
@@ -387,12 +397,12 @@ fn compact_intro(text: &str) -> String {
     format!("{head}{tail}")
 }
 
-fn by_link(series: bool, id: &str) -> Result<Title, String> {
+fn by_link(series: bool, id: &str, stop: &AtomicBool) -> Result<Title, String> {
     // У IMDb в адресе нет типа. Запрос сериала через /movie/ иногда
     // возвращает фильм с тем же числовым TMDB ID и чужими годом и названием.
     let (mut title, loc) = if imdb(id) {
         std::thread::scope(|s| {
-            let loc = s.spawn(|| resolve(id));
+            let loc = s.spawn(|| resolve(id, Some(stop)).unwrap_or_default());
             let film = s.spawn(|| details_for(id, false));
             let show = details_for(id, true);
             let movie = film
@@ -402,8 +412,9 @@ fn by_link(series: bool, id: &str) -> Result<Title, String> {
             title.map(|t| (t, loc.join().unwrap_or_default()))
         })?
     } else {
-        let loc =
-            resolve(id).ok_or(crate::t("Не удалось сопоставить ссылку. Попробуй поиск по названию."))?;
+        let loc = resolve(id, Some(stop))?.ok_or(crate::t(
+            "Не удалось сопоставить ссылку. Попробуй поиск по названию.",
+        ))?;
         (
             details_for(&loc.id, series).or_else(|_| details_for(&loc.id, !series))?,
             Some(loc),
@@ -419,7 +430,7 @@ fn by_link(series: bool, id: &str) -> Result<Title, String> {
 pub fn search(q: &str, stop: &AtomicBool) -> Result<Vec<Title>, String> {
     let q = q.trim();
     if let Some((series, id)) = title_link(q) {
-        return by_link(series, &id).map(|t| vec![t]);
+        return by_link(series, &id, stop).map(|t| vec![t]);
     }
     if q.is_empty() || q.chars().count() > 180 || q.contains("://") || q.contains('\\') {
         return Err(crate::t("Напиши название или вставь ссылку на Кинопоиск или IMDb.").into());
@@ -494,7 +505,7 @@ pub fn details(mut item: Title) -> Result<Title, String> {
     }
     let mut t = details_for(&item.id, item.series)?;
     if item.wiki.is_empty()
-        && let Some(l) = resolve(&item.id)
+        && let Ok(Some(l)) = resolve(&item.id, None)
     {
         l.apply(&mut item);
     }
@@ -615,7 +626,7 @@ mod tests {
             ("tt0816692", "Interstellar", false),
             ("tt27497448", "A Knight of the Seven Kingdoms", true),
         ] {
-            let t = by_link(false, id).unwrap();
+            let t = by_link(false, id, &AtomicBool::new(false)).unwrap();
             assert_eq!(t.original, name);
             assert_eq!(t.series, series);
             assert_eq!(t.first() == Number::FILM, !series);
@@ -669,7 +680,7 @@ mod tests {
                 );
             }
         }
-        let t = by_link(true, "5281617").unwrap();
+        let t = by_link(true, "5281617", &stop).unwrap();
         assert_eq!(t.id, "tt27497448");
         assert_eq!(
             t.episodes.iter().filter(|e| e.number.season == 1).count(),

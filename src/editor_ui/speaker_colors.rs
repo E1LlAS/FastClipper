@@ -25,6 +25,7 @@ fn voice_result_is_bound_to_the_source_trim_track_and_captions() {
         b: 8.,
         speaker_colors: true,
         subs: vec![Phrase {
+            translation: None,
             speaker: 0,
             t0: 2.,
             t1: 3.,
@@ -369,6 +370,7 @@ mod regression {
     fn gate31_voice_color_toggle_marks_the_edit_and_draft_as_changed() {
         let mut edit = Edit {
             subs: vec![Phrase {
+                translation: None,
                 speaker: 2,
                 t0: 0.,
                 t1: 1.,
@@ -432,6 +434,7 @@ mod regression {
             .into_iter()
             .enumerate()
             .map(|(i, speaker)| Phrase {
+                translation: None,
                 speaker,
                 t0: i as f64,
                 t1: (i + 1) as f64,
@@ -644,7 +647,7 @@ mod regression {
     #[test]
     fn gate31_worker_failure_unblocks_transcription_without_losing_manual_captions() {
         let mut ed = super::super::censor_ui_tests::editor();
-        ed.e.subs = vec![Phrase { text: "Оставить".into(), speaker: 0, t0: 0., t1: 1. }];
+        ed.e.subs = vec![Phrase { translation: None, text: "Оставить".into(), speaker: 0, t0: 0., t1: 1. }];
         let (send, events) = crossbeam_channel::unbounded();
         ed.sub_events = Some(events);
         ed.sub_busy = true;

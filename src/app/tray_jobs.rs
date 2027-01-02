@@ -100,6 +100,7 @@ impl App {
     }
 
     pub(crate) fn enter_tray(&mut self, ctx: &egui::Context) {
+        self.close_live_player();
         self.tray_state = Background {
             active: true,
             previous_warnings: self.queue_warnings(),

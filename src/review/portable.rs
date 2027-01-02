@@ -62,6 +62,15 @@ fn check_tree(path: &Path, allowed: &HashSet<PathBuf>) -> Result<(), &'static st
     Ok(())
 }
 pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &'static str> {
+    verify_reporting(root, pins, stop, &|_, _| {})
+}
+
+pub(super) fn verify_reporting(
+    root: &Path,
+    pins: &str,
+    stop: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<(), &'static str> {
     static CHECKED: Mutex<Vec<(String, OwnedMedia)>> = Mutex::new(Vec::new());
     let mut files = HashMap::new();
     if !regular(root)?.is_dir() {
@@ -82,12 +91,15 @@ pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &
         if !m.is_file() || m.len() != size.parse::<u64>().map_err(|_| INCOMPLETE)? {
             return Err(INCOMPLETE);
         }
-        files.insert(path, hash);
+        files.insert(path, (hash, m.len()));
     }
     check_tree(&root.join("runtime"), &files.keys().cloned().collect())?;
+    let total = files.values().try_fold(0u64, |sum, &(_, size)| sum.checked_add(size)).ok_or(INCOMPLETE)?;
+    let mut done = 0u64;
+    progress(0, total);
     let mut cache = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     let mut buf = vec![0u8; 1024 * 1024];
-    for (path, digest) in files {
+    for (path, (digest, size)) in files {
         if stop.load(Ordering::Acquire) {
             return Err(INTERRUPTED);
         }
@@ -95,6 +107,10 @@ pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &
         if cache.iter().any(|(hash, old)| {
             hash == digest && old.path == stamp.path && old.still_owned().unwrap_or(false)
         }) {
+            done += size;
+            if done < total {
+                progress(done, total);
+            }
             continue;
         }
         let mut file = fs::File::open(&path).map_err(|_| INCOMPLETE)?;
@@ -108,6 +124,11 @@ pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &
                 break;
             }
             sha.update(&buf[..n]);
+            done = done.checked_add(n as u64).filter(|v| *v <= total).ok_or(INCOMPLETE)?;
+            // Reserve completion for a successful integrity and ownership check.
+            if done < total {
+                progress(done, total);
+            }
         }
         let mut actual = String::with_capacity(64);
         for byte in sha.finish().as_ref() {
@@ -120,6 +141,11 @@ pub(super) fn verify(root: &Path, pins: &str, stop: &AtomicBool) -> Result<(), &
         cache.retain(|(_, c)| c.path != stamp.path);
         cache.push((digest.into(), stamp));
     }
+    drop(cache);
+    if stop.load(Ordering::Acquire) {
+        return Err(INTERRUPTED);
+    }
+    progress(total, total);
     Ok(())
 }
 
@@ -130,10 +156,20 @@ pub(super) struct Session {
 }
 impl Session {
     pub fn open(local: Local, stop: &AtomicBool) -> Result<Self, String> {
+        Self::open_reporting(local, stop, &|_, _| {})
+    }
+
+    pub(super) fn open_reporting(
+        local: Local,
+        stop: &AtomicBool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<Self, String> {
+        #[cfg(not(windows))]
+        let _ = (stop, progress);
         #[cfg(windows)]
         if local.0 == Local::default().0 && bundled() {
             let (model, child) =
-                WindowsHost::launch(super::install::QWEN, stop)?;
+                WindowsHost::launch(super::install::QWEN, stop, progress)?;
             return Ok(Self {
                 model,
                 _child: Some(child),
@@ -161,7 +197,7 @@ impl EmbeddingSession {
         if stop.load(Ordering::Acquire) {return Err(INTERRUPTED.into())}
         #[cfg(windows)]
         if Self::installed() {
-            let (model,child)=WindowsHost::launch(super::install::BGE,stop)?;
+            let (model,child)=WindowsHost::launch(super::install::BGE, stop, &|_, _| {})?;
             return Ok(Self{port:model.0,_child:Some(child)});
         }
         Ok(Self{port:Local::default().0,#[cfg(windows)] _child:None})
@@ -179,7 +215,11 @@ struct WindowsHost {
 }
 #[cfg(windows)]
 impl WindowsHost {
-    fn launch(pack: &str, stop: &AtomicBool) -> Result<(Local, Self), String> {
+    fn launch(
+        pack: &str,
+        stop: &AtomicBool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<(Local, Self), String> {
         use std::{
             net::{Ipv4Addr, TcpListener},
             os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -188,7 +228,7 @@ impl WindowsHost {
         };
         use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
         let root = super::install::path(pack);
-        super::install::verify_installed(&crate::store::tools_dir(),pack,stop)?;
+        super::install::verify_at_reporting(&root, pack, stop, progress)?;
         let job = unsafe {
             let handle =
                 CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(|_| FAILED)?;
@@ -312,6 +352,43 @@ impl WindowsHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_translation_verification_tracks_actual_bytes_and_respects_cancellation() {
+        let d = crate::live::SessionDir::new("pins-progress").unwrap();
+        let base = &d.0;
+        std::fs::create_dir(base.join("runtime")).unwrap();
+        let path = base.join("runtime/demo.bin");
+        let bytes = vec![23u8; 3 * 1024 * 1024 + 19];
+        let size = bytes.len() as u64;
+        std::fs::write(&path, &bytes).unwrap();
+        let digest: String = ring::digest::digest(&SHA256, &bytes).as_ref().iter()
+            .map(|b| format!("{b:02x}")).collect();
+        let pins = format!("{digest} {size} runtime/demo.bin");
+        let stop = AtomicBool::new(false);
+        let cancelled = verify_reporting(base, &pins, &stop, &|done, total| {
+            assert_eq!(total, size);
+            if done > 0 && done < total {
+                stop.store(true, Ordering::Release);
+            }
+        });
+        assert_eq!(cancelled, Err(INTERRUPTED));
+        stop.store(false, Ordering::Release);
+        for cached in [false, true] {
+            let samples = std::cell::RefCell::new(Vec::new());
+            verify_reporting(base, &pins, &stop, &|done, total| {
+                assert_eq!(total, size);
+                samples.borrow_mut().push(done);
+            }).unwrap();
+            let samples = samples.into_inner();
+            assert_eq!(samples.first(), Some(&0));
+            assert_eq!(samples.last(), Some(&size));
+            assert!(samples.windows(2).all(|s| s[0] <= s[1]));
+            assert_eq!(samples.iter().any(|&v| v > 0 && v < size), !cached);
+        }
+        let bad = format!("{} {size} runtime/demo.bin", "0".repeat(64));
+        assert_eq!(verify_reporting(base, &bad, &stop, &|n, size| assert!(n < size)), Err(INCOMPLETE));
+    }
+
     #[test]
     fn only_a_complete_unmodified_pack_is_a_candidate() {
         let d = crate::live::SessionDir::new("pins").unwrap();

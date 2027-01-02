@@ -92,6 +92,32 @@ fn output_config(clip: &Clip, mut cfg: Config) -> Config {
     cfg
 }
 
+// VOD lookup uses the updated source_offset. Any local messages are instead
+// relative to the old file, so only prepending footage moves them.
+fn rebase_chat(old: &Clip, clip: &mut Clip, before: f64) {
+    if before <= 0. {
+        return;
+    }
+    if clip.rest.remove("chat_lines").is_some() {
+        let mut lines = crate::chat_lines::local(old);
+        for line in &mut lines {
+            line.at += before;
+        }
+        lines.retain(|line| line.at < clip.duration);
+        if !lines.is_empty() && let Ok(value) = serde_json::to_value(lines) {
+            clip.rest.insert("chat_lines".into(), value);
+        }
+    }
+    if let Some(ms) = clip.rest.remove("chat_start_ms") {
+        if let Some(start) = ms.as_i64().and_then(|t| t.checked_sub((before * 1000.).round() as i64))
+            .filter(|&t| t > 0) {
+            clip.rest.insert("chat_start_ms".into(), start.into());
+        } else {
+            clip.rest.remove("chat_channel_id");
+        }
+    }
+}
+
 fn recut(
     e: &Engine,
     old: &Clip,
@@ -162,6 +188,7 @@ fn recut(
             .insert("slice_batch".into(), clip.id.clone().into());
     }
     clip.rest.remove("download_bytes");
+    rebase_chat(old, &mut clip, initial.start - range.start);
     clip.rest.insert("source_offset".into(), range.start.into());
     clip.rest
         .insert("source_length".into(), range.length().into());
@@ -405,6 +432,25 @@ mod tests {
             ]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn extending_the_head_rebases_chat_once_while_extending_the_tail_preserves_it() {
+        let mut old = sample();
+        old.rest.insert("chat_lines".into(), serde_json::json!([
+            {"at":1.25, "text":"gg", "author":"Nick"}
+        ]));
+        old.rest.insert("chat_start_ms".into(), 1_700_000_000_500_i64.into());
+        let mut first = old.clone();
+        first.duration = 4.;
+        rebase_chat(&old, &mut first, 1.5);
+        assert_eq!(crate::chat_lines::local(&old)[0].at, 1.25);
+        assert_eq!(crate::chat_lines::local(&first)[0].at, 2.75);
+        assert_eq!(first.rest["chat_start_ms"], 1_699_999_999_000_i64);
+        let mut second = first.clone();
+        second.duration = 6.;
+        rebase_chat(&first, &mut second, 0.);
+        assert_eq!(second.rest, first.rest);
     }
 
     fn engine(cfg: &Config) -> Engine {

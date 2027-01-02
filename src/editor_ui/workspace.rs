@@ -51,6 +51,8 @@ impl EditorUi {
         self.poll_camera_motion();
         self.poll_speech_trim();
         self.poll_speakers();
+        self.chat.separate_source = false;
+        self.chat.poll();
         self.poll_pause_search();
         self.poll_duplicate_review();
         self.poll_auto_blur();
@@ -222,10 +224,10 @@ impl EditorUi {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             rail.spacing_mut().item_spacing.y = 3.;
-            let h = ((full.height() - 21.) / 7.).min(70.).floor();
+            let h = ((full.height() + 3.) / TOOLS.len() as f32 - 3.).min(70.).floor();
             if !p.glass {
                 let key = rail.scope_id().with("tool_indicator");
-                let index = self.tool.min(TOOLS.len() - 1) as f32;
+                let index = TOOL_ORDER.iter().position(|&i|i==self.tool).unwrap_or(0) as f32;
                 let head = w::glide(&rail, key.with("head"), index, 0.135);
                 let tail = w::glide(&rail, key.with("tail"), index, 0.205);
                 let visible = w::glide(&rail, key.with("visible"), f32::from(!self.output_options), 0.12);
@@ -241,7 +243,8 @@ impl EditorUi {
                     p.accent.gamma_multiply(visible),
                 );
             }
-            for (i, &label) in TOOLS.iter().enumerate() {
+            for i in TOOL_ORDER {
+                let label = TOOLS[i];
                 let (r, resp) = rail.allocate_exact_size(vec2(width - 6., h), egui::Sense::click());
                 let active = self.tool == i && !self.output_options;
                 let glyph = w::icon_for(label).unwrap_or('\u{e3b4}');
@@ -354,10 +357,11 @@ impl EditorUi {
             + gap * 7.
             + if self.timeline_zoom > 1.001 { w::CTL_H } else { 0. };
         let monitor = (stage.height() - budget - w::CTL_H).max(78.);
+        let chat_column = self.editing_chat() && !self.hidden(0) && !self.hidden(1);
         let mut input = draw_child(&mut frame, "source", source);
         let mut output = draw_child(&mut frame, "result", result);
         for (ui, title, index) in [
-            (&mut input, crate::t("Исходник"), 0usize),
+            (&mut input, if chat_column {crate::t("Сообщения")} else {crate::t("Исходник")}, 0usize),
             (&mut output, crate::t("Что получится"), 1usize),
         ] {
             if self.hidden(index) {
@@ -366,6 +370,10 @@ impl EditorUi {
             ui.spacing_mut().item_spacing.y = gap;
             ui.horizontal(|ui| {
                 w::title(ui, p, title, w::T_HEAD);
+                if index == 0 && chat_column {
+                    self.chat.source_header(ui, p);
+                    return;
+                }
                 if index == 0
                     && !show_director
                     && !self.output_options
@@ -388,7 +396,10 @@ impl EditorUi {
         input.add_space((y - input.next_widget_position().y).max(0.));
         output.add_space((y - output.next_widget_position().y).max(0.));
         let monitor = self.monitor_height(&frame, p, stage, y, monitor);
-        if !self.hidden(0) {
+        if chat_column {
+            self.chat.separate_source = true;
+            self.chat_source(&mut input, p, monitor);
+        } else if !self.hidden(0) {
             self.source_cell(&mut input, p, source.width(), monitor);
         }
         if !self.hidden(1) {
@@ -511,6 +522,24 @@ impl EditorUi {
     }
 
     pub(super) fn editor_header(&mut self, ui: &mut Ui, p: &Pal, narrow: bool) -> bool {
+        // A queued job and a direct export share the same status slot. Inserting
+        // another row here can flip the tool rail and hide timeline tracks.
+        let active_job = self.exporting.clone().or_else(|| {
+            self.clip
+                .as_ref()
+                .and_then(|c| self.eng.exports.progress_for(&c.id))
+        });
+        self.header_with_status(ui, p, narrow, active_job.as_deref(), crate::ff::editor_gpu_notice())
+    }
+
+    fn header_with_status(
+        &mut self,
+        ui: &mut Ui,
+        p: &Pal,
+        narrow: bool,
+        active_job: Option<&crate::export_progress::Progress>,
+        gpu_notice: Option<String>,
+    ) -> bool {
         let title = self
             .clip
             .as_ref()
@@ -542,6 +571,8 @@ impl EditorUi {
                 return false;
             }
         }
+        let other = self.exporting.is_some() && self.clip.as_ref().is_some_and(|clip| clip.id != self.export_id);
+        let mut in_title = false;
         let review = self.review_position;
         let mut resume = false;
         let title_row = |ui: &mut Ui| {
@@ -552,22 +583,45 @@ impl EditorUi {
                 } else {
                     "К отбору"
                 };
-                resume = w::button(ui, p, label, Kind::Soft)
-                    .on_hover_text(crate::t("Сохранить черновик и продолжить с этого клипа"))
+                let back = w::button(ui, p, label, Kind::Soft);
+                #[cfg(debug_assertions)]
+                crate::selftest::usability::track(ui.ctx(), "ux-chat-back-review", back.rect);
+                resume = back.on_hover_text(crate::t("Сохранить черновик и продолжить с этого клипа"))
                     .clicked();
                 if ui.available_width() < 36. {
                     return;
                 }
             }
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(title.as_str())
-                        .font(w::fb(w::T_HEAD))
-                        .color(p.text),
+            let caption = |ui: &mut Ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(title.as_str())
+                            .font(w::fb(w::T_HEAD))
+                            .color(p.text),
+                    )
+                    .truncate(),
                 )
-                .truncate(),
-            )
-            .on_hover_text(&title);
+                .on_hover_text(&title);
+            };
+            if gpu_notice.is_none()
+                && let Some(job) = active_job
+                && ui.available_width() >= 230.
+            {
+                // Hardware encoding normally has no hint row. Use the existing
+                // title area and leave the export and navigation actions intact.
+                let space = ui.available_width();
+                if space >= 520. {
+                    ui.allocate_ui_with_layout(
+                        vec2((space - 390.).min(space * 0.4), w::T_HEAD),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        caption,
+                    );
+                }
+                Self::export_status(ui, p, job.snapshot(), other, &title);
+                in_title = true;
+            } else {
+                caption(ui);
+            }
         };
         if narrow {
             // Use the existing title row, keeping the tool and export rows intact.
@@ -591,17 +645,10 @@ impl EditorUi {
             self.want_review = true;
             return false;
         }
-        if let Some(job) = self.exporting.clone().or_else(|| {
-            self.clip
-                .as_ref()
-                .and_then(|c| self.eng.exports.progress_for(&c.id))
-        }) {
-            let other =
-                self.exporting.is_some() && self.clip.as_ref().is_none_or(|clip| clip.id != self.export_id);
-            if other {
-                w::wrap(ui, p, crate::t("Идёт экспорт другого клипа"), w::T_HINT, true);
+        if let Some(job) = active_job {
+            if !in_title {
+                ui.horizontal(|ui| Self::export_status(ui, p, job.snapshot(), other, &title));
             }
-            Self::export_status(ui, p, job.snapshot());
         } else if let Some(problem) = &self.export_error
             && self.clip.as_ref().is_some_and(|c| c.id == problem.clip_id)
         {
@@ -637,13 +684,30 @@ impl EditorUi {
                 }
             });
         }
-        if self.exporting.is_none()
-            && let Some(notice) = crate::ff::editor_gpu_notice()
+        if active_job.is_none()
+            && let Some(notice) = gpu_notice
         {
-            ui.horizontal_wrapped(|ui| {
-                w::label(ui, p, notice, w::T_HINT, true);
+            ui.horizontal(|ui| {
+                let link = crate::t("Настройки ускорения");
+                let link_font = egui::TextStyle::Body.resolve(ui.style());
+                let link_w = ui.painter().layout_no_wrap(link.into(), link_font, p.text).size().x.ceil();
+                let room = (ui.available_width() - link_w - ui.spacing().item_spacing.x - 4.).max(0.);
+                if room > 35. {
+                    let width = ui.painter().layout_no_wrap(notice.clone(), w::f(w::T_HINT), p.muted).size().x.ceil();
+                    ui.allocate_ui_with_layout(
+                        vec2(width.min(room), ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&notice).font(w::f(w::T_HINT)).color(p.muted))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&notice);
+                        },
+                    );
+                }
                 if ui
-                    .link(crate::t("Настройки ускорения"))
+                    .link(link)
                     .on_hover_text(crate::t("Показать настройки видеокарты и совместимого FFmpeg"))
                     .clicked()
                 {
@@ -793,13 +857,13 @@ impl EditorUi {
                 picker(ui, &mut self.e.output.format);
             }
             if self.exporting.is_none()
-                && let Some(file) = self.exported_file()
+                && let Some(file) = self.available_export()
                 && w::button(ui, p, "В папке", Kind::Soft)
                     .on_hover_text(crate::tf!("Показать готовый клип в Проводнике\n{file}"))
                     .clicked()
             {
-                if Path::new(file).is_file() {
-                    crate::app::reveal(file);
+                if Path::new(&file).is_file() {
+                    crate::app::reveal(&file);
                 } else {
                     self.say(crate::t("Файл не найден. Возможно, его переместили или удалили."));
                 }
@@ -916,7 +980,12 @@ impl EditorUi {
                         } else {
                             self.video_col(ui, p, width, height, false);
                         }
-                        if self.time_sel.is_some() && self.time_sel != selection {
+                        // Picking a range or music handle starts on press. Keep the timeline
+                        // alive through release and only open its inspector for a click.
+                        if self.time_sel.is_some()
+                            && self.line_drag.is_none()
+                            && (self.time_sel != selection || self.timeline_tools.clicked_item)
+                        {
                             self.narrow_page = 1;
                         }
                     }
@@ -955,24 +1024,22 @@ impl EditorUi {
     }
 
     fn classic_tool_strip(&mut self, ui: &mut Ui, p: &Pal, now: f64) {
-        let mut selected = if self.output_options {
-            TOOLS.len()
-        } else {
-            self.tool
+        let mut selected = if self.output_options {TOOLS.len()} else {
+            TOOL_ORDER.iter().position(|&id| id == self.tool).unwrap_or(0)
         };
         w::editor_tools_hover(ui, |ui| {
             let padding = (12. + (ui.available_width() - w::seg_width(ui, TOOLS)) / (2 * TOOLS.len()) as f32)
                 .clamp(4., 12.);
             // The segmented control translates labels after selecting their icons.
-            let short = ["Рамки", "Надписи", "Субтитры", "Медиа", "Фон", "Картинка", "Размытие"];
-            let labels = if ui.available_width() < w::seg_width(ui, TOOLS) - 16. * TOOLS.len() as f32 {
-                &short[..]
-            } else {
-                TOOLS
-            };
-            let changed = w::seg_stationary(ui, p, "tools", labels, &mut selected, padding);
+            let mut labels = TOOL_ORDER.map(|i|TOOLS[i]);
+            if ui.available_width() < w::seg_width(ui, &labels) - 16. * TOOLS.len() as f32 {
+                for label in &mut labels {
+                    if *label == "Фоновое видео" { *label = "Фон"; }
+                }
+            }
+            let changed = w::seg_stationary(ui, p, "tools", &labels, &mut selected, padding);
             if changed && selected < TOOLS.len() {
-                self.set_tool(selected, now);
+                self.set_tool(TOOL_ORDER[selected], now);
             }
         });
     }
@@ -1009,6 +1076,7 @@ impl EditorUi {
             3 => self.tool_banner(ui, p),
             4 => self.tool_sdvg(ui, p),
             BLUR_TOOL => self.tool_blurs(ui, p),
+            CHAT_TOOL => self.tool_chat(ui, p),
             _ => self.tool_look(ui, p),
         }
     }
@@ -1055,7 +1123,8 @@ impl EditorUi {
                         .width(ui.available_width())
                         .truncate()
                         .show_combo(ui, |ui| {
-                            for (index, label) in TOOLS.iter().enumerate() {
+                            for index in TOOL_ORDER {
+                                let label = TOOLS[index];
                                 if ui.fc_choice(self.tool == index, crate::t(label)).clicked() {
                                     self.set_tool(index, now);
                                     if index == BLUR_TOOL {
@@ -1357,5 +1426,61 @@ impl EditorUi {
             self.video_transport(ui, p, width);
         }
         self.video_actions(ui, p, width, summary_h);
+    }
+}
+
+#[cfg(test)]
+mod export_header_tests {
+    use super::*;
+    use crate::editor_ui::responsive_editor_tests::test_editor;
+    use crate::export_progress::Progress;
+
+    #[test]
+    fn export_progress_keeps_the_editor_at_the_same_height() {
+        let mut editor = test_editor();
+        editor.export_id = editor.clip.as_ref().unwrap().id.clone();
+        let ctx = editor.ctx.clone();
+        let p = w::palette("dark");
+        w::apply_style(&ctx, &p);
+        let preparing = Arc::new(Progress::default());
+        let job = Arc::new(Progress::default());
+        job.frames(175, 600);
+        for width in [978., 1036., 1296.] {
+            for notice in [None, Some("CPU")] {
+                let mut baseline = None;
+                for (active, direct, measured) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (true, true, false),
+                    (true, false, true),
+                    (true, true, true),
+                    (false, false, false),
+                ] {
+                    let current = if measured { &job } else { &preparing };
+                    editor.exporting = direct.then(|| Arc::clone(current));
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.))),
+                        ..Default::default()
+                    };
+                    let mut y = 0.;
+                    let mut out = ctx.run_ui(input, |ui| {
+                        editor.header_with_status(ui, &p, false, active.then_some(current.as_ref()), notice.map(str::to_owned));
+                        y = ui.available_rect_before_wrap().top();
+                    });
+                    out.textures_delta.clear();
+                    let expected: f32 = *baseline.get_or_insert(y);
+                    assert!((y - expected).abs() <= 1., "width {width}, notice {notice:?}, active {active}, direct {direct}: {y} vs {expected}");
+                    let visible = |text: &str| out.shapes.iter().any(|s| {
+                        matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains(text))
+                    });
+                    assert_eq!(visible("29%"), measured);
+                    if active && !measured {
+                        assert!(visible(crate::export_progress::Stage::Prepare.title()));
+                        assert!(!visible("0%") && !visible(crate::t("Уточняю время по скорости обработки…")));
+                    }
+                    assert_eq!(visible("CPU"), notice.is_some() && !active);
+                }
+            }
+        }
     }
 }

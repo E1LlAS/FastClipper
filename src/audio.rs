@@ -81,6 +81,7 @@ enum Repeat {
     Once,
     File,
     Preview,
+    Live(crate::live::replay::Feed),
 }
 
 // Keep the samples for exactly one video loop. Trim the leading part only
@@ -116,6 +117,10 @@ fn preview_audio_starts_at_the_visible_frame_and_repeats_the_entire_window() {
 }
 
 impl Audio {
+    pub(crate) fn live(feed: crate::live::replay::Feed, volume: Arc<AtomicU32>) -> Self {
+        Self::start_with(None, 0., 0., volume, Repeat::Live(feed), 1., None, None)
+    }
+
     pub fn edited(path: &str, from: f64, dur: f64, volume: Arc<AtomicU32>, speed: f64, filter: Option<String>, track: Option<usize>) -> Self {
         Self::start_with(Some(path), from, dur, volume, Repeat::Once, speed, filter, track)
     }
@@ -219,6 +224,7 @@ where
 {
     let ch = cfg.channels.max(1) as usize;
     let silence = T::from_sample(0.0f32);
+    let device_state = sh.clone();
     let cb = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
         let ts = info.timestamp();
         if let Some(d) = ts.playback.duration_since(&ts.callback) {
@@ -255,7 +261,9 @@ where
             sh.at_ns.store(sh.base.elapsed().as_nanos() as u64, Ordering::SeqCst);
         }
     };
-    dev.build_output_stream(cfg, cb, |_| {}, None).ok()
+    dev.build_output_stream(cfg, cb, move |_| {
+        device_state.no_device.store(true, Ordering::SeqCst);
+    }, None).ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,7 +288,7 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
         return no_device(&sh);
     }
     let mut args: Vec<std::ffi::OsString> = match repeat {
-        Repeat::Once => vec![],
+        Repeat::Once | Repeat::Live(_) => vec![],
         Repeat::File => vec!["-stream_loop".into(), "-1".into()],
         Repeat::Preview => vec!["-protocol_whitelist".into(), "file".into()],
     };
@@ -288,7 +296,7 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
         if from > 0.0000005 { args.extend([std::ffi::OsString::from("-ss"), format!("{from:.6}").into()]); }
         args.extend([std::ffi::OsString::from("-t"), format!("{:.6}", dur.max(0.1)).into(), "-i".into(), path.into()]);
         if let Some(n) = track { args.extend([std::ffi::OsString::from("-map"), format!("0:a:{n}").into()]); }
-    } else {
+    } else if !matches!(repeat, Repeat::Live(_)) {
         args.extend(["-f", "lavfi", "-i", &format!("anullsrc=r={rate}:cl=stereo:d={dur:.6}")].map(std::ffi::OsString::from));
     }
     let mut af: Vec<String> = filter.into_iter().collect();
@@ -307,7 +315,11 @@ fn run(sh: Arc<Shared>, path: Option<String>, from: f64, dur: f64, volume: Arc<A
     args.extend(["-vn", "-ac", "2", "-ar", &rate.to_string(), "-f", "f32le", "-"].map(std::ffi::OsString::from));
 
     if !sh.running() { return; }
-    let Ok(mut child) = ff::spawn(&args, true) else { return sh.no_track.store(true, Ordering::SeqCst) };
+    let child = match repeat {
+        Repeat::Live(feed) => feed.spawn_audio(rate),
+        _ => ff::spawn(&args, true),
+    };
+    let Ok(mut child) = child else { return sh.no_track.store(true, Ordering::SeqCst) };
     let stdout = child.stdout.take();
     let mut current = sh.child.lock().unwrap();
     let mut so = match stdout {

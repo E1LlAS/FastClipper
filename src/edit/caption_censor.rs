@@ -166,6 +166,7 @@ mod tests {
 
     fn cue(text: &str) -> Phrase {
         Phrase {
+            translation: None,
             speaker: 0,
             t0: 12.0,
             t1: 14.0,
@@ -185,6 +186,30 @@ mod tests {
         assert_eq!(found.len(), 1);
         e.add_speech_beeps(found, None);
         e
+    }
+
+    #[test]
+    fn caption_translation_never_reveals_a_previous_unmasked_version() {
+        let mut e = sample();
+        e.caption_language = "en".into();
+        e.caption_mode = crate::edit::CaptionMode::Translated;
+        let mut p = e.subs[0].clone();
+        p.translation = Some(crate::subs::Translation {
+            source: p.text.clone(),
+            language: "en".into(),
+            text: "unmasked version".into(),
+            manual: true,
+        });
+        assert_eq!(e.current_translation(&p), None);
+        assert_eq!(e.visible_caption(&p), "Ну, ******!\nИ всё.");
+        let masked = e.caption_text(&p).into_owned();
+        let translation = p.translation.as_mut().unwrap();
+        translation.source = masked;
+        translation.text = "Well, ******! That's it.".into();
+        assert_eq!(e.visible_caption(&p), "Well, ******! That's it.");
+        e.mask_subtitles = false;
+        assert_eq!(e.current_translation(&p), None);
+        assert_eq!(e.visible_caption(&p), p.text);
     }
 
     #[test]

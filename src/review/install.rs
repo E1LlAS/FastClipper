@@ -73,6 +73,10 @@ fn parse_pins(manifest: &'static str) -> impl Iterator<Item = (&'static str, &'s
         Some((path, hash, size.parse().ok()?))
     })
 }
+pub(crate) fn speech_download_bytes() -> u64 {
+    verified::archive_bytes(SPEECH)
+}
+
 pub(crate) fn bytes(name: &str) -> u64 {
     pins(name).map(|(_, _, s)| s).sum()
 }
@@ -299,17 +303,38 @@ fn clear_model_cache(root: &Path, entries: &[(&str, u64, &str)]) {
 }
 
 pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn(String)) -> R<()> {
+    install_report(tools, name, stop, step).map(|_| ())
+}
+
+/// A repaired video package returns the location of its preserved predecessor.
+pub(crate) fn install_report(
+    tools: &Path,
+    name: &str,
+    stop: &AtomicBool,
+    step: &dyn Fn(String),
+) -> R<Option<PathBuf>> {
     if !is_pack(name) {
         return Err(crate::t("Нет такой модели.").into());
     }
     check(stop)?;
+    let target = if matches!(name, VIDEO | LINKS) {
+        Some(crate::storage::tool_repair::Target::prepare(tools, name, MARKER, pins(name))?)
+    } else {
+        None
+    };
     if installed(tools, name).is_some() {
         step(crate::t("Проверяю SHA-256").into());
-        return verify_installed(tools, name, stop);
+        match verify_installed(tools, name, stop) {
+            Ok(()) => return Ok(None),
+            Err(reason) if target.is_none() => return Err(reason),
+            // A damaged member can have the correct length. Only the two
+            // owned, inventoried video packages can be replaced in place.
+            Err(_) => check(stop)?,
+        }
     }
     if name == QWEN && super::ollama::external_ready() {
         step("Модель уже есть в Ollama.".into());
-        return Ok(());
+        return Ok(None);
     }
     let dst = dir(tools, name);
     let parent = dst.parent().ok_or(FILE_ERROR)?;
@@ -323,7 +348,7 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     } else if name == BGE {
         clear_model_cache(&dst, BGE_CACHE);
     }
-    if dst.try_exists().unwrap_or(true) {
+    if target.is_none() && dst.try_exists().unwrap_or(true) {
         return Err(crate::t("Папка компонентов уже занята. Проверь файлы.").into());
     }
     // The compressed archive and unpacked runtime coexist until all files pass verification.
@@ -358,6 +383,13 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
         }
     }
     step(crate::t("Проверяю комплект…").into());
+    if let Some(target) = target {
+        check(stop)?;
+        fs::File::create_new(stage.join(MARKER))
+            .and_then(|mut file| file.write_all(name.as_bytes()))
+            .map_err(|_| FILE_ERROR)?;
+        return target.publish(&stage, stop, || verify_at(&stage, name, stop));
+    }
     portable::verify(&stage, list(name), stop).map_err(|_| HASH_ERROR)?;
     check(stop)?;
     fs::write(stage.join(MARKER), name.as_bytes()).map_err(|_| FILE_ERROR)?;
@@ -366,7 +398,7 @@ pub(crate) fn install(tools: &Path, name: &str, stop: &AtomicBool, step: &dyn Fn
     }
     check(stop)?;
     fs::rename(&stage, &dst).map_err(|_| FILE_ERROR)?;
-    Ok(())
+    Ok(None)
 }
 /// Read-only verification of the private, pinned distribution. Never read or
 /// launch a system installation to identify a local model version.
@@ -375,6 +407,15 @@ pub(crate) fn verify_installed(tools: &Path, name: &str, stop: &AtomicBool) -> R
 }
 
 fn verify_at(d: &Path, name: &str, stop: &AtomicBool) -> R<()> {
+    verify_at_reporting(d, name, stop, &|_, _| {})
+}
+
+pub(super) fn verify_at_reporting(
+    d: &Path,
+    name: &str,
+    stop: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+) -> R<()> {
     if !is_pack(name)
         || !portable::regular(d.parent().ok_or(FILE_ERROR)?)?.is_dir()
         || !portable::regular(d)?.is_dir()
@@ -384,7 +425,7 @@ fn verify_at(d: &Path, name: &str, stop: &AtomicBool) -> R<()> {
     {
         return Err(crate::t("Не найден установленный FastClipper комплект.").into());
     }
-    portable::verify(d, installed_list(d, name), stop)?;
+    portable::verify_reporting(d, installed_list(d, name), stop, progress)?;
     check(stop)
 }
 pub(crate) fn remove(tools: &Path, name: &str, stop: &AtomicBool) -> R<()> {

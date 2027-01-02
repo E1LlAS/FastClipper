@@ -1,6 +1,125 @@
 //! Настройки экспорта, постановка в очередь и результат сохранения.
 use super::*;
 
+/// One editor submission may own both a landscape and a portrait queue job.
+/// A receipt confirms that the job was saved, not that it finished.
+pub(super) struct SubmittedExport {
+    jobs: Vec<u64>,
+    project: String,
+    source: SourceId,
+    stamp: String,
+    directory: PathBuf,
+    exact_directory: bool,
+    paired: bool,
+    gpu: bool,
+}
+
+impl SubmittedExport {
+    fn new(req: &crate::export_queue::Request) -> Self {
+        Self {
+            jobs: Vec::new(),
+            project: req.clip.id.clone(),
+            source: req.source.clone(),
+            stamp: req.stamp.clone(),
+            directory: req.directory.clone(),
+            exact_directory: req.exact_directory,
+            paired: req.paired,
+            gpu: req.gpu,
+        }
+    }
+
+    fn matches(&self, req: &crate::export_queue::Request) -> bool {
+        self.same_destination(req) && self.stamp == req.stamp
+    }
+
+    fn same_destination(&self, req: &crate::export_queue::Request) -> bool {
+        self.project == req.clip.id
+            && self.source == req.source
+            && self.directory == req.directory
+            && self.exact_directory == req.exact_directory
+            && self.paired == req.paired
+            && self.gpu == req.gpu
+    }
+}
+
+#[test]
+fn editor_queue_guards_only_the_same_active_export() {
+    use crate::export_queue::testkit;
+    let dir = testkit::temporary();
+    let (queue, worker) = testkit::held_queue(&dir.0.join("queue"));
+    let mut editor = super::responsive_editor_tests::test_editor();
+    editor.clip = None; // This test must never write the active user's draft.
+    editor.eng.exports = queue;
+    let ctx = editor.ctx.clone();
+    let settle = |editor: &mut EditorUi| {
+        testkit::settle(&editor.eng.exports);
+        editor.poll_export_receipts(&ctx);
+        assert!(editor.pending_exports.is_empty());
+    };
+    let mut original = testkit::request(&dir.0, "source-a");
+    original.stamp = draft_stamp(&original.edit, &original.description);
+    editor.submit_export(original.clone()).unwrap();
+    assert!(editor.submit_export(original.clone()).is_err());
+    settle(&mut editor);
+    assert!(editor.submit_export(original.clone()).is_err());
+    assert_eq!(editor.eng.exports.active_count(), 1);
+
+    let mut other = original.clone();
+    other.clip.id = "source-b".into();
+    editor.submit_export(other).unwrap();
+    let mut changed = original.clone();
+    changed.edit.b = 8.;
+    changed.stamp = draft_stamp(&changed.edit, &changed.description);
+    editor.submit_export(changed).unwrap();
+    let mut elsewhere = original.clone();
+    elsewhere.directory = dir.0.join("another-output");
+    editor.submit_export(elsewhere).unwrap();
+    let mut pair = original.clone();
+    pair.paired = true;
+    editor.submit_export(pair.clone()).unwrap();
+    settle(&mut editor);
+    assert_eq!(editor.eng.exports.active_count(), 6);
+    assert!(editor.submit_export(pair).is_err());
+    assert!(editor.submit_export(original.clone()).is_err());
+
+    editor.eng.exports.cancel_all();
+    settle(&mut editor);
+    assert!(editor.active_exports.is_empty());
+    editor.submit_export(original).unwrap();
+    settle(&mut editor);
+    assert_eq!(editor.eng.exports.active_count(), 1);
+    drop(editor);
+    worker.join().unwrap();
+}
+
+#[test]
+fn paused_older_version_still_blocks_a_duplicate_after_a_newer_export() {
+    use crate::export_queue::{Queue, testkit};
+    let mut editor = super::responsive_editor_tests::test_editor();
+    let mut original = testkit::request(std::path::Path::new("example"), "source-a");
+    original.stamp = draft_stamp(&original.edit, &original.description);
+    let mut changed = original.clone();
+    changed.edit.b = 8.;
+    changed.stamp = draft_stamp(&changed.edit, &changed.description);
+    let mut older = SubmittedExport::new(&original);
+    older.jobs.push(10);
+    let mut newer = SubmittedExport::new(&changed);
+    newer.jobs.push(11);
+    editor.active_exports = vec![older, newer];
+    editor.eng.exports = Queue::with_paused_previous_export_for_test(&original, 10, 11);
+
+    // The old receipt must not overwrite the success of the newer revision.
+    assert!(!editor.eng.exports.accepted_job_active(10));
+    editor.prune_submitted_exports();
+    assert_eq!(editor.active_exports.len(), 1);
+    assert!(editor.active_exports[0].matches(&original));
+    assert!(!editor.active_exports[0].matches(&changed));
+
+    editor.eng.exports = Queue::default();
+    editor.prune_submitted_exports();
+    assert!(editor.active_exports.is_empty());
+}
+
 impl EditorUi {
     pub fn event(&mut self, e: Event) -> Option<String> {
         match e {
@@ -197,6 +316,9 @@ impl EditorUi {
                 Notice::Warning(crate::t("Сохранение остановлено. Правки остались в редакторе.").into())
             }
             Err(e) => {
+                if self.current_clip_id() == Some(self.export_id.as_str()) {
+                    self.saved_ok = false;
+                }
                 self.export_error = Some(ExportProblem {
                     clip_id: self.export_id.clone(),
                     detail: e.clone(),
@@ -277,17 +399,17 @@ impl EditorUi {
         });
         self.presets_row(ui, p);
         if self.exporting.is_none() {
-            let path = self.store.lock().unwrap().cfg.edited_root();
-            let text = crate::tf!("Папка экспорта: {}", path.display());
-            ui.add(
-                egui::Label::new(egui::RichText::new(&text).font(w::f(w::T_HINT)).color(p.muted)).truncate(),
-            )
-            .on_hover_text(text);
             self.saved_block(ui, p);
         }
     }
 
-    pub(super) fn export_status(ui: &mut Ui, p: &Pal, state: crate::export_progress::Snapshot) {
+    pub(super) fn export_status(
+        ui: &mut Ui,
+        p: &Pal,
+        state: crate::export_progress::Snapshot,
+        other: bool,
+        clip_title: &str,
+    ) {
         use crate::export_progress::Stage;
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(300));
@@ -306,23 +428,7 @@ impl EditorUi {
             Some(encoder) => format!("{title} · {encoder}"),
             None => title,
         };
-        let measured = state.frames.is_some() || state.fraction > 0.;
-        let label = if state.fraction >= 0.99 {
-            crate::tf!("{title} · завершаю этап")
-        } else if measured {
-            format!("{title} · {}%", (state.fraction * 100.).floor() as u32)
-        } else {
-            title
-        };
-        w::wrap(ui, p, label, w::T_TEXT, false);
-        if measured {
-            ui.add(
-                egui::ProgressBar::new(state.fraction as f32)
-                    .desired_width(ui.available_width())
-                    .desired_height(6.)
-                    .fill(w::mark(p)),
-            );
-        }
+        let measured = state.fraction > 0. || state.frames.is_some_and(|(done, _)| done > 0);
         let hint = if state.stopping {
             crate::t("Останавливаю сохранение…").to_string()
         } else if let Some(idle) = state.stalled {
@@ -338,7 +444,8 @@ impl EditorUi {
                 Stage::Verify => crate::t("Проверяю длительность видео"),
                 Stage::Publish => crate::t("Завершаю сохранение…"),
                 _ if state.fraction >= 1. => crate::t("Завершаю этап…"),
-                _ => crate::t("Уточняю время по скорости обработки…"),
+                _ if measured => crate::t("Уточняю время по скорости обработки…"),
+                _ => "",
             }
             .to_string()
         };
@@ -347,7 +454,93 @@ impl EditorUi {
         } else {
             p.muted
         };
-        ui.add(egui::Label::new(egui::RichText::new(hint).font(w::f(w::T_HINT)).color(color)).wrap());
+        let stage = if other {
+            crate::t("Идёт экспорт другого клипа")
+        } else {
+            state.stage.title()
+        };
+        if !measured {
+            // Same compact indicator as the queue. No empty progress bar,
+            // invented time estimate, or clip name from a different tab.
+            let alert = state.stopping || state.stalled.is_some();
+            let text = if other {
+                format!("{stage} · {}", if alert { hint.as_str() } else { state.stage.title() })
+            } else if alert {
+                hint.clone()
+            } else {
+                stage.to_owned()
+            };
+            let details = if !other && !clip_title.is_empty() {
+                format!("{clip_title}\n{text}")
+            } else {
+                text.clone()
+            };
+            let ink = if alert { color } else { p.text };
+            let response = ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = w::GAP_S;
+                ui.add(egui::Spinner::new().size(14.).color(w::mark(p)));
+                ui.add(egui::Label::new(egui::RichText::new(text).font(w::f(w::T_HINT)).color(ink)).truncate());
+            });
+            response.response.on_hover_text(details);
+            return;
+        }
+        let label = if other { format!("{stage} · {title}") } else { title };
+        let percent = format!("{}%", (state.fraction * 100.).floor() as u32);
+        let details = if other || clip_title.is_empty() {
+            format!("{label} {percent}\n{hint}")
+        } else {
+            format!("{clip_title}\n{label} {percent}\n{hint}")
+        };
+
+        // Fit one row in the existing header. Give progress and ETA priority over
+        // the encoder name. Retain the full information in the tooltip.
+        let width = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let text_width = |text: &str| {
+            ui.painter().layout_no_wrap(text.into(), w::f(w::T_HINT), p.text).size().x.ceil()
+        };
+        let meter = if width >= 300. { (width * 0.18).min(210.) } else { 0. };
+        let digits = ui.painter().layout_no_wrap("100%".into(), w::fb(w::T_HINT), p.text).size().x.ceil();
+        let room = width - meter - digits - 3. * gap;
+        let short = state.remaining.map(|left| format!("≈ {}", clock(left)));
+        let alert = state.stopping || state.stalled.is_some();
+        let hint_text = if room >= text_width(&hint) + text_width(stage) {
+            hint.as_str()
+        } else {
+            short.as_deref().filter(|s| room >= text_width(s) + 55.).unwrap_or("")
+        };
+        let (head, ink) = if alert && hint_text.is_empty() {
+            (hint.as_str(), color)
+        } else if room - text_width(hint_text) >= text_width(&label) {
+            (label.as_str(), p.text)
+        } else {
+            (stage, p.text)
+        };
+        // Anchor the meter to the right even when the time estimate changes.
+        let rtl = egui::Layout::right_to_left(egui::Align::Center);
+        let response = ui.with_layout(rtl, |ui| {
+            ui.allocate_ui_with_layout(vec2(digits, w::T_HINT), rtl, |ui| {
+                ui.set_min_width(digits);
+                w::title(ui, p, percent, w::T_HINT);
+            });
+            if meter > 0. {
+                ui.add(
+                    egui::ProgressBar::new(state.fraction as f32)
+                        .desired_width(meter)
+                        .desired_height(5.)
+                        .fill(w::mark(p)),
+                );
+            }
+            if !hint_text.is_empty() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(hint_text).font(w::f(w::T_HINT)).color(color)).truncate(),
+                );
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(head).font(w::f(w::T_HINT)).color(ink)).truncate());
+            });
+        });
+        response.response.on_hover_text(details);
     }
 
     /// Сколько минут займёт чёткость нейросетью для этого клипа (оценка).
@@ -415,18 +608,42 @@ impl EditorUi {
         }
     }
 
-    /// Блок под кнопкой сохранения: до сохранения он серый, после — «Клип сохранён» и куда идти дальше.
-    fn saved_block(&mut self, ui: &mut Ui, p: &Pal) {
+    pub(super) fn available_export(&mut self) -> Option<String> {
+        let file = self.exported_file()?;
+        if Path::new(file).is_file() {
+            return Some(file.to_owned());
+        }
+        // Only a missing committed export can be replaced by an older catalog entry.
+        // An unsuccessful attempt owns its own result, even if it has no file left.
+        let id = self.current_clip_id()?;
+        if self.last_saved.is_none() || self.export_error.as_ref().is_some_and(|e| e.clip_id == id) {
+            return None;
+        }
+        let id = id.to_owned();
+        self.restore_last_export(&id);
+        self.exported_file()
+            .filter(|file| Path::new(file).is_file())
+            .map(str::to_owned)
+    }
+
+    pub(super) fn saved_block(&mut self, ui: &mut Ui, p: &Pal) {
+        let file = self.available_export();
+        let missing = file.is_none() && self.exported_file().is_some();
+        let folder = if let Some(path) = file.as_deref().and_then(|f| Path::new(f).parent()) {
+            crate::tf!("Папка экспорта: {}", path.display())
+        } else {
+            let path = self.store.lock().unwrap().cfg.edited_root();
+            crate::tf!("Папка по умолчанию · {}", path.display())
+        };
+        ui.add(
+            egui::Label::new(egui::RichText::new(&folder).font(w::f(w::T_HINT)).color(p.muted)).truncate(),
+        )
+        .on_hover_text(folder);
         let problem = self
             .export_error
             .as_ref()
             .filter(|problem| self.clip.as_ref().is_some_and(|c| c.id == problem.clip_id));
-        let committed = self.last_saved.clone().filter(|f| Path::new(f).is_file());
-        let file = problem
-            .and_then(|problem| problem.pending_output.clone())
-            .filter(|f| Path::new(f).is_file())
-            .or_else(|| committed.clone());
-        let ok = problem.is_none() && self.saved_ok && committed.is_some();
+        let ok = problem.is_none() && self.saved_ok && self.last_saved.is_some() && file.is_some();
         let problem_title = problem.map(|problem| {
             (
                 problem.title(),
@@ -445,7 +662,11 @@ impl EditorUi {
         } else {
             w::lerp(p.field, w::lerp(p.field, p.ok, 0.22), k)
         };
-        let back = if self.from_desktop { "К проекту" } else { "К списку клипов" };
+        let (back, back_hint) = if self.from_desktop {
+            ("К проекту", crate::t("Вернуться к проекту и сохранить незавершённые правки"))
+        } else {
+            ("К списку клипов", crate::t("Вернуться к клипам и сохранить незавершённые правки"))
+        };
         let pair = w::button_width(ui, "В папке") + w::button_width(ui, back);
         let pad = if ui.available_width() < pair + 3. * w::GAP_S { w::GAP_XS } else { w::GAP_S };
         egui::Frame::new()
@@ -458,12 +679,14 @@ impl EditorUi {
                 let (text, col) = if ok {
                     saved = format!("\u{e182}  {}", crate::t("Клип сохранён"));
                     (saved.as_str(), p.ok)
+                } else if missing {
+                    (crate::t("Файл недоступен"), p.danger)
                 } else if let Some(state) = problem_title {
                     state
                 } else if file.is_some() {
-                    (crate::t("После экспорта были правки"), p.muted)
+                    (crate::t("Последний доступный экспорт"), p.muted)
                 } else {
-                    (crate::t("Клип ещё не экспортирован"), p.muted)
+                    (crate::t("Нет доступного экспорта"), p.muted)
                 };
                 ui.label(egui::RichText::new(text).font(w::fb(w::T_TEXT)).color(col));
                 ui.horizontal_wrapped(|ui| {
@@ -472,18 +695,25 @@ impl EditorUi {
                     if !compact {
                         ui.spacing_mut().item_spacing.x = spare.min(w::GAP_S);
                     }
-                    if btn_if(ui, p, "В папке", Kind::Soft, file.is_some())
-                        .on_hover_text(crate::t("Открыть папку с сохранённым клипом"))
-                        .clicked()
-                    {
-                        match &file {
-                            Some(f) => crate::app::reveal(f),
-                            None => self.say(crate::t("Сначала экспортируй клип.")),
+                    let reveal = w::button_dim(ui, p, "В папке", Kind::Soft, file.is_some(), false);
+                    let moved = crate::t("Файл не найден. Возможно, его переместили или удалили.");
+                    if let Some(file) = file.as_deref() {
+                        if reveal
+                            .on_hover_text(crate::tf!("Показать готовый клип в Проводнике\n{file}"))
+                            .clicked()
+                        {
+                            if Path::new(file).is_file() {
+                                crate::app::reveal(file);
+                            } else {
+                                self.say(moved);
+                            }
                         }
+                    } else {
+                        reveal.on_disabled_hover_text(if missing { moved } else { text });
                     }
                     if w::button_compact(ui, p, back, Kind::Soft, compact)
-                    .on_hover_text(crate::t("Вернуться к клипам и сохранить незавершённые правки"))
-                    .clicked()
+                        .on_hover_text(back_hint)
+                        .clicked()
                     {
                         self.want_clips = true;
                     }
@@ -497,6 +727,11 @@ impl EditorUi {
     }
 
     pub(super) fn export_request(&mut self) -> Option<crate::export_queue::Request> {
+        self.poll_translation();
+        if self.translating() {
+            self.say(crate::t("Дождись перевода или останови его в субтитрах."));
+            return None;
+        }
         if self.board.is_some() {
             self.say(crate::t("Сначала примени монтаж основной дорожки или выйди из него."));
             return None;
@@ -552,7 +787,7 @@ impl EditorUi {
         if self.export_check.is_none()
             && let Some(req) = self.export_request()
         {
-            if req.edit.privacy_needs_review() {
+            if req.edit.privacy_needs_review() || req.edit.exported_translation_gaps() > 0 {
                 self.export_check = Some(crate::export_queue::Preflight::new(req, &self.eng.exports));
             } else {
                 self.queue_request(req);
@@ -566,19 +801,36 @@ impl EditorUi {
         }
     }
 
+    fn prune_submitted_exports(&mut self) {
+        self.active_exports.retain(|entry| entry.jobs.iter().any(|&job| {
+            self.pending_exports.iter().any(|(_, _, ticket)| ticket.id == job)
+                || self.eng.exports.job_is_live(job)
+        }));
+    }
+
     /// Retain the queue receipt for each output until it is acknowledged.
     fn submit_export(&mut self, req: crate::export_queue::Request) -> Result<(), String> {
-        if self.pending_exports.iter().any(|(id, stamp, _)| id == &req.clip.id && stamp == &req.stamp) {
+        self.prune_submitted_exports();
+        if self.active_exports.iter().any(|entry| entry.matches(&req)) {
+            return Err(crate::t("Такая задача уже есть в очереди.").into());
+        }
+        // Bulk exports can hand their receipts to the editor too.
+        if self.pending_exports.iter().any(|(id, stamp, ticket)| {
+            id == &req.clip.id && stamp == &req.stamp
+                && !self.active_exports.iter().any(|entry| entry.jobs.contains(&ticket.id))
+        }) {
             return Err(crate::t("Передаю этот клип в очередь…").into());
         }
         self.remember_draft(true);
         self.eng.exports.start(self.eng.tx.clone(), &self.eng.store);
-        let (id, stamp) = (req.clip.id.clone(), req.stamp.clone());
-        let paired = req.paired;
+        let mut submitted = SubmittedExport::new(&req);
         let tickets = self.eng.exports.submit(req.jobs())?;
         for ticket in tickets {
-            self.pending_exports.push((id.clone(), stamp.clone(), ticket));
+            submitted.jobs.push(ticket.id);
+            self.pending_exports.push((submitted.project.clone(), submitted.stamp.clone(), ticket));
         }
+        let paired = submitted.paired;
+        self.active_exports.push(submitted);
         self.say(if paired {
             crate::t("Передаю версии 9:16 и 16:9 в очередь…")
         } else {
@@ -619,6 +871,7 @@ impl EditorUi {
                 }
             }
         }
+        self.prune_submitted_exports();
         if !self.pending_exports.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -629,7 +882,15 @@ impl EditorUi {
         let Some(mut dialog) = self.export_check.take() else {
             return;
         };
-        match dialog.show(ctx, p, &self.eng.exports) {
+        // Preflight can change the container, quality or resolution. Its original
+        // stamp is kept for the check below, so compare the current output here.
+        let stamp = std::cell::OnceCell::new();
+        let duplicate = self.active_exports.iter().any(|entry| {
+            entry.same_destination(&dialog.request) && &entry.stamp == stamp.get_or_init(||
+                draft_stamp(&dialog.request.edit, &dialog.request.description)
+            )
+        });
+        match dialog.show(ctx, p, &self.eng.exports, duplicate) {
             Some(true) => {
                 let mut req = dialog.request;
                 if self.clip.as_ref().is_some_and(|c| c.id == req.clip.id)

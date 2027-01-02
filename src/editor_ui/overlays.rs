@@ -27,6 +27,16 @@ impl Timing {
         time >= edit.mapped_time(a) && time < edit.mapped_time(b)
     }
 
+    /// The pointer follows the visible left edge. Preserve any hidden prefix
+    /// after a trim, and allow groups longer than the clip to slide through it.
+    pub fn move_chat(self, value: f64, span: f64) -> Self {
+        let visible_start = self.bounds(span).0;
+        let last = span - self.length.unwrap_or(span);
+        let left = self.at.min(last).min(0.);
+        let right = self.at.max(last).max(0.);
+        Self { at: (self.at + (value - visible_start)).clamp(left, right), ..self }
+    }
+
     pub fn drag(self, mode: u8, value: f64, span: f64) -> Self {
         let (a,b) = self.bounds(span);
         let (at,len) = drag_interval(a,b,mode,value,span,span);
@@ -76,7 +86,16 @@ impl EditorUi {
 
     pub(super) fn set_timing(&mut self, layer: Layer, time: Timing) {
         match layer {
-            Layer::Text(i) => if let Some(t) = self.e.texts.get_mut(i) { (t.at,t.length) = (time.at,time.length); },
+            Layer::Text(i) => if let Some(t) = self.e.texts.get_mut(i) {
+                t.at = time.at;
+                if let Some(chat) = &t.chat {
+                    if let Some(reel) = self.e.reel.as_ref() {
+                        t.length = Some(chat.length_on(self.e.a + t.at, Some(reel)));
+                    }
+                } else {
+                    t.length = time.length;
+                }
+            },
             Layer::Blur(i) => if let Some(b) = self.e.blurs.get_mut(i) { (b.at,b.length) = (time.at,time.length); },
             _ => return,
         }
@@ -184,6 +203,7 @@ impl EditorUi {
         let now = self.player.now_pos() - self.e.a;
         let time = Timing::new(now, self.e.span());
         let mut text = Text {
+            chat: None,
             text: self.text_input.trim().into(),
             font: if fonts.contains(&self.text_font) { self.text_font.clone() } else { fonts[0].clone() },
             size: self.text_size,

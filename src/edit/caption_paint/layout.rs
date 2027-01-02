@@ -1,13 +1,13 @@
 //! Build the subtitle's line breaks once at the real output resolution.
 //! A soft break never inserts a character or advances the karaoke clock.
-use super::{FontVec, LEADING};
+use super::{FIRST_ROW, FontVec, LEADING};
 use ab_glyph::{Font, ScaleFont};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct Row<'a> {
     pub text: &'a str,
     pub first_word: usize,
-    first_char: usize,
+    pub(super) first_char: usize,
 }
 
 impl<'a> Row<'a> {
@@ -157,7 +157,7 @@ pub(super) fn fit<'a>(
 ) -> Option<Layout<'a>> {
     let paragraphs = measure(font, text);
     let try_size = |px: f32| {
-        let limit = ((height / px - 1.45) / LEADING + 1.).floor() as usize;
+        let limit = ((height / px - FIRST_ROW) / LEADING + 1.).floor() as usize;
         wrap(&paragraphs, width / px, limit).map(|rows| Layout { rows, size: px })
     };
     if let Some(layout) = try_size(size) {

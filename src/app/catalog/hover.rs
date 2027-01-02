@@ -378,6 +378,7 @@ impl App {
         let Some(texture) = self.hover_frame(ui, c, id, media, panel) else {
             return false;
         };
+        let draft = self.editor.has_draft(&c.id);
         let Some(preview) = self.clip_hover.as_mut() else {
             return false;
         };
@@ -401,6 +402,8 @@ impl App {
                 } else {
                     title.trim()
                 };
+                let draft_title = draft.then(|| super::draft_preview_title(c, title));
+                let title = draft_title.as_deref().unwrap_or(title);
                 let font = w::fb(14.);
                 let shown =
                     cards::clip_title(ui.painter(), title, font.clone(), heading.width() - 20.);

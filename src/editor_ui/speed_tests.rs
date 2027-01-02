@@ -16,12 +16,14 @@ fn timeline_pointer_moves_and_resizes() {
     ed.e.dur = 10.0;
     ed.e.b = 10.0;
     ed.e.subs = vec![subs::Phrase {
+        translation: None,
         speaker: 0,
         t0: 2.0,
         t1: 4.0,
         text: "Фраза".into(),
     }];
     ed.e.texts.push(Text {
+        chat: None,
         text: "Тест".into(),
         font: String::new(),
         size: 50.0,
@@ -146,6 +148,70 @@ fn timeline_pointer_moves_and_resizes() {
     drag(&mut ed, 8.0, 5.0, 5.0);
     assert!(ed.e.ranges.is_empty());
     assert_eq!(ed.player.pos, 5.0);
+}
+
+#[test]
+fn narrow_editor_finishes_cut_drag_before_opening_the_inspector() {
+    let mut ed = super::responsive_editor_tests::test_editor();
+    ed.clip = None; // Never persist the synthetic edit as a project.
+    ed.e.ranges = vec![edit::Range {
+        t0: 3.,
+        t1: 6.,
+        cut: true,
+        beep: 0.,
+        sound: Default::default(),
+    }];
+    ed.hist_base = ed.e.clone();
+    ed.hist_stamp = stamp(&ed.e);
+    let ctx = ed.ctx.clone();
+    let p = w::palette("dark");
+    let frame = |ed: &mut EditorUi, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 620.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| ed.show(ui, &p, false)).textures_delta.clear();
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(&mut ed, vec![]);
+    frame(&mut ed, vec![]);
+    let track = ctx.read_response(ed.track_selection.body.unwrap()).unwrap().rect;
+    let at = |t: f32| pos2(track.left() + 8. + (track.width() - 16.) * t / 10., track.top() + 31.);
+    // Both an unselected range and the already selected range can be resized.
+    for (from, to) in [(6., 7.5), (7.5, 7.)] {
+        let (start, end) = (at(from), at(to));
+        frame(&mut ed, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        assert!(matches!(ed.line_drag, Some(LineDrag::Range(0, 2, _))));
+        assert_eq!(ed.narrow_page, 0, "pointer down must keep the timeline visible");
+        frame(&mut ed, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut ed, vec![button(end, false)]);
+        assert!(ed.line_drag.is_none());
+        assert_eq!((ed.e.ranges[0].t0, ed.e.ranges[0].t1), (3., f64::from(to)));
+        assert_eq!(ed.narrow_page, 0);
+    }
+
+    // A real click must still take the user to the inspector after release.
+    let body = at(4.);
+    frame(&mut ed, vec![egui::Event::PointerMoved(body), button(body, true)]);
+    assert_eq!(ed.narrow_page, 0);
+    frame(&mut ed, vec![button(body, false)]);
+    assert!(ed.line_drag.is_none());
+    assert_eq!(ed.narrow_page, 1);
+
+    // A quick click on the same item may arrive entirely in a single frame.
+    ed.narrow_page = 0;
+    frame(&mut ed, vec![]);
+    assert_eq!(ed.narrow_page, 0);
+    assert!(ed.time_sel == Some(TimeSel::Range(0)));
+    frame(&mut ed, vec![egui::Event::PointerMoved(body), button(body, true), button(body, false)]);
+    assert!(ed.line_drag.is_none());
+    assert_eq!(ed.narrow_page, 1);
 }
 
 #[test]
@@ -342,6 +408,7 @@ fn long_recording_keeps_tiny_bodies_and_trim_separate() {
     ed.e.dur = 600.0;
     ed.e.b = 600.0;
     ed.e.subs = vec![subs::Phrase {
+        translation: None,
         speaker: 0,
         t0: 120.0,
         t1: 120.5,

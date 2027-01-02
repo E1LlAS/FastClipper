@@ -135,6 +135,7 @@ impl RecordingQueue {
     }
     pub(crate) fn needs_attention(&self) -> bool {
         !self.warning.is_empty()
+            || !self.error.is_empty()
             || self.interrupted.is_some()
             || self.history.iter().any(|r| r.issue.is_some())
     }
@@ -166,6 +167,17 @@ impl RecordingQueue {
 
     pub(super) fn contains(&self, source: &RecordingSource) -> bool {
         self.plans().any(|p| p.identifies(source))
+    }
+
+    fn wait_for_video_tools(&mut self) -> bool {
+        if self.running.is_some() || self.interrupted.is_some() || self.waiting.is_empty() {
+            return false;
+        }
+        self.paused = true;
+        self.error = crate::t(
+            "Нужен FFmpeg. Открой «Настройки → Программа» и нажми «Скачать для видео».",
+        ).into();
+        true
     }
 
     fn enqueue(&mut self, plan: RecordingPlan) -> Result<(), String> {
@@ -220,6 +232,15 @@ impl RecordingQueue {
         }
         self.persist();
     }
+
+    fn clear_history(&mut self) {
+        self.history.clear();
+        if self.active() == 0 {
+            // A rejected retry no longer has a row to explain the warning.
+            self.error.clear();
+        }
+    }
+
     fn move_to(&mut self, from: usize, to: usize) {
         if from < self.waiting.len() && to < self.waiting.len() && from != to {
             self.waiting.swap(from, to);
@@ -482,12 +503,8 @@ impl App {
     }
     pub(super) fn poll_recording_queue(&mut self) -> Option<ClipReport> {
         let q = &mut self.export_panel.recordings;
-        if self.video_tools.missing() && q.running.is_none() && q.work_pending() {
-            q.paused = true;
-            q.error = crate::t(
-                "Нужен FFmpeg. Открой «Настройки → Программа» и нажми «Скачать для видео».",
-            )
-            .into();
+        if self.video_tools.missing() && q.work_pending() {
+            q.wait_for_video_tools();
         }
         let start = !self.closing_after_jobs()
             && self.update_state != UpdateState::Installing
@@ -521,6 +538,16 @@ impl App {
             dialog.continuing,
         )?;
         queue.enqueue(plan)?;
+        if self.video_tools.missing() && queue.wait_for_video_tools() {
+            let warning = queue.warning.clone();
+            self.export_panel.focus_recordings();
+            if warning.is_empty() {
+                self.video_tools_hint(crate::t("Запись в очереди. Установи FFmpeg и нажми «Продолжить очередь»."));
+            } else {
+                self.say_hint(warning);
+            }
+            return Ok(());
+        }
         let position = queue.active();
         let paused = queue.paused;
         if !queue.warning.is_empty() {

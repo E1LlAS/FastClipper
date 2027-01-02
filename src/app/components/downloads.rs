@@ -5,6 +5,7 @@ use crate::review::install as pack;
 
 const VIDEO: &[&str] = &[pack::VIDEO, pack::LINKS];
 const ALL: &[&str] = &[pack::VIDEO, pack::LINKS, pack::SPEECH, pack::UPSCALE];
+const REPAIR_HINT: &str = "При проверке FastClipper может заново скачать повреждённые копии FFmpeg (120 МБ) и yt-dlp (24 МБ).";
 
 /// A presence check for labels only. The installer checks hashes in its worker
 /// even if these files are already on disk. Never run or trust a file here.
@@ -38,7 +39,7 @@ impl Programs {
     fn hint(self) -> &'static str {
         match self.0 {
             [true, true, true, true] => {
-                "Найдены все 6 программ. Исправные файлы повторно не скачиваются."
+                REPAIR_HINT
             }
             [true, true, false, false] => {
                 "Найдены все 4 программы для видео. Дополнительно доступны Whisper CLI для речи и Real-ESRGAN для повышения чёткости."
@@ -50,13 +51,13 @@ impl Programs {
                 "Для распознавания речи можно добавить Whisper CLI · 10 МБ. Модель выбирается в «Нейросетях»."
             }
             [true, false, ..] => {
-                "Для видео по ссылке не хватает yt-dlp · 24 МБ. Исправные файлы повторно не скачиваются."
+                "В FastClipper нет yt-dlp · 24 МБ."
             }
             [false, true, ..] => {
-                "Для работы с видео нужен комплект FFmpeg, FFprobe и FFplay · 120 МБ. yt-dlp уже есть."
+                "В FastClipper есть yt-dlp. Комплект FFmpeg, FFprobe и FFplay · 120 МБ."
             }
             _ => {
-                "Для видео — FFmpeg, FFprobe, FFplay и yt-dlp, до 144 МБ. Все 6 программ — ещё Whisper CLI и Real-ESRGAN, до 198 МБ суммарно."
+                "Для FastClipper · FFmpeg, FFprobe, FFplay и yt-dlp до 144 МБ. С Whisper CLI и Real-ESRGAN до 198 МБ."
             }
         }
     }
@@ -90,14 +91,20 @@ fn packages(root: &Path, selection: &[&str], progress: &Progress, ctx: &egui::Co
         let result = if group.iter().any(|r| r.repair) {
             Err(crate::t("Проверь установленную копию в разделе «На компьютере».").to_owned())
         } else {
-            pack::install(root, key, &progress.stop, &step)
+            pack::install_report(root, key, &progress.stop, &step)
         };
         match result {
-            Ok(()) => {
+            Ok(mut backup) => {
                 ff::refresh_path();
                 for row in group.into_iter().filter(|r| !r.installed) {
                     row.installed = true;
-                    row.status = crate::t("Установлено и проверено").to_owned();
+                    // Report the shared FFmpeg package backup only once.
+                    row.status = if let Some(path) = backup.take() {
+                        row.repair = true;
+                        crate::tf!("Восстановлено · копия в {}", path.display())
+                    } else {
+                        crate::t("Установлено и проверено").to_owned()
+                    };
                     progress.copied.fetch_add(1, Relaxed);
                 }
             }
@@ -152,7 +159,7 @@ impl Panel {
         for row in self
             .rows
             .iter()
-            .filter(|r| !r.installed && r.status != crate::t("Не найдено"))
+            .filter(|r| r.repair || (!r.installed && r.status != crate::t("Не найдено")))
         {
             w::wrap(
                 ui,
@@ -183,7 +190,7 @@ impl Panel {
     }
     pub(super) fn quick_choices(&mut self, ui: &mut Ui, p: &Pal) {
         // Cache file metadata across repaints. Installing and rescanning invalidate it immediately.
-        let found = match self.programs {
+        let mut found = match self.programs {
             Some((when, status)) if when.elapsed().as_secs() < 2 => status,
             _ => {
                 let status = Programs::read(&store::tools_dir());
@@ -191,6 +198,9 @@ impl Panel {
                 status
             }
         };
+        // An unusable executable can still pass a names-only inventory. Keep
+        // the download action referenced by the editor and queue available.
+        found.0[0] &= !self.ffmpeg_missing;
         let Programs([video, links, speech, upscale]) = found;
         ui.horizontal_wrapped(|ui| {
             if video && links {
@@ -209,8 +219,8 @@ impl Panel {
                     self.fetch(ui.ctx(), ALL);
                 }
                 if !(speech && upscale)
-                    && w::button(ui, p, "Проверить файлы", Kind::Soft)
-                        .on_hover_text(crate::t("Проверить FFmpeg, FFprobe, FFplay и yt-dlp."))
+                    && w::button(ui, p, "Проверить и восстановить", Kind::Soft)
+                        .on_hover_text(crate::t(REPAIR_HINT))
                         .clicked()
                 {
                     self.fetch(ui.ctx(), VIDEO);
@@ -273,7 +283,13 @@ impl Panel {
                         &[pack::UPSCALE],
                     ),
                 ] {
-                    if w::button(ui, p, title, Kind::Soft).clicked() {
+                    let button = w::button(ui, p, title, Kind::Soft);
+                    let button = if (video && pkg.contains(&pack::VIDEO)) || (links && pkg.contains(&pack::LINKS)) {
+                        button.on_hover_text(crate::t(REPAIR_HINT))
+                    } else {
+                        button
+                    };
+                    if button.clicked() {
                         self.fetch(ui.ctx(), pkg);
                     }
                 }
@@ -452,6 +468,36 @@ mod tests {
             );
             assert!(!panel.tasks() && panel.rows.is_empty());
         }
+    }
+
+    #[test]
+    fn missing_ffmpeg_keeps_the_download_action_even_with_cached_files() {
+        let ctx = egui::Context::default();
+        w::setup_fonts(&ctx);
+        let pal = w::palette("dark");
+        w::apply_style(&ctx, &pal);
+        for language in [crate::i18n::Language::Ru, crate::i18n::Language::En] {
+            crate::i18n::set(language);
+            for missing in [true, false] {
+                let mut panel = Panel {
+                    programs: Some((std::time::Instant::now(), Programs([true, true, false, false]))),
+                    ffmpeg_missing: missing,
+                    ..Panel::default()
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520., 320.))),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| panel.quick_choices(ui, &pal)).textures_delta.clear();
+                let label = if missing { "Скачать для видео" } else { "Проверить и восстановить" };
+                let button = w::test_button_rect(&ctx, label).expect(label);
+                assert!(button.right() <= 520. && button.bottom() <= 320.);
+                assert!(!panel.tasks() && panel.rows.is_empty());
+                let (_, cached) = panel.programs.expect("cached inventory");
+                assert!(cached.0[0]);
+            }
+        }
+        crate::i18n::set(crate::i18n::Language::Ru);
     }
 
     #[test]

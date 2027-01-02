@@ -1036,6 +1036,7 @@ impl App {
                         self.desk.start=*kind==0;
                         self.desk.focus=*kind==0;
                         self.go_tab(0,self.now());
+                        ui.ctx().request_repaint();
                         cancel=true;
                     }
                     w::modal_scroll((ui.ctx().content_rect().height()-230.).clamp(64.,285.)).id_salt(("pin",*kind,query.as_str())).show_rows(ui,w::CTL_H,rows.len(),|ui,range|{
@@ -1183,7 +1184,7 @@ impl App {
             + 2. * (w::GAP_S + gap + w::CTL_H);
         height += ui.painter().layout(hint.into(), w::f(w::T_TEXT), p.muted, width).size().y
             + ui.painter().layout(crate::t("Можно выбрать несколько площадок").into(), w::f(w::T_HINT), p.muted, width).size().y
-            + w::CTL_H + 3. * gap;
+            + 2. * w::CTL_H + 4. * gap;
         let y = (area.center().y - 0.5 * height).max(area.top());
         let bounds = Rect::from_min_size(pos2(area.center().x - width / 2., y), vec2(width, area.bottom() - y));
         let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(bounds).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -1220,7 +1221,7 @@ impl App {
         ui.painter().text(first - vec2(0., if compact { 18. } else { 32. }),
             Align2::LEFT_CENTER, crate::t("Выбери источник видео"), w::f(if compact { w::T_TEXT } else { w::T_HEAD }), p.muted);
         let options = [
-            (crate::t("Автоклипы из эфира"), if cfg!(fc_creator) { "Twitch, Kick" } else { "Twitch, Kick, YouTube" }, "Эфир"),
+            (crate::t("Эфир и автоклипы"), if cfg!(fc_creator) { "Twitch, Kick" } else { "Twitch, Kick, YouTube" }, "Эфир"),
             (crate::t("Найти моменты"), crate::t("Запись Twitch или Kick"), "Записи"),
             (crate::t("Открыть файл"), crate::t("Видео с компьютера"), "Фильмы"),
         ];
@@ -1267,7 +1268,7 @@ impl App {
             }
             let x = content.left() + inset;
             let caption = if i == 0 && paint.layout_no_wrap((*label).into(), title_font.clone(), ink).size().x > text_width {
-                crate::t("Автоклипы")
+                crate::t("Эфир")
             } else { *label };
             let name = fit_text(paint, caption, title_font.clone(), text_width, false);
             let details = fit_text(paint, sub, sub_font.clone(), text_width, false);
@@ -1285,10 +1286,7 @@ impl App {
                         self.desk.focus = true;
                     }
                     1 => self.go_tab(2, now),
-                    _ => {
-                        self.desk.pick = true;
-                        self.go_tab(VIDEO_TAB, now);
-                    }
+                    _ => self.open_video_source(true, now),
                 }
             }
         }

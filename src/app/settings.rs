@@ -91,6 +91,12 @@ fn rail_sizes(available: f32, gap: f32) -> (f32, f32) {
 fn merge_settings(live: &mut Config, mut draft: Config) {
     std::mem::swap(&mut draft.streamers, &mut live.streamers);
     std::mem::swap(&mut draft.desktop, &mut live.desktop);
+    if draft.token != live.token || draft.token_client != live.token_client ||
+        draft.token_user_id != live.token_user_id {
+        draft.twitch_clips = live.twitch_clips;
+    }
+    std::mem::swap(&mut draft.token_refresh, &mut live.token_refresh);
+    std::mem::swap(&mut draft.token_user_id, &mut live.token_user_id);
     std::mem::swap(&mut draft.token, &mut live.token);
     std::mem::swap(&mut draft.token_login, &mut live.token_login);
     std::mem::swap(&mut draft.token_client, &mut live.token_client);
@@ -324,8 +330,8 @@ impl App {
                     self.settings_search(ui, p, &mut cfg, active);
                 }
                 Page::Live => {
-                    self.settings_live_clips(ui, p, &mut cfg);
                     disconnect_twitch = self.settings_account(ui, p, &mut cfg);
+                    self.settings_live_clips(ui, p, &mut cfg);
                 }
                 Page::Appearance => {
                     self.settings_appearance(ui, p, &mut cfg);
@@ -392,17 +398,6 @@ impl App {
         drop(s);
         self.preferences.request();
     }
-    fn disconnect_account(&mut self) {
-        let saved = self.store.lock().unwrap().disconnect_twitch();
-        self.token_state = match saved {
-            Ok(()) => {
-                self.token_input.clear();
-                (crate::t("Аккаунт отключён.").into(), false)
-            }
-            Err(err) => (crate::tf!("Аккаунт не отключён. {}", store::disk_hint(&err)), false),
-        };
-    }
-
     fn page_log(&mut self, ui: &mut Ui, p: &Pal) {
         ui.horizontal_wrapped(|ui| {
             if w::button(ui, p, "Скопировать диагностику", Kind::Soft)
@@ -549,6 +544,30 @@ mod tests {
                 assert!(9. * row + 8. * gap + 3. * extra <= h);
             }
         }
+    }
+
+    #[test]
+    fn desktop_oauth_old_settings_cannot_restore_an_account_or_enable_remote_clips() {
+        let mut current = Config {
+            token: "first".into(), token_client: "client".into(), token_user_id: "1".into(),
+            token_refresh: "old".into(), twitch_clips: true, ..Default::default()
+        };
+        let mut draft = current.clone();
+        draft.theme = "light".into();
+        current.token = "second".into();
+        current.token_user_id = "2".into();
+        current.token_refresh = "new".into();
+        current.twitch_clips = false;
+        merge_settings(&mut current, draft);
+        assert_eq!(current.theme, "light");
+        assert_eq!(current.token, "second");
+        assert_eq!(current.token_user_id, "2");
+        assert_eq!(current.token_refresh, "new");
+        assert!(!current.twitch_clips);
+        let mut choice = current.clone();
+        choice.twitch_clips = true;
+        merge_settings(&mut current, choice);
+        assert!(current.twitch_clips);
     }
 
     #[test]

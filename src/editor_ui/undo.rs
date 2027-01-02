@@ -80,16 +80,23 @@ impl EditorUi {
         self.track_selection.clear();
         censor::stop_audition();
         let stock_was = self.e.stock.clone();
-        if s.stock.is_none() {
-            (s.stock, s.stock_size) = (self.e.stock.clone(), self.e.stock_size);
-        }
-        s.layer = None;
+        let chat_selection = if self.tool == CHAT_TOOL && s.path == self.e.path {
+            self.chat_layer().filter(|&i| s.texts.get(i).is_some_and(|t| t.chat.is_some()))
+                .or_else(|| match s.layer {
+                    Some(Layer::Text(i)) if s.texts.get(i).is_some_and(|t| t.chat.is_some()) => Some(i),
+                    _ => None,
+                })
+        } else {None};
+        self.chat.finish_edit();
+        self.chat.new_group = false;
+        s.layer = chat_selection.map(Layer::Text);
         self.blur_drag = None;
         self.text_input.clear();
         s.active = s.active.min(s.rects.len().saturating_sub(1));
         self.cancel_recognition();
         self.censor_words = None;
         if self.e.path != s.path {
+            self.chat = self.clip.as_ref().map(|c|super::chat::Panel::for_source(c,&s)).unwrap_or_default();
             self.stop_player();
             self.cam_job = None;
             self.motion_job = None;
@@ -191,6 +198,7 @@ impl EditorUi {
             _ => {
                 if let Some(i) = self.sub_sel.filter(|i| *i < self.e.subs.len() && self.tool == 2) {
                     self.e.subs.remove(i);
+                    if self.e.subs.is_empty() { self.clear_translation(); }
                     self.sub_sel = None;
                 }
             }

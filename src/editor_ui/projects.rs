@@ -482,6 +482,7 @@ impl EditorUi {
         // A task may have completed while another tab was visible.
         self.poll_transcription();
         self.poll_speakers();
+        self.poll_translation();
         self.poll_studio();
         if !self.asset_snapshot_ready() {
             self.draft_exit_once = None;
@@ -493,6 +494,7 @@ impl EditorUi {
         }
         if self.studio_running()
             || self.sub_busy
+            || self.translating()
             || self.speaker_job.is_some()
             || self.batch_running()
             || self.previews.writing()
@@ -582,6 +584,7 @@ impl EditorUi {
     pub fn leave(&mut self) {
         self.poll_transcription();
         self.poll_speakers();
+        self.poll_translation();
         if let Some(board) = &mut self.board {
             board.suspend();
         }

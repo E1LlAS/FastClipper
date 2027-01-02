@@ -10,6 +10,7 @@ fn single_video(login: &str) -> bool {
 pub(super) fn parse(site: &str, text: &str) -> Option<String> {
     if !visible_sites().contains(&site) { return None; }
     let value = text.trim();
+    if value.contains('/') && crate::channel_filter::blocked(value) { return None; }
     let login = if value.contains('/') {
         twitch::parse_login(value)?
     } else {
@@ -46,7 +47,7 @@ impl Links {
             rows: cfg
                 .streamers
                 .iter()
-                .filter(|s| s.linked_to.as_ref() == Some(&owner.login))
+                .filter(|s| s.linked_to.as_ref() == Some(&owner.login) && !crate::channel_filter::blocked(&s.login))
                 .cloned()
                 .collect(),
             ..Self::default()
@@ -71,7 +72,7 @@ impl Links {
     }
     pub(super) fn save(self, owner: &str, cfg: &mut store::Config) {
         for s in &mut cfg.streamers {
-            if s.linked_to.as_deref() == Some(owner) {
+            if s.linked_to.as_deref() == Some(owner) && !crate::channel_filter::blocked(&s.login) {
                 s.linked_to = None;
             }
         }
@@ -222,8 +223,12 @@ impl Links {
             }
             check |= !busy && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if check {
-                if let Some(login) = parse(selected, &self.input) {
-                    if let Some(row) = all.iter().find(|s| same_login(&s.login, &login)) {
+                if crate::channel_filter::blocked(&self.input) {
+                    self.message = crate::channel_filter::message().into();
+                } else if let Some(login) = parse(selected, &self.input) {
+                    if crate::channel_filter::blocked(&login) {
+                        self.message = crate::channel_filter::message().into();
+                    } else if let Some(row) = all.iter().find(|s| same_login(&s.login, &login)) {
                         self.accept(owner, all, row.clone());
                     } else {
                         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -240,6 +245,7 @@ impl Links {
                                     ..Default::default()
                                 }),
                                 Ok(None) => Err(crate::tf!("Канал на {selected} не найден.")),
+                                Err(e) if crate::channel_filter::is_error(&e) => Err(e),
                                 Err(_) => Err(crate::tf!(
                                     "Не удалось проверить канал на {selected}. Попробуй ещё раз."
                                 )),
@@ -289,6 +295,26 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn blocklist_hidden_link_does_not_occupy_the_site_or_erase_saved_settings() {
+        let mut cfg = store::Config::default();
+        let mut root = channel("alex");
+        let mut hidden = channel("enzzai@kick");
+        hidden.linked_to = Some(root.login.clone());
+        cfg.streamers = vec![root.clone(), hidden];
+        let mut links = Links::new(&root, &cfg);
+        assert!(links.rows.is_empty());
+        links.site = Some("Kick");
+        links.accept(&mut root, &cfg.streamers, channel("other@kick"));
+        assert!(links.valid("alex", &cfg));
+        links.save("alex", &mut cfg);
+        assert_eq!(cfg.streamers.len(), 3);
+        assert_eq!(cfg.streamers[1].linked_to.as_deref(), Some("alex"));
+        let visible = Links::new(&root, &cfg);
+        assert_eq!(visible.rows.len(), 1);
+        assert_eq!(visible.rows[0].login, "other@kick");
+    }
+
     #[cfg(fc_creator)]
     #[test]
     fn creator_keeps_legacy_channel_groups_when_updating_stream_settings() {

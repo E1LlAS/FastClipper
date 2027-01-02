@@ -44,6 +44,11 @@ impl App {
         self.studio_link.suspend();
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_neural_settings(&self) -> bool {
+        self.tab == SETTINGS_TAB && self.desk.settings == SettingsAnchor::Review.page()
+    }
+
     pub fn test_preferences(&mut self, page: usize) {
         self.go_tab(SETTINGS_TAB, self.now());
         self.page = 0;

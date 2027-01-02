@@ -108,6 +108,13 @@ pub(crate) struct PreparedMedia {
     pub(super) clean:bool,
 }
 impl PreparedMedia {
+    #[cfg(test)]
+    pub(super) fn fixture(path: &str) -> Self {
+        let proof = Proof::read(Path::new(path), &AtomicBool::new(false)).unwrap();
+        let (opened, voices) = Edit::from_probe(path, (20.9, (1920, 1080), vec![]));
+        Self { opened, voices, proof, chosen: true, clean: false }
+    }
+
     pub(crate) fn read(path:&str,chosen:bool,stop:&AtomicBool)->Result<Self,String> {
         let proof=Proof::read(Path::new(path),stop)
             .map_err(|error|crate::tf!("Не удалось проверить исходник: {error}."))?;
@@ -154,11 +161,7 @@ mod tests {
         let file=temp.0.join("input.mp4");
         std::fs::write(&file,b"local editor fixture").unwrap();
         let path=file.to_string_lossy().into_owned();
-        let prepare=|| {
-            let proof=Proof::read(&file,&AtomicBool::new(false)).unwrap();
-            let (opened,voices)=Edit::from_probe(&path,(20.9,(1920,1080),vec![]));
-            PreparedMedia {opened,voices,proof,chosen:true,clean:false}
-        };
+        let prepare=|| PreparedMedia::fixture(&path);
         let mut cfg=store::Config::default();
         cfg.out_dir=temp.0.to_string_lossy().into_owned();
         cfg.format="horizontal".into();

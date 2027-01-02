@@ -68,6 +68,18 @@ impl Edit {
         self.mapped_with(rel, &self.mapped_pauses())
     }
 
+    /// Use the same pre-speed timeline and output frame count as text_frames.
+    /// The inspector and canvas must agree even at a held frame or the last tick.
+    pub(crate) fn chat_schedule(&self, chat:&crate::chat_lines::ChatGroup, at:f64)
+        -> (crate::chat_lines::Schedule, u16, bool) {
+        let span=self.span();
+        let pauses=self.mapped_pauses();
+        let total=span-self.cut_total()+pauses.iter().map(|p|p.1).sum::<f64>();
+        let schedule=chat.schedule_on(at,self,&|s|self.mapped_with(s,&pauses));
+        let (encoded,late)=schedule.on_frames(total);
+        (schedule,encoded,late)
+    }
+
     /// Вырезан ли этот момент отрезка; если да — где участок кончается.
     pub fn cut_at(&self, t: f64) -> Option<f64> {
         self.cuts()
