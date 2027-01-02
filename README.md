@@ -22,32 +22,54 @@
   </a>
 </p>
 
+<h3 align="center">Что умеет Фастик</h3>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/replay.png"><img src="docs/img/113/replay.png" width="100%" alt="Плеер с перемоткой, чатом и кнопкой «Сохранить 30 с»."></a><br>
+      <b>Повтор эфира</b><br>
+      Сохрани последние 30 или 60 секунд без OBS.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/activity-map.webp"><img src="docs/img/activity-map.webp" width="100%" alt="На шкале записи видны пики громкости и выбранный фрагмент."></a><br>
+      <b>Карта активности</b><br>
+      Нажми на пик и посмотри момент в записи.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/score.png"><img src="docs/img/113/score.png" width="100%" alt="Подсказка объясняет, почему клип получил 81 балл из 100."></a><br>
+      <b>Оценка клипа</b><br>
+      Наведи на балл, чтобы увидеть расчёт.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/chat.png"><img src="docs/img/113/chat.png" width="100%" alt="Три реплики из чата поверх видео в стиле «Облако»."></a><br>
+      <b>Чат в кадре</b><br>
+      Добавь реплики в одном из трёх стилей.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/vertical-editor.webp"><img src="docs/img/vertical-editor.webp" width="100%" alt="Слева рамки игры и веб-камеры, справа вертикальное видео."></a><br>
+      <b>Два формата</b><br>
+      Сохрани ролик сразу в 9:16 и 16:9.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/translation.png"><img src="docs/img/113/translation.png" width="100%" alt="В окне предпросмотра русский текст и английский перевод показаны вместе."></a><br>
+      <b>Перевод субтитров</b><br>
+      Покажи два языка или только перевод.
+    </td>
+  </tr>
+</table>
+
 <details>
 <summary><b>Как Фастик выбирает моменты</b></summary>
 
 <p>В&nbsp;эфире Фастик замечает всплески чата и громкости. По голосовой команде «Клип!» он может сохранить даже тихий момент. Ты выбираешь, сколько секунд оставить до и после события.</p>
 
-<p><a href="docs/img/live-settings.webp"><img src="docs/img/live-settings.webp" width="100%" alt="Настройки автоклипов по реакции чата, громкости и голосовым командам."></a></p>
-
-<p>В&nbsp;записях Фастик ищет паузы, чтобы не обрезать фразу или реакцию. С распознаванием речи он уточняет границы фразы. Если клип начинается с ответа, при отборе с Qwen Фастик может захватить и сам вопрос.</p>
-
-<p>Нажми на пик на тепловой карте, чтобы посмотреть этот момент.</p>
-
-<p><a href="docs/img/activity-map.webp"><img src="docs/img/activity-map.webp" width="100%" alt="Тепловая карта записи с пиками громкости и границами выделенного фрагмента."></a></p>
-
+<p>В&nbsp;записях Фастик ищет паузы, чтобы не обрезать фразу или реакцию. Если клип начинается с ответа, Qwen может добавить к нему и сам вопрос.</p>
 </details>
-
-<h3>Один клип в двух форматах</h3>
-
-<p>Настрой кадр отдельно для <b>9:16</b> и&nbsp;<b>16:9</b>. Сохрани обе версии сразу.</p>
-
-<p><a href="docs/img/vertical-editor.webp"><img src="docs/img/vertical-editor.webp" width="100%" alt="Игра и вебка на исходном видео слева. Справа показан вертикальный клип 9:16."></a></p>
-
-<h3>Автосубтитры</h3>
-
-<p>TinyASR распознаёт речь без интернета. Текст и время каждой реплики можно исправить. <a href="docs/speech.md">Сравнить&nbsp;с&nbsp;Whisper</a></p>
-
-<p><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="100%" alt="Субтитры в вертикальном превью. Справа можно исправить реплику и время её показа."></a></p>
 
 <p align="center">И ещо многа многа всево...</p>
 

@@ -594,6 +594,41 @@ mod tests {
     }
 
     #[test]
+    fn chat_review_matches_both_receipts_through_directory_aliases_after_a_move() {
+        use crate::store::{Clip, OwnedMedia};
+        let dir = crate::live::SessionDir::new("chat-alias").unwrap();
+        let nested = dir.0.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let alias = nested.join("..");
+        let src = alias.join("clip.mp4");
+        let tall = alias.join("clip_9x16.mp4");
+        let note = alias.join("clip.txt");
+        let saved = dir.0.join("saved.mp4");
+        let mut clip = Clip {
+            src: src.to_str().unwrap().into(),
+            files: vec![src.to_str().unwrap().into(), tall.to_str().unwrap().into()],
+            ..Default::default()
+        };
+        for path in [&src, &note, &tall] {
+            std::fs::write(path, b"fixture").unwrap();
+            clip.claim_created_file(path).unwrap();
+        }
+        let expected = vec![
+            OwnedMedia::inspect(&src).unwrap().video_revision(),
+            OwnedMedia::inspect(&tall).unwrap().video_revision(),
+        ];
+        assert_eq!(clip.chat_revisions().unwrap(), expected);
+        std::fs::rename(&tall, &saved).unwrap();
+        assert_eq!(clip.chat_revisions().unwrap(), expected);
+        std::fs::write(&tall, b"replacement").unwrap();
+        let keys = clip.chat_revisions().unwrap();
+        assert_eq!(keys, expected);
+        assert!(!changed_source(saved.to_str().unwrap(), Some(&keys)));
+        assert!(changed_source(tall.to_str().unwrap(), Some(&keys)));
+        assert!(changed_source(note.to_str().unwrap(), Some(&keys)));
+    }
+
+    #[test]
     fn chat_review_uses_the_open_file_and_recovers_both_original_shapes() {
         use crate::{chat_lines, store::{Clip, OwnedMedia}};
         let dir = crate::live::SessionDir::new("chat-swap").unwrap();

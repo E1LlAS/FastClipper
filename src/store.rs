@@ -981,9 +981,28 @@ impl Clip {
             #[cfg(not(windows))]
             s.to_owned()
         }
-        let main = path_tag(self.tracked_video()?);
-        let other = self.alternate_video().map(|p| path_tag(p));
-        let original: Vec<_> = self.owned_media().into_iter()
+        let main = self.tracked_video()?;
+        let owned = self.owned_media();
+        if owned.is_empty() {
+            return self.video_revision().map(|key| vec![key.to_owned()]);
+        }
+        // Receipts use canonical paths. The library may still have the Windows
+        // short directory name, e.g. RUNNER~1. Resolve only on a spelling miss.
+        // If a file moved, its old parent can still identify the stored receipt.
+        let receipt_path = |name: &String| {
+            let tag = path_tag(name);
+            if owned.iter().any(|entry| path_tag(&entry.path) == tag) {
+                return tag;
+            }
+            let path = Path::new(name);
+            let resolved = path.canonicalize().ok().or_else(|| {
+                Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+            });
+            resolved.as_deref().and_then(Path::to_str).map(path_tag).unwrap_or(tag)
+        };
+        let main = receipt_path(main);
+        let other = self.alternate_video().map(receipt_path);
+        let original: Vec<_> = owned.into_iter()
             .filter(|file| {
                 let key = path_tag(&file.path);
                 key == main || other.as_ref() == Some(&key)

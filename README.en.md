@@ -22,32 +22,54 @@
   </a>
 </p>
 
+<h3 align="center">What FastClipper can do</h3>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/replay.png"><img src="docs/img/113/replay.png" width="100%" alt="Live player with a rewind bar, synced chat and a button to save 30 seconds."></a><br>
+      <b>Live replay</b><br>
+      Save 30 or 60 seconds without OBS.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/activity-map.webp"><img src="docs/img/activity-map.webp" width="100%" alt="A recording timeline with audio peaks and a selected time range."></a><br>
+      <b>Activity map</b><br>
+      Click a peak to jump to it in the recording.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/score.png"><img src="docs/img/113/score.png" width="100%" alt="A breakdown of why a clip scored 81 out of 100."></a><br>
+      <b>Clip scores</b><br>
+      Hover over a score to see the breakdown.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/chat.png"><img src="docs/img/113/chat.png" width="100%" alt="Three selected messages in the bubble style over a vertical video."></a><br>
+      <b>Chat on screen</b><br>
+      Pick messages and one of three styles.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/vertical-editor.webp"><img src="docs/img/vertical-editor.webp" width="100%" alt="Game and webcam framing on the left and a vertical preview on the right."></a><br>
+      <b>Two formats</b><br>
+      Export 9:16 and 16:9 in one go.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/img/113/translation.png"><img src="docs/img/113/translation.png" width="100%" alt="The preview shows Russian and English captions at the same time."></a><br>
+      <b>Caption translation</b><br>
+      Show one language or both.
+    </td>
+  </tr>
+</table>
+
 <details>
 <summary><b>How FastClipper picks highlights</b></summary>
 
 <p>On live streams, FastClipper detects bursts of chat activity and sudden jumps in volume. The Russian voice command “Клип!” (“Clip!”) can save even a quiet moment. You choose how many seconds to keep before and after the event.</p>
 
-<p><a href="docs/img/live-settings.webp"><img src="docs/img/live-settings.webp" width="100%" alt="Auto clip settings for chat activity, audio levels and voice commands."></a></p>
-
 <p>In recordings, FastClipper looks for pauses to avoid cutting off a sentence or a reaction. Speech recognition helps it find where a sentence starts and ends. If a clip starts with an answer, Qwen can help include the question too.</p>
-
-<p>Click a peak on the heatmap to preview that moment.</p>
-
-<p><a href="docs/img/activity-map.webp"><img src="docs/img/activity-map.webp" width="100%" alt="Recording heatmap with audio peaks and the selected time range."></a></p>
-
 </details>
-
-<h3>One clip, two formats</h3>
-
-<p>Frame the <b>9:16</b> and <b>16:9</b> versions separately, then export both at once.</p>
-
-<p><a href="docs/img/vertical-editor.webp"><img src="docs/img/vertical-editor.webp" width="100%" alt="The original game and webcam footage on the left and the vertical 9:16 preview on the right."></a></p>
-
-<h3>Automatic captions</h3>
-
-<p>TinyASR transcribes speech offline. Adjust the text and timing of each caption. <a href="docs/speech.en.md">Compare&nbsp;with&nbsp;Whisper</a></p>
-
-<p><a href="docs/img/auto-captions.webp"><img src="docs/img/auto-captions.webp" width="100%" alt="A vertical preview with captions next to controls for editing the words and timing."></a></p>
 
 <p align="center">And lots n lots more...</p>
 
